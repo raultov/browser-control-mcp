@@ -1,4 +1,7 @@
 version: 2
+# Major versions are never proposed: an upgrade such as the MCP SDK's
+# changes what users get, and is studied and decided by the maintainer
+# first, then made by hand. Dependabot alerts still report any version.
 updates:
   - package-ecosystem: cargo
     directory: /
@@ -10,6 +13,8 @@ updates:
         patterns: ["*"]
         update-types: [minor, patch]
     ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
       # Pinned on purpose: oxc is 0.x and changes its AST between minors
       # (see Cargo.toml); it is bumped by hand, with the parser's tests.
       - dependency-name: "oxc_*"
@@ -21,7 +26,13 @@ updates:
     groups:
       actions:
         patterns: ["*"]
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
   - package-ecosystem: docker
     directory: /
     schedule:
       interval: monthly
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
