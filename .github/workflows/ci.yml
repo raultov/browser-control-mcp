@@ -7,6 +7,9 @@ on:
   workflow_dispatch:
 env:
   CARGO_TERM_COLOR: always
+# Checks only: the token reads the repository and writes nothing.
+permissions:
+  contents: read
 jobs:
   check:
     strategy:
