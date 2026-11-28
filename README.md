@@ -1,6 +1,8 @@
 # browser-control-mcp
 
 [![Discord](https://img.shields.io/discord/1566088811354656778?label=Discord&logo=discord)](https://discord.gg/JDfcmD73A)
+[![npm downloads](https://img.shields.io/npm/d18m/@raultov/browser-control-mcp?label=npm%20downloads&logo=npm)](https://www.npmjs.com/package/@raultov/browser-control-mcp)
+[![Glama](https://glama.ai/mcp/servers/raultov/browser-control-mcp/badges/score.svg)](https://glama.ai/mcp/servers/raultov/browser-control-mcp)
 
 **Browser Control MCP** lets an AI agent control **and debug** real browsers
 at runtime: breakpoints, pause on load, call frames, evaluation in a paused
