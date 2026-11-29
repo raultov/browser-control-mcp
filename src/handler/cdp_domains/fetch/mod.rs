@@ -5,8 +5,17 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
+use super::cdp_target::CdpTarget;
 use super::event_pump::ListenerHandles;
 
-/// Proxy-auth handler tasks of one instance, keyed by the target they serve
-/// (`None` = the session-level page). Dropping an entry aborts its task.
-pub(crate) type ProxyAuthTasks = Arc<Mutex<HashMap<Option<String>, ListenerHandles>>>;
+/// A proxy-auth handler: its tasks (aborted on drop) and the session its
+/// `Fetch` runs in.
+pub(crate) struct ProxyAuth {
+    pub(crate) tasks: ListenerHandles,
+    pub(crate) fetch: CdpTarget,
+}
+
+/// Proxy-auth handlers of one instance, keyed by the `tab_id` they were
+/// enabled with (`None` = the active tab). Dropping an entry aborts its
+/// tasks.
+pub(crate) type ProxyAuthTasks = Arc<Mutex<HashMap<Option<String>, ProxyAuth>>>;

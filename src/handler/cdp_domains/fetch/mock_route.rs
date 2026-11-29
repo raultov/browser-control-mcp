@@ -767,7 +767,9 @@ mod tests {
         let session = handler.session(None).await.unwrap();
         let mut tasks = crate::handler::cdp_domains::event_pump::ListenerHandles::default();
         tasks.push(tokio::spawn(std::future::pending::<()>()));
-        session.proxy_auth_tasks.lock().await.insert(None, tasks);
+        let fetch = session.target(None).await.unwrap();
+        let proxy = crate::handler::cdp_domains::fetch::ProxyAuth { tasks, fetch };
+        session.proxy_auth_tasks.lock().await.insert(None, proxy);
         let args = json!({"url_pattern": "*"});
         let error = MockRouteTool::handle(call("mock_route", args), &handler)
             .await

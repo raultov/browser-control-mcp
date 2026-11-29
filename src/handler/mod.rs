@@ -1692,9 +1692,7 @@ impl BrowserSession {
     /// Fetch domain, which mocked routes need too.
     pub(crate) async fn proxy_auth_running(&self) -> bool {
         let tasks = self.proxy_auth_tasks.lock().await;
-        tasks
-            .values()
-            .any(cdp_domains::event_pump::ListenerHandles::is_running)
+        tasks.values().any(|handler| handler.tasks.is_running())
     }
 }
 

@@ -12,6 +12,10 @@ from a copy of its code: entries describe the differences from that release.
 
 ### Fixed
 
+- `enable_proxy_auth` on Chrome, enabled again without `tab_id` after the
+  active tab changed (or after the first tab registered), stops pausing in
+  the previous tab: its handler was stopped with `Fetch` left on there, so
+  that tab's next navigation waited for ever.
 - `search_scripts` on Firefox finds an inline script its debugger no
   longer holds, in the page's `<script>` elements, as Chrome has done
   since #62 (`scriptId: null`, `lineInScript` and a note to reload before

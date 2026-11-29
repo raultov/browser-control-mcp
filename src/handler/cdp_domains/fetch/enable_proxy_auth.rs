@@ -109,16 +109,13 @@ impl EnableProxyAuthTool {
         let mut tasks = ListenerHandles::default();
         let answers = answer_challenges(target.clone(), fetch_events, credentials);
         tasks.push(tokio::spawn(answers));
+        let fetch = target.clone();
         tasks.push(tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(500)).await;
             prewarm(&target, &prewarm_url).await;
         }));
-        // Replacing the entry drops (aborts) the previous handler of this target.
-        session
-            .proxy_auth_tasks
-            .lock()
-            .await
-            .insert(tool.tab_id.clone(), tasks);
+        let handler = super::ProxyAuth { tasks, fetch };
+        replace_handler(&session.proxy_auth_tasks, tool.tab_id.clone(), handler).await;
 
         Ok(CallToolResult::text_content(vec![
             "Proxy authentication is configured and active (30s timeout). Pre-warming initiated."
@@ -159,6 +156,28 @@ impl EnableProxyAuthTool {
                 )
             })?;
         Ok(ProxyCredentials { username, password })
+    }
+}
+
+/// Keeps `handler` for `key`, dropping (aborting) the one before. When that
+/// one's `Fetch` ran in another session (the active tab changed, or the
+/// tab registered since), it is disabled there first: a session left with
+/// `Fetch` on pauses its requests for nobody, and the page hangs.
+async fn replace_handler(
+    handlers: &super::ProxyAuthTasks,
+    key: Option<String>,
+    handler: super::ProxyAuth,
+) {
+    let session = |target: &CdpTarget| target.page_tab().map(|tab| tab.session_id().to_string());
+    let fetch = session(&handler.fetch);
+    let previous = handlers.lock().await.insert(key, handler);
+    if let Some(previous) = previous
+        && session(&previous.fetch) != fetch
+    {
+        let _ = previous
+            .fetch
+            .send_raw_command("Fetch.disable", NoParams)
+            .await;
     }
 }
 
@@ -665,6 +684,38 @@ mod tests {
         assert_eq!(answer["response"], "ProvideCredentials");
     }
 
+    /// A handler replaced by one whose `Fetch` runs in another session (the
+    /// tab registered since, or the active tab changed) has `Fetch`
+    /// disabled in its own: left on, it paused the page's requests for
+    /// nobody and the page hung. One in the same session is only replaced.
+    #[tokio::test]
+    async fn a_handler_replaced_from_another_session_stops_pausing() {
+        // Given a handler whose Fetch runs in a session of the tab
+        let mock = crate::handler::cdp_domains::tests::spawn_recording_mock().await;
+        let address = format!("127.0.0.1:{}", mock.http_port);
+        let timeout = std::time::Duration::from_secs(2);
+        let browser = cdp_browser_lite::BrowserClient::connect(&address, timeout)
+            .await
+            .unwrap();
+        let first = CdpTarget::tab(browser.attach("T-page-1").await.unwrap());
+        let second = CdpTarget::tab(browser.attach("T-page-1").await.unwrap());
+        let handlers = super::super::ProxyAuthTasks::default();
+        let handler = |fetch: &CdpTarget| super::super::ProxyAuth {
+            tasks: ListenerHandles::default(),
+            fetch: fetch.clone(),
+        };
+        replace_handler(&handlers, None, handler(&first)).await;
+        // When it is replaced by one in the same session, then by one in another
+        replace_handler(&handlers, None, handler(&first)).await;
+        assert!(mock.commands_named("Fetch.disable").is_empty());
+        replace_handler(&handlers, None, handler(&second)).await;
+        // Then Fetch is disabled in the first session only
+        let disabled = mock.commands_named("Fetch.disable");
+        assert_eq!(disabled.len(), 1);
+        let first_session = first.page_tab().unwrap().session_id();
+        assert_eq!(disabled[0].session_id.as_deref(), Some(first_session));
+    }
+
     /// SEC-16: Enabling proxy auth twice keeps a single handler.
     #[tokio::test]
     async fn second_enable_replaces_proxy_handler() {
@@ -675,7 +726,7 @@ mod tests {
             .await
             .unwrap();
         let tasks = handler.default_session.proxy_auth_tasks.clone();
-        let first = tasks.lock().await.get(&None).unwrap().abort_handles();
+        let first = tasks.lock().await.get(&None).unwrap().tasks.abort_handles();
         // When it is enabled again on the same target
         EnableProxyAuthTool::handle(call(args), &handler)
             .await
