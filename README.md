@@ -15,7 +15,7 @@ It is the successor of
 from a copy of its code) and complements Playwright MCP or
 chrome-devtools-mcp with runtime JavaScript debugging on both browsers.
 
-> **Status: release candidate (1.0.0-rc.6).** Feature-complete for 1.0:
+> **Status: release candidate (1.0.0-rc.7).** Feature-complete for 1.0:
 > until 1.0.0 only bugs are fixed, and tools, arguments and replies do not
 > change unless a fix needs it. Differences between Chrome and Firefox are
 > in [Limitations and TODO](#limitations-and-todo); what has not been
@@ -372,7 +372,7 @@ curl --proto '=https' --tlsv1.2 -LsSf https://github.com/raultov/browser-control
 
 **4. Cargo**, if you already have Rust:
 ```bash
-cargo install browser-control-mcp --version 1.0.0-rc.6   # compiles from crates.io
+cargo install browser-control-mcp --version 1.0.0-rc.7   # compiles from crates.io
 cargo binstall browser-control-mcp    # with cargo-binstall: fetches the pre-compiled binary, no compile
 ```
 
@@ -401,7 +401,7 @@ brew install raultov/tap/browser-control-mcp
 
 **4. Cargo**, if you already have Rust:
 ```bash
-cargo install browser-control-mcp --version 1.0.0-rc.6   # compiles from crates.io
+cargo install browser-control-mcp --version 1.0.0-rc.7   # compiles from crates.io
 cargo binstall browser-control-mcp    # with cargo-binstall: fetches the pre-compiled binary, no compile
 ```
 
@@ -427,7 +427,7 @@ powershell -ExecutionPolicy Bypass -c "irm https://github.com/raultov/browser-co
 
 **4. Cargo**, if you already have Rust:
 ```powershell
-cargo install browser-control-mcp --version 1.0.0-rc.6   # compiles from crates.io
+cargo install browser-control-mcp --version 1.0.0-rc.7   # compiles from crates.io
 cargo binstall browser-control-mcp    # with cargo-binstall: fetches the pre-compiled binary, no compile
 ```
 

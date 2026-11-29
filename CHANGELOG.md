@@ -8,7 +8,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 `browser-control-mcp` is the successor of `chrome-debug-mcp` 1.5.6 and starts
 from a copy of its code: entries describe the differences from that release.
 
-## [Unreleased]
+## [1.0.0-rc.7] - 2026-11-29
+
+Seventh release candidate. Two losses found by new checks are fixed: a
+burst of requests to a mocked route (or behind proxy authentication) no
+longer leaves some pending for ever, and Firefox keeps listing a service
+worker's console after other tabs of its site closed. A missing Chrome
+points to `CHROME_PATH` for other Chromium-based browsers (#239), and the
+README says how calls sent at once to `emulate` resolve (#237), that
+Firefox lets a tab in the background write the clipboard (#238), and what
+`emulate` and `set_offline` do not reach. No tool, argument or reply
+shape changes.
 
 ### Fixed
 
