@@ -40,6 +40,9 @@ from a copy of its code: entries describe the differences from that release.
   Firefox it found; the README's "Browser discovery" shows it in an MCP
   client's `env` (#239). Checked with Brave (Chromium 158); Edge and the
   others are untested, and the README says so.
+- `emulate`: the README no longer suggests that of calls sent at once
+  setting the same option the last sent wins; they run in no set order,
+  one of them wins, and calls sent one after another choose (#237).
 
 ### Development
 

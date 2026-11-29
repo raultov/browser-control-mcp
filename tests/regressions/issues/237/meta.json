@@ -1,0 +1,10 @@
+{
+ "number": 237,
+ "title": "emulate: of several calls sent at once to a Chrome tab, a random one wins, not the last one sent",
+ "family": "other",
+ "command": [
+  "repro_emulate_ua_pipelined.py"
+ ],
+ "bug_regex": "WRONG in [1-3] of 3 rounds",
+ "exit_on_bug": true
+}
