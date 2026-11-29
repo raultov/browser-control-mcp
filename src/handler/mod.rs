@@ -1169,9 +1169,35 @@ pub(crate) struct BrowserSession {
     pub(crate) frames: frames::FrameTables,
     /// The files the instance's pages downloaded, and where (#77).
     pub(crate) downloads: Arc<Mutex<downloads::DownloadState>>,
+    /// The browser connection the tabs' `Fetch` sessions run over, made on
+    /// first use (see [`Self::fetch_client`]).
+    fetch_connection: Arc<Mutex<Option<cdp_browser_lite::BrowserClient>>>,
 }
 
 impl BrowserSession {
+    /// A browser connection of the instance's own for `Fetch` (mocked
+    /// routes, proxy authentication), made on first use: its events are
+    /// only those of the sessions attached through it, so a burst of paused
+    /// requests does not wait behind every other event of the browser.
+    /// `None` when the manager cannot make one (a test double).
+    pub(crate) async fn fetch_client(&self) -> Option<cdp_browser_lite::BrowserClient> {
+        let mut cached = self.fetch_connection.lock().await;
+        if let Some(client) = cached.as_ref() {
+            return Some(client.clone());
+        }
+        let made = self.chrome_manager.lock().await.own_browser_client().await;
+        match made {
+            Ok(client) => {
+                *cached = Some(client.clone());
+                Some(client)
+            }
+            Err(e) => {
+                tracing::debug!(error = %e, "no browser connection of its own for Fetch");
+                None
+            }
+        }
+    }
+
     /// The MCP id of the tab a call addresses: `tab_id`, else the active
     /// tab (`None` when no tab is registered yet).
     pub(crate) fn tab_id_of(&self, tab_id: Option<&str>) -> Option<String> {
@@ -1215,6 +1241,7 @@ impl BrowserSession {
             fallback_page: Default::default(),
             frames: Default::default(),
             downloads: Default::default(),
+            fetch_connection: Default::default(),
         }
     }
 
@@ -1231,6 +1258,7 @@ impl BrowserSession {
     /// next tool call reconnects to a freshly launched Chrome instance.
     pub(crate) async fn reset_connection_state(&self) {
         *self.client.lock().await = None;
+        *self.fetch_connection.lock().await = None;
         *self.session_listeners.lock().await = cdp_domains::event_pump::ListenerHandles::default();
         *self.fallback_listeners.lock().await = cdp_domains::event_pump::ListenerHandles::default();
         *self.browser_version.lock().await = None;

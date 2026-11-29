@@ -651,6 +651,15 @@ the implementation for that instance's browser. Events are pumped into
 per-tab state: on Chrome, one listener per CDP domain and tab; on Firefox,
 one subscription per session, routed by browsing context id.
 
+On Chrome every tab shares one browser-level connection, whose events every
+listener reads. Mocked routes and proxy authentication pause requests
+(`Fetch`) in sessions of their own over a second browser connection, opened
+on first use, so a burst of paused requests is not read behind every other
+event of the browser: 30 000 requests at once to a route all settle. A
+Chrome the server attaches to (`--port`) sees that second DevTools client.
+Firefox allows one BiDi session, which its routes share with everything
+else.
+
 ## Debugging JavaScript
 
 The debugger tools are listed with `--tool-groups debug` (or `all`): add it

@@ -3106,12 +3106,13 @@ mod e2e {
         ]
     }
 
-    /// A burst of 1500 requests to a route is answered whole (the
-    /// answering task fell behind its events past 1000 to 3000 requests and
-    /// left the rest held for ever).
+    /// A burst of 3000 requests to a route is answered whole: the answering
+    /// task fell behind its events past 1000 to 3000 requests and left the
+    /// rest held for ever, and on Chrome, sharing the browser connection's
+    /// events, later in a long session (this one) at 2000.
     fn burst_route_steps(i: &Value) -> Vec<Step> {
-        let burst = "window.__burst = 0; for (let n = 0; n < 1500; n++) fetch('/api/burst?' + n).then(r => r.text()).then(() => {}, () => {}).then(() => window.__burst++); 'started'";
-        let burst_settled = "await new Promise(done => { const until = Date.now() + 8000; const check = () => window.__burst === 1500 || Date.now() > until ? done('settled ' + window.__burst) : setTimeout(check, 100); check(); })";
+        let burst = "window.__burst = 0; for (let n = 0; n < 3000; n++) fetch('/api/burst?' + n).then(r => r.text()).then(() => {}, () => {}).then(() => window.__burst++); 'started'";
+        let burst_settled = "await new Promise(done => { const until = Date.now() + 8000; const check = () => window.__burst === 3000 || Date.now() > until ? done('settled ' + window.__burst) : setTimeout(check, 100); check(); })";
         vec![
             (
                 "burst a route",
@@ -3120,7 +3121,7 @@ mod e2e {
                 "Route route-",
             ),
             (
-                "burst 1500 requests at once",
+                "burst 3000 requests at once",
                 "evaluate_js",
                 json!({"instance_id": i, "expression": burst}),
                 "started",
@@ -3129,7 +3130,7 @@ mod e2e {
                 "burst every request is answered",
                 "evaluate_js",
                 json!({"instance_id": i, "expression": burst_settled}),
-                "settled 1500",
+                "settled 3000",
             ),
             (
                 "burst remove the route",

@@ -67,6 +67,17 @@ pub trait ChromeManager: Send + Sync {
     /// manager does not support it (e.g. test mocks).
     async fn browser_client(&self)
     -> crate::handler::chrome_instance::ManagerResult<BrowserClient>;
+    /// A browser-level connection of its own, apart from the shared one
+    /// [`ChromeManager::browser_client`] reuses: it carries only the events
+    /// of the sessions attached through it (the tabs' `Fetch`). Errors when
+    /// the manager cannot make one; the default makes none.
+    async fn own_browser_client(
+        &self,
+    ) -> crate::handler::chrome_instance::ManagerResult<BrowserClient> {
+        Err(crate::handler::chrome_instance::manager_error!(
+            "this manager makes no browser connection of its own"
+        ))
+    }
     /// Returns the on-disk profile directory of the managed browser, if any.
     /// Defaults to `None` for managers that do not expose profile paths
     /// (e.g. test mocks). For ephemeral profiles the directory only exists
@@ -197,6 +208,12 @@ impl ChromeManager for MockChromeManager {
         BrowserClient::connect(addr, std::time::Duration::from_secs(10))
             .await
             .map_err(Into::into)
+    }
+
+    async fn own_browser_client(
+        &self,
+    ) -> crate::handler::chrome_instance::ManagerResult<BrowserClient> {
+        self.browser_client().await
     }
 
     fn get_port(&self) -> u16 {

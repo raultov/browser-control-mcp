@@ -100,16 +100,18 @@ impl EnableProxyAuthTool {
             ));
         }
         let target = session.target(tool.tab_id.clone()).await?;
+        // The routes' Fetch session (they never run together), the same
+        // each time: enabling again replaces the handler there.
+        let fetch = super::mock_route::session_fetch(&session, &routes, &target).await;
         let resource_type = tool.resource_type.as_deref().unwrap_or("Document");
         // Subscribed before Fetch.enable: a request paused in between would
         // otherwise wait for nobody.
-        let fetch_events = target.on_domain("Fetch");
-        enable_fetch(&target, resource_type).await?;
+        let fetch_events = fetch.on_domain("Fetch");
+        enable_fetch(&fetch, resource_type).await?;
 
         let mut tasks = ListenerHandles::default();
-        let answers = answer_challenges(target.clone(), fetch_events, credentials);
+        let answers = answer_challenges(fetch.clone(), fetch_events, credentials);
         tasks.push(tokio::spawn(answers));
-        let fetch = target.clone();
         tasks.push(tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(500)).await;
             prewarm(&target, &prewarm_url).await;

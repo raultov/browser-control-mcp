@@ -12,6 +12,18 @@ from a copy of its code: entries describe the differences from that release.
 
 ### Fixed
 
+- Chrome: a burst of requests to a mocked route no longer outruns the
+  server in a long session. Every tab shares one browser connection, whose
+  events every listener reads: with more tabs, frames and workers watched,
+  the task answering paused requests fell behind sooner (2000 at once left
+  some pending for ever in the E2E's long session). `mock_route` and
+  `enable_proxy_auth` now pause requests in sessions of their own (the
+  tab's, its frames' of another origin, its service worker's) over a second
+  browser connection, opened on first use, whose events are only theirs:
+  30 000 requests at once settle with the debug build. A Chrome the server
+  attaches to sees that second DevTools client. Firefox allows one BiDi
+  session, which its routes share, so its limit is unchanged (30 000 at
+  once settle on a fresh instance).
 - `enable_proxy_auth` on Chrome, enabled again without `tab_id` after the
   active tab changed (or after the first tab registered), stops pausing in
   the previous tab: its handler was stopped with `Fetch` left on there, so

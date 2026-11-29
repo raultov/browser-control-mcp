@@ -138,9 +138,22 @@ pub(crate) struct RouteState {
         String,
         crate::handler::cdp_domains::fetch::mock_route::FrameRoutes,
     >,
+    /// Chrome: the browser connection of its own the tab's `Fetch` runs
+    /// over (`mock_route::tab_fetch`); `None`: the tab's own session.
+    pub(crate) fetch_client: Option<cdp_browser_lite::BrowserClient>,
+    /// Chrome: the session the tab's `Fetch` runs in, attached once.
+    pub(crate) fetch_tab: Option<crate::handler::cdp_domains::cdp_target::CdpTarget>,
 }
 
 impl RouteState {
+    /// Has the tab's `Fetch` run over `client`, a browser connection of its
+    /// own, from its next session on; the first one given is kept.
+    pub(crate) fn connect(&mut self, client: cdp_browser_lite::BrowserClient) {
+        if self.fetch_client.is_none() {
+            self.fetch_client = Some(client);
+        }
+    }
+
     /// Adds a route; its id (`route-N`, never reused).
     pub(crate) fn add(
         &mut self,

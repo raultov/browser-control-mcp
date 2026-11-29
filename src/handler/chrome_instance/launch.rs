@@ -115,6 +115,11 @@ impl LaunchParams {
         self.proxy.as_deref()
     }
 
+    /// The host the browser's DevTools endpoint listens on.
+    pub(crate) fn host(&self) -> &str {
+        &self.host
+    }
+
     /// The port before a launch: 0 when Chrome picks it (the real one is
     /// known once it runs).
     pub(crate) fn configured_port(&self) -> u16 {

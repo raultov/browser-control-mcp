@@ -112,7 +112,10 @@ implements the semantic operations with its own protocol.
   each answer with `Answering` (`handler/cdp_domains/event_pump.rs`) and
   reads on: its event channel is shared with every other event of the
   connection, and a task that waited for each answer fell behind a burst
-  and left the requests of the events it lost held for ever.
+  and left the requests of the events it lost held for ever. On Chrome
+  `Fetch` also runs in sessions of its own over a second browser
+  connection (`mock_route::fetch_session`), whose events are only its own;
+  a session whose handler stops gets `Fetch` disabled first.
 - **Calls sent at once.** A tool that keeps state for a tab adds a case to
   `tests/differential/pipelined_matrix.py`: calls sent at once each answer,
   and those setting different things all hold.

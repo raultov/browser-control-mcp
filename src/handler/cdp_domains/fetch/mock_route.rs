@@ -205,6 +205,7 @@ impl MockRouteTool {
         }
         let target = session.target(args.tab_id.clone()).await?;
         let state = session.route_state(args.tab_id.clone())?;
+        use_own_connection(&session, &state).await;
         let added = add_route(&target, &state, &args.url_pattern, action.clone()).await;
         let id = added.map_err(CallToolError::from_message)?;
         let failure = args.error_reason.unwrap_or_default().net_error();
@@ -263,10 +264,67 @@ async fn add_route(
 }
 
 /// A frame of another origin the tab's routes also answer (Chrome): its
-/// session, and the task answering what it pauses.
+/// session, the session its `Fetch` runs in once a route is added (see
+/// [`fetch_session`]), and the task answering what it pauses.
 pub(crate) struct FrameRoutes {
     target: CdpTarget,
+    fetch: Option<CdpTarget>,
     listener: ListenerHandles,
+}
+
+/// `target`'s session over `client`, the routes' browser connection of
+/// their own: a new session of the same target, whose events are only its
+/// own there. On the shared connection every listener of every tab reads
+/// every event of the browser, and the task answering paused requests fell
+/// behind a burst, leaving requests pending for ever. `target` itself
+/// without a connection, for a target that is not a session of its own
+/// (the page connection of a test double), or when the attach fails.
+async fn fetch_session(
+    client: Option<&cdp_browser_lite::BrowserClient>,
+    target: &CdpTarget,
+) -> CdpTarget {
+    let (Some(client), Some(tab)) = (client, target.page_tab()) else {
+        return target.clone();
+    };
+    match client.attach(tab.target_id()).await {
+        Ok(own) => CdpTarget::tab(own),
+        Err(e) => {
+            tracing::warn!(
+                error = error_kind(&e),
+                "mocked routes: no session of their own, the tab's is used"
+            );
+            target.clone()
+        }
+    }
+}
+
+/// Has the tab's `Fetch` run over the instance's browser connection of its
+/// own (see [`fetch_session`]), when the session makes one.
+async fn use_own_connection(session: &crate::handler::BrowserSession, routes: &Mutex<RouteState>) {
+    if let Some(own) = session.fetch_client().await {
+        routes.lock().await.connect(own);
+    }
+}
+
+/// [`tab_fetch`] over the instance's connection of its own, for a tool.
+pub(crate) async fn session_fetch(
+    session: &crate::handler::BrowserSession,
+    routes: &Mutex<RouteState>,
+    target: &CdpTarget,
+) -> CdpTarget {
+    use_own_connection(session, routes).await;
+    tab_fetch(&mut *routes.lock().await, target).await
+}
+
+/// The session the tab's `Fetch` runs in (see [`fetch_session`]), attached
+/// once: its routes and proxy authentication, which never run together.
+pub(crate) async fn tab_fetch(routes: &mut RouteState, target: &CdpTarget) -> CdpTarget {
+    if let Some(on) = &routes.fetch_tab {
+        return on.clone();
+    }
+    let on = fetch_session(routes.fetch_client.as_ref(), target).await;
+    routes.fetch_tab = Some(on.clone());
+    on
 }
 
 /// Has the frame of another origin `target_id` (its session `frame`), or
@@ -278,11 +336,14 @@ pub(crate) async fn watch_frame(state: &Arc<Mutex<RouteState>>, target_id: &str,
     let mut routes = state.lock().await;
     let mut watched = FrameRoutes {
         target: frame,
+        fetch: None,
         listener: ListenerHandles::default(),
     };
     if !routes.is_empty() {
         let patterns = fetch_patterns(&routes);
-        let _ = pause_in(&watched.target, &mut watched.listener, state, patterns).await;
+        let on = fetch_session(routes.fetch_client.as_ref(), &watched.target).await;
+        let _ = pause_in(&on, &mut watched.listener, state, patterns).await;
+        watched.fetch = Some(on);
     }
     routes.frames.insert(target_id.to_string(), watched);
 }
@@ -297,23 +358,30 @@ async fn intercept(
     routes: &mut RouteState,
 ) -> Result<(), String> {
     if routes.is_empty() {
-        let _ = target.send_raw_command("Fetch.disable", NoParams).await;
+        let on = routes.fetch_tab.clone().unwrap_or_else(|| target.clone());
+        let _ = on.send_raw_command("Fetch.disable", NoParams).await;
         routes.listener = Default::default();
         for frame in routes.frames.values_mut() {
-            let _ = frame
-                .target
-                .send_raw_command("Fetch.disable", NoParams)
-                .await;
+            if let Some(on) = &frame.fetch {
+                let _ = on.send_raw_command("Fetch.disable", NoParams).await;
+            }
             frame.listener = Default::default();
         }
         return Ok(());
     }
     let patterns = fetch_patterns(routes);
-    pause_in(target, &mut routes.listener, state, patterns.clone())
+    let on = tab_fetch(routes, target).await;
+    pause_in(&on, &mut routes.listener, state, patterns.clone())
         .await
         .map_err(|e| format!("Chrome refused Fetch.enable: {}", error_kind(&e)))?;
+    let client = routes.fetch_client.clone();
     for frame in routes.frames.values_mut() {
-        let _ = pause_in(&frame.target, &mut frame.listener, state, patterns.clone()).await;
+        let on = match &frame.fetch {
+            Some(on) => on.clone(),
+            None => fetch_session(client.as_ref(), &frame.target).await,
+        };
+        let _ = pause_in(&on, &mut frame.listener, state, patterns.clone()).await;
+        frame.fetch = Some(on);
     }
     Ok(())
 }
@@ -743,6 +811,90 @@ mod tests {
         assert_eq!(continued[0].params, json!({"requestId": "R1"}));
         let ended = tokio::time::timeout(std::time::Duration::from_secs(1), task).await;
         assert!(ended.is_ok());
+    }
+
+    /// The tab's routes pause and answer its requests in a session of their
+    /// own over a browser connection of their own, where the events are
+    /// only that session's: on the shared connection every listener reads
+    /// every event of the browser, and a burst left requests pending. A
+    /// frame of another origin gets one too, and removing the last route
+    /// stops pausing in both.
+    #[tokio::test]
+    async fn routes_answer_in_sessions_of_their_own() {
+        // Given a tab and a frame on the browser connection, and the
+        // routes' own connection
+        let mock = spawn_recording_mock().await;
+        let address = format!("127.0.0.1:{}", mock.http_port);
+        let timeout = std::time::Duration::from_secs(2);
+        let browser = cdp_browser_lite::BrowserClient::connect(&address, timeout)
+            .await
+            .unwrap();
+        let tab = CdpTarget::tab(browser.attach("T-page-1").await.unwrap());
+        let frame = CdpTarget::tab(browser.attach("T-frame").await.unwrap());
+        let own = cdp_browser_lite::BrowserClient::connect(&address, timeout)
+            .await
+            .unwrap();
+        let state = Arc::new(Mutex::new(RouteState::default()));
+        state.lock().await.connect(own);
+        watch_frame(&state, "T-frame", frame.clone()).await;
+        // When a route is added
+        let respond = RouteAction::Respond(MockResponse {
+            status: 200,
+            headers: Vec::new(),
+            body: "m".to_string(),
+        });
+        add_route(&tab, &state, "*/api/*", respond).await.unwrap();
+        // Then Fetch is enabled in two new sessions, of the tab's and the
+        // frame's targets, and in none of the sessions they came with
+        let attached: Vec<String> = mock
+            .commands_named("Target.attachToTarget")
+            .iter()
+            .map(|c| {
+                c.params["targetId"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string()
+            })
+            .collect();
+        assert_eq!(attached[2..], ["T-page-1", "T-frame"]);
+        let enabled: Vec<Option<String>> = mock
+            .commands_named("Fetch.enable")
+            .into_iter()
+            .map(|c| c.session_id)
+            .collect();
+        let came_with =
+            [tab.page_tab(), frame.page_tab()].map(|t| t.unwrap().session_id().to_string());
+        assert_eq!(enabled.len(), 2);
+        assert!(
+            enabled
+                .iter()
+                .all(|s| !came_with.iter().any(|c| Some(c) == s.as_ref()))
+        );
+        // And a request paused in the tab's own session is answered there
+        let paused = json!({"requestId": "R1", "request": {"url": "http://a/api/x", "method": "GET"},
+            "resourceType": "Fetch"});
+        mock.emit("Fetch.requestPaused", paused, enabled[0].as_deref());
+        until_sent(mock, "Fetch.fulfillRequest").await;
+        let fulfilled = &mock.commands_named("Fetch.fulfillRequest")[0];
+        assert_eq!(fulfilled.session_id, enabled[0]);
+        // And the tab's session is attached once: proxy authentication,
+        // asked for again, takes the same one
+        let again = tab_fetch(&mut *state.lock().await, &tab).await;
+        assert_eq!(
+            Some(again.page_tab().unwrap().session_id()),
+            enabled[0].as_deref()
+        );
+        assert_eq!(mock.commands_named("Target.attachToTarget").len(), 4);
+        // And removing the route stops pausing in both own sessions
+        let mut routes = state.lock().await;
+        routes.remove(None).unwrap();
+        intercept(&tab, &state, &mut routes).await.unwrap();
+        let disabled: Vec<Option<String>> = mock
+            .commands_named("Fetch.disable")
+            .into_iter()
+            .map(|c| c.session_id)
+            .collect();
+        assert_eq!(disabled, enabled);
     }
 
     /// Waits (at most 1 s) until the mock received a `method` command.

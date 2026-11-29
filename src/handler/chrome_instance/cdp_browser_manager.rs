@@ -12,6 +12,12 @@ pub(crate) struct CdpBrowserManager {
     pub(crate) seed_report: Option<SeedReport>,
 }
 
+/// The command timeout of [`ChromeManager::own_browser_client`]'s
+/// connections, as the shared one's.
+///
+/// [`ChromeManager::own_browser_client`]: crate::handler::chrome_instance::ChromeManager::own_browser_client
+const OWN_CONNECTION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 impl CdpBrowserManager {
     pub(crate) fn new(params: LaunchParams, launcher: Box<dyn BrowserLauncher>) -> Self {
         let resolved_port = params.configured_port();
@@ -79,6 +85,20 @@ impl crate::handler::chrome_instance::ChromeManager for CdpBrowserManager {
             )
         })?;
         browser.browser_client().await
+    }
+
+    async fn own_browser_client(
+        &self,
+    ) -> crate::handler::chrome_instance::ManagerResult<BrowserClient> {
+        if self.browser.is_none() {
+            return Err(crate::handler::chrome_instance::manager_error!(
+                "Chrome instance has not been ensured yet"
+            ));
+        }
+        let address = format!("{}:{}", self.params.host(), self.resolved_port);
+        BrowserClient::connect(&address, OWN_CONNECTION_TIMEOUT)
+            .await
+            .map_err(Into::into)
     }
 
     async fn profile_dir(&self) -> Option<std::path::PathBuf> {
