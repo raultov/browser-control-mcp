@@ -8,6 +8,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 `browser-control-mcp` is the successor of `chrome-debug-mcp` 1.5.6 and starts
 from a copy of its code: entries describe the differences from that release.
 
+## [Unreleased]
+
+### Development
+
+- `tests/compare/mcp_client.py` reads the server's replies blocking, with
+  an alarm for the time limit: `select()` on the pipe missed replies
+  already in the reader's buffer, where lines written together land, and
+  a call could report no reply. `pipelined_matrix.py` reads through it.
+
 ## [1.0.0-rc.7] - 2026-11-29
 
 Seventh release candidate. Two losses found by new checks are fixed: a

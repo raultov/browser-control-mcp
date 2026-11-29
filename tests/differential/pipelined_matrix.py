@@ -19,8 +19,8 @@ Exits 1 when a case fails.
 import argparse
 import json
 import os
-import signal
 import sys
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
@@ -33,19 +33,9 @@ from siteserver import Site  # noqa: E402
 BATCH = 5
 
 
-class NoReply(Exception):
-    pass
-
-
-def no_reply(signum, frame):
-    raise NoReply()
-
-
 def at_once(server, calls, timeout=60):
     """Sends every `(tool, args)` of `calls` before reading any reply; the
-    replies in the order of `calls`. The replies are read blocking, with an
-    alarm for the time limit: `select` on the pipe misses replies already
-    read into the reader's buffer, which come together here."""
+    replies in the order of `calls` (read as `Server.readline` reads)."""
     first = server.n + 1
     for tool, args in calls:
         server.n += 1
@@ -53,22 +43,14 @@ def at_once(server, calls, timeout=60):
                    "params": {"name": tool, "arguments": args}}
         server.proc.stdin.write(json.dumps(message) + "\n")
     server.proc.stdin.flush()
-    replies = {}
-    previous = signal.signal(signal.SIGALRM, no_reply)
-    signal.alarm(timeout)
-    try:
-        while len(replies) < len(calls):
-            line = server.proc.stdout.readline()
-            if not line:
-                break
-            message = json.loads(line)
-            if first <= message.get("id", 0) < first + len(calls):
-                replies[message["id"]] = message
-    except NoReply:
-        pass
-    finally:
-        signal.alarm(0)
-        signal.signal(signal.SIGALRM, previous)
+    replies, deadline = {}, time.time() + timeout
+    while len(replies) < len(calls):
+        line = server.readline(deadline)
+        if not line:
+            break
+        message = json.loads(line)
+        if first <= message.get("id", 0) < first + len(calls):
+            replies[message["id"]] = message
     return [Result(tool, args, replies.get(first + k, {"error": {"message": "no reply in %d s" % timeout}}), 0)
             for k, (tool, args) in enumerate(calls)]
 
