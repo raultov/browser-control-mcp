@@ -23,12 +23,15 @@ message the owner logs while it loads, right after the tab moved to another
 site (#206), a request in the network log, a redirect hop with its status
 and Location, a mocked request answered by a route of the tab, and one a
 route fails (#212). Each must be listed exactly once: a cell found by
-presence alone missed the duplicates (#207). WebSockets have their own
-table (ws_matrix.py).
+presence alone missed the duplicates (#207). The tab's settings too, which
+the issues about emulation were mostly cells of (#225, #227, #231): what
+emulate sets (user agent, time zone and locale; a window's position), set
+before the owner starts, and set_offline. WebSockets have their own table
+(ws_matrix.py).
 
 Usage (from the repository root):
     python3 -I tests/differential/target_matrix.py [--browser chrome|firefox]
-        [--bin target/debug/browser-control-mcp] [--only owner/feature]
+        [--bin target/debug/browser-control-mcp] [--only owner/feature] [--feature F ...]
 Exits 1 when a cell fails.
 """
 
@@ -50,12 +53,18 @@ OWNERS = ["document", "iframe-same-origin", "iframe-cross-origin", "iframe-neste
           "worker", "worker-nested", "worker-parent", "worker-in-cross-iframe", "popup",
           "service-worker"]
 FEATURES = ["console", "console-imported", "uncaught", "uncaught-imported", "thrown-value", "burst",
-            "rejection-null", "load", "request", "redirect", "mock", "abort"]
+            "rejection-null", "load", "request", "redirect", "mock", "abort",
+            "emulate", "geolocation", "offline"]
 
-# The cells a browser reports to no protocol the server reads, and why:
-# skipped, not failed. Firefox's tab watcher reports neither a service
-# worker's uncaught errors nor its own requests (measured on Firefox 160,
-# bidi-lite's README): its console calls only.
+# What the `emulate` and `geolocation` cells set on the tab before the
+# owner loads, and what the owner must then see.
+EMULATED_TZ, EMULATED_LOCALE, POSITION = "Asia/Tokyo", "fr-FR", (10.5, 20.25)
+
+# The cells a browser reports to no protocol the server reads, or where it
+# does not apply what the server sets, and why (each in the README's
+# feature matrix): skipped, not failed. Firefox's tab watcher reports
+# neither a service worker's uncaught errors nor its own requests
+# (measured on Firefox 160, bidi-lite's README): its console calls only.
 SW_ERRORS = "Firefox reports a service worker's uncaught errors to no protocol the server reads"
 SW_REQUESTS = "Firefox reports a service worker's own requests to no protocol the server reads"
 GAPS = {
@@ -64,6 +73,25 @@ GAPS = {
         (("uncaught", "uncaught-imported", "thrown-value", "burst", "rejection-null"), SW_ERRORS),
         (("request", "redirect", "mock", "abort"), SW_REQUESTS))
     for feature in features
+}
+GAPS[("firefox", "worker-nested", "emulate")] = "Firefox: a worker another worker started keeps the real user agent"
+GAPS[("chrome", "worker-nested", "offline")] = "Chrome: a worker another worker started still reaches the network offline"
+for _owner in ("iframe-cross-origin", "iframe-nested"):
+    GAPS[("firefox", _owner, "geolocation")] = "Firefox: a frame of another origin reads no position"
+
+# Firefox leaves a worker's navigator.onLine true offline (its requests
+# fail): the offline cell checks the requests only there.
+ONLINE_KEPT = {("firefox", owner) for owner in ("worker", "worker-nested", "worker-parent", "worker-in-cross-iframe")}
+
+# The cells that do not apply, on either browser: skipped, saying why.
+NO_GEOLOCATION = "a worker has no navigator.geolocation"
+NOT_APPLICABLE = {
+    **{(owner, "geolocation"): NO_GEOLOCATION
+       for owner in ("worker", "worker-nested", "worker-parent", "worker-in-cross-iframe", "service-worker")},
+    ("service-worker", "emulate"): "the service worker serves every tab of its origin: no tab's emulation reaches it",
+    ("service-worker", "offline"): "the service worker serves every tab of its origin: no tab's offline switch reaches it",
+    ("popup", "emulate"): "a popup is a tab of its own: emulate sets the tab it is given",
+    ("popup", "geolocation"): "a popup is a tab of its own: emulate sets the tab it is given",
 }
 
 # How many times the `burst` cell throws its error.
@@ -82,8 +110,9 @@ await new Promise((resolve, reject) => {
 
 
 class Cell:
-    def __init__(self, server, site, owner, feature, n):
+    def __init__(self, server, site, browser, owner, feature, n):
         self.server, self.site, self.owner, self.feature = server, site, owner, feature
+        self.browser = browser
         self.token = "t%d%s" % (n, feature[:3])
         self.tab = None
 
@@ -129,7 +158,8 @@ class Cell:
         }.get(self.owner)
         if frame:
             self.js("await new Promise(r => { const f = document.createElement('iframe'); f.id = 'o'; f.onload = r;"
-                    " f.src = %s; document.body.append(f); }); await new Promise(r => setTimeout(r, 500)); 1"
+                    " f.allow = 'geolocation'; f.src = %s; document.body.append(f); });"
+                    " await new Promise(r => setTimeout(r, 500)); 1"
                     % json.dumps(frame))
             return "document.getElementById('o').contentWindow"
         if self.owner == "popup":
@@ -203,10 +233,35 @@ class Cell:
             return bool(found[0].get("error")) if failed else found[0].get("response_status") == status
         return check
 
+    def env(self, target):
+        """What the owner sees of the tab's emulation and network switch."""
+        return json.loads(self.command(target, "env:" + self.token))
+
     def run(self):
+        # Set before the owner loads: each kind of target must get it as it
+        # starts (an iframe as it attaches, a worker as it is created).
+        if self.feature == "emulate":
+            self.server.call("emulate", {"user_agent": "QA-UA-" + self.token, "timezone": EMULATED_TZ,
+                                         "locale": EMULATED_LOCALE})
+        if self.feature == "geolocation":
+            self.server.call("emulate", {"geolocation": {"latitude": POSITION[0], "longitude": POSITION[1]}})
         target = self.open()
         token = self.token
         details = {"include_details": True}
+        if self.feature == "emulate":
+            seen = self.env(target)
+            wanted = {"ua": "QA-UA-" + token, "tz": EMULATED_TZ, "locale": EMULATED_LOCALE}
+            return {k: seen.get(k) for k in wanted} == wanted, json.dumps(seen)
+        if self.feature == "geolocation":
+            where = self.command(target, "geo:" + token)
+            return where == "%s,%s" % POSITION, where
+        if self.feature == "offline":
+            # Set once the owner loaded (a page cannot load offline).
+            self.call("set_offline", {"offline": True})
+            answer = self.command(target, "fetch:%s:/api/echo?offline=%s" % (token, token))
+            online = self.env(target).get("online")
+            kept = (self.browser, self.owner) in ONLINE_KEPT
+            return answer.startswith("failed") and online is kept, "%s; onLine %s" % (answer, online)
         if self.feature in ("console", "console-imported"):
             imported = self.feature == "console-imported"
             self.command(target, ("ilog:" if imported else "log:") + token)
@@ -272,6 +327,10 @@ class Cell:
     def close(self):
         if self.feature in ("mock", "abort"):
             self.call("remove_route", {})
+        if self.feature == "offline":
+            self.call("set_offline", {"offline": False})
+        if self.feature in ("emulate", "geolocation"):
+            self.server.call("emulate", {"reset": True})
         if self.owner == "service-worker":
             self.js("await navigator.serviceWorker.getRegistrations()"
                     ".then(all => Promise.all(all.map(r => r.unregister()))); 1")
@@ -279,8 +338,8 @@ class Cell:
             self.server.call("close_tab", {"tab_id": self.tab})
 
 
-def run_cell(server, site, owner, feature, n):
-    cell = Cell(server, site, owner, feature, n)
+def run_cell(server, site, browser, owner, feature, n):
+    cell = Cell(server, site, browser, owner, feature, n)
     try:
         ok, text = cell.run()
         detail = "" if ok else text.strip().replace("\n", " | ")[:220]
@@ -299,10 +358,11 @@ def main():
     parser.add_argument("--browser", default="chrome", choices=["chrome", "firefox"])
     parser.add_argument("--bin", default=os.path.join(ROOT, "target", "debug", "browser-control-mcp"))
     parser.add_argument("--only", help="owner/feature")
+    parser.add_argument("--feature", action="append", default=[], help="only these features (repeatable)")
     parser.add_argument("--visible", action="store_true")
     args = parser.parse_args()
 
-    command = [args.bin, "--browser", args.browser, "--tool-groups", "network"]
+    command = [args.bin, "--browser", args.browser, "--tool-groups", "network,emulation"]
     command += [] if args.visible else ["--headless"]
     site = Site()
     server = Server(command, timeout=120)
@@ -312,12 +372,14 @@ def main():
             for feature in FEATURES:
                 if args.only and args.only != "%s/%s" % (owner, feature):
                     continue
+                if args.feature and feature not in args.feature:
+                    continue
                 cells += 1
-                gap = GAPS.get((args.browser, owner, feature))
+                gap = GAPS.get((args.browser, owner, feature)) or NOT_APPLICABLE.get((owner, feature))
                 if gap:
                     print("SKIP %-24s %-9s %s" % (owner, feature, gap), flush=True)
                     continue
-                verdict, detail = run_cell(server, site, owner, feature, cells)
+                verdict, detail = run_cell(server, site, args.browser, owner, feature, cells)
                 failures += verdict == "FAIL"
                 print("%s %-24s %-9s %s" % (verdict, owner, feature, detail), flush=True)
     finally:

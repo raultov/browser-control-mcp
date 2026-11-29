@@ -21,4 +21,14 @@ self.probeLib = {
   rejectNull() {
     setTimeout(function probeNullRejecter() { Promise.reject(null); });
   },
+  // What the owner sees of the tab's emulation and network switch.
+  env() {
+    const intl = Intl.DateTimeFormat().resolvedOptions();
+    return JSON.stringify({ua: navigator.userAgent, tz: intl.timeZone, locale: intl.locale, online: navigator.onLine});
+  },
+  // The position a window reads (`lat,lon`), or why it read none.
+  geo(answer) {
+    navigator.geolocation.getCurrentPosition(p => answer(p.coords.latitude + ',' + p.coords.longitude),
+      e => answer('denied ' + e.code), {timeout: 5000});
+  },
 };

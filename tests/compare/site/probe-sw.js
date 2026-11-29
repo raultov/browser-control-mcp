@@ -16,6 +16,7 @@ self.addEventListener('message', event => {
   else if (command === 'throwvalue') { probeLib.throwValue(token); answer('done:' + token + ':thrown'); }
   else if (command === 'burst') { probeLib.burst(token, Number(rest[0])); answer('done:' + token + ':thrown'); }
   else if (command === 'rejectnull') { probeLib.rejectNull(); answer('done:' + token + ':rejected'); }
+  else if (command === 'env') answer('done:' + token + ':' + probeLib.env());
   else if (command === 'throw') {
     setTimeout(function probeThrower() { throw new Error('probe-throw ' + token); });
     answer('done:' + token + ':thrown');

@@ -20,6 +20,7 @@ onmessage = event => {
   else if (command === 'throwvalue') { probeLib.throwValue(token); postMessage('done:' + token + ':thrown'); }
   else if (command === 'burst') { probeLib.burst(token, Number(rest[0])); postMessage('done:' + token + ':thrown'); }
   else if (command === 'rejectnull') { probeLib.rejectNull(); postMessage('done:' + token + ':rejected'); }
+  else if (command === 'env') postMessage('done:' + token + ':' + probeLib.env());
   else if (command === 'throw') {
     setTimeout(function probeThrower() { throw new Error('probe-throw ' + token); });
     postMessage('done:' + token + ':thrown');

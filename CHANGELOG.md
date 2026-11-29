@@ -40,6 +40,13 @@ from a copy of its code: entries describe the differences from that release.
   Firefox it found; the README's "Browser discovery" shows it in an MCP
   client's `env` (#239). Checked with Brave (Chromium 158); Edge and the
   others are untested, and the README says so.
+- The README says what `emulate` and `set_offline` do not reach, as the
+  target matrix measured it: the tab's service worker, which serves every
+  tab of its origin (neither browser; Chrome still gives it the time zone
+  and locale); a worker another worker started (Chrome: it still reaches
+  the network offline; Firefox: it keeps the real user agent); on Firefox, a
+  frame of another origin, which reads no position, and a worker's
+  `navigator.onLine`, which stays `true` offline (its requests fail).
 - `emulate`: the README no longer suggests that of calls sent at once
   setting the same option the last sent wins; they run in no set order,
   one of them wins, and calls sent one after another choose (#237).
@@ -49,6 +56,11 @@ from a copy of its code: entries describe the differences from that release.
 
 ### Development
 
+- `tests/differential/target_matrix.py` checks the tab's settings in every
+  kind of target: what `emulate` sets (user agent, time zone, locale; a
+  window's position), set before the owner starts, and `set_offline`
+  (150 cells per browser; a cell a browser does not apply is skipped,
+  saying why).
 - The E2E answers a burst of 1500 requests to a route, and checks
   `user_gesture` on the active tab and on one in the background.
 

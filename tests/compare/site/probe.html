@@ -12,6 +12,7 @@ if (onload && !params.get('worker') && !params.get('sw')) console.log('probe-onl
 const say = text => (window.opener || top).postMessage(text, '*');
 if (params.get('child')) {
   const frame = document.createElement('iframe');
+  frame.allow = 'geolocation';
   frame.src = params.get('child');
   document.body.append(frame);
 }
@@ -33,7 +34,8 @@ if (params.get('sw')) {
 }
 // The commands: `log:<token>`, `throw:<token>`, `fetch:<token>:<path>`,
 // and `ilog:<token>`, `ithrow:<token>`, `throwvalue:<token>`,
-// `burst:<token>:<count>`, `rejectnull:<token>` from probe-lib.js; each answers
+// `burst:<token>:<count>`, `rejectnull:<token>`, `env:<token>`,
+// `geo:<token>` (a window's only) from probe-lib.js; each answers
 // `done:<token>:<result>`. With a child or a worker, they go to it
 // instead.
 addEventListener('message', event => {
@@ -49,6 +51,8 @@ addEventListener('message', event => {
   else if (command === 'throwvalue') { probeLib.throwValue(token); say('done:' + token + ':thrown'); }
   else if (command === 'burst') { probeLib.burst(token, Number(rest[0])); say('done:' + token + ':thrown'); }
   else if (command === 'rejectnull') { probeLib.rejectNull(); say('done:' + token + ':rejected'); }
+  else if (command === 'env') say('done:' + token + ':' + probeLib.env());
+  else if (command === 'geo') probeLib.geo(where => say('done:' + token + ':' + where));
   else if (command === 'throw') {
     setTimeout(function probeThrower() { throw new Error('probe-throw ' + token); });
     say('done:' + token + ':thrown');
