@@ -8,6 +8,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 `browser-control-mcp` is the successor of `chrome-debug-mcp` 1.5.6 and starts
 from a copy of its code: entries describe the differences from that release.
 
+## [Unreleased]
+
+### Fixed
+
+- `get_console_logs` on Firefox keeps listing the tab's service worker's
+  console after other tabs of its site closed. Firefox follows service
+  workers by site, and the closed tabs' debuggers, detached, ended the
+  remaining tab's watch: after two such tabs closed, a service worker
+  registered later, or one already running, logged nothing the tab listed
+  (since 1.0.0-rc.6, #213). The remaining tabs' watchers now follow their
+  service workers again; what a worker sends again is listed once.
+
 ## [1.0.0-rc.6] - 2026-11-28
 
 Sixth release candidate. Firefox lists the console of the tab's service

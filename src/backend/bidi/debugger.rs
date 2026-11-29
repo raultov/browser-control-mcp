@@ -1184,12 +1184,30 @@ pub(crate) async fn detach_all(session: &FirefoxSession) {
     }
 }
 
-/// Detaches the debugger of one tab, if any.
+/// Detaches the debugger of one tab, if any, then has the other tabs'
+/// watchers follow their service workers again: Firefox follows them by
+/// site, and the detached tab's unwatch ended the watch of the others on
+/// its site (a service worker one of them then registered was never
+/// listed). Unwatched first: a watch of workers already watched sends
+/// nothing. A watch again announces the running workers again; the console
+/// they send again is listed once (`workers.rs`).
 pub(crate) async fn detach_tab(session: &FirefoxSession, tab_id: &str) {
     let debugger = session.debuggers.lock().await.remove(tab_id);
-    if let Some(tab) = debugger {
-        let debugger = tab.lock().await.debugger.clone();
-        let _ = debugger.detach().await;
+    let Some(tab) = debugger else {
+        return;
+    };
+    let debugger = tab.lock().await.debugger.clone();
+    let _ = debugger.detach().await;
+    let others: Vec<SharedDebugger> = session.debuggers.lock().await.values().cloned().collect();
+    for other in others {
+        let debugger = other.lock().await.debugger.clone();
+        let again = match debugger.unwatch_service_workers() {
+            Ok(()) => debugger.watch_service_workers().await,
+            Err(error) => Err(error),
+        };
+        if let Err(error) = again {
+            tracing::debug!(%error, "watching the service workers again failed");
+        }
     }
 }
 
@@ -2386,6 +2404,54 @@ mod tests {
             error.starts_with("Firefox (RDP) protocol error in resume:"),
             "{error}"
         );
+    }
+
+    /// A tab closed beside another watched one leaves that one following
+    /// its service workers: Firefox follows them by site, and the closed
+    /// tab's unwatch ended the other's watch too (a service worker the
+    /// remaining tab then registered was never listed). The remaining
+    /// tab's watcher is asked again.
+    #[tokio::test]
+    async fn closing_a_tab_keeps_the_others_service_workers_watched() {
+        // Given tab-1 and tab-2, both watched
+        let mock = ts::firefox_with_debugger().await;
+        let rdp = mock.rdp().unwrap();
+        three_tabs(rdp);
+        let handler = ts::handler(&mock);
+        crate::backend::bidi::tools::open_tab(ts::call("open_tab", json!({})), &handler)
+            .await
+            .unwrap();
+        set_breakpoint(breakpoint(1, Some("tab-2")), &handler)
+            .await
+            .unwrap();
+        // When tab-2 is closed
+        let close = ts::call("close_tab", json!({"tab_id": "tab-2"}));
+        crate::backend::bidi::tools::close_tab(close, &handler)
+            .await
+            .unwrap();
+        // Then, after tab-2 unwatched its service workers, the watcher is
+        // asked to follow them again (the mock's tabs share one watcher)
+        let service_workers = |kind: &str| {
+            let requests = rdp.requests();
+            requests
+                .iter()
+                .rposition(|r| r.request_type == kind && r.params["targetType"] == "service_worker")
+        };
+        for _ in 0..100 {
+            if service_workers("unwatchTargets").is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let unwatched = service_workers("unwatchTargets").unwrap();
+        for _ in 0..100 {
+            if service_workers("watchTargets") > Some(unwatched) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(service_workers("watchTargets") > Some(unwatched));
+        ts::stop(&handler).await;
     }
 
     /// RDP-10: Detaching removes breakpoints first.
