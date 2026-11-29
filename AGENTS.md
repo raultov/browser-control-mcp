@@ -103,6 +103,9 @@ implements the semantic operations with its own protocol.
   reads on: its event channel is shared with every other event of the
   connection, and a task that waited for each answer fell behind a burst
   and left the requests of the events it lost held for ever.
+- **Calls sent at once.** A tool that keeps state for a tab adds a case to
+  `tests/differential/pipelined_matrix.py`: calls sent at once each answer,
+  and those setting different things all hold.
 - **One event, several feeds.** A browser reports one console message or
   request over several feeds (a CDP session per frame and worker, a parent's
   copy of its worker's messages; BiDi and the RDP watcher). A buffer lists it

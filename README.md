@@ -1054,7 +1054,10 @@ cross-origin iframe, a popup and the tab's service worker must each reach
 the tab's tools exactly once, and each must see what `emulate` set (user
 agent, time zone, locale; a window's position) and `set_offline` (a cell a
 browser reports to no protocol the server reads, or one it does not apply
-what the server sets to, is skipped, saying why), and `headers.py`:
+what the server sets to, is skipped, saying why), and
+`pipelined_matrix.py`: calls sent at once to `emulate`, `set_offline`,
+`mock_route`, `remove_route`, `open_tab`, `close_tab` and `cookies` must
+each answer and each hold, and `headers.py`:
 credential request, response and cookie headers are hidden and standard
 ones shown, by default and in one request's details, and `secrets.py`:
 a secret the page writes through its encoders into 34 places a tool reads

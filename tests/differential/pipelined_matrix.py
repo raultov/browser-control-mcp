@@ -1,0 +1,246 @@
+"""Calls sent at once, without waiting for replies, against a tab's state.
+
+An MCP client may pipeline its requests, and the server runs them as they
+come, side by side. Each tool that keeps state for a tab (its emulation,
+its offline switch, its routes, its tabs, its cookies) must then keep what
+every call answered it did: the issues of this family were found one at a
+time (#195, #226, #231, #237; and state composed wrongly in #187, #190).
+Each case sends a batch at once, then checks that every call answered,
+that calls setting different things all hold, and, for calls setting the
+same thing, that one of them holds (README, `emulate`: calls sent at once
+that set the same option run in no set order).
+
+Usage (from the repository root):
+    python3 -I tests/differential/pipelined_matrix.py [--browser chrome|firefox]
+        [--bin target/debug/browser-control-mcp] [--only case]
+Exits 1 when a case fails.
+"""
+
+import argparse
+import json
+import os
+import signal
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(os.path.dirname(HERE))
+sys.path.insert(0, os.path.join(ROOT, "tests", "compare"))
+
+from mcp_client import Result, Server  # noqa: E402
+from siteserver import Site  # noqa: E402
+
+# How many calls a batch sends at once.
+BATCH = 5
+
+
+class NoReply(Exception):
+    pass
+
+
+def no_reply(signum, frame):
+    raise NoReply()
+
+
+def at_once(server, calls, timeout=60):
+    """Sends every `(tool, args)` of `calls` before reading any reply; the
+    replies in the order of `calls`. The replies are read blocking, with an
+    alarm for the time limit: `select` on the pipe misses replies already
+    read into the reader's buffer, which come together here."""
+    first = server.n + 1
+    for tool, args in calls:
+        server.n += 1
+        message = {"jsonrpc": "2.0", "id": server.n, "method": "tools/call",
+                   "params": {"name": tool, "arguments": args}}
+        server.proc.stdin.write(json.dumps(message) + "\n")
+    server.proc.stdin.flush()
+    replies = {}
+    previous = signal.signal(signal.SIGALRM, no_reply)
+    signal.alarm(timeout)
+    try:
+        while len(replies) < len(calls):
+            line = server.proc.stdout.readline()
+            if not line:
+                break
+            message = json.loads(line)
+            if first <= message.get("id", 0) < first + len(calls):
+                replies[message["id"]] = message
+    except NoReply:
+        pass
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, previous)
+    return [Result(tool, args, replies.get(first + k, {"error": {"message": "no reply in %d s" % timeout}}), 0)
+            for k, (tool, args) in enumerate(calls)]
+
+
+def value(server, expression):
+    reply = server.call("evaluate_js", {"expression": expression})
+    if reply.is_error:
+        raise RuntimeError("evaluate_js: " + reply.short(200))
+    return json.loads(reply.text[reply.text.index("{"):]).get("value")
+
+
+def failed(replies):
+    """The replies that are errors, shortly."""
+    return [r.short(120) for r in replies if r.is_error]
+
+
+def emulate_keys(server, browser, site):
+    """Calls setting different options all hold (#226)."""
+    replies = at_once(server, [
+        ("emulate", {"user_agent": "QA-UA-keys"}),
+        ("emulate", {"timezone": "Asia/Tokyo"}),
+        ("emulate", {"locale": "fr-FR"}),
+        ("emulate", {"geolocation": {"latitude": 10.5, "longitude": 20.25}}),
+    ])
+    if failed(replies):
+        return False, "; ".join(failed(replies))
+    seen = value(server, "(async () => { const o = Intl.DateTimeFormat().resolvedOptions();"
+                         " const p = await new Promise(r => navigator.geolocation.getCurrentPosition("
+                         "x => r(x.coords.latitude + ',' + x.coords.longitude), e => r('denied ' + e.code)));"
+                         " return [navigator.userAgent, o.timeZone, o.locale, p].join(' | '); })()")
+    return seen == "QA-UA-keys | Asia/Tokyo | fr-FR | 10.5,20.25", seen
+
+
+def emulate_same(server, browser, site):
+    """Calls setting the same option: one of them holds, and a later call
+    sent alone holds (#237: no set order among calls sent at once)."""
+    sent = ["QA-UA-same-%d" % k for k in range(BATCH)]
+    replies = at_once(server, [("emulate", {"user_agent": ua}) for ua in sent])
+    if failed(replies):
+        return False, "; ".join(failed(replies))
+    seen = value(server, "navigator.userAgent")
+    if seen not in sent:
+        return False, "the page keeps %r, none of those sent" % seen
+    server.call("emulate", {"user_agent": "QA-UA-after"})
+    after = value(server, "navigator.userAgent")
+    return after == "QA-UA-after", "after: %r" % after
+
+
+def offline_and_throttling(server, browser, site):
+    """set_offline and emulate's network throttling at once keep both
+    (#231; Chrome takes them in one command)."""
+    try:
+        replies = at_once(server, [
+            ("set_offline", {"offline": True}),
+            ("emulate", {"network_throttling": "slow-3g"}),
+        ])
+        if failed(replies):
+            return False, "; ".join(failed(replies))
+        online = value(server, "navigator.onLine")
+        report = server.call("emulate", {"cpu_throttling": 1}).text
+        kept = "slow-3g" in report
+        return online is False and kept, "onLine %s; throttling kept: %s" % (online, kept)
+    finally:
+        server.call("set_offline", {"offline": False})
+
+
+def routes(server, browser, site):
+    """Routes added at once all answer; removed at once, none is left."""
+    added = at_once(server, [("mock_route", {"url_pattern": "*/api/echo?pipe=%d" % k, "body": "pipe-%d" % k})
+                             for k in range(BATCH)])
+    if failed(added):
+        return False, "; ".join(failed(added))
+    ids = [json.loads(r.text[r.text.index("{"):])["route_id"] for r in added]
+    if len(set(ids)) != BATCH:
+        return False, "route ids %s" % ids
+    bodies = value(server, "Promise.all([%s].map(k => fetch('/api/echo?pipe=' + k).then(r => r.text())))"
+                   " .then(all => all.join(','))" % ",".join(str(k) for k in range(BATCH)))
+    wanted = ",".join("pipe-%d" % k for k in range(BATCH))
+    if bodies != wanted:
+        return False, "answers %r" % bodies
+    removed = at_once(server, [("remove_route", {"route_id": i}) for i in ids])
+    if failed(removed):
+        return False, "; ".join(failed(removed))
+    listed = server.call("list_routes", {}).text
+    return '"routes": []' in listed.replace("\n", "").replace("  ", ""), listed.strip()[:200]
+
+
+def tabs(server, browser, site):
+    """Tabs opened at once are distinct and listed; closed at once, they
+    are all gone (#187, #190)."""
+    before = json.loads(server.call("list_tabs", {}).text)
+    opened = at_once(server, [("open_tab", {"url": site.url("/basic.html")}) for _ in range(BATCH - 1)])
+    if failed(opened):
+        return False, "; ".join(failed(opened))
+    ids = [json.loads(r.text[r.text.index("{"):])["tab_id"] for r in opened]
+    listed = [t["tab_id"] for t in json.loads(server.call("list_tabs", {}).text)["tabs"]]
+    if len(set(ids)) != len(ids) or not set(ids) <= set(listed):
+        return False, "opened %s, listed %s" % (ids, listed)
+    closed = at_once(server, [("close_tab", {"tab_id": i}) for i in ids])
+    if failed(closed):
+        return False, "; ".join(failed(closed))
+    after = json.loads(server.call("list_tabs", {}).text)
+    left = [t["tab_id"] for t in after["tabs"]]
+    gone = not set(ids) & set(left)
+    back = after["active_tab_id"] in [t["tab_id"] for t in before["tabs"]]
+    return gone and back, "left %s, active %s" % (left, after["active_tab_id"])
+
+
+def cookies(server, browser, site):
+    """Cookies set at once are all kept."""
+    names = ["pipe%d" % k for k in range(BATCH)]
+    replies = at_once(server, [("cookies", {"action": "set", "name": n, "value": "v-" + n}) for n in names])
+    if failed(replies):
+        return False, "; ".join(failed(replies))
+    jar = value(server, "document.cookie")
+    missing = [n for n in names if "%s=v-%s" % (n, n) not in jar]
+    server.call("cookies", {"action": "delete"})
+    return not missing, "missing %s in %r" % (missing, jar)
+
+
+CASES = {
+    "emulate-keys": emulate_keys,
+    "emulate-same": emulate_same,
+    "offline-throttling": offline_and_throttling,
+    "routes": routes,
+    "tabs": tabs,
+    "cookies": cookies,
+}
+
+# The cases a browser cannot run, and why: skipped, not failed.
+GAPS = {
+    ("firefox", "offline-throttling"): "Firefox has no network throttling",
+}
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--browser", default="chrome", choices=["chrome", "firefox"])
+    parser.add_argument("--bin", default=os.path.join(ROOT, "target", "debug", "browser-control-mcp"))
+    parser.add_argument("--only", help="a case")
+    parser.add_argument("--visible", action="store_true")
+    args = parser.parse_args()
+
+    command = [args.bin, "--browser", args.browser, "--tool-groups", "network,emulation,storage"]
+    command += [] if args.visible else ["--headless"]
+    site = Site()
+    server = Server(command, timeout=120)
+    failures = 0
+    try:
+        for name, case in CASES.items():
+            if args.only and args.only != name:
+                continue
+            gap = GAPS.get((args.browser, name))
+            if gap:
+                print("SKIP %-20s %s" % (name, gap), flush=True)
+                continue
+            server.call("navigate", {"url": site.url("/basic.html")})
+            try:
+                ok, detail = case(server, args.browser, site)
+            except Exception as error:  # a case that cannot run is a failure
+                ok, detail = False, str(error)[:220]
+            finally:
+                server.call("emulate", {"reset": True})
+            failures += not ok
+            print("%s %-20s %s" % ("PASS" if ok else "FAIL", name, "" if ok else detail.replace("\n", " | ")),
+                  flush=True)
+    finally:
+        server.close()
+        site.stop()
+    print("Pipelined matrix (%s): %d failure(s)" % (args.browser, failures))
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -61,6 +61,9 @@ from a copy of its code: entries describe the differences from that release.
   window's position), set before the owner starts, and `set_offline`
   (150 cells per browser; a cell a browser does not apply is skipped,
   saying why).
+- `tests/differential/pipelined_matrix.py` (in `make e2e`): calls sent at
+  once to `emulate`, `set_offline`, `mock_route`, `remove_route`,
+  `open_tab`, `close_tab` and `cookies` must each answer and each hold.
 - The E2E answers a burst of 1500 requests to a route, and checks
   `user_gesture` on the active tab and on one in the background.
 
