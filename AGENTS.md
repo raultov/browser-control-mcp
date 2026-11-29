@@ -74,6 +74,16 @@ implements the semantic operations with its own protocol.
     explicitly asks; never push to `master`/`main` unprompted.
 12. Use the knot MCP tools (`search_hybrid_context`, `find_callers`,
     `explore_file`) when reading indexed code (the sibling crates).
+13. **Issue families.** The second issue of a family (the same mechanism,
+    or the same kind of target or state) changes the mechanism or adds the
+    matrix that covers the family (`tests/differential/`): no third patch
+    to the same spot. The top-level-await parser, the header allowlist and
+    the target matrix each ended a family that patches had not.
+14. **README sentences of a fix.** A sentence a fix adds to the README or a
+    tool description says only what was measured (the browser and the
+    case), or comes with its cell in a matrix on both browsers: the
+    automated tester reads every sentence as a promise, and the issues
+    since #190 mostly quote one (#237 and #238 quoted sentences of rc.6).
 
 ## Architecture
 

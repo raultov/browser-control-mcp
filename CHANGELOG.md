@@ -66,6 +66,8 @@ from a copy of its code: entries describe the differences from that release.
   `open_tab`, `close_tab` and `cookies` must each answer and each hold.
 - The E2E answers a burst of 1500 requests to a route, and checks
   `user_gesture` on the active tab and on one in the background.
+- `AGENTS.md`: the second issue of a family changes the mechanism or adds
+  its matrix, and a README sentence a fix adds says only what was measured.
 
 ## [1.0.0-rc.6] - 2026-11-28
 
