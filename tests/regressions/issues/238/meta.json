@@ -1,0 +1,10 @@
+{
+ "number": 238,
+ "title": "evaluate_js user_gesture: Firefox lets a background tab write the clipboard; README and Chrome refuse it",
+ "family": "other",
+ "command": [
+  "repro_gesture_background_ff.py"
+ ],
+ "bug_regex": "firefox: tab-1 hidden; clipboard\\.writeText='ok'",
+ "exit_on_bug": true
+}

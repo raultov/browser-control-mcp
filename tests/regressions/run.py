@@ -57,6 +57,8 @@ CHANGED_BY_DESIGN = {
     197: "its script uses mock_route upstream, removed in 1.0.0-rc.1",
     237: "emulate calls sent at once that set the same option run in no set order: one of them wins (documented; "
          "tests/differential/pipelined_matrix.py checks that one does), and the script wants the last sent",
+    238: "Firefox lets a tab in the background write the clipboard with user_gesture (documented; make e2e checks "
+         "both browsers), and the script wants it refused",
 }
 
 

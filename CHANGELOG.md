@@ -43,10 +43,14 @@ from a copy of its code: entries describe the differences from that release.
 - `emulate`: the README no longer suggests that of calls sent at once
   setting the same option the last sent wins; they run in no set order,
   one of them wins, and calls sent one after another choose (#237).
+- `evaluate_js`: the README says that Firefox still lets a tab in the
+  background write the clipboard with `user_gesture: true`, which Chrome
+  refuses; fullscreen is refused there on both (#238).
 
 ### Development
 
-- The E2E answers a burst of 1500 requests to a route.
+- The E2E answers a burst of 1500 requests to a route, and checks
+  `user_gesture` on the active tab and on one in the background.
 
 ## [1.0.0-rc.6] - 2026-11-28
 

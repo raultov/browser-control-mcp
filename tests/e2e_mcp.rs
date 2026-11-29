@@ -267,6 +267,9 @@ mod e2e {
         next_id: u64,
         failures: Vec<String>,
         last_tab: String,
+        /// The tab `open_tab` opened before the last one, which that one
+        /// sent to the background (`$BEHIND`).
+        behind_tab: String,
         last_ref: String,
         /// The tab the last action that opened one named (`$OPENED`).
         last_opened: String,
@@ -294,6 +297,7 @@ mod e2e {
                 next_id: 0,
                 failures: Vec::new(),
                 last_tab: String::new(),
+                behind_tab: String::new(),
                 last_opened: String::new(),
                 last_ref: String::new(),
             };
@@ -367,6 +371,7 @@ mod e2e {
             let args = args
                 .to_string()
                 .replace("$TAB", &self.last_tab)
+                .replace("$BEHIND", &self.behind_tab)
                 .replace("$OPENED", &self.last_opened)
                 .replace("$REF", &self.last_ref);
             let expected = expected
@@ -380,7 +385,8 @@ mod e2e {
             if name == "open_tab"
                 && let Ok(reply) = serde_json::from_str::<Value>(&text)
             {
-                self.last_tab = reply["tab_id"].as_str().unwrap_or_default().to_string();
+                let opened = reply["tab_id"].as_str().unwrap_or_default().to_string();
+                self.behind_tab = std::mem::replace(&mut self.last_tab, opened);
             }
             if let Some(start) = text.find("The action opened tab ") {
                 let rest = &text[start + "The action opened tab ".len()..];
@@ -718,11 +724,12 @@ mod e2e {
     }
 
     /// ISSUE-68: after open_tab and close_tab, the active tab is the one
-    /// the browser shows (its page visible).
-    fn foreground_steps(instance: &str) -> Vec<Step> {
+    /// the browser shows (its page visible); then the gesture steps on the
+    /// active tab and on one behind it (`chrome`: the browser is Chrome).
+    fn foreground_steps(instance: &str, base: &str, chrome: bool) -> Vec<Step> {
         let i = json!(instance);
         let visible = json!({"instance_id": i, "expression": "document.visibilityState"});
-        vec![
+        let mut steps = vec![
             (
                 "ISSUE-68 open a tab to close",
                 "open_tab",
@@ -758,6 +765,78 @@ mod e2e {
                 "evaluate_js",
                 visible,
                 "\"visible\"",
+            ),
+        ];
+        steps.extend(gesture_tab_steps(instance, base, chrome));
+        steps
+    }
+
+    /// #228 and #238: with `user_gesture`, the active tab writes the
+    /// clipboard on both browsers; a tab in the background is refused it on
+    /// Chrome and granted it on Firefox (documented), and fullscreen on both.
+    fn gesture_tab_steps(instance: &str, base: &str, chrome: bool) -> Vec<Step> {
+        let i = json!(instance);
+        let url = format!("{base}/");
+        let clip = "await navigator.clipboard.writeText('qa').then(() => 'clip ok', e => 'clip ' + e.name)";
+        let full = "await document.documentElement.requestFullscreen().then(() => 'full ok', e => 'full ' + e.name)";
+        let on = |tab: &str, expression: &str| json!({"instance_id": i, "tab_id": tab, "expression": expression, "user_gesture": true});
+        let open = |label: &str| json!({"instance_id": i, "url": url, "label": label});
+        let behind = if chrome {
+            "clip NotAllowedError"
+        } else {
+            "clip ok"
+        };
+        let mut steps = vec![
+            (
+                "#238 a tab to send behind",
+                "open_tab",
+                open("behind238"),
+                "tab_id",
+            ),
+            (
+                "#228 the active tab writes the clipboard",
+                "evaluate_js",
+                on("$TAB", clip),
+                "clip ok",
+            ),
+            (
+                "#238 a tab in front of it",
+                "open_tab",
+                open("front238"),
+                "tab_id",
+            ),
+            (
+                "#238 the tab behind and the clipboard",
+                "evaluate_js",
+                on("$BEHIND", clip),
+                behind,
+            ),
+            (
+                "#238 the tab behind is refused fullscreen",
+                "evaluate_js",
+                on("$BEHIND", full),
+                "full TypeError",
+            ),
+        ];
+        steps.extend(close_both_steps(instance));
+        steps
+    }
+
+    /// Closes the tab `open_tab` sent behind, then the one in front of it.
+    fn close_both_steps(instance: &str) -> Vec<Step> {
+        let close = |tab: &str| json!({"instance_id": instance, "tab_id": tab});
+        vec![
+            (
+                "#238 close the tab behind",
+                "close_tab",
+                close("$BEHIND"),
+                "closed",
+            ),
+            (
+                "#238 close the tab in front",
+                "close_tab",
+                close("$TAB"),
+                "closed",
             ),
         ]
     }
@@ -2721,7 +2800,10 @@ mod e2e {
     /// #211 (Chrome), #213 (Firefox): the tab's service worker's console
     /// messages, from its install too, reach the tab's log, marked as its;
     /// on Chrome its own requests reach the network log (Firefox reports
-    /// them to no protocol the server reads); it is unregistered after.
+    /// them to no protocol the server reads); it is unregistered after. Run
+    /// after the #238 steps opened and closed two tabs of the tab's site:
+    /// on Firefox their debuggers' unwatch ended the tab's watch of its
+    /// service workers, and this console was lost.
     fn service_worker_steps(instance: &str, chrome: bool) -> Vec<Step> {
         let i = json!(instance);
         let register = "await navigator.serviceWorker.register('/sw211.js').then(r => new Promise(done => { \
@@ -4435,7 +4517,7 @@ mod e2e {
         let all = [
             page_steps(browser, &base),
             tab_steps("e2e", &base),
-            foreground_steps("e2e"),
+            foreground_steps("e2e", &base, browser == "chrome"),
             runtime_steps("e2e"),
             dialog_and_wait_steps("e2e"),
             pierce_steps("e2e"),
