@@ -66,7 +66,7 @@ impl SearchScriptsTool {
         if !matches!(args.query.as_str(), "debug" | "@source")
             && let Ok(page) = crate::handler::snippet_value(&target, INLINE_SCRIPTS).await
         {
-            report.add_released_inline(&args.query, &page, &known);
+            report.add_released_inline(&args.query, &page, |text| known.contains(text));
         }
         Ok(CallToolResult::text_content(vec![
             report.text(&args.query).into(),
@@ -75,10 +75,10 @@ impl SearchScriptsTool {
 }
 
 /// The page's inline scripts: `{url, texts}`.
-const INLINE_SCRIPTS: &str = "({ url: location.href, texts: Array.from(document.scripts).filter(s => !s.src).map(s => s.text) })";
+pub(crate) const INLINE_SCRIPTS: &str = "({ url: location.href, texts: Array.from(document.scripts).filter(s => !s.src).map(s => s.text) })";
 
 /// What a match in an inline script the debugger no longer holds says.
-const RELEASED_NOTE: &str = "an inline script of the page that the debugger no longer holds (it already ran and was released, as after coming back to the page from the back-forward cache): reload the page to set a breakpoint in it; the line counts from the script's first line";
+const RELEASED_NOTE: &str = "an inline script of the page that the debugger no longer holds (it already ran and the browser released it, as after coming back to the page from the back-forward cache): reload the page to set a breakpoint in it; the line counts from the script's first line";
 
 /// One script's id, content hash and source text.
 #[derive(Clone, Copy)]
@@ -198,19 +198,20 @@ impl SearchReport {
     }
 
     /// Searches the page's inline scripts (`page`: [`INLINE_SCRIPTS`]'s
-    /// answer) whose text is none of the debugger's `known` sources: Chrome
-    /// does not announce again a script released while its page sat in the
-    /// back-forward cache, though its `<script>` is still there (ISSUE-62).
+    /// answer) whose text the debugger does not hold (`held`): a browser
+    /// does not announce again a script it released (Chrome, while its page
+    /// sat in the back-forward cache; Firefox, once it ran and was
+    /// collected), though its `<script>` is still there (ISSUE-62).
     pub(crate) fn add_released_inline(
         &mut self,
         query: &str,
         page: &serde_json::Value,
-        known: &std::collections::HashSet<String>,
+        held: impl Fn(&str) -> bool,
     ) {
         let url = page["url"].as_str().unwrap_or_default();
         let texts = page["texts"].as_array().into_iter().flatten();
         for text in texts.filter_map(serde_json::Value::as_str) {
-            if known.contains(text) {
+            if held(text) {
                 continue;
             }
             if let Some((line, column)) = find_line_column(text, query) {

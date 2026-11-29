@@ -16,7 +16,7 @@ use crate::backend::error::BackendError;
 use crate::handler::cdp_domains::debugger::evaluate_on_call_frame::EvaluateOnCallFrameTool;
 use crate::handler::cdp_domains::debugger::remove_breakpoint::RemoveBreakpointTool;
 use crate::handler::cdp_domains::debugger::search_scripts::{
-    ScriptText, SearchReport, SearchScriptsTool,
+    INLINE_SCRIPTS, ScriptText, SearchReport, SearchScriptsTool,
 };
 use crate::handler::cdp_domains::debugger::set_breakpoint::SetBreakpointTool;
 use crate::handler::cdp_domains::event_pump::ListenerHandles;
@@ -1134,6 +1134,7 @@ pub(crate) async fn search_scripts(
 ) -> ToolResult {
     let args: SearchScriptsTool = parse_args(params)?;
     let session = handler.firefox(args.instance_id.as_deref()).await?;
+    let (_, tab) = session.tab(args.tab_id.as_deref()).await?;
     let report = with_debugger(&session, args.tab_id.as_deref(), async |entry| {
         // Source actors name their process: frames' never collide.
         let (sources, replies) = listed_sources(&entry.debugger).await;
@@ -1143,12 +1144,14 @@ pub(crate) async fn search_scripts(
             return Ok(format!("Total cached scripts: {}", sources.len()));
         }
         let mut report = SearchReport::default();
+        let mut held = Vec::new();
         for source in sources {
             match entry.debugger.source_text(&source.actor).await {
                 Ok(code) => {
                     let url = source.url.clone().unwrap_or_default();
                     let span = spans.get(&source.actor);
                     let (text, start) = super::inline_sources::script_text(&code, span);
+                    held.push(text.replace("\r\n", "\n"));
                     report.add_source(
                         &args.query,
                         &ScriptText {
@@ -1165,6 +1168,22 @@ pub(crate) async fn search_scripts(
         // An inline script without its span is the whole document, as is
         // every other one of its page.
         report.drop_repeated_places();
+        // An inline script that ran and that Firefox collected is gone from
+        // the debugger, as on Chrome (ISSUE-62): it is searched in the
+        // page's `<script>` elements, unless a source read holds its text
+        // (a source without its span is the whole document; the page has
+        // LF line ends). Not while paused: the page runs no script then.
+        let special = matches!(args.query.as_str(), "debug" | "@source");
+        if !special
+            && current_pause(entry).is_none()
+            && let Ok(page) = super::page::run_snippet(&tab.tab, INLINE_SCRIPTS).await
+        {
+            let holds = |text: &str| {
+                let text = text.replace("\r\n", "\n");
+                held.iter().any(|source| source.contains(&text))
+            };
+            report.add_released_inline(&args.query, &page, holds);
+        }
         Ok(report.text(&args.query))
     })
     .await?;
@@ -2322,6 +2341,53 @@ mod tests {
                 .unwrap()
         };
         assert_eq!(count(&after), count(&before) + 2, "{before} / {after}");
+        ts::stop(&handler).await;
+    }
+
+    /// ISSUE-62 (Firefox): an inline script the debugger no longer holds
+    /// (it ran and Firefox collected it: an intermittent E2E failure) is
+    /// found in the page's `<script>` elements, as on Chrome; one it holds
+    /// is listed once, from its source.
+    #[tokio::test]
+    async fn released_inline_scripts_are_found_in_the_page() {
+        // Given a debugger holding `function test() { return 1; }`, and a
+        // page with that inline script and another one
+        let mock = ts::firefox_with_debugger().await;
+        mock.bidi().respond_with("script.evaluate", |params| {
+            let page = json!({"url": "http://127.0.0.1:8/", "texts": [
+                "function test() { return 1; }",
+                "\nconsole.log('hello from e2e');\n",
+            ]});
+            let asked = params["expression"].as_str().unwrap_or_default();
+            assert!(asked.contains("document.scripts"), "{asked}");
+            ts::evaluate_success(ts::remote(&page))
+        });
+        let handler = ts::handler(&mock);
+        let search = |query: &str| ts::call("search_scripts", json!({"query": query}));
+        // When both are searched
+        let released = ts::text(
+            &search_scripts(search("hello from e2e"), &handler)
+                .await
+                .unwrap(),
+        );
+        let held = ts::text(&search_scripts(search("return 1"), &handler).await.unwrap());
+        // Then the released one is found in the page, with a note
+        let rows: Vec<Value> = serde_json::from_str(&released).unwrap();
+        assert_eq!(rows.len(), 1, "{released}");
+        assert_eq!(rows[0]["scriptId"], Value::Null);
+        assert_eq!(rows[0]["lineInScript"], 1);
+        assert!(
+            rows[0]["note"]
+                .as_str()
+                .unwrap()
+                .contains("reload the page")
+        );
+        // And the held one only from its source
+        let rows: Vec<Value> = serde_json::from_str(&held).unwrap();
+        assert!(
+            rows.iter().all(|row| row["scriptId"] != Value::Null),
+            "{held}"
+        );
         ts::stop(&handler).await;
     }
 

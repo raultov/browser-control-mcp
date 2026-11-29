@@ -10,6 +10,15 @@ from a copy of its code: entries describe the differences from that release.
 
 ## [Unreleased]
 
+### Fixed
+
+- `search_scripts` on Firefox finds an inline script its debugger no
+  longer holds, in the page's `<script>` elements, as Chrome has done
+  since #62 (`scriptId: null`, `lineInScript` and a note to reload before
+  setting a breakpoint in it): one that ran could be gone from the
+  debugger's sources, and a search for code visible in the page found
+  nothing (an intermittent E2E failure). Not while the tab is paused.
+
 ### Development
 
 - `tests/compare/mcp_client.py` reads the server's replies blocking, with
