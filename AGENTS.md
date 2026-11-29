@@ -97,6 +97,12 @@ implements the semantic operations with its own protocol.
 - **Bounded state:** every observation buffer has a cap; every spawned task
   is owned by a `ListenerHandles` (abort on drop) and never holds a strong
   reference to its owner.
+- **Held requests are answered without waiting.** A task that answers what
+  a browser holds (paused or blocked requests, proxy challenges) queues
+  each answer with `Answering` (`handler/cdp_domains/event_pump.rs`) and
+  reads on: its event channel is shared with every other event of the
+  connection, and a task that waited for each answer fell behind a burst
+  and left the requests of the events it lost held for ever.
 - **One event, several feeds.** A browser reports one console message or
   request over several feeds (a CDP session per frame and worker, a parent's
   copy of its worker's messages; BiDi and the RDP watcher). A buffer lists it

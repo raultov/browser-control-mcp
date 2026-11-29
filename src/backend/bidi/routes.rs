@@ -12,6 +12,7 @@
 use super::page;
 use super::session::FirefoxTab;
 use super::tools::{ids, target};
+use crate::handler::cdp_domains::event_pump::Answering;
 use crate::handler::cdp_domains::fetch::mock_route::{
     ListRoutesTool, MockRouteTool, RemoveRouteTool, listed, removed,
 };
@@ -177,14 +178,17 @@ async fn stop_intercepting(tab: &FirefoxTab, routes: &mut RouteState) {
 
 /// Answers the requests the tab's intercepts block (see [`answer`]), as
 /// long as the tab's routes live: what its current intercept blocked from
-/// the routes, what a retired one blocked let through. Holds the routes
-/// weakly: they own this task. `network` is the tab's request log.
+/// the routes, what a retired one blocked let through; each on its own, so
+/// a burst does not leave this task behind its events ([`Answering`]).
+/// Holds the routes weakly: they own this task. `network` is the tab's
+/// request log.
 async fn answer_requests(
     client: BidiClient,
     mut events: tokio::sync::broadcast::Receiver<WsResponse>,
     routes: Weak<Mutex<RouteState>>,
     network: Arc<Mutex<crate::handler::NetworkState>>,
 ) {
+    let answering = Answering::new();
     loop {
         let event = match events.recv().await {
             Ok(event) => event,
@@ -202,18 +206,14 @@ async fn answer_requests(
             break;
         };
         let blocker = blocker(&*routes.lock().await, &blocked.intercepts);
+        let (client, network) = (client.clone(), network.clone());
         match blocker {
-            Some(Blocker::Current) => answer(&client, &routes, &network, &blocked).await,
-            Some(Blocker::Retired) => {
-                let params = json!({"request": blocked.request});
-                if client
-                    .send_raw_command("network.continueRequest", params)
-                    .await
-                    .is_err()
-                {
-                    tracing::warn!("Firefox mocked routes: continuing a request failed");
-                }
-            }
+            Some(Blocker::Current) => answering.spawn(async move {
+                answer(&client, &routes, &network, &blocked).await;
+            }),
+            Some(Blocker::Retired) => answering.spawn(async move {
+                settle(&client, "network.continueRequest", &blocked.request).await;
+            }),
             None => {}
         }
     }

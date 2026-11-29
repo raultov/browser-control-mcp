@@ -2,7 +2,7 @@
 //! `network.continueWithAuth`, credentials only for a proxy's 407 (specs
 //! D18). Untested against a real authenticating proxy (spike H14).
 
-use crate::handler::cdp_domains::event_pump::ListenerHandles;
+use crate::handler::cdp_domains::event_pump::{Answering, ListenerHandles};
 #[cfg(test)]
 use crate::handler::cdp_domains::fetch::enable_proxy_auth::MAX_AUTH_ATTEMPTS;
 use crate::handler::cdp_domains::fetch::enable_proxy_auth::{
@@ -53,13 +53,15 @@ fn log_answer(request: &str, result: &BidiResult<WsResponse>) {
 
 /// Answers `network.authRequired` events from `events`, a receiver created
 /// before the intercept was added (an event sent before the task subscribed
-/// would leave its request blocked).
+/// would leave its request blocked); each answer on its own, so a burst
+/// does not leave this task behind its events ([`Answering`]).
 async fn answer_challenges(
     client: BidiClient,
     mut events: tokio::sync::broadcast::Receiver<WsResponse>,
     credentials: ProxyCredentials,
 ) {
     let mut attempts = AuthAttempts::default();
+    let answering = Answering::new();
     loop {
         let event = match events.recv().await {
             Ok(event) => event,
@@ -81,10 +83,13 @@ async fn answer_challenges(
         };
         if let Some(answer) = auth_answer(params, &credentials, &mut attempts) {
             let request = answer["request"].as_str().unwrap_or_default().to_string();
-            let result = client
-                .send_raw_command("network.continueWithAuth", answer)
-                .await;
-            log_answer(&request, &result);
+            let client = client.clone();
+            answering.spawn(async move {
+                let result = client
+                    .send_raw_command("network.continueWithAuth", answer)
+                    .await;
+                log_answer(&request, &result);
+            });
         }
     }
 }

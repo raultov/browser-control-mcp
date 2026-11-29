@@ -118,6 +118,62 @@ impl Drop for ListenerHandles {
     }
 }
 
+/// Most answers [`Answering`] runs at once; the others wait their turn.
+const MAX_ANSWERING: usize = 128;
+
+/// An answer to a request a browser holds.
+type Answer = std::pin::Pin<Box<dyn Future<Output = ()> + Send>>;
+
+/// The answers a task gives to the requests a browser holds (paused or
+/// blocked requests, proxy challenges): queued without waiting, and run
+/// by a task of their own, [`MAX_ANSWERING`] at a time. A task that waited
+/// for each answer before reading the next event fell behind a burst: the
+/// event channel, shared with every other event of the connection, dropped
+/// events it had not read, and the requests they announced stayed held for
+/// ever (2000 fetches at once to a mocked route). One task per answer
+/// still fell behind at 10 000: the reading task waited its turn among
+/// them. The queue holds no more than the requests the browser holds.
+/// Owned by the reading task: the answers end with it.
+#[derive(Debug)]
+pub(crate) struct Answering {
+    queue: tokio::sync::mpsc::UnboundedSender<Answer>,
+    _answerer: ListenerHandles,
+}
+
+impl Answering {
+    /// An empty queue, and the task that runs it.
+    pub(crate) fn new() -> Self {
+        let (queue, answers) = tokio::sync::mpsc::unbounded_channel();
+        let mut answerer = ListenerHandles::default();
+        answerer.push(tokio::spawn(answer_all(answers)));
+        Self {
+            queue,
+            _answerer: answerer,
+        }
+    }
+
+    /// Queues `answer`, at once.
+    pub(crate) fn spawn(&self, answer: impl Future<Output = ()> + Send + 'static) {
+        // The answerer ends only once this queue is dropped.
+        let _ = self.queue.send(Box::pin(answer));
+    }
+}
+
+/// Runs the queued `answers`, at most [`MAX_ANSWERING`] at once, until the
+/// queue is dropped and they have all ended.
+async fn answer_all(mut answers: tokio::sync::mpsc::UnboundedReceiver<Answer>) {
+    let mut running = tokio::task::JoinSet::new();
+    loop {
+        tokio::select! {
+            Some(answer) = answers.recv(), if running.len() < MAX_ANSWERING => {
+                running.spawn(answer);
+            }
+            Some(_) = running.join_next(), if !running.is_empty() => {}
+            else => break,
+        }
+    }
+}
+
 /// Spawns a background task that pumps CDP events for a given domain.
 pub(crate) fn spawn_domain_listener<F, Fut>(
     target: &crate::handler::cdp_domains::cdp_target::CdpTarget,
@@ -213,6 +269,70 @@ mod tests {
             method: Some(method.to_string()),
             ..Default::default()
         }
+    }
+
+    /// An answer waiting for the browser does not hold up the next one: a
+    /// burst of 2000 requests to a mocked route left those of the events
+    /// the answering task fell behind on held for ever.
+    #[tokio::test]
+    async fn an_answer_does_not_hold_up_the_next() {
+        // Given an answer that never ends
+        let answering = Answering::new();
+        answering.spawn(std::future::pending());
+        // When another is queued
+        let (given, answered) = tokio::sync::oneshot::channel();
+        answering.spawn(async move {
+            let _ = given.send(());
+        });
+        // Then it runs
+        let answered = tokio::time::timeout(std::time::Duration::from_secs(1), answered);
+        assert!(matches!(answered.await, Ok(Ok(()))));
+    }
+
+    /// Past MAX_ANSWERING answers running at once, the next waits for one
+    /// to end, then runs.
+    #[tokio::test]
+    async fn answers_past_the_most_at_once_wait_their_turn() {
+        // Given MAX_ANSWERING answers running, one of which can be ended
+        let answering = Answering::new();
+        let (end, ended) = tokio::sync::oneshot::channel::<()>();
+        answering.spawn(async move {
+            let _ = ended.await;
+        });
+        for _ in 1..MAX_ANSWERING {
+            answering.spawn(std::future::pending());
+        }
+        // When one more is queued
+        let (given, mut answered) = tokio::sync::oneshot::channel();
+        answering.spawn(async move {
+            let _ = given.send(());
+        });
+        // Then it waits, and runs once an earlier one ended
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(answered.try_recv().is_err(), "ran past the limit");
+        let _ = end.send(());
+        let answered = tokio::time::timeout(std::time::Duration::from_secs(1), answered);
+        assert!(matches!(answered.await, Ok(Ok(()))));
+    }
+
+    /// The answers still running end with their owner.
+    #[tokio::test]
+    async fn answers_end_with_their_owner() {
+        // Given an answer that runs until it is dropped
+        let answering = Answering::new();
+        let (started, running) = tokio::sync::oneshot::channel::<()>();
+        let (alive, gone) = tokio::sync::oneshot::channel::<()>();
+        answering.spawn(async move {
+            let _alive = alive;
+            let _ = started.send(());
+            std::future::pending::<()>().await;
+        });
+        running.await.unwrap();
+        // When its owner is dropped
+        drop(answering);
+        // Then it ends
+        let gone = tokio::time::timeout(std::time::Duration::from_secs(1), gone);
+        assert!(matches!(gone.await, Ok(Err(_))), "the answer still runs");
     }
 
     /// Mirrors what `EventFilter` emits when the broadcast channel lags.

@@ -12,6 +12,19 @@ from a copy of its code: entries describe the differences from that release.
 
 ### Fixed
 
+- `mock_route` and `enable_proxy_auth` answer every request of a burst.
+  The task that answers what the browser holds (Chrome's paused requests,
+  Firefox's blocked ones, proxy challenges on both) waited for each answer
+  before reading its next event; its event channel is shared with every
+  other event of the tab, and past a burst it dropped events it had not
+  read, whose requests then stayed pending for ever: 2000 fetches at once
+  to a mocked route left 611 pending on Chrome, 3000 left 945 on Firefox.
+  The answers are now queued and run 128 at a time while the task reads
+  on: 30 000 fetches at once settle on both browsers (a fresh instance,
+  release build). The limit remains, lower in a long session: on Chrome
+  every listener of the browser connection reads every event of every
+  tab, so the more tabs, frames and workers are watched, the sooner a
+  burst outruns it.
 - `get_console_logs` on Firefox keeps listing the tab's service worker's
   console after other tabs of its site closed. Firefox follows service
   workers by site, and the closed tabs' debuggers, detached, ended the
@@ -19,6 +32,10 @@ from a copy of its code: entries describe the differences from that release.
   registered later, or one already running, logged nothing the tab listed
   (since 1.0.0-rc.6, #213). The remaining tabs' watchers now follow their
   service workers again; what a worker sends again is listed once.
+
+### Development
+
+- The E2E answers a burst of 1500 requests to a route.
 
 ## [1.0.0-rc.6] - 2026-11-28
 

@@ -7,7 +7,7 @@
 
 use crate::handler::McpHandler;
 use crate::handler::cdp_domains::cdp_target::CdpTarget;
-use crate::handler::cdp_domains::event_pump::{ListenerHandles, error_kind};
+use crate::handler::cdp_domains::event_pump::{Answering, ListenerHandles, error_kind};
 use crate::handler::routes::{
     AbortReason, MAX_BODY, MockResponse, RouteAction, RouteState, reason_phrase,
 };
@@ -351,13 +351,15 @@ async fn pause_in(
         .map(drop)
 }
 
-/// Answers the requests Chrome pauses (see [`answer`]). Holds the routes
-/// weakly: they own this task.
+/// Answers the requests Chrome pauses (see [`answer`]), each on its own,
+/// so a burst does not leave this task behind its events ([`Answering`]).
+/// Holds the routes weakly: they own this task.
 async fn answer_requests(
     target: CdpTarget,
     mut events: cdp_browser_lite::EventFilter,
     routes: Weak<Mutex<RouteState>>,
 ) {
+    let answering = Answering::new();
     while let Some(event) = events.next().await {
         let event = match event {
             Ok(event) => event,
@@ -382,7 +384,8 @@ async fn answer_requests(
                 .await;
             break;
         };
-        answer(&target, &routes, &request, &url).await;
+        let target = target.clone();
+        answering.spawn(async move { answer(&target, &routes, &request, &url).await });
     }
 }
 

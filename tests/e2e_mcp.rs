@@ -2909,6 +2909,7 @@ mod e2e {
         steps.splice(at..at, offline_route_steps(&i, chrome));
         steps.extend(offline_steps(&i));
         steps.extend(route_answer_steps(&i));
+        steps.extend(burst_route_steps(&i));
         steps.extend(abort_route_steps(&i, chrome));
         steps
     }
@@ -3016,6 +3017,40 @@ mod e2e {
             ),
             (
                 "#194 remove the route",
+                "remove_route",
+                json!({"instance_id": i}),
+                "0 left",
+            ),
+        ]
+    }
+
+    /// A burst of 1500 requests to a route is answered whole (the
+    /// answering task fell behind its events past 1000 to 3000 requests and
+    /// left the rest held for ever).
+    fn burst_route_steps(i: &Value) -> Vec<Step> {
+        let burst = "window.__burst = 0; for (let n = 0; n < 1500; n++) fetch('/api/burst?' + n).then(r => r.text()).then(() => {}, () => {}).then(() => window.__burst++); 'started'";
+        let burst_settled = "await new Promise(done => { const until = Date.now() + 8000; const check = () => window.__burst === 1500 || Date.now() > until ? done('settled ' + window.__burst) : setTimeout(check, 100); check(); })";
+        vec![
+            (
+                "burst a route",
+                "mock_route",
+                json!({"instance_id": i, "url_pattern": "*/api/burst*", "body": "b"}),
+                "Route route-",
+            ),
+            (
+                "burst 1500 requests at once",
+                "evaluate_js",
+                json!({"instance_id": i, "expression": burst}),
+                "started",
+            ),
+            (
+                "burst every request is answered",
+                "evaluate_js",
+                json!({"instance_id": i, "expression": burst_settled}),
+                "settled 1500",
+            ),
+            (
+                "burst remove the route",
                 "remove_route",
                 json!({"instance_id": i}),
                 "0 left",

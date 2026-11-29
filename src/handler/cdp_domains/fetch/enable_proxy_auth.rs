@@ -1,6 +1,6 @@
 use crate::handler::McpHandler;
 use crate::handler::cdp_domains::cdp_target::CdpTarget;
-use crate::handler::cdp_domains::event_pump::{ListenerHandles, error_kind};
+use crate::handler::cdp_domains::event_pump::{Answering, ListenerHandles, error_kind};
 use cdp_browser_lite::{CdpResult, NoParams, WsResponse};
 use rust_mcp_sdk::{
     macros,
@@ -179,11 +179,12 @@ async fn enable_fetch(target: &CdpTarget, resource_type: &str) -> Result<(), Cal
         })
 }
 
-/// Continues paused requests and answers auth challenges until 30 s pass
-/// without Fetch events, then disables Fetch. Falling behind (lagged
-/// events) is survived: the skipped requests are lost, but stopping would
-/// leave Fetch enabled with nobody continuing any later request. Whatever
-/// ends the loop disables Fetch.
+/// Continues paused requests and answers auth challenges, each answer on
+/// its own so a burst does not leave this task behind its events
+/// ([`Answering`]), until 30 s pass without Fetch events, then disables
+/// Fetch. Falling behind (lagged events) is survived: the skipped requests
+/// are lost, but stopping would leave Fetch enabled with nobody continuing
+/// any later request. Whatever ends the loop disables Fetch.
 async fn answer_challenges(
     target: CdpTarget,
     mut fetch_events: cdp_browser_lite::EventFilter,
@@ -191,10 +192,13 @@ async fn answer_challenges(
 ) {
     tracing::debug!("proxy auth handler started");
     let mut attempts = AuthAttempts::default();
+    let answering = Answering::new();
     loop {
         match tokio::time::timeout(Duration::from_secs(30), fetch_events.next()).await {
             Ok(Some(Ok(event))) => {
-                handle_fetch_event(&target, &event, &credentials, &mut attempts).await
+                if let Some(answer) = fetch_answer(&event, &credentials, &mut attempts) {
+                    answering.spawn(answer.send(target.clone()));
+                }
             }
             Ok(Some(Err(cdp_browser_lite::CdpError::Lagged { skipped }))) => {
                 tracing::warn!(skipped, "proxy auth handler fell behind; Fetch events lost");
@@ -216,35 +220,51 @@ async fn answer_challenges(
     let _ = target.send_raw_command("Fetch.disable", NoParams).await;
 }
 
-async fn handle_fetch_event(
-    target: &CdpTarget,
+/// The command that answers a Fetch event of the proxy auth handler.
+struct FetchAnswer {
+    /// `Fetch.continueRequest` or `Fetch.continueWithAuth`.
+    method: &'static str,
+    params: serde_json::Value,
+    /// The request it answers, for the log.
+    request: String,
+}
+
+impl FetchAnswer {
+    /// Sends it on `target`; an auth answer's outcome is logged without
+    /// what it carried.
+    async fn send(self, target: CdpTarget) {
+        let result = target.send_raw_command(self.method, self.params).await;
+        if self.method == "Fetch.continueWithAuth" {
+            log_auth_result(&self.request, &result);
+        }
+    }
+}
+
+/// What answers `event`: a paused request goes on, a challenge gets the
+/// proxy's credentials ([`auth_challenge_response`], which counts the
+/// attempts here, in the order the challenges came); other events need no
+/// answer.
+fn fetch_answer(
     event: &WsResponse,
     credentials: &ProxyCredentials,
     attempts: &mut AuthAttempts,
-) {
-    let Some(params) = event.params.as_ref() else {
-        return;
-    };
-    let Some(request_id) = params.get("requestId").and_then(|v| v.as_str()) else {
-        return;
-    };
-    match event.method.as_deref() {
-        Some("Fetch.requestPaused") => {
-            let params = json!({"requestId": request_id});
-            let _ = target
-                .send_raw_command("Fetch.continueRequest", params)
-                .await;
-        }
-        Some("Fetch.authRequired") => {
+) -> Option<FetchAnswer> {
+    let params = event.params.as_ref()?;
+    let request = params.get("requestId")?.as_str()?.to_string();
+    let (method, params) = match event.method.as_deref()? {
+        "Fetch.requestPaused" => ("Fetch.continueRequest", json!({"requestId": request})),
+        "Fetch.authRequired" => {
             let response = auth_challenge_response(params, credentials, attempts);
-            let params = json!({"requestId": request_id, "authChallengeResponse": response});
-            let result = target
-                .send_raw_command("Fetch.continueWithAuth", params)
-                .await;
-            log_auth_result(request_id, &result);
+            let params = json!({"requestId": request, "authChallengeResponse": response});
+            ("Fetch.continueWithAuth", params)
         }
-        _ => {}
-    }
+        _ => return None,
+    };
+    Some(FetchAnswer {
+        method,
+        params,
+        request,
+    })
 }
 
 /// Credentials go only to a proxy's challenge (HTTP 407, `source: "Proxy"`);
