@@ -33,6 +33,14 @@ from a copy of its code: entries describe the differences from that release.
   (since 1.0.0-rc.6, #213). The remaining tabs' watchers now follow their
   service workers again; what a worker sends again is listed once.
 
+### Changed
+
+- When no Chrome is found, the error says that `CHROME_PATH` may also name
+  another Chromium-based browser, such as Edge or Brave, before naming a
+  Firefox it found; the README's "Browser discovery" shows it in an MCP
+  client's `env` (#239). Checked with Brave (Chromium 158); Edge and the
+  others are untested, and the README says so.
+
 ### Development
 
 - The E2E answers a burst of 1500 requests to a route.

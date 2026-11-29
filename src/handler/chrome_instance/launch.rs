@@ -231,17 +231,26 @@ fn is_local_host(host: &str) -> bool {
     matches!(h, "127.0.0.1" | "::1" | "[::1]") || h.eq_ignore_ascii_case("localhost")
 }
 
-/// A Chrome launch failure for the agent; when Chrome is missing and
+/// What a missing Chrome adds to the lifecycle crate's message, which names
+/// `CHROME_PATH` for Chrome or Chromium only (#239: checked with Brave).
+const OTHER_CHROMIUM: &str =
+    "CHROME_PATH may also name another Chromium-based browser, such as Edge or Brave";
+
+/// A Chrome launch failure for the agent; when Chrome is missing it says
+/// that `CHROME_PATH` may name another Chromium-based browser, and when
 /// `firefox` (a discovered Firefox) exists, it suggests asking the user
 /// whether to use Firefox instead.
 pub(crate) fn launch_failure(error: &str, firefox: Option<&std::path::Path>) -> String {
+    if !error.contains("Chrome executable not found") {
+        return error.to_string();
+    }
+    let error = error.trim_end_matches('.');
     match firefox {
-        Some(path) if error.contains("Chrome executable not found") => format!(
-            "{}. A Firefox was found at {}: ask the user whether to use it, then call open_instance with \"browser\": \"firefox\" (or restart the server with --browser firefox).",
-            error.trim_end_matches('.'),
+        Some(path) => format!(
+            "{error}. {OTHER_CHROMIUM}. A Firefox was found at {}: ask the user whether to use it, then call open_instance with \"browser\": \"firefox\" (or restart the server with --browser firefox).",
             path.display()
         ),
-        _ => error.to_string(),
+        None => format!("{error}. {OTHER_CHROMIUM}."),
     }
 }
 
@@ -531,8 +540,33 @@ mod tests {
             "{hint}"
         );
         assert!(hint.contains("ask the user"), "{hint}");
-        // And without Firefox, or for another failure, there is no hint
-        assert_eq!(launch_failure(error, None), error);
+        // And another failure gets no hint
         assert_eq!(launch_failure("port in use", Some(firefox)), "port in use");
+    }
+
+    /// #239: a missing Chrome says that CHROME_PATH may name another
+    /// Chromium-based browser (Edge, Brave), with or without a Firefox.
+    #[test]
+    fn missing_chrome_names_other_chromium_browsers() {
+        // Given Chrome discovery failed with the lifecycle crate's own message
+        let error = cdp_browser_lite::BrowserError::ExecutableNotFound {
+            searched: vec!["/usr/bin/google-chrome".into()],
+        }
+        .to_string();
+        let firefox = std::path::Path::new("/usr/bin/firefox");
+        for found in [None, Some(firefox)] {
+            // When the failure is described, with and without a Firefox
+            let hint = launch_failure(&error, found);
+            // Then it names CHROME_PATH for another Chromium-based browser
+            assert!(
+                hint.contains("CHROME_PATH may also name another Chromium-based browser"),
+                "{hint}"
+            );
+            assert!(hint.contains("Edge") && hint.contains("Brave"), "{hint}");
+            assert!(!hint.contains(".."), "one sentence end, not two: {hint}");
+            assert!(hint.ends_with('.'), "{hint}");
+            // And the Firefox suggestion comes only with a Firefox
+            assert_eq!(hint.contains("A Firefox was found"), found.is_some());
+        }
     }
 }

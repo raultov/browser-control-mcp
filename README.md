@@ -454,6 +454,24 @@ make install   # release build copied to ~/.cargo/bin (or cargo install --path .
 `--firefox-path`, then `FIREFOX_PATH`, then `firefox` and the usual install
 paths.
 
+`CHROME_PATH` may also name another Chromium-based browser, for a machine
+without Chrome (checked with Brave; Edge, Vivaldi and others are untested).
+It goes in the server's environment, which the MCP client sets:
+
+```json
+{
+  "mcpServers": {
+    "browser-control-mcp": {
+      "command": "browser-control-mcp",
+      "env": { "CHROME_PATH": "/usr/bin/brave-browser" }
+    }
+  }
+}
+```
+
+When no Chrome is found, the error says that `CHROME_PATH` may name
+another Chromium-based browser, and names a Firefox it found.
+
 ## MCP client configuration
 
 Universal JSON:
