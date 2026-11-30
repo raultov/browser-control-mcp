@@ -5,9 +5,12 @@ not), failed before an answer (aborted by the page, refused, unknown host,
 an unsafe port, blocked by CORS), or canceled by the page after its answer
 (a closed EventSource). Each browser reports them on its own protocol, and
 the issues about them were found one at a time (#198, #212, #241). Each
-outcome must be listed exactly once, saying how it ended; a cell a browser
-reports to no protocol the server reads is skipped, saying why (each in the
-README's get_network_logs row).
+outcome must be listed exactly once, saying how it ended; and each kind of
+request (a document, a script, a stylesheet, an image, a font, a media
+file, a fetch, an XHR, a worker, an EventSource, a beacon) with the type
+Chrome names it by, on both browsers. A cell a browser reports to no
+protocol the server reads is skipped, saying why (each in the README's
+get_network_logs row).
 
 Usage (from the repository root):
     python3 -I tests/differential/outcome_matrix.py [--browser chrome|firefox]
@@ -60,9 +63,39 @@ def event_source(url, token):
             % json.dumps(tagged))
 
 
+def started(make, url, token):
+    """Starts the request `make` (JavaScript, `%s` the tagged URL) makes."""
+    tagged = url + ("&" if "?" in url else "?") + "outcome=" + token
+    return "(() => { %s; return 'started'; })()" % (make % json.dumps(tagged))
+
+
+# Each kind of request: how the page makes it, and its type in the line.
+ADD = "const e = document.createElement('%s'); Object.assign(e, {%s: %%s}); document.body.append(e)"
+KINDS = {
+    "type-document": (ADD % ("iframe", "src"), "/basic.html", "[Document]"),
+    "type-script": (ADD % ("script", "src"), "/probe-lib.js", "[Script]"),
+    "type-stylesheet": ("const e = document.createElement('link'); e.rel = 'stylesheet'; e.href = %s; "
+                        "document.head.append(e)", "/api/echo", "[Stylesheet]"),
+    "type-image": (ADD % ("img", "src"), "/api/echo", "[Image]"),
+    "type-font": ("new FontFace('Outcome', 'url(' + %s + ')').load().catch(() => {})", "/api/echo", "[Font]"),
+    "type-fetch": ("fetch(%s).catch(() => {})", "/api/echo", "[Fetch]"),
+    "type-xhr": ("const x = new XMLHttpRequest(); x.open('GET', %s); x.send()", "/api/echo", "[XHR]"),
+    "type-worker": ("new Worker(%s)", "/probe-worker.js", "[Script]"),
+    "type-eventsource": ("const es = new EventSource(%s); es.onmessage = () => es.close()", "/sse?n=2",
+                         "[EventSource]"),
+    "type-beacon": ("navigator.sendBeacon(%s, 'b')", "/api/echo", "[Ping]"),
+}
+
+
 # Each outcome: how the page makes the request (from the site's base, the
-# other origin and a closed port), and what its line must say.
+# other origin and a closed port), and what its line must say; then each
+# kind of request, and its type.
 def outcomes(site, port):
+    kinds = {kind: (started(make, site.url(path), kind), wanted) for kind, (make, path, wanted) in KINDS.items()}
+    return {**ended(site, port), **kinds}
+
+
+def ended(site, port):
     return {
         "ok": (fetch(site.url("/api/echo"), "ok"), "=> 200"),
         "not-found": (fetch(site.url("/status/404"), "not-found"), "=> 404"),
@@ -82,6 +115,8 @@ def outcomes(site, port):
 GAPS = {
     ("firefox", "unsafe-port"): "Firefox reports nothing of a request it refuses before sending it",
     ("firefox", "eventsource-closed"): "Firefox reports a request the page canceled after its answer as completed",
+    ("firefox", "type-eventsource"): "Firefox gives an EventSource no destination nor initiator type",
+    ("firefox", "type-beacon"): "Firefox gives a beacon no destination nor initiator type",
 }
 
 

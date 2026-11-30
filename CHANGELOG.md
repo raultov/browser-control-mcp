@@ -48,10 +48,18 @@ from a copy of its code: entries describe the differences from that release.
 
 ### Changed
 
+- `get_network_logs` on Firefox names a request's type as Chrome does
+  (`[Document]`, `[Script]`, `[Stylesheet]`, `[Image]`, `[Font]`,
+  `[Media]`, `[Fetch]`, `[XHR]`, `[TextTrack]`, else `[Other]`), in its
+  line and in `include_details`' `resource_type`: it gave WebDriver BiDi's
+  own words (`[fetch]`, `[xmlhttprequest]`, `[style]`, `[iframe]`,
+  `[video]`). Measured with one page loading each kind on Chrome 158 and
+  Firefox 161: the same types, but for an `EventSource`, a beacon and a
+  prefetch, which Firefox gives none.
 - `get_network_logs`: the README says that Firefox reports a request the
   page canceled after its response (a closed `EventSource`) as completed,
-  so it reads `=> 200 OK` without `canceled by the page` and without the
-  `[EventSource]` type, and that it lists no request it refuses before
+  so it reads `=> 200 OK` without `canceled by the page`, and that it
+  lists no request it refuses before
   sending it (a fetch to the unsafe port 9). WebDriver BiDi says neither:
   Firefox sends `network.responseCompleted` for the canceled channel, and
   no event for the refused one (#241).
@@ -61,8 +69,9 @@ from a copy of its code: entries describe the differences from that release.
 - `tests/differential/outcome_matrix.py` (in `make e2e`): a request
   answered, redirected, aborted by the page, refused, to an unknown host
   or an unsafe port, blocked by CORS, or canceled by the page after its
-  answer must be listed once, saying how it ended, on both browsers; what
-  Firefox reports to no protocol (#241) is skipped, saying why. The test
+  answer must be listed once, saying how it ended, and each kind of
+  request with the type Chrome names it by, on both browsers; what Firefox
+  reports to no protocol (#241) is skipped, saying why. The test
   site answers `/sse`, an event stream, and ignores a client that leaves.
 - `tests/compare/mcp_client.py` reads the server's replies blocking, with
   an alarm for the time limit: `select()` on the pipe missed replies

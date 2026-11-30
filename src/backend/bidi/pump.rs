@@ -609,12 +609,51 @@ fn headers(list: Option<&Value>) -> Option<Value> {
     Some(Value::Object(map))
 }
 
-/// A BiDi request's type: its `destination` (`document`, `script`...),
-/// else its `initiatorType` (`fetch`, `xmlhttprequest`), which a fetch or
-/// an XHR has with an empty `destination` (ISSUE-78).
+/// A request's `destination` (Fetch) or `initiatorType` (Resource Timing)
+/// and the name Chrome's `Network.ResourceType` gives the same request,
+/// so `get_network_logs` reads alike on both browsers.
+const CHROME_TYPES: &[(&str, &str)] = &[
+    ("document", "Document"),
+    ("frame", "Document"),
+    ("iframe", "Document"),
+    ("embed", "Document"),
+    ("object", "Document"),
+    ("style", "Stylesheet"),
+    ("script", "Script"),
+    ("json", "Script"),
+    ("worker", "Script"),
+    ("sharedworker", "Script"),
+    ("serviceworker", "Script"),
+    ("audioworklet", "Script"),
+    ("paintworklet", "Script"),
+    ("image", "Image"),
+    ("audio", "Media"),
+    ("video", "Media"),
+    ("track", "TextTrack"),
+    ("font", "Font"),
+    ("manifest", "Manifest"),
+    ("report", "CSPViolationReport"),
+    ("webidentity", "FedCM"),
+    ("fetch", "Fetch"),
+    ("xmlhttprequest", "XHR"),
+    ("beacon", "Ping"),
+    ("ping", "Ping"),
+];
+
+/// A BiDi request's type, as Chrome names it ([`CHROME_TYPES`]): from its
+/// `destination` (`document`, `script`...), else its `initiatorType`
+/// (`fetch`, `xmlhttprequest`), which a fetch or an XHR has with an empty
+/// `destination` (ISSUE-78). One Firefox gives neither (an `EventSource`,
+/// a beacon, a prefetch) has none; one not known is `Other`, as Chrome
+/// calls what it does not sort.
 fn resource_type(request: &Value) -> Option<String> {
     let non_empty = |key: &str| opt_string(request, key).filter(|value| !value.is_empty());
-    non_empty("destination").or_else(|| non_empty("initiatorType"))
+    let given = non_empty("destination").or_else(|| non_empty("initiatorType"))?;
+    let chrome = CHROME_TYPES
+        .iter()
+        .find(|(firefox, _)| *firefox == given)
+        .map_or("Other", |(_, chrome)| chrome);
+    Some(chrome.to_string())
 }
 
 /// Applies one `network.*` event to a tab's request log (spike H13).
@@ -1144,9 +1183,47 @@ mod tests {
             let entry = network.find_request_mut(id).unwrap();
             (entry.resource_type.clone(), entry.has_request_body)
         };
-        assert_eq!(kind("F"), (Some("fetch".into()), true));
-        assert_eq!(kind("X"), (Some("xmlhttprequest".into()), false));
+        assert_eq!(kind("F"), (Some("Fetch".into()), true));
+        assert_eq!(kind("X"), (Some("XHR".into()), false));
         assert_eq!(kind("B"), (None, true));
+    }
+
+    /// A Firefox request's type is named as Chrome names the same request
+    /// (measured on Firefox 161 and Chrome 158, one page loading each kind):
+    /// from its `destination`, else its `initiatorType`; one Firefox gives
+    /// neither (an `EventSource`, a beacon, a prefetch) has none, and one
+    /// not known is `Other`, as Chrome calls what it does not sort.
+    #[test]
+    fn firefox_types_are_chromes() {
+        let kind = |destination: &str, initiator: Value| {
+            resource_type(&json!({"destination": destination, "initiatorType": initiator}))
+        };
+        let measured = [
+            ("document", "Document"),
+            ("iframe", "Document"),
+            ("object", "Document"),
+            ("embed", "Document"),
+            ("style", "Stylesheet"),
+            ("script", "Script"),
+            ("json", "Script"),
+            ("worker", "Script"),
+            ("image", "Image"),
+            ("audio", "Media"),
+            ("video", "Media"),
+            ("track", "TextTrack"),
+            ("font", "Font"),
+        ];
+        for (destination, chrome) in measured {
+            assert_eq!(
+                kind(destination, Value::Null).as_deref(),
+                Some(chrome),
+                "{destination}"
+            );
+        }
+        assert_eq!(kind("", json!("fetch")).as_deref(), Some("Fetch"));
+        assert_eq!(kind("", json!("xmlhttprequest")).as_deref(), Some("XHR"));
+        assert_eq!(kind("", json!("link")).as_deref(), Some("Other"));
+        assert_eq!(kind("", Value::Null), None);
     }
 
     /// ISSUE-78 (Firefox): Firefox answers a cross-origin request the page
