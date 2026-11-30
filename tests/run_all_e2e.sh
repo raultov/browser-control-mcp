@@ -55,8 +55,9 @@ status=$?
 # from an imported script, thrown values, a burst of one error, a
 # rejection with reason null, messages while a page loads after a site change, requests, redirects, mocked and
 # aborted routes, and the tab's emulation and offline switch) must work in
-# every kind of target a tab has, listed once (target_matrix.py), calls
-# sent at once against a tab's state must each hold (pipelined_matrix.py),
+# every kind of target a tab has, listed once (target_matrix.py), every
+# way a request ends must be listed once, saying how (outcome_matrix.py),
+# calls sent at once against a tab's state must each hold (pipelined_matrix.py),
 # credential headers sent and answered must be hidden
 # and standard ones shown (headers.py), and a secret the page writes
 # through its encoders must show in no reply (secrets.py). One PASS or FAIL
@@ -64,7 +65,8 @@ status=$?
 visible=()
 [ "${E2E_VISIBLE:-0}" = 1 ] && visible=(--visible)
 for check in "fuzz_tla.py:top-level await" "ws_matrix.py:WebSocket closes" "target_matrix.py:target matrix" \
-    "pipelined_matrix.py:calls sent at once" "headers.py:header redaction" "secrets.py:secret masking"; do
+    "outcome_matrix.py:request outcomes" "pipelined_matrix.py:calls sent at once" \
+    "headers.py:header redaction" "secrets.py:secret masking"; do
   for browser in chrome firefox; do
     report=$(python3 -I "tests/differential/${check%%:*}" --browser "$browser" ${visible[@]+"${visible[@]}"} 2>&1)
     if [ $? -eq 0 ]; then

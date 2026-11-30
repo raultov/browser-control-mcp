@@ -127,8 +127,9 @@ implements the semantic operations with its own protocol.
   or a new kind of target, says how its copies are told: by what the browser
   states of them (an id, a missing value, a stamp both copies carry), never
   by a message's text alone, a time window or a lookback. It adds its owner
-  or feature to `tests/differential/target_matrix.py` (or `ws_matrix.py`) in
-  the same commit: a bug of this family is a missing cell.
+  or feature to `tests/differential/target_matrix.py` (or `ws_matrix.py`,
+  or `outcome_matrix.py` for a way a request ends) in the same commit: a
+  bug of this family is a missing cell.
 
 ## Layout
 

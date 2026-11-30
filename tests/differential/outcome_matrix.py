@@ -1,0 +1,143 @@
+"""Every outcome of a request, as get_network_logs lists it, on one browser.
+
+A request ends in one of many ways: answered (a status, after redirects or
+not), failed before an answer (aborted by the page, refused, unknown host,
+an unsafe port, blocked by CORS), or canceled by the page after its answer
+(a closed EventSource). Each browser reports them on its own protocol, and
+the issues about them were found one at a time (#198, #212, #241). Each
+outcome must be listed exactly once, saying how it ended; a cell a browser
+reports to no protocol the server reads is skipped, saying why (each in the
+README's get_network_logs row).
+
+Usage (from the repository root):
+    python3 -I tests/differential/outcome_matrix.py [--browser chrome|firefox]
+        [--bin target/debug/browser-control-mcp] [--only outcome]
+Exits 1 when a cell fails.
+"""
+
+import argparse
+import json
+import os
+import socket
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(os.path.dirname(HERE))
+sys.path.insert(0, os.path.join(ROOT, "tests", "compare"))
+
+from mcp_client import Server  # noqa: E402
+from siteserver import Site  # noqa: E402
+
+
+def closed_port():
+    """A local port nothing listens on (bound, then released)."""
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
+
+
+def fetch(url, token):
+    """Fetches `url` (tagged with `token`), waiting for how it ends."""
+    tagged = url + ("&" if "?" in url else "?") + "outcome=" + token
+    return ("await fetch(%s).then(r => r.text().then(() => 'status ' + r.status), e => 'failed ' + e.name)"
+            % json.dumps(tagged))
+
+
+def aborted(url, token):
+    """Fetches `url` and aborts it before its answer."""
+    tagged = url + ("&" if "?" in url else "?") + "outcome=" + token
+    return ("await (async () => { const c = new AbortController(); const p = fetch(%s, {signal: c.signal})"
+            ".then(() => 'answered', e => 'failed ' + e.name); setTimeout(() => c.abort(), 200); return p; })()"
+            % json.dumps(tagged))
+
+
+def event_source(url, token):
+    """Opens an EventSource on `url` and closes it on its first message."""
+    tagged = url + ("&" if "?" in url else "?") + "outcome=" + token
+    return ("await new Promise(done => { const es = new EventSource(%s); "
+            "es.onmessage = () => { es.close(); done('closed'); }; setTimeout(() => done('no message'), 5000); })"
+            % json.dumps(tagged))
+
+
+# Each outcome: how the page makes the request (from the site's base, the
+# other origin and a closed port), and what its line must say.
+def outcomes(site, port):
+    return {
+        "ok": (fetch(site.url("/api/echo"), "ok"), "=> 200"),
+        "not-found": (fetch(site.url("/status/404"), "not-found"), "=> 404"),
+        "server-error": (fetch(site.url("/status/500"), "server-error"), "=> 500"),
+        "redirect": (fetch(site.url("/redirect?to=%2Fapi%2Fecho"), "redirect"), "(after 1 redirect from"),
+        "aborted": (aborted(site.url("/slow?ms=3000"), "aborted"), "failed: "),
+        "refused": (fetch("http://127.0.0.1:%d/x" % port, "refused"), "failed: "),
+        "unknown-host": (fetch("http://outcome-matrix.invalid/x", "unknown-host"), "failed: "),
+        "unsafe-port": (fetch("http://127.0.0.1:9/x", "unsafe-port"), "failed: "),
+        "cors": (fetch(site.other_origin("/api/echo"), "cors"), "blocked by CORS"),
+        "eventsource-closed": (event_source(site.url("/sse?n=20"), "eventsource-closed"), "canceled by the page"),
+    }
+
+
+# The cells a browser reports to no protocol the server reads, and why
+# (each in the README's get_network_logs row): skipped, not failed.
+GAPS = {
+    ("firefox", "unsafe-port"): "Firefox reports nothing of a request it refuses before sending it",
+    ("firefox", "eventsource-closed"): "Firefox reports a request the page canceled after its answer as completed",
+}
+
+
+def run_cell(server, outcome, make, wanted):
+    page = server.call("evaluate_js", {"expression": make}, timeout=30)
+    if page.is_error:
+        return False, "evaluate_js: " + page.short(160)
+    token = "outcome=" + outcome
+    text = ""
+    for _ in range(12):
+        time.sleep(0.5)
+        text = server.call("get_network_logs", {"url_filter": token}).text
+        lines = [line for line in text.splitlines() if token in line and " => " in line]
+        if len(lines) == 1 and wanted in lines[0]:
+            time.sleep(1)  # a late copy from another feed would show now
+            text = server.call("get_network_logs", {"url_filter": token}).text
+            lines = [line for line in text.splitlines() if token in line and " => " in line]
+            return len(lines) == 1 and wanted in lines[0], " | ".join(lines)[:220]
+    lines = [line for line in text.splitlines() if token in line]
+    return False, ("page: %s; lines: %s" % (page.short(60), " | ".join(lines)))[:260]
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--browser", default="chrome", choices=["chrome", "firefox"])
+    parser.add_argument("--bin", default=os.path.join(ROOT, "target", "debug", "browser-control-mcp"))
+    parser.add_argument("--only", help="an outcome")
+    parser.add_argument("--visible", action="store_true")
+    args = parser.parse_args()
+
+    command = [args.bin, "--browser", args.browser] + ([] if args.visible else ["--headless"])
+    site = Site()
+    server = Server(command, timeout=120)
+    failures = cells = 0
+    try:
+        server.call("navigate", {"url": site.url("/basic.html")})
+        for outcome, (make, wanted) in outcomes(site, closed_port()).items():
+            if args.only and args.only != outcome:
+                continue
+            cells += 1
+            gap = GAPS.get((args.browser, outcome))
+            if gap:
+                print("SKIP %-20s %s" % (outcome, gap), flush=True)
+                continue
+            try:
+                ok, detail = run_cell(server, outcome, make, wanted)
+            except Exception as error:  # a cell that cannot run is a failure
+                ok, detail = False, str(error)[:220]
+            failures += not ok
+            print("%s %-20s %s" % ("PASS" if ok else "FAIL", outcome, detail if not ok else ""), flush=True)
+    finally:
+        server.close()
+        site.stop()
+    print("Outcome matrix (%s): %d cells, %d failure(s)" % (args.browser, cells, failures))
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

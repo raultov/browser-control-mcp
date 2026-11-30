@@ -1,6 +1,6 @@
 """The test site: the pages under `site/` plus endpoints a static server
 cannot give (redirects, status codes, slow answers, form posts, cookies,
-basic auth, downloads, a PDF, a CSP header). It runs in a thread of the
+basic auth, downloads, a PDF, a CSP header, an event stream). It runs in a thread of the
 benchmark on 127.0.0.1 and a free port; `localhost` on the same port is
 another origin, for frames and requests across origins.
 """
@@ -43,6 +43,18 @@ class Handler(SimpleHTTPRequestHandler):
 
     def log_message(self, *args):
         pass
+
+    def handle(self):
+        try:
+            super().handle()
+        except (BrokenPipeError, ConnectionResetError):
+            pass  # the client went away first (an aborted fetch, a closed event stream)
+
+    def finish(self):
+        try:
+            super().finish()
+        except OSError:
+            pass  # the same, at the last flush
 
     def end_headers(self):
         # Every answer fresh: a cached page would hide a request.
@@ -109,6 +121,21 @@ class Handler(SimpleHTTPRequestHandler):
             named = [base64.urlsafe_b64decode(h).decode() for h in urllib.parse.parse_qs(url.query).get("h", [])]
             headers = [tuple(part.strip() for part in h.split(":", 1)) for h in named if ":" in h]
             return self.send_body(200, "{}", "application/json", headers)
+        if path == "/sse":
+            # An event stream of a few messages, then the end.
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            try:
+                for n in range(int(query.get("n", "10"))):
+                    self.wfile.write(b"data: m%d\n\n" % n)
+                    self.wfile.flush()
+                    time.sleep(0.3)
+            except OSError:
+                pass
+            self.close_connection = True
+            return None
         if path == "/silence.wav":
             return self.send_body(200, silence(int(query.get("ms", "1000"))), "audio/wav")
         if path == "/":
