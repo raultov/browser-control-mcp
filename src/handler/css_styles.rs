@@ -496,8 +496,14 @@ pub(crate) fn from_firefox(
 
 /// The rule of a Firefox `getApplied` entry (type 100: the `style`
 /// attribute); its 1-based line and column made 0-based, its sheet's URL
-/// from `sheets`.
+/// from `sheets`; `None` for one in `@starting-style`.
 fn firefox_rule(rule: &Value, sheets: &Sheets) -> Option<CssRule> {
+    // A rule in `@starting-style` styles the element only as it first
+    // appears: Chrome does not count it as matching (#240).
+    let mut ancestors = rule["ancestorData"].as_array().into_iter().flatten();
+    if ancestors.any(|at| at["type"] == "starting-style") {
+        return None;
+    }
     let declarations = firefox_declarations(rule)?;
     let number = |key: &str| {
         rule[key]
@@ -560,20 +566,63 @@ fn firefox_sheet_url(rule: &Value, sheets: &Sheets) -> String {
     named.unwrap_or(&sheets.page).to_string()
 }
 
-/// A Firefox rule's at-rules (its `ancestorData`: `@media (min-width: 1px)`;
-/// a container query's name and query from its `conditions`, ISSUE-86).
+/// The kinds of at-rule `at_rules` names, in Chrome's order (its
+/// `CSSRule`'s `layers`, `supports`, `media`, `containerQueries`).
+const AT_RULE_ORDER: [&str; 4] = ["@layer", "@supports", "@media", "@container"];
+
+/// A Firefox rule's at-rules, as Chrome names them and in its order (#240),
+/// from its `ancestorData` (see [`firefox_at_rule`]).
 fn firefox_at_rules(rule: &Value) -> Vec<String> {
     let ancestors = rule["ancestorData"].as_array().into_iter().flatten();
-    ancestors
-        .filter_map(|at| {
-            let kind = at["type"].as_str()?;
-            let value = match at["conditions"].as_array() {
-                Some(conditions) => container_conditions(conditions),
-                None => at["value"].as_str().unwrap_or_default().to_string(),
-            };
-            Some(format!("@{kind} {value}").trim_end().to_string())
-        })
-        .collect()
+    let mut at_rules: Vec<String> = ancestors.filter_map(firefox_at_rule).collect();
+    let rank = |at: &String| {
+        let kind = at.split(' ').next().unwrap_or_default();
+        AT_RULE_ORDER.iter().position(|known| *known == kind)
+    };
+    at_rules.sort_by_key(rank);
+    at_rules
+}
+
+/// One `ancestorData` item as Chrome names it: `@media` and `@layer` from
+/// its `value`, `@supports` from its `conditionText`, `@container` with
+/// its container's name and query from its `conditions` (ISSUE-86), an
+/// `@import`'s media as `@media` (its layer comes as an item of its own);
+/// `None` for the kinds Chrome does not name (`@scope`, nesting parents).
+fn firefox_at_rule(at: &Value) -> Option<String> {
+    let value = |key: &str| at[key].as_str().unwrap_or_default();
+    let text = match at["type"].as_str()? {
+        "media" => format!("@media {}", value("value")),
+        "layer" => format!("@layer {}", value("value")),
+        "supports" => format!("@supports {}", value("conditionText")),
+        "container" => format!(
+            "@container {}",
+            container_conditions(at["conditions"].as_array()?)
+        ),
+        "import" => format!("@media {}", import_media(value("value"))?),
+        _ => return None,
+    };
+    Some(text.trim_end().to_string())
+}
+
+/// The media of an `@import` in Firefox's `value` (`supports(...) media`,
+/// either part optional), `None` without one.
+fn import_media(value: &str) -> Option<&str> {
+    let media = match value.strip_prefix("supports(") {
+        Some(rest) => {
+            let mut depth = 1usize;
+            let end = rest.char_indices().find_map(|(at, c)| {
+                match c {
+                    '(' => depth += 1,
+                    ')' => depth -= 1,
+                    _ => {}
+                }
+                (depth == 0).then_some(at + c.len_utf8())
+            })?;
+            &rest[end..]
+        }
+        None => value,
+    };
+    Some(media.trim()).filter(|media| !media.is_empty())
 }
 
 /// `box (min-width: 100px)` from a Firefox container rule's `conditions`.
@@ -1356,6 +1405,50 @@ mod tests {
         let mut outer = entry(json!(["#outer"]), json!(2), vec![decl("color", "blue")]);
         outer["inherited"] = json!("domnode9");
         json!({"entries": [element, media, inner, boxed, before, outer]})
+    }
+
+    /// #240 (Firefox): the at-rules are those Chrome names, alike and in its
+    /// order (`@layer`, `@supports`, `@media`, `@container`): `@supports`
+    /// with its condition (Firefox sends it as `conditionText`), an
+    /// `@import`'s media as `@media` and its layer as `@layer`, the rest
+    /// (`@scope`, nesting parents) left out; a rule in `@starting-style`,
+    /// which Chrome does not count as matching, is not listed.
+    #[test]
+    fn firefox_at_rules_are_chromes() {
+        // Given rules in each kind of ancestor, as Firefox 161 sends them
+        let rule = |ancestors: Value| {
+            json!({"type": 1, "selectors": [".box"], "line": 2, "column": 1, "href": null,
+                "ancestorData": ancestors, "declarations": []})
+        };
+        let sheets = page_sheets("http://a/");
+        let at_rules =
+            |ancestors: Value| firefox_rule(&rule(ancestors), &sheets).map(|r| r.at_rules);
+        // When they are read
+        let supports = at_rules(json!([{"type": "supports", "conditionText": "(display: grid)"}]));
+        let imported = at_rules(json!([
+            {"type": "import", "value": "supports(display: grid) (min-width: 5px)"},
+            {"type": "layer", "value": "imp"}]));
+        let scoped = at_rules(
+            json!([{"type": "scope", "start": ".outer", "end": ".inner"},
+            {"type": "media", "value": "print"}]),
+        );
+        let nested = at_rules(json!([{"type": "rule", "selectors": [".outer"]}]));
+        let starting = at_rules(json!([{"type": "starting-style"}]));
+        // Then they read as Chrome's
+        assert_eq!(
+            supports,
+            Some(vec!["@supports (display: grid)".to_string()])
+        );
+        assert_eq!(
+            imported,
+            Some(vec![
+                "@layer imp".to_string(),
+                "@media (min-width: 5px)".to_string()
+            ])
+        );
+        assert_eq!(scoped, Some(vec!["@media print".to_string()]));
+        assert_eq!(nested, Some(Vec::new()));
+        assert_eq!(starting, None);
     }
 
     /// ISSUE-59 (Firefox): the entries of `getApplied` in their order, the

@@ -12,6 +12,12 @@ from a copy of its code: entries describe the differences from that release.
 
 ### Fixed
 
+- `get_css_styles` on Firefox names a rule's at-rules as Chrome does, in
+  its order: `@supports` with its condition (it gave a bare `@supports`,
+  #240), an `@import`'s media as `@media` (it gave `@import supports(...)
+  ...`), no `@scope`, and a rule in `@starting-style` is not listed (Chrome
+  does not count it as matching). Checked on Chrome 158 and Firefox 161
+  with every kind: the same lists on both.
 - Chrome: a burst of requests to a mocked route no longer outruns the
   server in a long session. Every tab shares one browser connection, whose
   events every listener reads: with more tabs, frames and workers watched,

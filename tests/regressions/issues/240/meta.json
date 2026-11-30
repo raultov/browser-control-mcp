@@ -1,0 +1,10 @@
+{
+ "number": 240,
+ "title": "get_css_styles on Firefox: the @supports at-rule loses its condition",
+ "family": "other",
+ "command": [
+  "repro_ff_css_supports.py"
+ ],
+ "bug_regex": "BUG: Firefox drops the @\u200bsupports condition",
+ "exit_on_bug": true
+}
