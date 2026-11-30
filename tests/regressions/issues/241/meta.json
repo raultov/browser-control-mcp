@@ -1,0 +1,10 @@
+{
+ "number": 241,
+ "title": "get_network_logs on Firefox: an EventSource closed by the page lacks 'canceled by the page'",
+ "family": "other",
+ "command": [
+  "repro_ff_sse_canceled.py"
+ ],
+ "bug_regex": "BUG: Firefox lists the closed EventSource without",
+ "exit_on_bug": true
+}

@@ -59,6 +59,8 @@ CHANGED_BY_DESIGN = {
          "tests/differential/pipelined_matrix.py checks that one does), and the script wants the last sent",
     238: "Firefox lets a tab in the background write the clipboard with user_gesture (documented; make e2e checks "
          "both browsers), and the script wants it refused",
+    241: "Firefox reports a request the page canceled after its answer as completed, so a closed EventSource has no "
+         "'canceled by the page' (documented; tests/differential/outcome_matrix.py skips that cell, saying why)",
 }
 
 

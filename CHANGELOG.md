@@ -46,8 +46,24 @@ from a copy of its code: entries describe the differences from that release.
   debugger's sources, and a search for code visible in the page found
   nothing (an intermittent E2E failure). Not while the tab is paused.
 
+### Changed
+
+- `get_network_logs`: the README says that Firefox reports a request the
+  page canceled after its response (a closed `EventSource`) as completed,
+  so it reads `=> 200 OK` without `canceled by the page` and without the
+  `[EventSource]` type, and that it lists no request it refuses before
+  sending it (a fetch to the unsafe port 9). WebDriver BiDi says neither:
+  Firefox sends `network.responseCompleted` for the canceled channel, and
+  no event for the refused one (#241).
+
 ### Development
 
+- `tests/differential/outcome_matrix.py` (in `make e2e`): a request
+  answered, redirected, aborted by the page, refused, to an unknown host
+  or an unsafe port, blocked by CORS, or canceled by the page after its
+  answer must be listed once, saying how it ended, on both browsers; what
+  Firefox reports to no protocol (#241) is skipped, saying why. The test
+  site answers `/sse`, an event stream, and ignores a client that leaves.
 - `tests/compare/mcp_client.py` reads the server's replies blocking, with
   an alarm for the time limit: `select()` on the pipe missed replies
   already in the reader's buffer, where lines written together land, and
