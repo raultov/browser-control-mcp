@@ -96,11 +96,10 @@ impl FrameScope {
 const CLOSED_ROOTS: &str = "browser-control-closed-roots";
 
 /// Most elements a page may have for its closed shadow roots to be looked
-/// for: Chrome describes the whole document to find them.
+/// for: Chrome describes the whole document to find them. It bounds the
+/// roots too, each with its host: all of them are outlined (a cap of 200
+/// left the rest out, #242; 10 000 take about a second).
 const CLOSED_ROOT_SCAN_MAX: u32 = 20_000;
-
-/// Most closed shadow roots handed to an outline.
-const MAX_CLOSED_ROOTS: usize = 200;
 
 /// Handles (in [`CLOSED_ROOTS`]) on the closed shadow roots of `page`'s
 /// document, not its iframes': its script cannot reach them, Chrome can
@@ -128,7 +127,7 @@ async fn closed_roots(page: &FrameScope) -> Vec<String> {
     let mut found = Vec::new();
     closed_root_nodes(&tree.result.unwrap_or_default()["node"], &mut found);
     let mut handles = Vec::new();
-    for backend in found.into_iter().take(MAX_CLOSED_ROOTS) {
+    for backend in found {
         let resolve = json!({"backendNodeId": backend, "objectGroup": CLOSED_ROOTS});
         let handle = page
             .send("DOM.resolveNode", resolve)
@@ -558,6 +557,49 @@ mod tests {
             "{declaration}"
         );
         assert_eq!(mock.commands_named("Runtime.releaseObjectGroup").len(), 1);
+    }
+
+    /// #242: every closed shadow root of a page within the element scan
+    /// (20 000 elements) reaches the outline: a cap of 200 left out the
+    /// elements of the 201st and later, saying nothing.
+    #[tokio::test]
+    async fn every_closed_shadow_root_reaches_the_outline() {
+        use crate::handler::frames::FrameReader;
+        // Given a page with 250 closed roots
+        let mock = crate::handler::cdp_domains::tests::spawn_recording_mock().await;
+        mock.respond_with(
+            "Runtime.evaluate",
+            |_| json!({"result": {"result": {"type": "object", "objectId": "DOC"}}}),
+        );
+        let hosts: Vec<Value> = (1..=250)
+            .map(|id| json!({"nodeName": "SPAN", "shadowRoots": [{"backendNodeId": id, "shadowRootType": "closed"}]}))
+            .collect();
+        let tree = json!({"node": {"nodeName": "#document", "children": hosts}});
+        mock.respond_with("DOM.describeNode", move |_| tree.clone());
+        mock.respond_with(
+            "DOM.resolveNode",
+            |params| json!({"object": {"objectId": format!("ROOT{}", params["backendNodeId"])}}),
+        );
+        let outline = json!({"type": "object", "value": {"status": "ok", "text": "- x"}});
+        mock.respond_with(
+            "Runtime.callFunctionOn",
+            move |_| json!({"result": {"result": outline.clone()}}),
+        );
+        let address = format!("127.0.0.1:{}", mock.http_port);
+        let browser =
+            cdp_browser_lite::BrowserClient::connect(&address, std::time::Duration::from_secs(2))
+                .await
+                .unwrap();
+        let reader = ChromeFrames {
+            page: FrameScope::page(browser.attach("T-tab-1").await.unwrap()),
+        };
+        // When the page is outlined
+        reader.outline(None, "OUTLINE_EXPRESSION").await.unwrap();
+        // Then all 250 are handed to it
+        let call = &mock.commands_named("Runtime.callFunctionOn")[0].params;
+        let handed = call["arguments"].as_array().unwrap();
+        assert_eq!(handed.len(), 250);
+        assert_eq!(handed[249], json!({"objectId": "ROOT250"}));
     }
 
     /// A Chrome page whose iframe `e2` (at (100, 200)) shows the in-process

@@ -1,0 +1,11 @@
+{
+ "number": 242,
+ "title": "README: snapshot on Chrome lists only the first 200 closed shadow roots, a cap the README does not state",
+ "family": "other",
+ "command": [
+  "repro_closed_root_cap.py",
+  "201"
+ ],
+ "bug_regex": "BUG: 1 of 201 closed-root buttons missing",
+ "exit_on_bug": true
+}

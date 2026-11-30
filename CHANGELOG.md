@@ -12,6 +12,11 @@ from a copy of its code: entries describe the differences from that release.
 
 ### Fixed
 
+- `snapshot` on Chrome outlines every closed shadow root of a page within
+  its 20 000-element scan: it took only the first 200, and left the
+  elements of the others out without saying so (#242). 10 000 roots take
+  about a second; a long outline is still cut at 50 000 characters, saying
+  so.
 - `get_css_styles` on Firefox names a rule's at-rules as Chrome does, in
   its order: `@supports` with its condition (it gave a bare `@supports`,
   #240), an `@import`'s media as `@media` (it gave `@import supports(...)
