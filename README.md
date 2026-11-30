@@ -15,9 +15,9 @@ It is the successor of
 from a copy of its code) and complements Playwright MCP or
 chrome-devtools-mcp with runtime JavaScript debugging on both browsers.
 
-> **Status: release candidate (1.0.0-rc.7).** Feature-complete for 1.0:
-> until 1.0.0 only bugs are fixed, and tools, arguments and replies do not
-> change unless a fix needs it. Differences between Chrome and Firefox are
+> **Status: stable (1.0.0).** Tools, their arguments and their replies
+> follow semantic versioning: a change that breaks them waits for a new
+> major version. Differences between Chrome and Firefox are
 > in [Limitations and TODO](#limitations-and-todo); what has not been
 > verified, in [Untested](#untested). Please report problems in the
 > [issues](https://github.com/raultov/browser-control-mcp/issues), as
@@ -372,7 +372,7 @@ curl --proto '=https' --tlsv1.2 -LsSf https://github.com/raultov/browser-control
 
 **4. Cargo**, if you already have Rust:
 ```bash
-cargo install browser-control-mcp --version 1.0.0-rc.7   # compiles from crates.io
+cargo install browser-control-mcp    # compiles from crates.io
 cargo binstall browser-control-mcp    # with cargo-binstall: fetches the pre-compiled binary, no compile
 ```
 
@@ -401,7 +401,7 @@ brew install raultov/tap/browser-control-mcp
 
 **4. Cargo**, if you already have Rust:
 ```bash
-cargo install browser-control-mcp --version 1.0.0-rc.7   # compiles from crates.io
+cargo install browser-control-mcp    # compiles from crates.io
 cargo binstall browser-control-mcp    # with cargo-binstall: fetches the pre-compiled binary, no compile
 ```
 
@@ -427,7 +427,7 @@ powershell -ExecutionPolicy Bypass -c "irm https://github.com/raultov/browser-co
 
 **4. Cargo**, if you already have Rust:
 ```powershell
-cargo install browser-control-mcp --version 1.0.0-rc.7   # compiles from crates.io
+cargo install browser-control-mcp    # compiles from crates.io
 cargo binstall browser-control-mcp    # with cargo-binstall: fetches the pre-compiled binary, no compile
 ```
 
@@ -1093,8 +1093,9 @@ For the maintainer: a version is `X.Y.Z`, or `X.Y.Z-rc.N` for a release
 candidate (with the dot: the MSI installer turns `N` into its fourth
 version field, and `wix/main.wxs` lets a candidate replace the one before
 it). Bump it in `Cargo.toml`, `package.json` and `Cargo.lock` (`cargo
-check`), and in this README's status line and `cargo install --version`
-lines; close the `[Unreleased]` section of `CHANGELOG.md`, run
+check`), and in this README's status line (for a release candidate also in
+its `cargo install` lines, as `--version X.Y.Z-rc.N`: cargo installs no
+prerelease without it); close the `[Unreleased]` section of `CHANGELOG.md`, run
 `make check-all`, tag `vX.Y.Z` (or `vX.Y.Z-rc.N`) and push the tag (the
 release workflow builds the installers and publishes npm and Homebrew; it
 needs the `NPM_TOKEN` and `HOMEBREW_TAP_TOKEN` secrets), then

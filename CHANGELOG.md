@@ -8,7 +8,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 `browser-control-mcp` is the successor of `chrome-debug-mcp` 1.5.6 and starts
 from a copy of its code: entries describe the differences from that release.
 
-## [Unreleased]
+## [1.0.0] - 2026-11-30
+
+First stable release. Tools, their arguments and their replies follow
+semantic versioning from now on: a change that breaks them waits for a new
+major version. Since 1.0.0-rc.7: Chrome pauses the requests of mocked
+routes and proxy authentication in sessions of their own, so a burst of
+30 000 no longer leaves some pending, and `enable_proxy_auth` enabled
+again on another tab no longer hangs the first; on Firefox, request types
+and at-rules are named as on Chrome (#240) and `search_scripts` finds the
+inline scripts its debugger released; `snapshot` outlines every closed
+shadow root on Chrome (#242); and the README says what Firefox's network
+log cannot report (#241). One reply changes: the request types
+`get_network_logs` gives on Firefox.
 
 ### Fixed
 
