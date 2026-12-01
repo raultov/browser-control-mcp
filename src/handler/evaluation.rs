@@ -7,7 +7,13 @@
 //! none (functions, DOM nodes, symbols, `NaN`, bigints, maps...), and then
 //! `description` says what it was. An object or array's `value` is its
 //! `JSON.stringify` form, and an object that is not a plain one has its
-//! class in `description` ([`MEASURE`]). A thrown exception is a tool error with
+//! class in `description` ([`MEASURE`]). Which objects are read so is one
+//! rule for both browsers ([`reading`]), and what their JSON form is, is
+//! asked of the page, never guessed from the kind of object: the browsers'
+//! own lists of kinds differed, and left a `Date` or a `Proxy` without the
+//! value `JSON.stringify` gives (#246;
+//! `tests/differential/value_matrix.py` holds the kinds, with
+//! `JSON.stringify` in the page as the oracle). A thrown exception is a tool error with
 //! [`exception_message`]'s wording. A result over [`EVAL_MAX_CHARS`] is cut
 //! (strings) or described (objects) and marked `truncated: true`.
 
@@ -101,18 +107,54 @@ pub(crate) const PREVIEW: &str =
 /// (a large object never crosses the connection), its preview when it has
 /// none (a cycle, a getter that throws, a BigInt inside: ISSUE-88), or a
 /// window itself (described). An object that is not plain (`navigator`,
-/// a `URL`, a class instance) answers `{CLASS: name, VALUE: json}`: its
-/// JSON form alone was `{}` without a word. Read with [`from_measured`].
+/// a `URL`, a `Date`, a class instance) answers `{CLASS: name, VALUE:
+/// json}`: its JSON form alone was `{}` without a word. One without a
+/// JSON form answers `{CLASS: name}` alone, and is described: a list of
+/// nodes (a `NodeList` or an `HTMLCollection` of any realm, told by its
+/// own `length` getter: its JSON form is a `{}` per node), named with its
+/// length as Chrome names it, and an object whose `toJSON` gives nothing
+/// (it was returned as it was, which each browser serialises its own
+/// way). Read with [`from_measured`].
 pub(crate) const MEASURE: &str = concat_preview!(
     "function (limit) { ",
-    "let json; try { json = JSON.stringify(this); } catch (e) { return this === this.window ? this : bcmPreview(this, limit); } \
-     if (json === undefined) return this; \
+    "const name = () => { try { return (this.constructor && this.constructor.name) || Object.prototype.toString.call(this).slice(8, -1); } catch (e) { return 'Object'; } }; \
+     const nodes = list => { try { return typeof list === 'function' && Object.getOwnPropertyDescriptor(list.prototype, 'length').get.call(this) >= 0; } catch (e) { return false; } }; \
+     if (nodes(globalThis.NodeList) || nodes(globalThis.HTMLCollection)) return { __bcm_class__: name() + '(' + this.length + ')' }; \
+     let json; try { json = JSON.stringify(this); } catch (e) { return this === this.window ? this : bcmPreview(this, limit); } \
+     if (json === undefined) return { __bcm_class__: name() }; \
      if (json.length > limit) return { __bcm_too_large__: json.length }; \
      const value = JSON.parse(json), proto = Object.getPrototypeOf(this); \
      if (proto === Object.prototype || proto === null || Array.isArray(this)) return value; \
-     const name = (this.constructor && this.constructor.name) || Object.prototype.toString.call(this).slice(8, -1); \
-     return { __bcm_class__: name, __bcm_value__: value }; }"
+     return { __bcm_class__: name(), __bcm_value__: value }; }"
 );
+
+/// How `evaluate_js` reads an object result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Reading {
+    /// Its JSON form, asked of the page ([`MEASURE`]).
+    Json,
+    /// A preview of what it holds ([`PREVIEW`]).
+    Preview,
+    /// The browser's description: `value` is `null`.
+    Described,
+}
+
+/// How an object of `subtype` (Chrome's names; `None` for a plain object
+/// or a class instance) is read, on both browsers. Only the kinds whose
+/// JSON form is `{}` whatever they hold are described instead: a kind not
+/// named here is asked of the page, as a `Date` (its `toJSON`), a `Proxy`
+/// (its target's form) and an array-like are; [`MEASURE`] tells the lists
+/// of nodes among them.
+pub(crate) fn reading(subtype: Option<&str>) -> Reading {
+    match subtype {
+        Some("map" | "set" | "typedarray" | "error") => Reading::Preview,
+        Some(
+            "null" | "node" | "regexp" | "promise" | "weakmap" | "weakset" | "iterator"
+            | "generator" | "arraybuffer" | "dataview" | "webassemblymemory" | "wasmvalue",
+        ) => Reading::Described,
+        _ => Reading::Json,
+    }
+}
 
 /// The shared result of an object of `kind`/`subtype` from what
 /// [`MEASURE`] answered (`read`, as plain JSON).
@@ -137,6 +179,10 @@ pub(crate) fn from_measured(kind: &str, subtype: Option<&str>, read: Value) -> E
                 description: class.as_ref().and_then(Value::as_str).map(str::to_string),
                 ..Evaluation::json(kind, subtype, value)
             }
+        }
+        Value::Object(named) if named.len() == 1 && named.contains_key(CLASS) => {
+            let class = named[CLASS].as_str().unwrap_or("Object");
+            Evaluation::described(kind, subtype, class)
         }
         other => Evaluation::json(kind, subtype, other),
     }
@@ -324,33 +370,19 @@ pub(crate) fn error_text(message: &str, expression: &str, wrapped: Option<&Async
     }
 }
 
-/// Whether a CDP remote object is one [`PREVIEW`] reads (it has no JSON
-/// form, but a preview says more than its description): a Map, a Set, a
-/// typed array or an Error.
-pub(crate) fn has_preview(remote: &Value) -> bool {
-    let subtype = remote.get("subtype").and_then(Value::as_str);
-    remote.get("type").and_then(Value::as_str) == Some("object")
-        && matches!(subtype, Some("map" | "set" | "typedarray" | "error"))
-}
-
-/// `true` for the remote objects whose by-value form is the object itself:
-/// plain objects and real arrays. Others serialise to `{}` (or, for array
-/// likes such as `NodeList`, to `{"0": {}, ...}`) and are described, as are
-/// symbols and functions.
-pub(crate) fn has_json_form(remote: &Value) -> bool {
+/// How a CDP remote object is read ([`reading`]); what is not an object
+/// (a symbol, a function, a primitive) is described or has its value.
+pub(crate) fn cdp_reading(remote: &Value) -> Reading {
     if remote.get("type").and_then(Value::as_str) != Some("object") {
-        return false;
+        return Reading::Described;
     }
-    match remote.get("subtype").and_then(Value::as_str) {
-        None => true,
-        Some("array") => remote.get("className").and_then(Value::as_str) == Some("Array"),
-        Some(_) => false,
-    }
+    reading(remote.get("subtype").and_then(Value::as_str))
 }
 
-/// A CDP `RemoteObject` (from `returnByValue: false`) in the shared shape;
-/// `by_value` is its by-value form when it was fetched.
-pub(crate) fn from_cdp(remote: &Value, by_value: Option<Value>) -> Evaluation {
+/// A CDP `RemoteObject` (from `returnByValue: false`) that was not read in
+/// the page, in the shared shape: a primitive's value, anything else
+/// described as Chrome describes it.
+pub(crate) fn from_cdp(remote: &Value) -> Evaluation {
     let text = |key: &str| remote.get(key).and_then(Value::as_str);
     let kind = text("type").unwrap_or("undefined");
     let subtype = text("subtype");
@@ -359,10 +391,7 @@ pub(crate) fn from_cdp(remote: &Value, by_value: Option<Value>) -> Evaluation {
         .unwrap_or(kind);
     match (kind, subtype) {
         ("undefined", _) | ("object", Some("null")) => Evaluation::json(kind, subtype, Value::Null),
-        ("object", _) => match by_value {
-            Some(value) if has_json_form(remote) => Evaluation::json(kind, subtype, value),
-            _ => Evaluation::described(kind, subtype, description),
-        },
+        ("object", _) => Evaluation::described(kind, subtype, description),
         _ => match remote.get("value") {
             Some(value) if text("unserializableValue").is_none() => {
                 Evaluation::json(kind, subtype, value.clone())
@@ -435,19 +464,57 @@ fn thrown_value(value: &Value) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     /// ISSUE-43: only objects are read by value; a symbol or a function
     /// keeps its description (it was read as `{}`).
     #[test]
     fn only_objects_are_read_by_value() {
-        assert!(has_json_form(&serde_json::json!({"type": "object"})));
-        let symbol = serde_json::json!({"type": "symbol", "description": "Symbol(x)"});
-        assert!(!has_json_form(&symbol));
-        assert!(!has_json_form(&serde_json::json!({"type": "function"})));
-        let described = from_cdp(&symbol, None).to_json();
+        assert_eq!(cdp_reading(&json!({"type": "object"})), Reading::Json);
+        let symbol = json!({"type": "symbol", "description": "Symbol(x)"});
+        assert_eq!(cdp_reading(&symbol), Reading::Described);
+        let function = json!({"type": "function"});
+        assert_eq!(cdp_reading(&function), Reading::Described);
+        let described = from_cdp(&symbol).to_json();
         assert_eq!(described["description"], "Symbol(x)");
     }
 
-    use super::*;
+    /// #246: an object's JSON form is asked of the page whatever its kind
+    /// (a `Date` has one through `toJSON`, a `Proxy` its target's), but for
+    /// the kinds whose form is `{}` whatever they hold; and an object the
+    /// page says has none is described by its class.
+    #[test]
+    fn the_page_says_what_an_objects_json_form_is() {
+        // Given the kinds of object Chrome names
+        for subtype in [None, Some("array"), Some("date"), Some("proxy")] {
+            // Then their JSON form is asked of the page
+            assert_eq!(reading(subtype), Reading::Json, "{subtype:?}");
+        }
+        for subtype in ["map", "set", "typedarray", "error"] {
+            assert_eq!(reading(Some(subtype)), Reading::Preview, "{subtype}");
+        }
+        for subtype in ["node", "regexp", "promise", "weakmap", "arraybuffer"] {
+            assert_eq!(reading(Some(subtype)), Reading::Described, "{subtype}");
+        }
+        // And a kind no list names is asked too
+        assert_eq!(reading(Some("a-new-kind")), Reading::Json);
+        // When the page answers a Date's form, with its class
+        let date = json!({CLASS: "Date", VALUE: "1970-01-01T00:00:00.000Z"});
+        // Then it is the value
+        assert_eq!(
+            from_measured("object", Some("date"), date).to_json(),
+            json!({"value": "1970-01-01T00:00:00.000Z", "type": "object", "subtype": "date", "description": "Date"})
+        );
+        // When it answers a class alone (a list of nodes, a `toJSON` that gives nothing)
+        let nodes = from_measured("object", Some("array"), json!({CLASS: "NodeList(6)"}));
+        // Then the object is described
+        assert_eq!(
+            nodes.to_json(),
+            json!({"value": null, "type": "object", "subtype": "array", "description": "NodeList(6)"})
+        );
+        assert!(MEASURE.contains("if (json === undefined) return { __bcm_class__: name() };"));
+        assert!(MEASURE.contains("globalThis.NodeList") && MEASURE.contains("HTMLCollection"));
+    }
 
     /// AUD-EV-02 / AUD-EV-12: MEASURE answers the JSON form, named or
     /// too large, with the markers the readers look for.
@@ -575,43 +642,43 @@ mod tests {
         let by_value = chrome("object_by_value")["value"].clone();
         let rows = [
             (
-                from_cdp(&chrome("string"), None),
+                from_cdp(&chrome("string")),
                 json!({"value": "hi", "type": "string"}),
             ),
             (
-                from_cdp(&chrome("object"), Some(by_value.clone())),
+                from_measured("object", None, by_value.clone()),
                 json!({"value": by_value, "type": "object"}),
             ),
             (
-                from_cdp(&chrome("node"), None),
+                from_cdp(&chrome("node")),
                 json!({"value": null, "type": "object", "subtype": "node", "description": "div#t.a.b"}),
             ),
             (
-                from_cdp(&chrome("function"), None),
+                from_cdp(&chrome("function")),
                 json!({"value": null, "type": "function", "description": "function f(a){return a}"}),
             ),
             (
-                from_cdp(&chrome("window"), None),
+                from_cdp(&chrome("window")),
                 json!({"value": null, "type": "object", "description": "Window"}),
             ),
             (
-                from_cdp(&chrome("nan"), None),
+                from_cdp(&chrome("nan")),
                 json!({"value": null, "type": "number", "description": "NaN"}),
             ),
             (
-                from_cdp(&chrome("bigint"), None),
+                from_cdp(&chrome("bigint")),
                 json!({"value": null, "type": "bigint", "description": "10n"}),
             ),
             (
-                from_cdp(&chrome("symbol"), None),
+                from_cdp(&chrome("symbol")),
                 json!({"value": null, "type": "symbol", "description": "Symbol(s)"}),
             ),
             (
-                from_cdp(&chrome("undefined"), None),
+                from_cdp(&chrome("undefined")),
                 json!({"value": null, "type": "undefined"}),
             ),
             (
-                from_cdp(&chrome("null"), None),
+                from_cdp(&chrome("null")),
                 json!({"value": null, "type": "object", "subtype": "null"}),
             ),
         ];
@@ -620,16 +687,18 @@ mod tests {
         }
     }
 
-    /// EVL-03 (Chrome): array-likes are described, not read by value.
+    /// EVL-03 (Chrome): an array or an array-like is asked of the page,
+    /// which describes a list of nodes; one not read is described.
     #[test]
-    fn cdp_array_likes_are_described() {
+    fn cdp_array_likes_are_asked_of_the_page() {
         let node_list = json!({"type": "object", "subtype": "array", "className": "NodeList", "description": "NodeList(6)", "objectId": "o"});
-        assert!(!has_json_form(&node_list));
+        assert_eq!(cdp_reading(&node_list), Reading::Json);
         assert_eq!(
-            from_cdp(&node_list, Some(json!({"0": {}}))).to_json(),
+            from_cdp(&node_list).to_json(),
             json!({"value": null, "type": "object", "subtype": "array", "description": "NodeList(6)"})
         );
-        assert!(has_json_form(&chrome("array")));
+        assert_eq!(cdp_reading(&chrome("array")), Reading::Json);
+        assert_eq!(cdp_reading(&chrome("node")), Reading::Described);
     }
 
     /// EVL-04 (Chrome): a thrown error or value is reported with what was

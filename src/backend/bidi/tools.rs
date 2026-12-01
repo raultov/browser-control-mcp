@@ -2964,6 +2964,64 @@ mod tests {
         ts::stop(&handler).await;
     }
 
+    /// #246 (Firefox): a Date, a Proxy and a list of nodes are asked of the
+    /// page for their JSON form, as on Chrome (a Date and a Proxy had
+    /// `value: null`); a RegExp, whose form is `{}`, is described.
+    #[tokio::test]
+    async fn the_page_is_asked_for_the_json_form_of_any_kind_of_object() {
+        // Given results of four kinds, each held by a handle
+        let mock = MockFirefox::start(false).await.unwrap();
+        mock.bidi().respond_with("script.evaluate", |params| {
+            let remote = match params["expression"].as_str().unwrap_or_default() {
+                "d" => {
+                    json!({"type": "date", "value": "1970-01-01T00:00:00.000Z", "handle": "date"})
+                }
+                "p" => json!({"type": "proxy", "handle": "proxy"}),
+                "n" => json!({"type": "nodelist", "handle": "nodes"}),
+                _ => json!({"type": "regexp", "handle": "regexp"}),
+            };
+            evaluate_success(remote)
+        });
+        mock.bidi().respond_with("script.callFunction", |params| {
+            let asked = params["functionDeclaration"]
+                .as_str()
+                .is_some_and(|declaration| declaration.contains("JSON.parse(json)"));
+            let answer = match (params["this"]["handle"].as_str(), asked) {
+                (Some("date"), true) => ts::remote(
+                    &json!({"__bcm_class__": "Date", "__bcm_value__": "1970-01-01T00:00:00.000Z"}),
+                ),
+                (Some("proxy"), true) => ts::remote(&json!({"a": 1})),
+                (Some("nodes"), true) => ts::remote(&json!({"__bcm_class__": "NodeList(2)"})),
+                (Some("regexp"), false) => {
+                    json!({"type": "regexp", "value": {"pattern": "x", "flags": "g"}})
+                }
+                _ => json!({"type": "string", "value": "read the wrong way"}),
+            };
+            evaluate_success(answer)
+        });
+        let handler = ts::handler(&mock);
+        let body = async |expression: &str| -> Value {
+            let args = json!({"expression": expression});
+            let reply = evaluate_js(call("evaluate_js", args), &handler)
+                .await
+                .unwrap();
+            serde_json::from_str(&ts::text(&reply)).unwrap()
+        };
+        // When evaluate_js returns each, then a Date is its JSON form
+        let date = json!({"value": "1970-01-01T00:00:00.000Z", "type": "object", "subtype": "date", "description": "Date"});
+        assert_eq!(body("d").await, date);
+        // And a Proxy its target's
+        let proxy = json!({"value": {"a": 1}, "type": "object", "subtype": "proxy"});
+        assert_eq!(body("p").await, proxy);
+        // And a list of nodes and a RegExp are described
+        let nodes = json!({"value": null, "type": "object", "subtype": "array", "description": "NodeList(2)"});
+        assert_eq!(body("n").await, nodes);
+        let regexp =
+            json!({"value": null, "type": "object", "subtype": "regexp", "description": "/x/g"});
+        assert_eq!(body("r").await, regexp);
+        ts::stop(&handler).await;
+    }
+
     /// AUD-IN-20 (Firefox): a bad format fails before any capture (Firefox
     /// answered a PNG, labelled `image/gif`).
     #[tokio::test]

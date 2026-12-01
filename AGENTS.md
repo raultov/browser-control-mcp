@@ -130,6 +130,13 @@ implements the semantic operations with its own protocol.
   or feature to `tests/differential/target_matrix.py` (or `ws_matrix.py`,
   or `outcome_matrix.py` for a way a request ends or a kind of request) in
   the same commit: a bug of this family is a missing cell.
+- **A value's JSON form is the page's.** `evaluate_js` asks the page
+  (`handler::evaluation::MEASURE`) for an object's JSON form whatever its
+  kind, and `evaluation::reading` is the one rule both browsers follow for
+  the kinds previewed or described instead: a list of kinds kept per
+  browser left a `Date` and a `Proxy` without the value `JSON.stringify`
+  gives (#88, #246). A kind of value adds its cell to
+  `tests/differential/value_matrix.py` in the same commit.
 
 ## Layout
 

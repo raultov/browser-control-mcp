@@ -1,6 +1,6 @@
 use crate::handler::McpHandler;
 use crate::handler::cdp_domains::cdp_target::CdpTarget;
-use crate::handler::evaluation::{self, Evaluation};
+use crate::handler::evaluation::{self, Evaluation, Reading};
 use rust_mcp_sdk::{
     macros,
     schema::{CallToolError, CallToolRequestParams, CallToolResult},
@@ -152,22 +152,36 @@ async fn read_outcome(
         remote = settled(target, &remote).await?;
     }
     let remote = &remote;
-    let by_value = match remote.get("objectId").and_then(Value::as_str) {
-        Some(id) if evaluation::has_json_form(remote) => {
-            by_value(target, id, evaluation::MEASURE).await
-        }
+    let text = |key: &str| remote.get(key).and_then(Value::as_str);
+    let declaration = match evaluation::cdp_reading(remote) {
+        Reading::Json => Some(evaluation::MEASURE),
         // A Map, a Set, a typed array, an Error: previewed (ISSUE-88).
-        Some(id) if evaluation::has_preview(remote) => {
-            by_value(target, id, evaluation::PREVIEW).await
-        }
+        Reading::Preview => Some(evaluation::PREVIEW),
+        Reading::Described => None,
+    };
+    let read = match (text("objectId"), declaration) {
+        (Some(id), Some(declaration)) => by_value(target, id, declaration).await,
         _ => None,
     };
-    let Some(read) = by_value else {
-        return Ok(evaluation::from_cdp(remote, None));
+    let Some(read) = read else {
+        return Ok(evaluation::from_cdp(remote));
     };
-    let text = |key: &str| remote.get(key).and_then(Value::as_str);
     let kind = text("type").unwrap_or("object");
-    Ok(evaluation::from_measured(kind, text("subtype"), read))
+    let mut evaluation = evaluation::from_measured(kind, text("subtype"), read);
+    // Chrome calls every array-like an `array`: one whose JSON form is an
+    // object (a `DOMTokenList`: `{"0": "a"}`) is none, as on Firefox.
+    if evaluation.value.is_object() && evaluation.subtype.as_deref() == Some("array") {
+        evaluation.subtype = None;
+    }
+    // Without a value (an invalid Date's JSON form is `null`), Chrome's
+    // own description says more than the class (`Invalid Date`).
+    if let Some(described) = text("description")
+        && evaluation.value.is_null()
+        && !evaluation.truncated
+    {
+        evaluation.description = Some(described.to_string());
+    }
+    Ok(evaluation)
 }
 
 /// The value of a promise that was not awaited, read from its internal
@@ -562,6 +576,47 @@ mod tests {
         let error = outcome.expect("answers at once").unwrap_err().to_string();
         assert!(error.contains("paused in the debugger"), "{error}");
         assert!(error.contains("'resume'"), "{error}");
+    }
+
+    /// #246 (Chrome): a Date is asked of the page for its JSON form, as a
+    /// plain object is (it had `value: null`); an invalid one, whose form
+    /// is `null`, keeps Chrome's description.
+    #[tokio::test]
+    async fn a_date_is_its_json_form() {
+        for (described, form, expected) in [
+            (
+                "Thu Jan 01 1970 01:00:00 GMT+0100 (Central European Standard Time)",
+                json!("1970-01-01T00:00:00.000Z"),
+                "Date",
+            ),
+            ("Invalid Date", Value::Null, "Invalid Date"),
+        ] {
+            // Given a page where the expression gives a Date
+            let mock = spawn_recording_mock().await;
+            let date = json!({"type": "object", "subtype": "date", "className": "Date", "description": described, "objectId": "d1"});
+            mock.respond_with(
+                "Runtime.evaluate",
+                move |_| json!({"result": {"result": date.clone()}}),
+            );
+            let measured = json!({"__bcm_class__": "Date", "__bcm_value__": form.clone()});
+            mock.respond_with(
+                "Runtime.callFunctionOn",
+                move |_| json!({"result": {"result": {"type": "object", "value": measured.clone()}}}),
+            );
+            let handler = mock_handler(mock.http_port);
+            // When evaluate_js returns it
+            let args = json!({"expression": "new Date(0)"});
+            let reply = EvaluateJsTool::handle(call("evaluate_js", args), &handler)
+                .await
+                .unwrap();
+            // Then the page was asked for its JSON form, which is the value
+            let asked = &mock.commands_named("Runtime.callFunctionOn")[0].params;
+            assert_eq!(asked["objectId"], "d1");
+            assert_eq!(asked["functionDeclaration"], evaluation::MEASURE);
+            let body: Value = serde_json::from_str(&reply_text(&reply)).unwrap();
+            let wanted = json!({"value": form, "type": "object", "subtype": "date", "description": expected});
+            assert_eq!(body, wanted);
+        }
     }
 
     /// #245: code with a top-level `await` runs as an async function while

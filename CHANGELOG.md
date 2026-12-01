@@ -27,9 +27,30 @@ from a copy of its code: entries describe the differences from that release.
   its value, and an error before it is reported); the rest runs after
   `resume`, which the error now says for any pending promise, so an agent
   does not run the same code again unawares. Firefox returns the value.
+- `evaluate_js` returns a `Date` as its JSON form, its ISO string
+  (`{"value": "1970-01-01T00:00:00.000Z", "subtype": "date",
+  "description": "Date"}`): a `Date` the expression returned itself had
+  `value: null`, with a description each browser worded its own way, while
+  one inside an object was its string (#246). The cause was a list of
+  kinds per browser saying which objects have a JSON form; the page is
+  now asked (`JSON.stringify`) for every object but the kinds whose form
+  is `{}` whatever they hold, by one rule for both browsers. The same
+  holes, found with the new `value_matrix.py`: a `Proxy` had `value: null`
+  on both browsers and now has its target's form (the reactive state of
+  a framework is one); an array-like that is no list of nodes (a
+  `DOMTokenList`) had `value: null` on Chrome and is `{"0": "a", ...}` as
+  on Firefox; and an object whose `toJSON` gives nothing was returned as
+  each browser serialises it, and is now described (`"description":
+  "Object"`). An invalid `Date` keeps `value: null` and `Invalid Date` on
+  Chrome; Firefox cannot hand one over, and the call fails with
+  `RangeError: invalid date`, which the README now says.
 
 ### Changed
 
+- `evaluate_js`: the README no longer says that Firefox describes a
+  function only as `function` (it gives its source, as Chrome does, since
+  0.12.0), nor lists maps among the values without a `value` (they are
+  previewed).
 - `get_network_logs`: the README no longer says that Firefox gives a fetch
   or an XHR the type `fetch` / `xmlhttprequest` (#248). Since 1.0.0 they
   are `[Fetch]` and `[XHR]`, as on Chrome, which the same row said a few

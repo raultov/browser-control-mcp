@@ -538,13 +538,17 @@ To debug JavaScript, add `--tool-groups debug` (see [Tool groups](#tool-groups))
   `evaluate_js` answers `{"value", "type", "subtype"?, "description"?}`:
   `type` is JavaScript's `typeof`, `subtype` refines objects (`array`,
   `null`, `node`, `date`, `map`...), `value` is the JSON form and is `null`
-  when there is none (functions, DOM nodes, symbols, `NaN`, bigints,
-  maps...), `description` then says what it was (Chrome describes functions
-  by their source, Firefox only as `function`). An object or array's
+  when there is none (functions, DOM nodes and lists of them, symbols,
+  `NaN`, bigints, regular expressions...), `description` then says what it
+  was (a function by its source). An object or array's
   `value` is what `JSON.stringify` gives, on both browsers (`toJSON` counts:
-  a `URL` is its `href`; nested functions drop out), and an object that is
+  a `URL` is its `href`, a `Date` its ISO string; a `Proxy` has its
+  target's form; nested functions drop out), and an object that is
   not a plain one has its class in `description` (`navigator`:
-  `{"value": {}, "description": "Navigator"}`). A thrown exception or a
+  `{"value": {}, "description": "Navigator"}`). An invalid `Date` has no
+  JSON form (`"description": "Invalid Date"` on Chrome; Firefox cannot
+  hand one over, and the call fails with `RangeError: invalid date`).
+  A thrown exception or a
   rejected promise fails with what was thrown and its 1-based line and
   column, e.g. `ReferenceError: x is not defined (line 1, column 1)`.
   A `value` over 100 000 characters is not returned whole: a string keeps
@@ -1072,6 +1076,12 @@ CORS, or canceled by the page after its answer (a closed `EventSource`)
 must be listed once, saying how it ended, and each kind of request (a
 document, a script, a stylesheet, an image, a font, a fetch, an XHR, a
 worker, an `EventSource`, a beacon) with the type Chrome names it by, and
+`value_matrix.py`: each kind of value `evaluate_js` can return (plain
+objects, arrays, a `Date`, a `Proxy`, class instances, objects with a
+`toJSON`, boxed primitives, DOM objects, lists of nodes, a `Map`, a cycle
+and the values without a JSON form) must have the `value` the page's own
+`JSON.stringify` gives, or be described or previewed, with the same reply
+on both browsers, and
 `pipelined_matrix.py`: calls sent at once to `emulate`, `set_offline`,
 `mock_route`, `remove_route`, `open_tab`, `close_tab` and `cookies` must
 each answer and each hold, and `headers.py`:

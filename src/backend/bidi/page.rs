@@ -9,7 +9,7 @@ use crate::handler::cdp_domains::input::fill_input::inserted_as_text;
 use crate::handler::cdp_domains::input::keys;
 use crate::handler::cdp_domains::page::navigate::HistoryStep;
 use crate::handler::cdp_domains::page::wait_for::CheckError;
-use crate::handler::evaluation::{self, Evaluation, exception_message};
+use crate::handler::evaluation::{self, Evaluation, Reading, exception_message};
 use crate::handler::interruption::Interruption;
 use crate::handler::navigation::{LOAD_TIMEOUT, NOT_LOADED_NOTE, NavigationOutcome, load_before};
 use bidi_browser_lite::bidi_lite::error::codes;
@@ -395,34 +395,56 @@ const DESCRIBE_SYMBOL: &str = "function () { return this.toString(); }";
 /// Chrome describes a function; Firefox's said `function`, ISSUE-88).
 const DESCRIBE_FUNCTION: &str = "function () { const s = Function.prototype.toString.call(this); return s.length > 1000 ? s.slice(0, 999) + '…' : s; }";
 
-/// The BiDi types of the values without a JSON form that [`evaluation::PREVIEW`]
-/// reads, as Chrome's subtypes (ISSUE-88).
-fn previewed(kind: Option<&str>) -> Option<&'static str> {
-    match kind? {
-        "map" => Some("map"),
-        "set" => Some("set"),
-        "typedarray" => Some("typedarray"),
-        "error" => Some("error"),
-        _ => None,
+/// Chrome's `subtype` of an object of BiDi type `kind`: `None` for a plain
+/// object or a class instance, and for a type the two browsers do not
+/// share a name for. A list of nodes is an `array` on Chrome.
+fn subtype_of(kind: &str) -> Option<&'static str> {
+    Some(match kind {
+        "array" | "nodelist" | "htmlcollection" => "array",
+        "date" => "date",
+        "proxy" => "proxy",
+        "map" => "map",
+        "set" => "set",
+        "typedarray" => "typedarray",
+        "error" => "error",
+        "regexp" => "regexp",
+        "promise" => "promise",
+        "weakmap" => "weakmap",
+        "weakset" => "weakset",
+        "iterator" => "iterator",
+        "generator" => "generator",
+        "arraybuffer" => "arraybuffer",
+        "node" => "node",
+        _ => return None,
+    })
+}
+
+/// How the value of BiDi type `kind` held by a handle is read: an object
+/// as Chrome reads one of its subtype ([`evaluation::reading`]: the two
+/// browsers follow one rule), a window and what is no object as it is.
+fn reading_of(kind: &str) -> Reading {
+    match kind {
+        "window" | "symbol" | "function" => Reading::Described,
+        _ => evaluation::reading(subtype_of(kind)),
     }
 }
 
 /// The shared result for `remote`, read by value when it is held by a
-/// handle: an object or array through [`evaluation::MEASURE`] (its JSON
-/// form, as on Chrome), anything else as it is.
+/// handle: an object through [`evaluation::MEASURE`] (its JSON form, as
+/// on Chrome) or [`evaluation::PREVIEW`], anything else as it is.
 async fn measured(tab: &Tab, remote: &Value) -> Result<Evaluation, BackendError> {
     let Some(handle) = remote.get("handle") else {
         return Ok(remote_value::evaluation(remote));
     };
     let kind = remote.get("type").and_then(Value::as_str);
-    let json_like = matches!(kind, Some("object" | "array"));
+    let reading = kind.map_or(Reading::Described, reading_of);
     // `this` boxes a symbol into an object: its text describes it instead.
-    let declaration = match kind {
-        _ if json_like => evaluation::MEASURE,
-        _ if previewed(kind).is_some() => evaluation::PREVIEW,
-        Some("symbol") => DESCRIBE_SYMBOL,
-        Some("function") => DESCRIBE_FUNCTION,
-        _ => RETURN_THIS,
+    let declaration = match (reading, kind) {
+        (Reading::Json, _) => evaluation::MEASURE,
+        (Reading::Preview, _) => evaluation::PREVIEW,
+        (Reading::Described, Some("symbol")) => DESCRIBE_SYMBOL,
+        (Reading::Described, Some("function")) => DESCRIBE_FUNCTION,
+        (Reading::Described, _) => RETURN_THIS,
     };
     let params = json!({
         "functionDeclaration": declaration,
@@ -439,16 +461,11 @@ async fn measured(tab: &Tab, remote: &Value) -> Result<Evaluation, BackendError>
         let text = read["value"].as_str().unwrap_or(described);
         return Ok(Evaluation::described(described, None, text));
     }
-    if let Some(subtype) = previewed(kind)
-        && let Some(json) = remote_value::json_form(read)
-    {
-        return Ok(evaluation::from_measured("object", Some(subtype), json));
-    }
-    let json = remote_value::json_form(read).filter(|_| json_like);
+    let json = remote_value::json_form(read).filter(|_| reading != Reading::Described);
     let Some(json) = json else {
         return Ok(remote_value::evaluation(read));
     };
-    let subtype = (kind == Some("array")).then_some("array");
+    let subtype = kind.and_then(subtype_of);
     Ok(evaluation::from_measured("object", subtype, json))
 }
 

@@ -40,6 +40,15 @@ pub(crate) fn evaluation(remote: &Value) -> Evaluation {
         },
         "window" => Evaluation::described("object", None, "Window"),
         "node" => Evaluation::described("object", Some("node"), &node_description(value)),
+        // BiDi gives a Date as its `toISOString`, which is its JSON form
+        // (#246): the value, as the page answers for one held by a handle.
+        "date" => match value.filter(|iso| iso.is_string()) {
+            Some(iso) => Evaluation {
+                description: Some("Date".to_string()),
+                ..Evaluation::json("object", Some("date"), iso.clone())
+            },
+            None => described_object(kind, value),
+        },
         other => described_object(other, value),
     }
 }
@@ -245,7 +254,7 @@ mod tests {
             json!({"value": null, "type": "bigint", "description": "10n"}),
             json!({"value": null, "type": "number", "description": "NaN"}),
             json!({"value": null, "type": "number", "description": "-0"}),
-            json!({"value": null, "type": "object", "subtype": "date", "description": "1970-01-01T00:00:00.000Z"}),
+            json!({"value": "1970-01-01T00:00:00.000Z", "type": "object", "subtype": "date", "description": "Date"}),
             json!({"value": null, "type": "object", "subtype": "regexp", "description": "/a/g"}),
             json!({"value": null, "type": "object", "subtype": "map", "description": "Map(1)"}),
             json!({"value": null, "type": "object", "subtype": "error", "description": "Error"}),
