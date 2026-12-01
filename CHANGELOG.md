@@ -58,6 +58,18 @@ from a copy of its code: entries describe the differences from that release.
   of the script that had set the timer, for `line 2`. The frames under an
   evaluation are now counted with a `throw` at the top level (silent on
   Chrome; on Firefox only after an exception) and left out.
+- `evaluate_on_call_frame` on Firefox returns a value as `evaluate_js`
+  does. Firefox's debugger answers with a grip, which previews an object,
+  and that preview was the value: an object or an array came back with its
+  first ten properties or items and no word of the rest, the objects
+  inside it as `"[object Object]"`, a string over 10 000 characters as its
+  start followed by `…(N chars)`; a `Date`, a `URL`, a `Proxy` and every
+  other object that is no plain one had `value: null`, and a `Map` no
+  preview. The page functions `evaluate_js` reads an object with now run
+  on it (the debugger binds it as `_self` in a second evaluation), and a
+  long string is fetched whole: 33 of the 45 kinds of `value_matrix.py`
+  differed from `evaluate_js`, none does (Firefox 161). Chrome already
+  read both the same way.
 - `get_network_logs` on Chrome lists the script of a shared worker with
   its status (`=> 200 OK [Script]`, or `404 Not Found`): it stayed
   `pending`. Chrome reports that answer to the worker's own target, which
@@ -107,8 +119,9 @@ from a copy of its code: entries describe the differences from that release.
 - `tests/differential/value_matrix.py` (in `make e2e`): each kind of value
   `evaluate_js` can return must have the `value` the page's own
   `JSON.stringify` gives, or be described or previewed, with the same
-  reply on both browsers (40 kinds; an invalid `Date` is skipped on
-  Firefox, saying why).
+  reply on both browsers (45 kinds; an invalid `Date` is skipped on
+  Firefox, saying why), from `evaluate_js` and, with `--paused`, from
+  `evaluate_on_call_frame` in a frame of a paused page.
 - `tests/differential/outcome_matrix.py` checks that each kind of request
   is listed with its answer, not only its type (a kind a browser reports
   no answer of passed while `pending`, #247), and has the document of an

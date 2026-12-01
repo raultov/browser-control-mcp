@@ -58,7 +58,8 @@ status=$?
 # every kind of target a tab has, listed once (target_matrix.py), every
 # way a request ends must be listed once, saying how (outcome_matrix.py),
 # every kind of value evaluate_js returns must have the JSON form the page's
-# own JSON.stringify gives, or be described (value_matrix.py),
+# own JSON.stringify gives, or be described (value_matrix.py), and so must
+# what evaluate_on_call_frame returns in a paused frame (--paused),
 # calls sent at once against a tab's state must each hold (pipelined_matrix.py),
 # credential headers sent and answered must be hidden
 # and standard ones shown (headers.py), and a secret the page writes
@@ -68,10 +69,12 @@ visible=()
 [ "${E2E_VISIBLE:-0}" = 1 ] && visible=(--visible)
 for check in "fuzz_tla.py:top-level await" "ws_matrix.py:WebSocket closes" "target_matrix.py:target matrix" \
     "outcome_matrix.py:request outcomes" "value_matrix.py:evaluated values" \
+    "value_matrix.py --paused:values in a paused frame" \
     "pipelined_matrix.py:calls sent at once" \
     "headers.py:header redaction" "secrets.py:secret masking"; do
   for browser in chrome firefox; do
-    report=$(python3 -I "tests/differential/${check%%:*}" --browser "$browser" ${visible[@]+"${visible[@]}"} 2>&1)
+    read -r -a script <<< "${check%%:*}"
+    report=$(python3 -I "tests/differential/${script[0]}" "${script[@]:1}" --browser "$browser" ${visible[@]+"${visible[@]}"} 2>&1)
     if [ $? -eq 0 ]; then
       output+=$'\n'"PASS differential ${check#*:} ($browser)"
     else

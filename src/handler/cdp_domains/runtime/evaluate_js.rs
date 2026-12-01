@@ -186,14 +186,6 @@ async fn read_outcome(
     if evaluation.value.is_object() && evaluation.subtype.as_deref() == Some("array") {
         evaluation.subtype = None;
     }
-    // Without a value (an invalid Date's JSON form is `null`), Chrome's
-    // own description says more than the class (`Invalid Date`).
-    if let Some(described) = text("description")
-        && evaluation.value.is_null()
-        && !evaluation.truncated
-    {
-        evaluation.description = Some(described.to_string());
-    }
     Ok(evaluation)
 }
 
@@ -594,16 +586,23 @@ mod tests {
 
     /// #246 (Chrome): a Date is asked of the page for its JSON form, as a
     /// plain object is (it had `value: null`); an invalid one, whose form
-    /// is `null`, keeps Chrome's description.
+    /// is `null`, is described as the page says it reads.
     #[tokio::test]
     async fn a_date_is_its_json_form() {
-        for (described, form, expected) in [
+        let valid = json!({"__bcm_class__": "Date", "__bcm_value__": "1970-01-01T00:00:00.000Z"});
+        for (described, measured, form, expected) in [
             (
                 "Thu Jan 01 1970 01:00:00 GMT+0100 (Central European Standard Time)",
+                valid,
                 json!("1970-01-01T00:00:00.000Z"),
                 "Date",
             ),
-            ("Invalid Date", Value::Null, "Invalid Date"),
+            (
+                "Invalid Date",
+                json!({"__bcm_class__": "Invalid Date"}),
+                Value::Null,
+                "Invalid Date",
+            ),
         ] {
             // Given a page where the expression gives a Date
             let mock = spawn_recording_mock().await;
@@ -612,7 +611,6 @@ mod tests {
                 "Runtime.evaluate",
                 move |_| json!({"result": {"result": date.clone()}}),
             );
-            let measured = json!({"__bcm_class__": "Date", "__bcm_value__": form.clone()});
             mock.respond_with(
                 "Runtime.callFunctionOn",
                 move |_| json!({"result": {"result": {"type": "object", "value": measured.clone()}}}),

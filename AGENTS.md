@@ -135,8 +135,10 @@ implements the semantic operations with its own protocol.
   kind, and `evaluation::reading` is the one rule both browsers follow for
   the kinds previewed or described instead: a list of kinds kept per
   browser left a `Date` and a `Proxy` without the value `JSON.stringify`
-  gives (#88, #246). A kind of value adds its cell to
-  `tests/differential/value_matrix.py` in the same commit.
+  gives (#88, #246). `evaluate_on_call_frame` reads a value the same way:
+  on Firefox its debugger's grip only previews one (`backend/bidi/frame_value.rs`).
+  A kind of value adds its cell to `tests/differential/value_matrix.py`
+  (also run with `--paused`) in the same commit.
 
 ## Layout
 

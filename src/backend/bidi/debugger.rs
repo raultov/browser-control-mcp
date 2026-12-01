@@ -1100,6 +1100,8 @@ pub(crate) async fn evaluate_on_call_frame(
         return Err(CallToolError::from_message(FIREFOX_SCOPE));
     }
     let session = handler.firefox(args.instance_id.as_deref()).await?;
+    let browser = session.browser().await?;
+    let rdp = browser.rdp_client().await.map_err(super::lifecycle_error)?;
     let index = args.index();
     let value = with_debugger(&session, args.tab_id.as_deref(), async |entry| {
         let pause = current_pause(entry).ok_or_else(not_paused)?;
@@ -1120,12 +1122,18 @@ pub(crate) async fn evaluate_on_call_frame(
             .evaluate_on_frame(&top.actor, &args.expression)
             .await
             .map_err(|e| rdp_error("evaluateJSAsync", &e))?;
-        match evaluation.exception {
-            Some(exception) => Err(BackendError::InvalidArgument(debugging::frame_exception(
-                &super::grip::thrown(&evaluation.raw, &exception),
-            ))),
-            None => Ok(super::grip::evaluation(&evaluation.result)),
+        if let Some(exception) = evaluation.exception {
+            let thrown = super::grip::thrown(&evaluation.raw, &exception);
+            return Err(BackendError::InvalidArgument(debugging::frame_exception(
+                &thrown,
+            )));
         }
+        // Read as evaluate_js reads a value: a grip only previews it.
+        let console = super::frame_value::Console {
+            rdp: &rdp,
+            actor: thread.console_actor(),
+        };
+        super::frame_value::read(&console, &evaluation.result).await
     })
     .await?;
     Ok(value.reply())

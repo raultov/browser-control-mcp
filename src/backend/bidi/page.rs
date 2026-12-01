@@ -418,7 +418,7 @@ const DESCRIBE_SYMBOL: &str = "function () { return this.toString(); }";
 
 /// The source of a function held by a handle, at most 1000 characters (as
 /// Chrome describes a function; Firefox's said `function`, ISSUE-88).
-const DESCRIBE_FUNCTION: &str = "function () { const s = Function.prototype.toString.call(this); return s.length > 1000 ? s.slice(0, 999) + '…' : s; }";
+pub(crate) const DESCRIBE_FUNCTION: &str = "function () { const s = Function.prototype.toString.call(this); return s.length > 1000 ? s.slice(0, 999) + '…' : s; }";
 
 /// Chrome's `subtype` of an object of BiDi type `kind`: `None` for a plain
 /// object or a class instance, and for a type the two browsers do not

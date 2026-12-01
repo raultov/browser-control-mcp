@@ -11,9 +11,15 @@ is the oracle: for each kind with a JSON form, `value` must be what
 both browsers; a kind without one must be described, or previewed. A cell
 a browser cannot answer is skipped, saying why (each in the README).
 
+With --paused the same kinds are returned by evaluate_on_call_frame, in a
+frame of a page paused on a breakpoint: Firefox answers it on another
+protocol (its debugger's grips, which preview an object: ten properties, a
+long string's start), where the same kinds had `value: null` or a part of
+the value.
+
 Usage (from the repository root):
     python3 -I tests/differential/value_matrix.py [--browser chrome|firefox]
-        [--bin target/debug/browser-control-mcp] [--only kind]
+        [--bin target/debug/browser-control-mcp] [--only kind] [--paused]
 Exits 1 when a cell fails.
 """
 
@@ -21,6 +27,7 @@ import argparse
 import json
 import os
 import sys
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
@@ -54,6 +61,12 @@ JSON_FORM = {
     "dataset": ("document.body.dataset", {"type": "object", "description": "DOMStringMap"}),
     "headers": ("new Headers({a: 'b'})", {"type": "object", "description": "Headers"}),
     "token-list": (TOKENS, {"type": "object", "description": "DOMTokenList"}),
+    # Past what a debugger's grip previews of an object: ten properties, ten
+    # items, the objects inside as their class, a long string's start.
+    "many-keys": ("Object.fromEntries(Array.from({length: 40}, (_, i) => ['k' + i, i]))", {"type": "object"}),
+    "many-items": ("Array.from({length: 40}, (_, i) => i)", {"type": "object", "subtype": "array"}),
+    "nested": ("({a: {b: {c: [1, {d: 2}]}}})", {"type": "object"}),
+    "long-string-inside": ("({s: 'x'.repeat(30000)})", {"type": "object"}),
 }
 
 # Each kind without a JSON form: the expression and the whole reply.
@@ -61,6 +74,7 @@ OTHER = {
     "undefined": ("undefined", {"value": None, "type": "undefined"}),
     "null": ("null", {"value": None, "type": "object", "subtype": "null"}),
     "string": ("'s'", {"value": "s", "type": "string"}),
+    "long-string": ("'ab'.repeat(15000)", {"value": "ab" * 15000, "type": "string"}),
     "number": ("1.5", {"value": 1.5, "type": "number"}),
     "nan": ("NaN", {"value": None, "type": "number", "description": "NaN"}),
     "bigint": ("10n", {"value": None, "type": "bigint", "description": "10n"}),
@@ -95,21 +109,43 @@ GAPS = {
     ("firefox", "date-invalid"): "Firefox cannot hand over an invalid Date: the call fails saying so",
 }
 
+# The cells evaluate_on_call_frame cannot answer as evaluate_js does.
+PAUSED_GAPS = {
+    "date-promised": "an evaluation in a frame awaits no promise",
+}
 
-def evaluate(server, expression):
-    reply = server.call("evaluate_js", {"expression": expression}, timeout=30)
+# Where --paused stops: in probeLib.log of the test site's probe-lib.js.
+BREAK_LINE = 5
+
+
+def evaluate(server, expression, tool="evaluate_js"):
+    reply = server.call(tool, {"expression": expression}, timeout=30)
     if reply.is_error:
-        raise RuntimeError("evaluate_js: " + reply.short(160))
+        raise RuntimeError(tool + ": " + reply.short(160))
     return json.loads(reply.text)
 
 
-def cells(server):
+def pause(server, site):
+    """Stops the page in a function of probe-lib.js, a timer called."""
+    server.call("navigate", {"url": site.url("/probe.html")})
+    set_at = server.call("set_breakpoint", {"url": site.url("/probe-lib.js"), "line_number": BREAK_LINE})
+    server.call("evaluate_js", {"expression": "setTimeout(() => probeLib.log('value-matrix'), 0); 1"})
+    for _ in range(40):
+        time.sleep(0.25)
+        stack = server.call("call_stack")
+        if not stack.is_error and stack.text.startswith("Paused"):
+            return
+    raise RuntimeError("the page did not pause (set_breakpoint: %s)" % set_at.short(120))
+
+
+def cells(server, tool):
     """Each cell's expression and the reply it must get; the page's own
     JSON.stringify gives the `value` of those with a JSON form."""
+    oracle = "JSON.stringify(await (%s))" if tool == "evaluate_js" else "JSON.stringify(%s)"
     for kind, (expression, rest) in JSON_FORM.items():
         def wanted(expression=expression, rest=rest):
-            oracle = evaluate(server, "JSON.stringify(await (%s))" % expression)
-            return dict(rest, value=json.loads(oracle["value"]))
+            said = evaluate(server, oracle % expression, tool)
+            return dict(rest, value=json.loads(said["value"]))
         yield kind, expression, wanted
     for kind, (expression, reply) in OTHER.items():
         yield kind, expression, lambda reply=reply: reply
@@ -120,34 +156,41 @@ def main():
     parser.add_argument("--browser", default="chrome", choices=["chrome", "firefox"])
     parser.add_argument("--bin", default=os.path.join(ROOT, "target", "debug", "browser-control-mcp"))
     parser.add_argument("--only", help="a kind")
+    parser.add_argument("--paused", action="store_true", help="through evaluate_on_call_frame, on a paused page")
     parser.add_argument("--visible", action="store_true")
     args = parser.parse_args()
 
     command = [args.bin, "--browser", args.browser] + ([] if args.visible else ["--headless"])
+    tool = "evaluate_on_call_frame" if args.paused else "evaluate_js"
     site = Site()
-    server = Server(command, timeout=120)
+    server = Server(command + (["--tool-groups", "debug"] if args.paused else []), timeout=120)
     failures = count = 0
     try:
-        server.call("navigate", {"url": site.url("/basic.html")})
-        for kind, expression, wanted in cells(server):
+        if args.paused:
+            pause(server, site)
+        else:
+            server.call("navigate", {"url": site.url("/basic.html")})
+        for kind, expression, wanted in cells(server, tool):
             if args.only and args.only != kind:
                 continue
             count += 1
-            gap = GAPS.get((args.browser, kind))
+            gap = PAUSED_GAPS.get(kind) if args.paused else GAPS.get((args.browser, kind))
             if gap:
-                print("SKIP %-16s %s" % (kind, gap), flush=True)
+                print("SKIP %-18s %s" % (kind, gap), flush=True)
                 continue
             try:
-                expected, got = wanted(), evaluate(server, expression)
-                ok, detail = got == expected, "got %s, wanted %s" % (json.dumps(got), json.dumps(expected))
+                expected, got = wanted(), evaluate(server, expression, tool)
+                ok, detail = got == expected, "got %s, wanted %s" % (json.dumps(got)[:260], json.dumps(expected)[:260])
             except Exception as error:  # a cell that cannot run is a failure
                 ok, detail = False, str(error)[:220]
             failures += not ok
-            print("%s %-16s %s" % ("PASS" if ok else "FAIL", kind, "" if ok else detail[:300]), flush=True)
+            print("%s %-18s %s" % ("PASS" if ok else "FAIL", kind, "" if ok else detail), flush=True)
+        if args.paused:
+            server.call("resume")
     finally:
         server.close()
         site.stop()
-    print("Value matrix (%s): %d cells, %d failure(s)" % (args.browser, count, failures))
+    print("Value matrix (%s, %s): %d cells, %d failure(s)" % (args.browser, tool, count, failures))
     return 1 if failures else 0
 
 

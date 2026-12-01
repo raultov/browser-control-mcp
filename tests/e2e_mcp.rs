@@ -4058,6 +4058,12 @@ mod e2e {
                 "42",
             ),
             (
+                "a frame's value is read as evaluate_js reads one (a Date, more than ten items)",
+                "evaluate_on_call_frame",
+                json!({"instance_id": i, "expression": "({d: new Date(0), l: Array.from({length: 12}, (_, k) => 'i' + k)})"}),
+                "\"i11\"",
+            ),
+            (
                 "an error while paused is placed in the code, above the paused stack",
                 "evaluate_js",
                 json!({"instance_id": i, "expression": "0;\nnull.e2e"}),

@@ -1,7 +1,105 @@
 //! Firefox RDP value grips as plain JSON (evaluation in a paused frame).
 
-use crate::handler::evaluation::Evaluation;
+use crate::handler::evaluation::{self, Evaluation, Reading};
 use serde_json::{Map, Value};
+
+/// How the value a grip stands for is read (`frame_value::read`).
+#[derive(Debug, PartialEq)]
+pub(crate) enum Held<'a> {
+    /// A long string: its text is fetched from its actor.
+    Text,
+    /// A function, held by this actor: described by its source.
+    Function(&'a str),
+    /// An object, held by `actor`, read in the page with `declaration`
+    /// ([`evaluation::MEASURE`] or [`evaluation::PREVIEW`]).
+    Object {
+        /// The grip's actor.
+        actor: &'a str,
+        /// Chrome's name for the kind of object ([`subtype`]).
+        subtype: Option<&'static str>,
+        /// The page function that reads it.
+        declaration: &'static str,
+    },
+    /// The grip says it all ([`evaluation()`]): a primitive, or a kind of
+    /// object that is described.
+    Described,
+}
+
+/// How `grip` is read: an object as `evaluate_js` reads one of its kind
+/// ([`evaluation::reading`]).
+pub(crate) fn held(grip: &Value) -> Held<'_> {
+    let Some(object) = grip.as_object() else {
+        return Held::Described;
+    };
+    let text = |key: &str| object.get(key).and_then(Value::as_str);
+    let actor = match (text("type"), text("actor")) {
+        (Some("longString"), _) => return Held::Text,
+        (Some("object"), Some(actor)) => actor,
+        _ => return Held::Described,
+    };
+    let subtype = subtype(object);
+    let declaration = match (text("class"), evaluation::reading(subtype)) {
+        (Some("Function"), _) => return Held::Function(actor),
+        (Some("Window"), _) | (_, Reading::Described) => return Held::Described,
+        (_, Reading::Json) => evaluation::MEASURE,
+        (_, Reading::Preview) => evaluation::PREVIEW,
+    };
+    Held::Object {
+        actor,
+        subtype,
+        declaration,
+    }
+}
+
+/// The classes of the typed arrays.
+const TYPED_ARRAYS: [&str; 12] = [
+    "Int8Array",
+    "Uint8Array",
+    "Uint8ClampedArray",
+    "Int16Array",
+    "Uint16Array",
+    "Int32Array",
+    "Uint32Array",
+    "Float16Array",
+    "Float32Array",
+    "Float64Array",
+    "BigInt64Array",
+    "BigUint64Array",
+];
+
+/// Chrome's `subtype` of an object grip, from what the debugger states of
+/// it: that it is an error or a DOM node, else its class (the engine's,
+/// `Object` for an instance of a page's class). `None` for a plain object
+/// and a class the two browsers share no name for.
+pub(crate) fn subtype(object: &Map<String, Value>) -> Option<&'static str> {
+    let class = object.get("class").and_then(Value::as_str)?;
+    let kind = object
+        .get("preview")
+        .and_then(|preview| preview.get("kind"));
+    if object.get("isError") == Some(&Value::Bool(true)) {
+        return Some("error");
+    }
+    if kind.and_then(Value::as_str) == Some("DOMNode") {
+        return Some("node");
+    }
+    Some(match class {
+        "Array" | "NodeList" | "HTMLCollection" => "array",
+        "Date" => "date",
+        "Proxy" => "proxy",
+        "RegExp" => "regexp",
+        "Map" => "map",
+        "Set" => "set",
+        "Promise" => "promise",
+        "WeakMap" => "weakmap",
+        "WeakSet" => "weakset",
+        "ArrayBuffer" => "arraybuffer",
+        "DataView" => "dataview",
+        "Generator" => "generator",
+        class if TYPED_ARRAYS.contains(&class) => "typedarray",
+        class if class.ends_with(" Iterator") => "iterator",
+        _ => return None,
+    })
+}
 
 /// A grip as the shared evaluation result (`evaluate_on_call_frame`), with
 /// Chrome's `typeof` / `subtype` names.
@@ -60,15 +158,9 @@ fn object_evaluation(object: &Map<String, Value>, grip: &Value) -> Evaluation {
             Evaluation::described("object", Some("error"), &description)
         }
         _ => {
-            let subtype = match class {
-                "Date" => Some("date"),
-                "RegExp" => Some("regexp"),
-                "Map" => Some("map"),
-                "Set" => Some("set"),
-                "Promise" => Some("promise"),
-                _ => None,
-            };
-            Evaluation::described("object", subtype, class)
+            // A RegExp is described by its source, as `evaluate_js` does.
+            let shown = object.get("displayString").and_then(Value::as_str);
+            Evaluation::described("object", subtype(object), shown.unwrap_or(class))
         }
     }
 }
@@ -171,6 +263,82 @@ fn from_preview(object: &Map<String, Value>) -> Value {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// An object grip of `class`, held by the actor `obj1`.
+    fn held_grip(class: &str, kind: &str, error: bool) -> Value {
+        json!({"type": "object", "actor": "obj1", "class": class, "isError": error, "preview": {"kind": kind}})
+    }
+
+    /// A grip's object is read as `evaluate_js` reads one of its kind: its
+    /// JSON form or its preview asked of the page, by the grip's actor (a
+    /// grip's own preview was the value: ten properties of an object, and
+    /// `null` for a Date, a URL or a Proxy). Classes as Firefox 161 gives
+    /// them.
+    #[test]
+    fn grips_are_read_by_the_kind_of_their_object() {
+        // Given object grips of each kind, held by an actor
+        let read = |class: &str, error: bool| match held(&held_grip(class, "Object", error)) {
+            Held::Object {
+                actor: "obj1",
+                subtype,
+                declaration,
+            } => (subtype, declaration == evaluation::MEASURE),
+            other => panic!("{class}: {other:?}"),
+        };
+        // Then what has a JSON form is asked for it, whatever its class
+        for (class, subtype) in [
+            ("Object", None),
+            ("URL", None),
+            ("DOMTokenList", None),
+            ("Array", Some("array")),
+            ("NodeList", Some("array")),
+            ("Date", Some("date")),
+            ("Proxy", Some("proxy")),
+        ] {
+            assert_eq!(read(class, false), (subtype, true), "{class}");
+        }
+        // And what has none is previewed
+        for (class, error, subtype) in [
+            ("Map", false, "map"),
+            ("Set", false, "set"),
+            ("Uint8Array", false, "typedarray"),
+            ("TypeError", true, "error"),
+        ] {
+            assert_eq!(read(class, error), (Some(subtype), false), "{class}");
+        }
+        // And a function is described by its source, read by its actor
+        let function = held_grip("Function", "", false);
+        assert_eq!(held(&function), Held::Function("obj1"));
+    }
+
+    /// The kinds of object whose JSON form is `{}`, a node and a window
+    /// are described from their grip, a RegExp by its source; a long
+    /// string is fetched, and a primitive is its own value.
+    #[test]
+    fn grips_that_say_it_all_are_not_read() {
+        for (class, kind) in [
+            ("RegExp", ""),
+            ("Promise", "Object"),
+            ("WeakMap", "MapLike"),
+            ("Array Iterator", "Object"),
+            ("HTMLBodyElement", "DOMNode"),
+            ("Window", "ObjectWithURL"),
+        ] {
+            let grip = held_grip(class, kind, false);
+            assert_eq!(held(&grip), Held::Described, "{class}");
+        }
+        let long = json!({"type": "longString", "actor": "str1", "initial": "xx", "length": 20000});
+        assert_eq!(held(&long), Held::Text);
+        for primitive in [json!(1), json!("s"), json!({"type": "undefined"})] {
+            assert_eq!(held(&primitive), Held::Described);
+        }
+        let regexp =
+            json!({"type": "object", "actor": "obj1", "class": "RegExp", "displayString": "/x/g"});
+        assert_eq!(
+            evaluation(&regexp).to_json(),
+            json!({"value": null, "type": "object", "subtype": "regexp", "description": "/x/g"})
+        );
+    }
 
     /// DBG-02 / EVL (Firefox frames): grips in the shared evaluation shape.
     #[test]

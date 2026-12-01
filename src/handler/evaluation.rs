@@ -112,9 +112,10 @@ pub(crate) const PREVIEW: &str =
 /// JSON form answers `{CLASS: name}` alone, and is described: a list of
 /// nodes (a `NodeList` or an `HTMLCollection` of any realm, told by its
 /// own `length` getter: its JSON form is a `{}` per node), named with its
-/// length as Chrome names it, and an object whose `toJSON` gives nothing
+/// length as Chrome names it, an object whose `toJSON` gives nothing
 /// (it was returned as it was, which each browser serialises its own
-/// way). Read with [`from_measured`].
+/// way), and a `Date` whose JSON form is `null`, an invalid one, named as
+/// it reads (`Invalid Date`). Read with [`from_measured`].
 pub(crate) const MEASURE: &str = concat_preview!(
     "function (limit) { ",
     "const name = () => { try { return (this.constructor && this.constructor.name) || Object.prototype.toString.call(this).slice(8, -1); } catch (e) { return 'Object'; } }; \
@@ -122,6 +123,7 @@ pub(crate) const MEASURE: &str = concat_preview!(
      if (nodes(globalThis.NodeList) || nodes(globalThis.HTMLCollection)) return { __bcm_class__: name() + '(' + this.length + ')' }; \
      let json; try { json = JSON.stringify(this); } catch (e) { return this === this.window ? this : bcmPreview(this, limit); } \
      if (json === undefined) return { __bcm_class__: name() }; \
+     if (json === 'null' && Object.prototype.toString.call(this) === '[object Date]') return { __bcm_class__: String(this) }; \
      if (json.length > limit) return { __bcm_too_large__: json.length }; \
      const value = JSON.parse(json), proto = Object.getPrototypeOf(this); \
      if (proto === Object.prototype || proto === null || Array.isArray(this)) return value; \

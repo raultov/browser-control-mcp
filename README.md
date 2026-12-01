@@ -249,7 +249,7 @@ see the note.
 | `step_out` | ✓ | ✓ | `debug` group; runs to the caller (Chrome `Debugger.stepOut`, Firefox `resumeLimit: finish`); `paused: false` when no caller stops |
 | `call_stack` | ✓ | ✓ | `debug` group; the paused stack, innermost first (at most 50 frames): `index`, `function_name`, `url`, 0-based `line_number` and `column_number`, `reason` (`breakpoint`, `step`, `exception`...) and the `exception` thrown; Chrome also lists each paused frame's `scopes` (`index`, `type`: `local`, `closure`, `block`, `script`, `global`...; `name`) and `async_callers` (`setTimeout`, promises; recorded only while the tab is debugged); Firefox gives no scopes and no async callers |
 | `pause_on_exceptions` | ✓ | ✓ | `debug` group; `state`: `none`, `uncaught` (and unhandled rejections) or `all`, per tab (Chrome `Debugger.setPauseOnExceptions`, Firefox thread configuration `pauseOnExceptions`) |
-| `evaluate_on_call_frame` | ✓ | ✓ | `debug` group; `frame_index` (from `call_stack`) evaluates in a caller's frame; past the stack it fails naming its size; on Chrome 156 or later `scope` evaluates in an enclosing scope of the frame (as `call_stack` numbers them) to read a variable an inner one hides, and past the chain it fails naming its scopes (an older Chrome, or one whose version could not be read, refuses it); Firefox refuses `scope` (its debugger evaluates in the innermost scope only) |
+| `evaluate_on_call_frame` | ✓ | ✓ | `debug` group; a value is returned as `evaluate_js` returns one (an object's JSON form, or its preview or description), but a promise, which is not awaited; `frame_index` (from `call_stack`) evaluates in a caller's frame; past the stack it fails naming its size; on Chrome 156 or later `scope` evaluates in an enclosing scope of the frame (as `call_stack` numbers them) to read a variable an inner one hides, and past the chain it fails naming its scopes (an older Chrome, or one whose version could not be read, refuses it); Firefox refuses `scope` (its debugger evaluates in the innermost scope only) |
 | `search_scripts` | ✓ | ✓ | `debug` group; a long line's preview is 100 characters on each side of the match; inline scripts and modules included, the server's own evaluations left out (an inline script the debugger no longer holds is found in the page's `<script>` elements, with `scriptId: null`, `lineInScript` and a note to reload before setting a breakpoint in it: Chrome releases one while its page sits in the back-forward cache, and on Firefox one that ran can be gone from the debugger too; on Firefox not while the tab is paused); `debug` answers `{scripts, errors}` as JSON; frames of another origin too (Chrome ids such as `2.17`); Firefox: the tab's workers' scripts too |
 | `pause_on_load` | ✓ | ✗ | `debug` group; TODO on Firefox, see [Limitations and TODO](#limitations-and-todo) |
 | `enable_proxy_auth` | ✓ | partial | needs `--proxy-server`; a request the proxy rejects twice is cancelled; enabled again without `tab_id` once another tab is active, it moves to that tab and stops pausing the first one's requests; untested on Firefox against a real proxy |
@@ -1084,7 +1084,8 @@ objects, arrays, a `Date`, a `Proxy`, class instances, objects with a
 `toJSON`, boxed primitives, DOM objects, lists of nodes, a `Map`, a cycle
 and the values without a JSON form) must have the `value` the page's own
 `JSON.stringify` gives, or be described or previewed, with the same reply
-on both browsers, and
+on both browsers, from `evaluate_js` and, with `--paused`, from
+`evaluate_on_call_frame` in a frame of a paused page, and
 `pipelined_matrix.py`: calls sent at once to `emulate`, `set_offline`,
 `mock_route`, `remove_route`, `open_tab`, `close_tab` and `cookies` must
 each answer and each hold, and `headers.py`:

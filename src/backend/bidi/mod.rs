@@ -7,6 +7,7 @@
 
 pub(crate) mod css;
 pub(crate) mod debugger;
+pub(crate) mod frame_value;
 pub(crate) mod frames;
 pub(crate) mod grip;
 pub(crate) mod inline_sources;
