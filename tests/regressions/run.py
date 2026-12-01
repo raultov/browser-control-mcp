@@ -2,8 +2,8 @@
 the server, and fails when one of them shows its bug again.
 
 Each reproduction runs as its issue says, "from the repository root": in a
-scratch directory holding its files, `tests` (a link to this repository's)
-and `target/release/browser-control-mcp` (a link to the binary under test),
+scratch directory holding its files, `tests` and `README.md` (links to this
+repository's) and `target/release/browser-control-mcp` (a link to the binary under test),
 so its relative paths work unchanged. Its bug is back when its output
 matches the issue's regular expression, or when it exits with a code other
 than 0 and the issue says it exits with 1 while the bug is present. A
@@ -108,6 +108,8 @@ def run_one(directory, info, binary, timeout):
             if name != "meta.json" and os.path.isfile(os.path.join(directory, name)):
                 shutil.copy(os.path.join(directory, name), scratch)
         os.symlink(os.path.join(ROOT, "tests"), os.path.join(scratch, "tests"))
+        # A reproduction of a sentence of the README reads it (#248).
+        os.symlink(os.path.join(ROOT, "README.md"), os.path.join(scratch, "README.md"))
         os.makedirs(os.path.join(scratch, "target", "release"))
         os.symlink(binary, os.path.join(scratch, "target", "release", "browser-control-mcp"))
         try:

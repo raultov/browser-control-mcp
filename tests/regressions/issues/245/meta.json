@@ -1,0 +1,10 @@
+{
+ "number": 245,
+ "title": "evaluate_js on Chrome while paused: top-level await fails with a SyntaxError",
+ "family": "other",
+ "command": [
+  "repro_paused_await.py"
+ ],
+ "bug_regex": "BUG: top-level await is a SyntaxError while paused",
+ "exit_on_bug": true
+}

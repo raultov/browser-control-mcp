@@ -1,0 +1,10 @@
+{
+ "number": 247,
+ "title": "get_network_logs on Firefox: an <object>/<embed> document stays 'pending' after its 200 response",
+ "family": "other",
+ "command": [
+  "repro_ff_object_pending.py"
+ ],
+ "bug_regex": "BUG: the <object> document",
+ "exit_on_bug": true
+}

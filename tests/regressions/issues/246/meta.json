@@ -1,0 +1,10 @@
+{
+ "number": 246,
+ "title": "evaluate_js: a top-level Date returns value null instead of its JSON form",
+ "family": "other",
+ "command": [
+  "repro_eval_date.py"
+ ],
+ "bug_regex": "BUG: a Date's value",
+ "exit_on_bug": true
+}

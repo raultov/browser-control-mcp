@@ -1,0 +1,10 @@
+{
+ "number": 248,
+ "title": "README: get_network_logs row says Firefox types a fetch/XHR as `fetch` / `xmlhttprequest`; it lists [Fetch] / [XHR]",
+ "family": "other",
+ "command": [
+  "repro_ff_types_readme.py"
+ ],
+ "bug_regex": "MISMATCH",
+ "exit_on_bug": true
+}

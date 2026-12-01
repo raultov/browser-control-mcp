@@ -1,0 +1,10 @@
+{
+ "number": 244,
+ "title": "audit_page: text over an opaque positioned sibling layer is reported as contrast 1.00:1 (#fff on #fff)",
+ "family": "other",
+ "command": [
+  "repro_audit_sibling.py"
+ ],
+ "bug_regex": "BUG: white text",
+ "exit_on_bug": true
+}
