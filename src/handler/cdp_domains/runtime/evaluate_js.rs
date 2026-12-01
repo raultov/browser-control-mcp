@@ -53,18 +53,19 @@ impl EvaluateJsTool {
                 .send_raw_command("Page.bringToFront", json!({}))
                 .await;
         }
+        // A paused page's stack comes under the evaluation's own frames.
+        let below = match paused {
+            true => frames_below(&target).await,
+            false => 0,
+        };
         let evaluate = |expression: &str| {
             let mut params = json!({"expression": expression, "awaitPromise": !paused});
             // Opt-in only: it lets the page open popups or write the clipboard.
             if gesture {
                 params["userGesture"] = json!(true);
             }
-            evaluate_remote(
-                &target,
-                "Runtime.evaluate",
-                params,
-                evaluation::cdp_exception,
-            )
+            let thrown = move |details: &Value| evaluation::cdp_exception(details, below);
+            evaluate_remote(&target, "Runtime.evaluate", params, thrown)
         };
         // `await` at the top level is refused by a script, or read as a
         // call (#135): it runs as an async function, as on Firefox (not
@@ -82,6 +83,18 @@ impl EvaluateJsTool {
     }
 }
 
+/// How many frames Chrome lists under an evaluation's own on the paused
+/// page of `target` ([`evaluation::cdp_frames_below`]): what a `throw` at
+/// the top level has under its one frame. `silent`, so it is neither
+/// reported to the console nor a pause on exceptions.
+async fn frames_below(target: &CdpTarget) -> usize {
+    let probe = json!({"expression": "throw 0", "silent": true, "returnByValue": true});
+    let reply = target.send_raw_command("Runtime.evaluate", probe).await;
+    let result = reply.ok().and_then(|reply| reply.result);
+    let details = result.as_ref().and_then(|r| r.get("exceptionDetails"));
+    details.map_or(0, evaluation::cdp_frames_below)
+}
+
 /// Runs an evaluation command (`Runtime.evaluate`,
 /// `Debugger.evaluateOnCallFrame`) by reference, so functions, nodes and
 /// symbols keep their description, then reads objects that have a JSON form
@@ -93,7 +106,7 @@ pub(crate) async fn evaluate_remote(
     target: &CdpTarget,
     method: &str,
     mut params: Value,
-    thrown: fn(&Value) -> String,
+    thrown: impl Fn(&Value) -> String,
 ) -> Result<Evaluation, String> {
     let unawaited = params["awaitPromise"] == json!(false);
     params["returnByValue"] = json!(false);
@@ -103,7 +116,7 @@ pub(crate) async fn evaluate_remote(
     let outcome = match target.send_raw_command(method, params).await {
         Ok(reply) => {
             let result = reply.result.unwrap_or_default();
-            read_outcome(target, result, thrown, unawaited).await
+            read_outcome(target, result, &thrown, unawaited).await
         }
         // A dialog blocks the page: releasing would wait for a timeout.
         Err(e) if crate::handler::dialogs::interrupted(&e) => {
@@ -141,7 +154,7 @@ fn evaluation_failure(error: &cdp_browser_lite::CdpError, elapsed: std::time::Du
 async fn read_outcome(
     target: &CdpTarget,
     mut result: Value,
-    thrown: fn(&Value) -> String,
+    thrown: &impl Fn(&Value) -> String,
     unawaited: bool,
 ) -> Result<Evaluation, String> {
     if let Some(details) = result.get("exceptionDetails") {
@@ -546,7 +559,8 @@ mod tests {
             .await
             .unwrap();
         // Then it was not awaited, and the reply is the promise's value
-        assert_eq!(sent("Runtime.evaluate")[0]["awaitPromise"], false);
+        let evaluated = sent("Runtime.evaluate");
+        assert_eq!(evaluated.last().unwrap()["awaitPromise"], false);
         let body: Value = serde_json::from_str(&reply_text(&reply)).unwrap();
         assert_eq!(body, json!({"value": {"a": 5}, "type": "object"}));
         // And the value was read from the promise's result
@@ -619,6 +633,52 @@ mod tests {
         }
     }
 
+    /// Chrome 158, paused in the debugger: the stack the page is paused in
+    /// comes under the evaluation's own frames, and is left out (it was
+    /// taken for the evaluated code, and `0;\nnull.x` got `line 1, column
+    /// 16`, a place of the script that set the timer). A silent `throw` at
+    /// the top level says how many frames it is.
+    #[tokio::test]
+    async fn errors_of_a_paused_page_are_placed_in_the_code() {
+        // Given what Chrome answered while paused in a function a timer called
+        let chrome: Value = serde_json::from_str(include_str!(
+            "../../../../tests/fixtures/cdp/runtime-evaluate-paused.json"
+        ))
+        .unwrap();
+        let mock = spawn_recording_mock().await;
+        mock.respond_with("Runtime.evaluate", move |params| {
+            let code = params["expression"].as_str().unwrap_or_default();
+            json!({"result": chrome[code].clone()})
+        });
+        let handler = mock_handler(mock.http_port);
+        let session = handler.session(None).await.unwrap();
+        let debugger = session.debugger_state(None).unwrap();
+        debugger.lock().await.paused_call_frame_id = Some("f1".into());
+        let null =
+            |key: &str| format!("TypeError: Cannot read properties of null (reading '{key}')");
+        // When evaluate_js runs code that throws
+        for (code, wanted) in [
+            ("0;\nnull.x", format!("{} (line 2, column 6)", null("x"))),
+            (
+                "const f = () => null.y;\n\nf()",
+                format!("{} (line 1, column 22)", null("y")),
+            ),
+        ] {
+            let args = json!({"expression": code});
+            let error = EvaluateJsTool::handle(call("evaluate_js", args), &handler)
+                .await
+                .unwrap_err();
+            // Then the error is placed in the code
+            assert_eq!(error.to_string(), wanted);
+        }
+        // And the frames under an evaluation were asked with a silent throw
+        let probe = &mock.commands_named("Runtime.evaluate")[0].params;
+        assert_eq!(
+            (&probe["expression"], &probe["silent"]),
+            (&json!("throw 0"), &json!(true))
+        );
+    }
+
     /// #245: code with a top-level `await` runs as an async function while
     /// the page is paused too (as a plain script it was a SyntaxError), and
     /// its promise is read like any other.
@@ -634,7 +694,8 @@ mod tests {
             .unwrap_err()
             .to_string();
         // Then it ran as an async function, not awaited
-        let evaluated = &sent("Runtime.evaluate")[0];
+        let evaluated = sent("Runtime.evaluate");
+        let evaluated = evaluated.last().unwrap();
         let wrapped = crate::util::js::with_top_level_await(code);
         assert_eq!(evaluated["expression"], json!(wrapped));
         assert_eq!(evaluated["awaitPromise"], false);

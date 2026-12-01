@@ -327,13 +327,17 @@ async fn on_page(
 pub(crate) async fn evaluate_js(params: CallToolRequestParams, handler: &McpHandler) -> ToolResult {
     let args: EvaluateJsTool = parse_args(params)?;
     let ids = ids(&args.instance_id, &args.tab_id);
-    let gesture = args.user_gesture == Some(true);
-    on_page(handler, (&ids, None), "evaluate_js", async |tab| {
-        Ok(page::evaluate_js(tab, &args.expression, gesture)
+    let (session, id, tab) = target(handler, &ids).await?;
+    let run = page::Run {
+        user_gesture: args.user_gesture == Some(true),
+        paused: super::debugger::is_paused(&session, &id).await,
+    };
+    let call = async {
+        Ok(page::evaluate_js(&tab.tab, &args.expression, run)
             .await?
             .reply())
-    })
-    .await
+    };
+    unless_paused(&session, &id, "evaluate_js", call).await
 }
 
 /// `inspect_dom`: same text as on Chrome.

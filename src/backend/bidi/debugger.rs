@@ -554,6 +554,16 @@ pub(crate) async fn paused(session: &FirefoxSession, tab_id: Option<&str>) -> Op
     Some(Paused(pause_location(&entry.debugger, &pause).await))
 }
 
+/// Whether tab `id` of `session` is stopped in the debugger ([`paused`]
+/// without where, which asks the debugger for its sources).
+pub(crate) async fn is_paused(session: &FirefoxSession, id: &str) -> bool {
+    let shared = session.debuggers.lock().await.get(id).cloned();
+    match shared {
+        Some(shared) => current_pause(&*shared.lock().await).is_some(),
+        None => false,
+    }
+}
+
 /// Waits up to `limit` for a pause other than `before`.
 async fn next_pause(
     entry: &TabDebugger,

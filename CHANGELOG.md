@@ -44,6 +44,14 @@ from a copy of its code: entries describe the differences from that release.
   "Object"`). An invalid `Date` keeps `value: null` and `Invalid Date` on
   Chrome; Firefox cannot hand one over, and the call fails with
   `RangeError: invalid date`, which the README now says.
+- `evaluate_js` while the page is paused in the debugger gives an error
+  the line and column it has in the code: both browsers list the stack the
+  page is paused in under the evaluation's own frames, and the outermost
+  of them was taken for the evaluated code, so `0;\nnull.x` was `line 1,
+  column 16` on Chrome 158 and `line 1, column 11` on Firefox 161, places
+  of the script that had set the timer, for `line 2`. The frames under an
+  evaluation are now counted with a `throw` at the top level (silent on
+  Chrome; on Firefox only after an exception) and left out.
 - `navigate` on Firefox reports the status of a page that holds an
   `<object>` or an `<embed>` document again, and notes an error status
   (`the server answered HTTP 404`): Firefox 161 gives the

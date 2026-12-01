@@ -302,21 +302,30 @@ pub(crate) async fn evaluate(tab: &Tab, expression: &str) -> Result<Value, Backe
     outcome(&reply)
 }
 
+/// How `evaluate_js` runs the agent's code.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Run {
+    /// With user activation, as after a click (#121).
+    pub(crate) user_gesture: bool,
+    /// The page is paused in the debugger: Firefox lists the stack it is
+    /// paused in under the evaluation's own ([`frames_below`]).
+    pub(crate) paused: bool,
+}
+
 /// `evaluate_js`: [`evaluate_once`], as an async function
 /// ([`crate::util::js::async_form`]) when the expression uses `await` at
 /// its top level, which `script.evaluate` refuses or reads as a call (#135;
 /// Chrome does the same). Code not parsed (too long, or not JavaScript)
-/// runs once, as written (#188). With `user_gesture`, it runs with user
-/// activation (#121).
+/// runs once, as written (#188).
 pub(crate) async fn evaluate_js(
     tab: &Tab,
     expression: &str,
-    user_gesture: bool,
+    run: Run,
 ) -> Result<Evaluation, BackendError> {
     let form = crate::util::js::async_form(expression);
     let wrapped = form.awaits.then_some(&form);
     let code = wrapped.map_or(expression, |form| form.wrapped.as_str());
-    let outcome = evaluate_once(tab, code, user_gesture, &form).await;
+    let outcome = evaluate_once(tab, code, run, &form).await;
     // A position in the server's wrapper (#221), or past the expression
     // (Firefox's own, ISSUE-88), is not the agent's code's.
     outcome.map_err(|error| match error {
@@ -331,14 +340,15 @@ pub(crate) async fn evaluate_js(
 /// as an error worded as on Chrome. An object is held by reference (a
 /// handle, without its contents) and read by value only when its JSON form
 /// fits ([`evaluation::MEASURE`]): a large one would cross the connection
-/// whole. With `user_gesture` the page gets user activation, as after a
+/// whole. With `run.user_gesture` the page gets user activation, as after a
 /// click (`userActivation`; Firefox 160+ no longer clears an earlier one
 /// when it is false); the server's own evaluations never ask for it. An
-/// exception is placed in `form`'s code ([`exception_place`]).
+/// exception is placed in `form`'s code ([`exception_place`]), above the
+/// stack a paused page stopped in.
 async fn evaluate_once(
     tab: &Tab,
     expression: &str,
-    user_gesture: bool,
+    run: Run,
     form: &crate::util::top_level_await::AsyncForm,
 ) -> Result<Evaluation, BackendError> {
     let mut params = json!({
@@ -348,7 +358,7 @@ async fn evaluate_once(
         "resultOwnership": "root",
         "serializationOptions": {"maxObjectDepth": 0},
     });
-    if user_gesture {
+    if run.user_gesture {
         params["userActivation"] = json!(true);
     }
     let method = "script.evaluate";
@@ -356,7 +366,11 @@ async fn evaluate_once(
         .await?
         .map(|reply| reply.result.unwrap_or(Value::Null))
         .map_err(|e| evaluation_error(&e))?;
-    let outcome = match thrown_in(&reply, Some(form)) {
+    let below = match run.paused && is_exception(&reply) {
+        true => frames_below(tab).await,
+        false => 0,
+    };
+    let outcome = match thrown_in(&reply, Some(form), below) {
         Ok(()) => measured(tab, &reply["result"]).await,
         Err(error) => Err(error),
     };
@@ -494,15 +508,45 @@ pub(crate) fn outcome(reply: &Value) -> Result<Value, BackendError> {
 /// The exception of a `script.evaluate` reply as an error (Firefox puts
 /// what was thrown in `text`).
 fn thrown(reply: &Value) -> Result<(), BackendError> {
-    thrown_in(reply, None)
+    thrown_in(reply, None, 0)
 }
 
-/// [`thrown`] for the agent's code `form` ran ([`exception_place`]).
+/// Whether a `script.evaluate` reply is an exception the code threw.
+fn is_exception(reply: &Value) -> bool {
+    reply.get("type").and_then(Value::as_str) == Some("exception")
+}
+
+/// The frames of an exception's stack, innermost first, Firefox's own
+/// left out.
+fn stack_frames(details: &Value) -> Vec<&Value> {
+    let frames = details
+        .pointer("/stackTrace/callFrames")
+        .and_then(Value::as_array);
+    let page =
+        |frame: &&Value| !super::watch::is_firefox_own(frame["url"].as_str().unwrap_or_default());
+    frames.into_iter().flatten().filter(page).collect()
+}
+
+/// How many frames Firefox lists under an evaluation's own while the page
+/// is paused in the debugger: those of the stack it is paused in, with
+/// their asynchronous callers, which a `throw` at the top level has under
+/// its one frame. Asked only for an exception of a paused page: the frames
+/// were taken for the evaluated code's (the outermost one is, on a running
+/// page), and an error got the line and column of another script.
+async fn frames_below(tab: &Tab) -> usize {
+    let probe = evaluate_raw(tab, "throw 0", "none").await;
+    let details = probe.as_ref().map(|reply| &reply["exceptionDetails"]);
+    details.map_or(0, |details| stack_frames(details).len().saturating_sub(1))
+}
+
+/// [`thrown`] for the agent's code `form` ran ([`exception_place`]), with
+/// `below` frames of a paused page's stack under it ([`frames_below`]).
 fn thrown_in(
     reply: &Value,
     form: Option<&crate::util::top_level_await::AsyncForm>,
+    below: usize,
 ) -> Result<(), BackendError> {
-    if reply.get("type").and_then(Value::as_str) != Some("exception") {
+    if !is_exception(reply) {
         return Ok(());
     }
     let details = &reply["exceptionDetails"];
@@ -510,7 +554,7 @@ fn thrown_in(
         .get("text")
         .and_then(Value::as_str)
         .unwrap_or("exception");
-    let (line, column) = exception_place(details, form);
+    let (line, column) = exception_place(details, form, below);
     Err(BackendError::InvalidArgument(exception_message(
         text, line, column,
     )))
@@ -518,8 +562,9 @@ fn thrown_in(
 
 /// Where in the evaluated code an exception happened (0-based): the
 /// innermost frame of that code, the script of the outermost frame (Firefox
-/// lists the async callers too), for a function of another script the code
-/// called is not in it (#221); Firefox's own frames left out. Of the
+/// lists the async callers too) once the `below` frames of the stack a
+/// paused page stopped in are left out, for a function of another script
+/// the code called is not in it (#221); Firefox's own frames left out. Of the
 /// agent's code (`form`), the frame [`AsyncForm::frame_in_code`] picks: a
 /// function another evaluation or an inline script of the page defined
 /// has the page's URL too (#229). The details' place without a stack.
@@ -528,18 +573,14 @@ fn thrown_in(
 fn exception_place(
     details: &Value,
     form: Option<&crate::util::top_level_await::AsyncForm>,
+    below: usize,
 ) -> (i64, i64) {
     fn url<'a>(frame: &&'a Value) -> &'a str {
         frame["url"].as_str().unwrap_or_default()
     }
     let number = |value: &Value, key: &str| value[key].as_i64().unwrap_or(0);
-    let frames: Vec<&Value> = details
-        .pointer("/stackTrace/callFrames")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter(|frame| !super::watch::is_firefox_own(url(frame)))
-        .collect();
+    let mut frames = stack_frames(details);
+    frames.truncate(frames.len().saturating_sub(below));
     let code = frames.last().map(url);
     let of_code: Vec<&Value> = frames
         .into_iter()
@@ -1007,6 +1048,39 @@ mod tests {
         );
     }
 
+    /// Firefox 161, paused in the debugger: the stack the page is paused
+    /// in comes under the evaluation's own frames, and is left out (it was
+    /// taken for the evaluated code, and `0;\nnull.x` got `line 1, column
+    /// 11`, a place of another script). A `throw` at the top level says
+    /// how many frames it is.
+    #[test]
+    fn errors_of_a_paused_page_are_placed_in_the_code() {
+        // Given what Firefox answered while paused in a function a timer called
+        let firefox: Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/bidi/script-evaluate-paused.json"
+        ))
+        .unwrap();
+        let below = stack_frames(&firefox["throw 0"]["exceptionDetails"]).len() - 1;
+        assert_eq!(below, 3);
+        let error = |code: &str, below: usize| {
+            let form = crate::util::js::async_form(code);
+            match thrown_in(&firefox[code], Some(&form), below) {
+                Err(BackendError::InvalidArgument(text)) => {
+                    evaluation::error_text(&text, code, form.awaits.then_some(&form))
+                }
+                other => format!("{other:?}"),
+            }
+        };
+        let null = "TypeError: can't access property \"x\" of null";
+        // When the exception is placed above the paused stack
+        // Then it is in the code, with or without a top-level await
+        for code in ["0;\nnull.x", "await 0;\nnull.x"] {
+            assert_eq!(error(code, below), format!("{null} (line 2, column 1)"));
+        }
+        // And with that stack taken for the code's, it was not
+        assert_ne!(error("0;\nnull.x", 0), format!("{null} (line 2, column 1)"));
+    }
+
     /// #229 (Firefox): an error thrown in a function another evaluation or
     /// an inline script of the page defined (Firefox gives their frames
     /// the page's URL, as the code's) is placed at the call in the code; a
@@ -1020,7 +1094,7 @@ mod tests {
         .unwrap();
         let error = |code: &str| {
             let form = crate::util::js::async_form(code);
-            match thrown_in(&firefox[code], Some(&form)) {
+            match thrown_in(&firefox[code], Some(&form), 0) {
                 Err(BackendError::InvalidArgument(text)) => {
                     evaluation::error_text(&text, code, form.awaits.then_some(&form))
                 }

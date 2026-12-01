@@ -1,0 +1,181 @@
+{
+  "0;\nnull.x": {
+    "exceptionDetails": {
+      "columnNumber": 5,
+      "exception": {
+        "className": "TypeError",
+        "description": "TypeError: Cannot read properties of null (reading 'x')\n    at <anonymous>:2:6\n    at window.go (http://127.0.0.1:8000/p.js:3:3)\n    at <anonymous>:1:16",
+        "subtype": "error",
+        "type": "object"
+      },
+      "exceptionId": 2,
+      "lineNumber": 1,
+      "scriptId": "6",
+      "stackTrace": {
+        "callFrames": [
+          {
+            "columnNumber": 5,
+            "functionName": "",
+            "lineNumber": 1,
+            "scriptId": "6",
+            "url": ""
+          },
+          {
+            "columnNumber": 2,
+            "functionName": "window.go",
+            "lineNumber": 2,
+            "scriptId": "3",
+            "url": "http://127.0.0.1:8000/p.js"
+          },
+          {
+            "columnNumber": 15,
+            "functionName": "",
+            "lineNumber": 0,
+            "scriptId": "4",
+            "url": ""
+          }
+        ],
+        "parent": {
+          "callFrames": [
+            {
+              "columnNumber": 0,
+              "functionName": "",
+              "lineNumber": 0,
+              "scriptId": "4",
+              "url": ""
+            }
+          ],
+          "description": "setTimeout"
+        }
+      },
+      "text": "Uncaught"
+    },
+    "result": {
+      "className": "TypeError",
+      "description": "TypeError: Cannot read properties of null (reading 'x')\n    at <anonymous>:2:6\n    at window.go (http://127.0.0.1:8000/p.js:3:3)\n    at <anonymous>:1:16",
+      "subtype": "error",
+      "type": "object"
+    }
+  },
+  "const f = () => null.y;\n\nf()": {
+    "exceptionDetails": {
+      "columnNumber": 21,
+      "exception": {
+        "className": "TypeError",
+        "description": "TypeError: Cannot read properties of null (reading 'y')\n    at f (<anonymous>:1:22)\n    at <anonymous>:3:1\n    at window.go (http://127.0.0.1:8000/p.js:3:3)\n    at <anonymous>:1:16",
+        "subtype": "error",
+        "type": "object"
+      },
+      "exceptionId": 3,
+      "lineNumber": 0,
+      "scriptId": "7",
+      "stackTrace": {
+        "callFrames": [
+          {
+            "columnNumber": 21,
+            "functionName": "f",
+            "lineNumber": 0,
+            "scriptId": "7",
+            "url": ""
+          },
+          {
+            "columnNumber": 0,
+            "functionName": "",
+            "lineNumber": 2,
+            "scriptId": "7",
+            "url": ""
+          },
+          {
+            "columnNumber": 2,
+            "functionName": "window.go",
+            "lineNumber": 2,
+            "scriptId": "3",
+            "url": "http://127.0.0.1:8000/p.js"
+          },
+          {
+            "columnNumber": 15,
+            "functionName": "",
+            "lineNumber": 0,
+            "scriptId": "4",
+            "url": ""
+          }
+        ],
+        "parent": {
+          "callFrames": [
+            {
+              "columnNumber": 0,
+              "functionName": "",
+              "lineNumber": 0,
+              "scriptId": "4",
+              "url": ""
+            }
+          ],
+          "description": "setTimeout"
+        }
+      },
+      "text": "Uncaught"
+    },
+    "result": {
+      "className": "TypeError",
+      "description": "TypeError: Cannot read properties of null (reading 'y')\n    at f (<anonymous>:1:22)\n    at <anonymous>:3:1\n    at window.go (http://127.0.0.1:8000/p.js:3:3)\n    at <anonymous>:1:16",
+      "subtype": "error",
+      "type": "object"
+    }
+  },
+  "throw 0": {
+    "exceptionDetails": {
+      "columnNumber": 0,
+      "exception": {
+        "description": "0",
+        "type": "number",
+        "value": 0
+      },
+      "exceptionId": 1,
+      "lineNumber": 0,
+      "scriptId": "5",
+      "stackTrace": {
+        "callFrames": [
+          {
+            "columnNumber": 0,
+            "functionName": "",
+            "lineNumber": 0,
+            "scriptId": "5",
+            "url": ""
+          },
+          {
+            "columnNumber": 2,
+            "functionName": "window.go",
+            "lineNumber": 2,
+            "scriptId": "3",
+            "url": "http://127.0.0.1:8000/p.js"
+          },
+          {
+            "columnNumber": 15,
+            "functionName": "",
+            "lineNumber": 0,
+            "scriptId": "4",
+            "url": ""
+          }
+        ],
+        "parent": {
+          "callFrames": [
+            {
+              "columnNumber": 0,
+              "functionName": "",
+              "lineNumber": 0,
+              "scriptId": "4",
+              "url": ""
+            }
+          ],
+          "description": "setTimeout"
+        }
+      },
+      "text": "Uncaught"
+    },
+    "result": {
+      "description": "0",
+      "type": "number",
+      "value": 0
+    }
+  }
+}

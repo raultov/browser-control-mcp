@@ -4058,6 +4058,12 @@ mod e2e {
                 "42",
             ),
             (
+                "an error while paused is placed in the code, above the paused stack",
+                "evaluate_js",
+                json!({"instance_id": i, "expression": "0;\nnull.e2e"}),
+                "!(line 2, column",
+            ),
+            (
                 "ISSUE-64 snapshot while paused answers at once",
                 "snapshot",
                 json!({"instance_id": i}),

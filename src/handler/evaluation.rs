@@ -401,27 +401,43 @@ pub(crate) fn from_cdp(remote: &Value) -> Evaluation {
     }
 }
 
-/// The error text of CDP `exceptionDetails` (`evaluate_js`).
-pub(crate) fn cdp_exception(details: &Value) -> String {
+/// The error text of CDP `exceptionDetails` (`evaluate_js`), of code that
+/// ran with `below` frames under its own ([`cdp_frames_below`]).
+pub(crate) fn cdp_exception(details: &Value, below: usize) -> String {
     let thrown = cdp_thrown(details);
-    match cdp_place(details) {
+    match cdp_place(details, below) {
         Some((line, column)) => exception_message(&thrown, line, column),
         None => thrown,
     }
 }
 
+/// How many frames Chrome lists under an evaluation's own, from the
+/// `exceptionDetails` of a `throw` evaluated at the top level: none on a
+/// running page, and on one paused in the debugger those of the stack it
+/// is paused in, which were taken for the evaluated code's (the outermost
+/// frame is, on a running page): `0;\nnull.x` got `line 1, column 16`, a
+/// place of the script the page was paused in.
+pub(crate) fn cdp_frames_below(details: &Value) -> usize {
+    let frames = details
+        .pointer("/stackTrace/callFrames")
+        .and_then(Value::as_array);
+    frames.map_or(0, |frames| frames.len().saturating_sub(1))
+}
+
 /// Where in the evaluated code an exception happened (0-based): the
-/// innermost frame of that code, the script of the outermost frame, which
+/// innermost frame of that code, the script of the outermost frame once
+/// the `below` frames under the evaluation are left out, which
 /// has no URL (a function of a page script, of another evaluation or of
 /// `new Function` the code called is not in the code, #229), not the
 /// details' place, 1-based for a rejection (read from the error's stack,
 /// #221). Without a stack, the details' place when they name a script (a
 /// thrown value that is not an error); a rejected one has none.
-fn cdp_place(details: &Value) -> Option<(i64, i64)> {
+fn cdp_place(details: &Value, below: usize) -> Option<(i64, i64)> {
     let number = |value: &Value, key: &str| value[key].as_i64().unwrap_or(0);
     let frames = details
         .pointer("/stackTrace/callFrames")
         .and_then(Value::as_array)
+        .map(|frames| &frames[..frames.len().saturating_sub(below)])
         .filter(|frames| !frames.is_empty());
     match frames {
         Some(frames) => {
@@ -710,7 +726,7 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(
-            cdp_exception(&error["result"]["exceptionDetails"]),
+            cdp_exception(&error["result"]["exceptionDetails"], 0),
             "ReferenceError: x_not_defined is not defined (line 1, column 1)"
         );
         let string: Value = serde_json::from_str(include_str!(
@@ -718,7 +734,7 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(
-            cdp_exception(&string["result"]["exceptionDetails"]),
+            cdp_exception(&string["result"]["exceptionDetails"], 0),
             "boom (line 1, column 7)"
         );
     }
@@ -735,7 +751,7 @@ mod tests {
         ))
         .unwrap();
         let error = |code: &str| {
-            let thrown = cdp_exception(&chrome[code]["exceptionDetails"]);
+            let thrown = cdp_exception(&chrome[code]["exceptionDetails"], 0);
             let form = crate::util::js::async_form(code);
             error_text(&thrown, code, form.awaits.then_some(&form))
         };
@@ -773,7 +789,7 @@ mod tests {
         .unwrap();
         let form = crate::util::js::async_form;
         let error = |code: &str| {
-            let thrown = cdp_exception(&chrome[code]["exceptionDetails"]);
+            let thrown = cdp_exception(&chrome[code]["exceptionDetails"], 0);
             error_text(&thrown, code, Some(&form(code)))
         };
         // Then the position is the one in the code
