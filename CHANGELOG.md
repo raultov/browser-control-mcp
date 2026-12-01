@@ -19,6 +19,13 @@ from a copy of its code: entries describe the differences from that release.
   stderr; it now names the line only. The parser's errors can hold no text
   of the file but a valid name.
 
+### Changed
+
+- `get_network_logs`: the README no longer says that Firefox gives a fetch
+  or an XHR the type `fetch` / `xmlhttprequest` (#248). Since 1.0.0 they
+  are `[Fetch]` and `[XHR]`, as on Chrome, which the same row said a few
+  sentences earlier.
+
 ## [1.0.0] - 2026-11-30
 
 First stable release. Tools, their arguments and their replies follow
