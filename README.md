@@ -547,7 +547,8 @@ To debug JavaScript, add `--tool-groups debug` (see [Tool groups](#tool-groups))
   not a plain one has its class in `description` (`navigator`:
   `{"value": {}, "description": "Navigator"}`). An invalid `Date` has no
   JSON form (`"description": "Invalid Date"` on Chrome; Firefox cannot
-  hand one over, and the call fails with `RangeError: invalid date`).
+  hand one over, returned or thrown: the call fails saying so, and to
+  return it as text or as a number).
   A thrown exception or a
   rejected promise fails with what was thrown and its 1-based line and
   column, e.g. `ReferenceError: x is not defined (line 1, column 1)`.

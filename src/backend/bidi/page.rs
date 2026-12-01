@@ -386,14 +386,25 @@ async fn evaluate_once(
     outcome
 }
 
+/// What `evaluate_js` answers when the code gave an invalid `Date`.
+const INVALID_DATE: &str = "the expression returned or threw an invalid Date, which Firefox cannot hand over (it fails to serialise one: 'RangeError: invalid date'); the code ran. Return it as text or as a number instead, e.g. String(date) or date.getTime()";
+
 /// A failed `script.evaluate` as the agent should read it: without a
 /// result in time a script may still run, and Firefox offers no way to stop
-/// it from outside (Chrome stops it).
+/// it from outside (Chrome stops it). Firefox 161 fails the command itself
+/// when the value to hand over, returned or thrown, is an invalid `Date`
+/// (its serialiser calls `toISOString`): the raw protocol error read as a
+/// `RangeError` of the agent's code, which reports one as an exception.
 fn evaluation_error(error: &BidiError) -> BackendError {
     match error {
         BidiError::Timeout { .. } => BackendError::InvalidArgument(
             "no result after 10 s: the expression waits for a promise that never settles, or a script still runs (an endless loop freezes the tab, and Firefox cannot stop it from outside). If the tab no longer answers, close it with close_tab.".into(),
         ),
+        BidiError::ProtocolError { error, message, .. }
+            if error == codes::UNKNOWN_ERROR && message.contains("RangeError: invalid date") =>
+        {
+            BackendError::InvalidArgument(INVALID_DATE.into())
+        }
         other => protocol_error("script.evaluate", other),
     }
 }
@@ -983,6 +994,39 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains("protocol error"), "{text}");
+    }
+
+    /// Firefox 161 fails `script.evaluate` itself for an invalid `Date`,
+    /// returned or thrown: the error says so and what to return instead,
+    /// not `protocol error ... RangeError: invalid date`.
+    #[test]
+    fn an_invalid_date_firefox_cannot_hand_over_is_worded() {
+        // Given what Firefox answers `new Date(NaN)` with
+        let error = BidiError::ProtocolError {
+            error: "unknown error".into(),
+            message: "RangeError: invalid date".into(),
+            stacktrace: None,
+        };
+        // When it is worded
+        let text = evaluation_error(&error).to_string();
+        // Then it names the invalid Date and a way around it
+        assert!(
+            text.contains("an invalid Date, which Firefox cannot hand over"),
+            "{text}"
+        );
+        assert!(text.contains("date.getTime()"), "{text}");
+        assert!(!text.contains("protocol error"), "{text}");
+        // And another failure of the command stays a protocol error
+        let other = BidiError::ProtocolError {
+            error: "unknown error".into(),
+            message: "something else".into(),
+            stacktrace: None,
+        };
+        assert!(
+            evaluation_error(&other)
+                .to_string()
+                .contains("protocol error")
+        );
     }
 
     /// ISSUE-81 (Firefox): a newline typed as a key (in a textarea or

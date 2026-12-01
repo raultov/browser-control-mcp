@@ -42,8 +42,14 @@ from a copy of its code: entries describe the differences from that release.
   on Firefox; and an object whose `toJSON` gives nothing was returned as
   each browser serialises it, and is now described (`"description":
   "Object"`). An invalid `Date` keeps `value: null` and `Invalid Date` on
-  Chrome; Firefox cannot hand one over, and the call fails with
-  `RangeError: invalid date`, which the README now says.
+  Chrome.
+- `evaluate_js` on Firefox says that the expression returned or threw an
+  invalid `Date`, which Firefox cannot hand over, and to return it as text
+  or as a number: Firefox 161 fails `script.evaluate` itself for one (its
+  serialiser calls `toISOString`), and the reply was `Firefox (BiDi)
+  protocol error in script.evaluate: ... RangeError: invalid date`, which
+  read as an error of the code. It cannot be a value as on Chrome: the
+  same failure answers one the code returned and one it threw.
 - `evaluate_js` while the page is paused in the debugger gives an error
   the line and column it has in the code: both browsers list the stack the
   page is paused in under the evaluation's own frames, and the outermost

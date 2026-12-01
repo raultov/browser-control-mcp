@@ -92,7 +92,7 @@ OTHER = {
 # The cells a browser cannot answer, and why (each in the README's
 # evaluate_js notes): skipped, not failed.
 GAPS = {
-    ("firefox", "date-invalid"): "Firefox fails to hand over an invalid Date (RangeError: invalid date)",
+    ("firefox", "date-invalid"): "Firefox cannot hand over an invalid Date: the call fails saying so",
 }
 
 
