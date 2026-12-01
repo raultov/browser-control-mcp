@@ -688,7 +688,9 @@ Firefox take the same calls:
    events only after `resume`. `evaluate_js` still answers
    while paused, in the page's global scope. A promise it returns cannot
    always settle meanwhile: Chrome reads a settled one and fails at once on
-   a pending one; Firefox settles it when its microtasks can run.
+   a pending one; Firefox settles it when its microtasks can run. Code with
+   a top-level `await` is the same: on Chrome it runs up to its first
+   `await` and fails saying so, and the rest of it runs after `resume`.
 6. `remove_breakpoint` with the id `set_breakpoint` returned.
 
 Both browsers answer the same replies, with 0-based lines everywhere:

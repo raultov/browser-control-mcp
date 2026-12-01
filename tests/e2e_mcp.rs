@@ -4018,6 +4018,12 @@ mod e2e {
                 "42",
             ),
             (
+                "#245 code with a top-level await runs while paused",
+                "evaluate_js",
+                json!({"instance_id": i, "expression": "if (false) await 0; 40 + 2"}),
+                "42",
+            ),
+            (
                 "ISSUE-64 snapshot while paused answers at once",
                 "snapshot",
                 json!({"instance_id": i}),

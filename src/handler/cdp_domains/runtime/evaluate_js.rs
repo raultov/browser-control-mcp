@@ -27,8 +27,10 @@ pub struct EvaluateJsTool {
 /// The object group of `evaluate_js`'s remote objects, released after each call.
 const GROUP: &str = "browser-control-evaluate";
 
-/// Why a promise evaluated while the page is paused has no value.
-const PENDING_WHILE_PAUSED: &str = "the expression returned a promise that cannot settle while the page is paused in the debugger: call 'resume' first, or read the paused frame with 'evaluate_on_call_frame'";
+/// Why a promise evaluated while the page is paused has no value. The
+/// code ran up to it, and what waits for it runs once the page resumes:
+/// the agent told to resume should not run the same code again unawares.
+const PENDING_WHILE_PAUSED: &str = "the expression returned a promise that cannot settle while the page is paused in the debugger (the code ran up to it, and goes on after 'resume'): call 'resume' first, or read the paused frame with 'evaluate_on_call_frame'";
 
 impl EvaluateJsTool {
     pub async fn handle(
@@ -68,8 +70,10 @@ impl EvaluateJsTool {
         // call (#135): it runs as an async function, as on Firefox (not
         // `replMode`, whose `const`s outlive the call). Code not parsed
         // (too long, or not JavaScript) runs once, as written (#188).
+        // While paused too (#245: as a script it was a SyntaxError): the
+        // function's promise is then read from its state, like any other.
         let form = crate::util::js::async_form(&args.expression);
-        let wrapped = (!paused && form.awaits).then_some(&form);
+        let wrapped = form.awaits.then_some(&form);
         let code = wrapped.map_or(args.expression.as_str(), |form| form.wrapped.as_str());
         let evaluated = evaluate(code).await;
         evaluated.map(|evaluation| evaluation.reply()).map_err(|e| {
@@ -558,6 +562,40 @@ mod tests {
         let error = outcome.expect("answers at once").unwrap_err().to_string();
         assert!(error.contains("paused in the debugger"), "{error}");
         assert!(error.contains("'resume'"), "{error}");
+    }
+
+    /// #245: code with a top-level `await` runs as an async function while
+    /// the page is paused too (as a plain script it was a SyntaxError), and
+    /// its promise is read like any other.
+    #[tokio::test]
+    async fn paused_page_runs_top_level_await_as_an_async_function() {
+        // Given a tab paused in the debugger, and code that awaits
+        let (handler, sent) = paused_on("pending").await;
+        let code = "await Promise.resolve(5)";
+        // When evaluate_js runs it
+        let args = json!({"expression": code});
+        let error = EvaluateJsTool::handle(call("evaluate_js", args), &handler)
+            .await
+            .unwrap_err()
+            .to_string();
+        // Then it ran as an async function, not awaited
+        let evaluated = &sent("Runtime.evaluate")[0];
+        let wrapped = crate::util::js::with_top_level_await(code);
+        assert_eq!(evaluated["expression"], json!(wrapped));
+        assert_eq!(evaluated["awaitPromise"], false);
+        // And its pending promise fails naming the pause, not the syntax
+        assert!(error.contains("paused in the debugger"), "{error}");
+        assert!(error.contains("goes on after 'resume'"), "{error}");
+        // Given code whose `await` is not reached: its promise is fulfilled
+        let (handler, _) = paused_on("fulfilled").await;
+        // When evaluate_js runs it
+        let args = json!({"expression": "if (false) await 0; ({a: 5})"});
+        let reply = EvaluateJsTool::handle(call("evaluate_js", args), &handler)
+            .await
+            .unwrap();
+        // Then the reply is its value
+        let body: Value = serde_json::from_str(&reply_text(&reply)).unwrap();
+        assert_eq!(body, json!({"value": {"a": 5}, "type": "object"}));
     }
 
     /// AUD-EV-06: Chrome stops a script that runs too long (an endless loop

@@ -18,6 +18,15 @@ from a copy of its code: entries describe the differences from that release.
   `export TOKEN value=x`) had its value there, and the error wrote it to
   stderr; it now names the line only. The parser's errors can hold no text
   of the file but a valid name.
+- `evaluate_js` on Chrome, while the page is paused in the debugger, runs
+  code with a top-level `await` as an async function, as it does when not
+  paused: it ran as a plain script, and `await Promise.resolve(5)` failed
+  with a `SyntaxError` that blamed the code (#245). Chrome settles no
+  promise while paused, so the code runs up to its first `await` and the
+  call fails at once saying so (code whose `await` is not reached returns
+  its value, and an error before it is reported); the rest runs after
+  `resume`, which the error now says for any pending promise, so an agent
+  does not run the same code again unawares. Firefox returns the value.
 
 ### Changed
 
