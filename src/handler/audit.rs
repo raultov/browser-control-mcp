@@ -17,7 +17,7 @@ use tokio::sync::Mutex;
 
 #[macros::mcp_tool(
     name = "audit_page",
-    description = "Audits the page as it is now for accessibility, SEO and best-practice problems, the same on Chrome and Firefox: images without alt; fields, buttons and links without a name; html lang; heading order; duplicate ids; broken aria references; positive tabindex; targets under 24x24 px; contrast under WCAG AA; title, meta description, viewport, vague link text, uncrawlable links, canonical, noindex; doctype, HTTPS, mixed content, distorted images, console errors. Returns each failing check with its first 10 elements (ref, selector, snippet, detail), then the ids that passed or did not apply. For 0-100 scores of a fresh load use lighthouse_report. Approximate: text over background images, iframes and closed shadow roots are not checked.",
+    description = "Audits the page as it is now for accessibility, SEO and best-practice problems, the same on Chrome and Firefox: images without alt; fields, buttons and links without a name; html lang; heading order; duplicate ids; broken aria references; positive tabindex; targets under 24x24 px; contrast under WCAG AA; title, meta description, viewport, vague link text, uncrawlable links, canonical, noindex; doctype, HTTPS, mixed content, distorted images, console errors. Returns each failing check with its first 10 elements (ref, selector, snippet, detail), then the ids that passed or did not apply. For 0-100 scores of a fresh load use lighthouse_report. Approximate: text over images, iframes and closed shadow roots are not checked.",
     read_only_hint = true
 )]
 #[derive(Debug, ::serde::Deserialize, ::serde::Serialize, macros::JsonSchema)]
@@ -210,9 +210,31 @@ const AUDIT: &str = r#"const audit = (wanted, maxElements) => {
             const a = top[3] + bottom[3] * (1 - top[3]); if (!a) return [0, 0, 0, 0];
             return [0, 1, 2].map(i => (top[i] * top[3] + bottom[i] * bottom[3] * (1 - top[3])) / a).concat(a);
         };
+        const ancestorsOf = el => { const chain = []; for (let node = el; node; node = node.parentElement || node.getRootNode().host || null) chain.push(node); return chain; };
+        const clear = node => { const style = getComputedStyle(node), color = parseColor(style.backgroundColor); return style.backgroundImage === 'none' && !!color && color[3] === 0; };
+        // What is painted under the middle of the element's text, top first:
+        // the element, then what the browser has beneath it there, an
+        // ancestor or not (#244: a layer that is its sibling). Hit testing
+        // says so for a point in the viewport, in the document's own tree,
+        // and leaves out what takes no pointer events: else the ancestors.
+        const under = el => {
+            const chain = ancestorsOf(el), root = doc.documentElement;
+            if (el.getRootNode() !== doc || chain.some(node => getComputedStyle(node).pointerEvents === 'none')) return chain;
+            const text = Array.from(el.childNodes).find(n => n.nodeType === 3 && n.data.trim());
+            const range = doc.createRange(); range.selectNodeContents(text);
+            const rect = Array.from(range.getClientRects()).find(r => r.width > 0 && r.height > 0);
+            const stack = rect ? doc.elementsFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2) : [], at = stack.indexOf(el);
+            if (at < 0) return chain;
+            const below = stack.slice(at).filter(node => node !== root);
+            // The body's background is the page's when the root has none, also past the body's box.
+            if (doc.body && !below.includes(doc.body) && clear(root)) below.push(doc.body);
+            return below.concat(root);
+        };
+        const PICTURES = new Set(['IMG', 'VIDEO', 'CANVAS', 'SVG', 'IFRAME', 'OBJECT', 'EMBED']);
         const backgroundOf = el => {
             const layers = [];
-            for (let node = el; node; node = node.parentElement || node.getRootNode().host || null) {
+            for (const node of under(el)) {
+                if (node !== el && !node.contains(el) && PICTURES.has(node.tagName.toUpperCase())) return null;
                 const style = getComputedStyle(node);
                 if (style.backgroundImage !== 'none') return null;
                 const color = parseColor(style.backgroundColor); if (!color) return null;
@@ -236,7 +258,7 @@ const AUDIT: &str = r#"const audit = (wanted, maxElements) => {
             const needed = size >= 24 || (bold && size >= 18.66) ? 3 : 4.5;
             if (ratio < needed) faint.push({ el, detail: 'contrast ' + ratio.toFixed(2) + ':1, needs ' + needed + ':1 (' + hex(fg) + ' on ' + hex(background) + ', ' + Math.round(size) + ' px)' });
         }
-        if (unknown) notes.push(unknown + ' text element(s) over a background image or gradient, or in a colour format not read, were not checked for contrast');
+        if (unknown) notes.push(unknown + ' text element(s) over an image, a background image or gradient, or in a colour format not read, were not checked for contrast');
         add('accessibility', 'color-contrast', 'Text with too little contrast against its background (WCAG AA)', faint, texts.length - unknown);
     }
     if (wanted.includes('seo')) {
@@ -500,6 +522,18 @@ mod tests {
     fn labels_come_from_the_shared_map() {
         assert!(AUDIT.contains("labelsOf(el).length"), "{AUDIT}");
         assert!(!AUDIT.contains("el.labels"), "{AUDIT}");
+    }
+
+    /// #244: a text's background is what the browser has under it, a
+    /// layer that is not its ancestor too (white text over a sibling's
+    /// black was `#fff on #fff`), and text over an image is not checked.
+    #[test]
+    fn a_text_background_is_what_is_painted_under_it() {
+        assert!(AUDIT.contains("doc.elementsFromPoint("), "{AUDIT}");
+        assert!(AUDIT.contains("for (const node of under(el))"), "{AUDIT}");
+        assert!(AUDIT.contains("PICTURES.has("), "{AUDIT}");
+        // And the ancestors remain where hit testing cannot say
+        assert!(AUDIT.contains("if (at < 0) return chain;"), "{AUDIT}");
     }
 
     fn tool(args: Value) -> AuditPageTool {

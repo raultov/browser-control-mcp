@@ -1563,11 +1563,12 @@ mod e2e {
     }
 
     /// ISSUE-55: audit_page finds an image without alt text and faint text,
-    /// naming each element (the same checks on both browsers).
+    /// naming each element (the same checks on both browsers); #244: a
+    /// text's background is what is painted under it, an ancestor or not.
     fn audit_steps(instance: &str) -> Vec<Step> {
         let i = json!(instance);
         let run = |expression: &str| json!({"instance_id": i, "expression": expression});
-        let build = "document.body.insertAdjacentHTML('beforeend', '<div id=\"d55\"><img id=\"i55\" src=\"data:image/gif;base64,R0lGODlhAQABAAAAACw=\" width=\"30\" height=\"30\"><p id=\"p55\" style=\"color:#bbb;background:#fff\">D55 faint</p></div>'); 1";
+        let build = "document.body.insertAdjacentHTML('beforeend', '<div id=\"d55\"><img id=\"i55\" src=\"data:image/gif;base64,R0lGODlhAQABAAAAACw=\" width=\"30\" height=\"30\"><p id=\"p55\" style=\"color:#bbb;background:#fff\">D55 faint</p><div style=\"position:fixed;top:0;left:0;width:300px;height:60px;background:#fff\"><div style=\"position:absolute;inset:0;background:rgba(0,0,0,0.5)\"></div><p id=\"p244\" style=\"position:absolute;margin:0;color:#fff\">D244 on a layer</p></div></div>'); 1";
         let audit = json!({"instance_id": i, "categories": ["accessibility"]});
         vec![
             (
@@ -1585,8 +1586,14 @@ mod e2e {
             (
                 "ISSUE-55 the faint text is named",
                 "audit_page",
-                audit,
+                audit.clone(),
                 "contrast 1.92:1, needs 4.5:1 (#bbbbbb on #ffffff",
+            ),
+            (
+                "#244 text over a layer that is its sibling has that layer's colour",
+                "audit_page",
+                audit,
+                "contrast 3.98:1, needs 4.5:1 (#ffffff on #808080",
             ),
             (
                 "ISSUE-55 remove them",

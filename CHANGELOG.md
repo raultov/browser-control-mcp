@@ -44,6 +44,16 @@ from a copy of its code: entries describe the differences from that release.
   "Object"`). An invalid `Date` keeps `value: null` and `Invalid Date` on
   Chrome; Firefox cannot hand one over, and the call fails with
   `RangeError: invalid date`, which the README now says.
+- `audit_page` takes a text's background from what the browser has under
+  the middle of the text, a layer that is not its ancestor too: white text
+  over an absolutely positioned black sibling was reported as `contrast
+  1.00:1 (#ffffff on #ffffff)` (#244), since only the element's ancestors
+  were read, and black text on such a layer passed. Text over an image, a
+  video or a canvas is counted as not checked, as text over a background
+  image is. Hit testing says what is under a point of the viewport only:
+  for text scrolled out of view, in a shadow root, or under an element
+  that takes no pointer events, the ancestors are read as before. The same
+  result on Chrome 158 and Firefox 161.
 
 ### Changed
 
