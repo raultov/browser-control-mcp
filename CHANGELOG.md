@@ -8,6 +8,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 `browser-control-mcp` is the successor of `chrome-debug-mcp` 1.5.6 and starts
 from a copy of its code: entries describe the differences from that release.
 
+## [Unreleased]
+
+### Fixed
+
+- `--secrets`: the start-up error for a line whose text before its first
+  `=` is not a name no longer shows that text (#243). A line with a `:`
+  typo or without the `=` after the name (`API_KEY: value==`,
+  `export TOKEN value=x`) had its value there, and the error wrote it to
+  stderr; it now names the line only. The parser's errors can hold no text
+  of the file but a valid name.
+
 ## [1.0.0] - 2026-11-30
 
 First stable release. Tools, their arguments and their replies follow

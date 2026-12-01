@@ -187,25 +187,21 @@ impl Secrets {
                 continue;
             }
             let line = line.strip_prefix("export ").map_or(line, str::trim_start);
+            let at = |problem: Malformed| format!("line {n}: {problem}");
             let Some((name, value)) = line.split_once('=') else {
-                return Err(format!("line {n}: expected NAME=value"));
+                return Err(at(Malformed::NoEquals));
             };
-            let name = name.trim();
-            if !valid_name(name) {
-                return Err(format!(
-                    "line {n}: '{name}' is not a valid name (letters, digits and _, not starting with a digit)"
-                ));
-            }
+            let Some(name) = Name::of(name.trim()) else {
+                return Err(at(Malformed::NotAName));
+            };
             let value = unquote(value.trim());
             if value.chars().count() < MIN_LENGTH {
-                return Err(format!(
-                    "line {n}: {name} is shorter than {MIN_LENGTH} characters (masking it would mangle unrelated output)"
-                ));
+                return Err(at(Malformed::Short(name)));
             }
-            if entries.iter().any(|(known, _)| known == name) {
-                return Err(format!("line {n}: {name} is defined twice"));
+            if entries.iter().any(|(known, _)| known == name.0) {
+                return Err(at(Malformed::Twice(name)));
             }
-            entries.push((name.to_string(), value));
+            entries.push((name.0.to_string(), value));
         }
         let masker = Masker::new(patterns(&entries))?;
         Ok(Self { entries, masker })
@@ -704,6 +700,49 @@ fn replaced(
     out
 }
 
+/// A secret's name ([`valid_name`]): the only text of the secrets file an
+/// error may show.
+#[derive(Clone, Copy)]
+struct Name<'a>(&'a str);
+
+impl<'a> Name<'a> {
+    /// `text` as a name, when it is one.
+    fn of(text: &'a str) -> Option<Self> {
+        valid_name(text).then_some(Self(text))
+    }
+}
+
+/// What is wrong with a line of the secrets file. It holds no text of the
+/// line but a [`Name`], so no error can show a value: the text before the
+/// first `=` is not a name when the line is `API_KEY: value==` (#243).
+enum Malformed<'a> {
+    /// The line has no `=`.
+    NoEquals,
+    /// The text before the `=` is not a name.
+    NotAName,
+    /// The value is shorter than [`MIN_LENGTH`].
+    Short(Name<'a>),
+    /// The name has a value already.
+    Twice(Name<'a>),
+}
+
+impl std::fmt::Display for Malformed<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoEquals => write!(f, "expected NAME=value"),
+            Self::NotAName => write!(
+                f,
+                "the text before '=' is not a valid name (letters, digits and _, not starting with a digit)"
+            ),
+            Self::Short(Name(name)) => write!(
+                f,
+                "{name} is shorter than {MIN_LENGTH} characters (masking it would mangle unrelated output)"
+            ),
+            Self::Twice(Name(name)) => write!(f, "{name} is defined twice"),
+        }
+    }
+}
+
 /// `NAME`: letters, digits and `_`, not starting with a digit.
 fn valid_name(name: &str) -> bool {
     let mut chars = name.chars();
@@ -749,7 +788,10 @@ mod tests {
             "Secrets { names: [\"A_KEY\", \"B\", \"C\"] }"
         );
         for (text, error) in [
-            ("1BAD=longvalue", "line 1: '1BAD' is not a valid name"),
+            (
+                "1BAD=longvalue",
+                "line 1: the text before '=' is not a valid name",
+            ),
             ("no equals sign", "line 1: expected NAME=value"),
             ("\nSHORT=abc", "line 2: SHORT is shorter than 4 characters"),
             ("EMPTY=", "line 1: EMPTY is shorter than 4 characters"),
@@ -759,6 +801,35 @@ mod tests {
             assert!(message.contains(error), "{message}");
             assert!(!message.contains("longvalue") && !message.contains("othervalue"));
         }
+    }
+
+    /// #243: a line whose text before its first `=` is not a name (a `:`
+    /// typo, a missing `=`) fails without that text, which holds the value.
+    #[test]
+    fn an_error_shows_no_text_of_a_line_but_a_valid_name() {
+        // Given lines malformed in every place a value can end up
+        const VALUE: &str = "Zq9vXw7Lp";
+        for line in [
+            "API_KEY: Zq9vXw7Lp==",
+            "export TOKEN Zq9vXw7Lp=x",
+            "Zq9vXw7Lp",
+            "Zq9vXw7Lp : Zq9vXw7Lp = Zq9vXw7Lp",
+            "9Zq9vXw7Lp=Zq9vXw7Lp",
+            "KEY Zq9vXw7Lp",
+            "'Zq9vXw7Lp'=longvalue",
+            "OK=Zq9vXw7Lp\nOK=Zq9vXw7Lp",
+        ] {
+            // When the file is parsed
+            let message = Secrets::parse(line).unwrap_err();
+            // Then the error names the line, and nothing of the value
+            assert!(message.starts_with("line "), "{message}");
+            for part in [&VALUE[..4], &VALUE[5..]] {
+                assert!(!message.contains(part), "{line}: {message}");
+            }
+        }
+        // And a name an error does show is a valid one
+        assert!(Name::of("API_KEY: Zq9vXw7Lp").is_none());
+        assert!(Name::of("API_KEY").is_some());
     }
 
     /// SECRETS-02: values are masked as is and as escaped in JSON, the
