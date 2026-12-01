@@ -168,8 +168,13 @@ mod e2e {
     ];
 
     /// The pages served as they are (by path prefix): content type, body.
-    const PAGES: [(&str, &str, &str); 11] = [
+    const PAGES: [(&str, &str, &str); 12] = [
         ("/data.csv", "text/csv", "a,b\n1,2\n"),
+        (
+            "/object247.html",
+            "text/html",
+            "<!doctype html><title>object247</title><object data=\"/frame.html\" type=\"text/html\"></object>",
+        ),
         (
             "/self-close.html",
             "text/html",
@@ -3335,6 +3340,27 @@ mod e2e {
         ]
     }
 
+    /// #247: a page with an `<object>` document still has its status in
+    /// navigate's reply (on Firefox the object's request, which carries the
+    /// page's navigation and is never reported answered, took its place).
+    fn object_page_steps(instance: &str, base: &str) -> Vec<Step> {
+        let to = |path: &str| json!({"instance_id": instance, "url": format!("{base}{path}")});
+        vec![
+            (
+                "#247 a page with an <object> keeps its status",
+                "navigate",
+                to("/object247.html"),
+                "\"status\": 200",
+            ),
+            (
+                "#247 back to the test page",
+                "navigate",
+                to("/"),
+                "Navigated to",
+            ),
+        ]
+    }
+
     /// ISSUE-27: snapshot reads a frame of another origin with frame refs,
     /// and the input tools act in it through them.
     fn cross_origin_steps(instance: &str, base: &str) -> Vec<Step> {
@@ -3578,6 +3604,7 @@ mod e2e {
             download_steps(instance, base),
             auth_steps(instance, base),
             drag_steps(instance, base),
+            object_page_steps(instance, base),
             cross_origin_steps(instance, base),
             frame_observation_steps(instance),
             frame_debugger_steps(instance, base),

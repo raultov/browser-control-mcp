@@ -6,9 +6,12 @@ an unsafe port, blocked by CORS), or canceled by the page after its answer
 (a closed EventSource). Each browser reports them on its own protocol, and
 the issues about them were found one at a time (#198, #212, #241). Each
 outcome must be listed exactly once, saying how it ended; and each kind of
-request (a document, a script, a stylesheet, an image, a font, a media
-file, a fetch, an XHR, a worker, an EventSource, a beacon) with the type
-Chrome names it by, on both browsers. A cell a browser reports to no
+request (the document of an iframe, an object or an embed, a script, a
+stylesheet, an image, a font, a media file, a fetch, an XHR, a worker, a
+shared worker, an EventSource, a beacon) with its answer and the type
+Chrome names it by, on both browsers: the kinds were checked for their
+type alone, and one whose answer a browser does not report stayed
+`pending` with the right type (#247). A cell a browser reports to no
 protocol the server reads is skipped, saying why (each in the README's
 get_network_logs row).
 
@@ -69,18 +72,25 @@ def started(make, url, token):
     return "(() => { %s; return 'started'; })()" % (make % json.dumps(tagged))
 
 
-# Each kind of request: how the page makes it, and its type in the line.
+# Each kind of request: how the page makes it, and its type in the line,
+# which must say how it ended too: a kind a browser reports no end of
+# stayed `pending` with the right type (#247).
 ADD = "const e = document.createElement('%s'); Object.assign(e, {%s: %%s}); document.body.append(e)"
+INNER = "const e = document.createElement('%s'); e.type = 'text/html'; e.%s = %%s; document.body.append(e)"
 KINDS = {
     "type-document": (ADD % ("iframe", "src"), "/basic.html", "[Document]"),
+    "type-object": (INNER % ("object", "data"), "/basic.html", "[Document]"),
+    "type-embed": (INNER % ("embed", "src"), "/basic.html", "[Document]"),
     "type-script": (ADD % ("script", "src"), "/probe-lib.js", "[Script]"),
     "type-stylesheet": ("const e = document.createElement('link'); e.rel = 'stylesheet'; e.href = %s; "
                         "document.head.append(e)", "/api/echo", "[Stylesheet]"),
     "type-image": (ADD % ("img", "src"), "/api/echo", "[Image]"),
     "type-font": ("new FontFace('Outcome', 'url(' + %s + ')').load().catch(() => {})", "/api/echo", "[Font]"),
+    "type-media": (ADD % ("audio", "src"), "/silence.wav", "[Media]"),
     "type-fetch": ("fetch(%s).catch(() => {})", "/api/echo", "[Fetch]"),
     "type-xhr": ("const x = new XMLHttpRequest(); x.open('GET', %s); x.send()", "/api/echo", "[XHR]"),
     "type-worker": ("new Worker(%s)", "/probe-worker.js", "[Script]"),
+    "type-shared-worker": ("new SharedWorker(%s)", "/probe-worker.js", "[Script]"),
     "type-eventsource": ("const es = new EventSource(%s); es.onmessage = () => es.close()", "/sse?n=2",
                          "[EventSource]"),
     "type-beacon": ("navigator.sendBeacon(%s, 'b')", "/api/echo", "[Ping]"),
@@ -91,7 +101,8 @@ KINDS = {
 # other origin and a closed port), and what its line must say; then each
 # kind of request, and its type.
 def outcomes(site, port):
-    kinds = {kind: (started(make, site.url(path), kind), wanted) for kind, (make, path, wanted) in KINDS.items()}
+    kinds = {kind: (started(make, site.url(path), kind), ("=> 20", wanted))
+             for kind, (make, path, wanted) in KINDS.items()}
     return {**ended(site, port), **kinds}
 
 
@@ -115,12 +126,18 @@ def ended(site, port):
 GAPS = {
     ("firefox", "unsafe-port"): "Firefox reports nothing of a request it refuses before sending it",
     ("firefox", "eventsource-closed"): "Firefox reports a request the page canceled after its answer as completed",
+    ("firefox", "type-object"): "Firefox reports the request of an <object>'s document, and nothing after it",
+    ("firefox", "type-embed"): "Firefox reports the request of an <embed>'s document, and nothing after it",
+    ("chrome", "type-shared-worker"): "Chrome reports the answer of a shared worker's script to the worker, no tab's target",
+    ("firefox", "type-shared-worker"): "Firefox reports nothing of a shared worker's script to the tab",
     ("firefox", "type-eventsource"): "Firefox gives an EventSource no destination nor initiator type",
     ("firefox", "type-beacon"): "Firefox gives a beacon no destination nor initiator type",
 }
 
 
 def run_cell(server, outcome, make, wanted):
+    wanted = (wanted,) if isinstance(wanted, str) else wanted
+    said = lambda line: all(part in line for part in wanted)  # noqa: E731
     page = server.call("evaluate_js", {"expression": make}, timeout=30)
     if page.is_error:
         return False, "evaluate_js: " + page.short(160)
@@ -130,11 +147,11 @@ def run_cell(server, outcome, make, wanted):
         time.sleep(0.5)
         text = server.call("get_network_logs", {"url_filter": token}).text
         lines = [line for line in text.splitlines() if token in line and " => " in line]
-        if len(lines) == 1 and wanted in lines[0]:
+        if len(lines) == 1 and said(lines[0]):
             time.sleep(1)  # a late copy from another feed would show now
             text = server.call("get_network_logs", {"url_filter": token}).text
             lines = [line for line in text.splitlines() if token in line and " => " in line]
-            return len(lines) == 1 and wanted in lines[0], " | ".join(lines)[:220]
+            return len(lines) == 1 and said(lines[0]), " | ".join(lines)[:220]
     lines = [line for line in text.splitlines() if token in line]
     return False, ("page: %s; lines: %s" % (page.short(60), " | ".join(lines)))[:260]
 

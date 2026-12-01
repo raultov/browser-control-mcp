@@ -44,6 +44,12 @@ from a copy of its code: entries describe the differences from that release.
   "Object"`). An invalid `Date` keeps `value: null` and `Invalid Date` on
   Chrome; Firefox cannot hand one over, and the call fails with
   `RangeError: invalid date`, which the README now says.
+- `navigate` on Firefox reports the status of a page that holds an
+  `<object>` or an `<embed>` document again, and notes an error status
+  (`the server answered HTTP 404`): Firefox 161 gives the
+  request of such a document the navigation of the page it is in, and the
+  server took it for the page's document, whose status the reply then
+  lacked (found with #247).
 - `audit_page` takes a text's background from what the browser has under
   the middle of the text, a layer that is not its ancestor too: white text
   over an absolutely positioned black sibling was reported as `contrast
@@ -61,10 +67,31 @@ from a copy of its code: entries describe the differences from that release.
   function only as `function` (it gives its source, as Chrome does, since
   0.12.0), nor lists maps among the values without a `value` (they are
   previewed).
+- `get_network_logs`: the README says that on Firefox the request of an
+  `<object>` or `<embed>` document stays `pending` after the document
+  loaded (#247): Firefox 161 sends `network.beforeRequestSent` for it and
+  no event after, on WebDriver BiDi, so the server cannot know its
+  answer. And that a shared worker's script stays `pending` on Chrome,
+  which reports its answer to the worker's own target, and is not listed
+  on Firefox.
 - `get_network_logs`: the README no longer says that Firefox gives a fetch
   or an XHR the type `fetch` / `xmlhttprequest` (#248). Since 1.0.0 they
   are `[Fetch]` and `[XHR]`, as on Chrome, which the same row said a few
   sentences earlier.
+
+### Development
+
+- `tests/differential/value_matrix.py` (in `make e2e`): each kind of value
+  `evaluate_js` can return must have the `value` the page's own
+  `JSON.stringify` gives, or be described or previewed, with the same
+  reply on both browsers (40 kinds; an invalid `Date` is skipped on
+  Firefox, saying why).
+- `tests/differential/outcome_matrix.py` checks that each kind of request
+  is listed with its answer, not only its type (a kind a browser reports
+  no answer of passed while `pending`, #247), and has the document of an
+  `<object>` and of an `<embed>`, a media file and a shared worker's
+  script among its kinds; what a browser does not report is skipped,
+  saying why.
 
 ## [1.0.0] - 2026-11-30
 

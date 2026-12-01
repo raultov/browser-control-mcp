@@ -656,6 +656,17 @@ fn resource_type(request: &Value) -> Option<String> {
     Some(chrome.to_string())
 }
 
+/// Whether a request that carries a navigation is that navigation's
+/// document. Firefox 161 also gives the request of an `<object>` or an
+/// `<embed>` the navigation of the page it is in (#247), by its
+/// `destination`; one without a destination is taken for the document.
+fn is_document(request: &Value) -> bool {
+    !matches!(
+        opt_string(request, "destination").as_deref(),
+        Some("object" | "embed")
+    )
+}
+
 /// Applies one `network.*` event to a tab's request log (spike H13).
 pub(crate) fn on_network(method: &str, params: &Value, network: &mut crate::handler::NetworkState) {
     let Some(request) = params.get("request") else {
@@ -665,7 +676,7 @@ pub(crate) fn on_network(method: &str, params: &Value, network: &mut crate::hand
         return;
     };
     if method == "network.beforeRequestSent" {
-        if let Some(navigation) = str_field(params, "navigation") {
+        if let Some(navigation) = str_field(params, "navigation").filter(|_| is_document(request)) {
             network.note_document(navigation.to_string(), id.to_string());
         }
         network.insert_request(
@@ -1092,6 +1103,48 @@ mod tests {
         assert!(!network.find_request_mut("R1").unwrap().finished);
         on_network("network.responseCompleted", &answer, &mut network);
         assert!(network.find_request_mut("R1").unwrap().finished);
+    }
+
+    /// #247 (Firefox 161): the request of an `<object>` or `<embed>`
+    /// carries the navigation of the page it is in, and no event follows
+    /// it: the page's document keeps its place (`navigate` lost the status
+    /// of a page with an `<object>`), and the request stays pending.
+    #[test]
+    fn an_object_request_is_not_the_navigation_document() {
+        // Given a page's document, answered 404
+        let mut network = crate::handler::NetworkState::default();
+        let sent = |id: &str, url: &str, destination: &str| {
+            let request = json!({"request": id, "url": url, "method": "GET", "headers": [], "destination": destination});
+            json!({"request": request, "navigation": "nav-1", "context": "top"})
+        };
+        let page = sent("R1", "http://a/page", "document");
+        on_network("network.beforeRequestSent", &page, &mut network);
+        let mut answer = page.clone();
+        answer["response"] = json!({"status": 404, "headers": []});
+        on_network("network.responseCompleted", &answer, &mut network);
+        // When its <object> and <embed> are requested, with the page's navigation
+        for (id, destination) in [("R2", "object"), ("R3", "embed")] {
+            let inner = sent(id, "http://a/inner.html", destination);
+            on_network("network.beforeRequestSent", &inner, &mut network);
+        }
+        // Then the navigation's document is still the page's
+        let document = network.document("nav-1").unwrap();
+        assert_eq!(
+            (document.url.as_str(), document.response_status),
+            ("http://a/page", Some(404))
+        );
+        // And the inner requests are listed, as documents, not finished
+        let inner = network.find_request_mut("R2").unwrap();
+        assert_eq!(inner.resource_type.as_deref(), Some("Document"));
+        assert!(!inner.finished);
+        // And an iframe's request is the document of its own navigation
+        let mut frame = sent("R4", "http://a/frame.html", "iframe");
+        frame["navigation"] = json!("nav-2");
+        on_network("network.beforeRequestSent", &frame, &mut network);
+        assert_eq!(
+            network.document("nav-2").unwrap().url,
+            "http://a/frame.html"
+        );
     }
 
     /// ISSUE-78 (Firefox): each redirect hop keeps its status and
