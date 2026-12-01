@@ -128,7 +128,6 @@ GAPS = {
     ("firefox", "eventsource-closed"): "Firefox reports a request the page canceled after its answer as completed",
     ("firefox", "type-object"): "Firefox reports the request of an <object>'s document, and nothing after it",
     ("firefox", "type-embed"): "Firefox reports the request of an <embed>'s document, and nothing after it",
-    ("chrome", "type-shared-worker"): "Chrome reports the answer of a shared worker's script to the worker, no tab's target",
     ("firefox", "type-shared-worker"): "Firefox reports nothing of a shared worker's script to the tab",
     ("firefox", "type-eventsource"): "Firefox gives an EventSource no destination nor initiator type",
     ("firefox", "type-beacon"): "Firefox gives a beacon no destination nor initiator type",

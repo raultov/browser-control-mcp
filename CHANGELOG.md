@@ -58,6 +58,16 @@ from a copy of its code: entries describe the differences from that release.
   of the script that had set the timer, for `line 2`. The frames under an
   evaluation are now counted with a `throw` at the top level (silent on
   Chrome; on Firefox only after an exception) and left out.
+- `get_network_logs` on Chrome lists the script of a shared worker with
+  its status (`=> 200 OK [Script]`, or `404 Not Found`): it stayed
+  `pending`. Chrome reports that answer to the worker's own target, which
+  is no tab's, and to the tab only the `Network.responseReceivedExtraInfo`
+  of it, whose status is now read for a request its own headers say is a
+  shared worker's (`Sec-Fetch-Dest: sharedworker`). Firefox reports
+  nothing of it on WebDriver BiDi, and lists nothing.
+- `get_network_logs` on Chrome gives a request that got no answer (`pending`,
+  `failed: ...`) its type too, from the request (`=> pending [Fetch]`), as
+  Firefox does: the type was read from the answer alone.
 - `navigate` on Firefox reports the status of a page that holds an
   `<object>` or an `<embed>` document again, and notes an error status
   (`the server answered HTTP 404`): Firefox 161 gives the
@@ -85,9 +95,8 @@ from a copy of its code: entries describe the differences from that release.
   `<object>` or `<embed>` document stays `pending` after the document
   loaded (#247): Firefox 161 sends `network.beforeRequestSent` for it and
   no event after, on WebDriver BiDi, so the server cannot know its
-  answer. And that a shared worker's script stays `pending` on Chrome,
-  which reports its answer to the worker's own target, and is not listed
-  on Firefox.
+  answer. And that a shared worker is no target of a tab: only its
+  script's request is listed, on Chrome.
 - `get_network_logs`: the README no longer says that Firefox gives a fetch
   or an XHR the type `fetch` / `xmlhttprequest` (#248). Since 1.0.0 they
   are `[Fetch]` and `[XHR]`, as on Chrome, which the same row said a few

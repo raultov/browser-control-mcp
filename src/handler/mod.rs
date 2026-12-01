@@ -410,6 +410,20 @@ pub struct ExtraHeaders {
     pub request: Option<serde_json::Value>,
     /// From `Network.responseReceivedExtraInfo`.
     pub response: Option<serde_json::Value>,
+    /// The status of `Network.responseReceivedExtraInfo`, and its text
+    /// when the answer has a status line ([`NetworkState::apply_extra_headers`]).
+    pub status: Option<(i64, Option<String>)>,
+}
+
+/// Whether `headers`, a request's, say it fetches the script of a shared
+/// worker (`Sec-Fetch-Dest: sharedworker`).
+fn fetches_a_shared_worker(headers: Option<&serde_json::Value>) -> bool {
+    let headers = headers.and_then(serde_json::Value::as_object);
+    headers.is_some_and(|headers| {
+        headers.iter().any(|(name, value)| {
+            name.eq_ignore_ascii_case("sec-fetch-dest") && value == "sharedworker"
+        })
+    })
 }
 
 /// `extra` merged into `headers` (a name in any case replaces the same name).
@@ -579,6 +593,30 @@ impl NetworkState {
         if let Some(headers) = &extra.response {
             merge_headers(&mut request.response_headers, headers);
         }
+        // The script of a shared worker: Chrome reports its answer to the
+        // worker's own target, which is no tab's, and to the tab only this
+        // ExtraInfo of it. Without its status the request stayed `pending`.
+        if request.response_status.is_none()
+            && fetches_a_shared_worker(request.request_headers.as_ref())
+            && let Some((status, text)) = extra.status
+        {
+            request.response_status = Some(status);
+            request.response_status_text = text;
+        }
+    }
+
+    /// Keeps the status `Network.responseReceivedExtraInfo` gave for `id`
+    /// (and the text of its status line, `HTTP/1.1 200 OK`, when it has
+    /// one), for [`Self::apply_extra_headers`].
+    pub(crate) fn note_extra_status(&mut self, id: &str, status: i64, status_line: Option<&str>) {
+        let text = status_line
+            .and_then(|line| line.lines().next())
+            .and_then(|line| line.splitn(3, ' ').nth(2))
+            .map(str::to_string);
+        if let Some(extra) = self.extra_headers.get_mut(id) {
+            extra.status = Some((status, text));
+        }
+        self.apply_extra_headers(id);
     }
 
     /// Records that `request_id` is the document of navigation `navigation`.

@@ -30,6 +30,10 @@ pub(crate) async fn process_network_event(event: &WsResponse, state: &Arc<Mutex<
             let response = method == "Network.responseReceivedExtraInfo";
             let headers = params.get("headers").cloned().unwrap_or_default();
             st.note_extra_headers(request_id, response, headers);
+            let status = params.get("statusCode").and_then(serde_json::Value::as_i64);
+            if let Some(status) = status.filter(|_| response) {
+                st.note_extra_status(request_id, status, str_field(params, "headersText"));
+            }
         }
         "Network.webSocketCreated" => {
             let url = str_field(params, "url").unwrap_or("").to_string();
@@ -79,6 +83,8 @@ fn on_request(st: &mut NetworkState, request_id: &str, params: &serde_json::Valu
             method: str_field(req, "method").unwrap_or("").to_string(),
             request_headers: req.get("headers").cloned(),
             request_post_data: str_field(req, "postData").map(str::to_string),
+            // Known from the request on: one never answered has its type too.
+            resource_type: str_field(params, "type").map(str::to_string),
             sent_at,
             ..Default::default()
         },
@@ -94,8 +100,8 @@ fn on_response(st: &mut NetworkState, request_id: &str, params: &serde_json::Val
         return;
     };
     answer(req, res);
-    if req.resource_type.is_none() {
-        req.resource_type = str_field(params, "type").map(str::to_string);
+    if let Some(kind) = str_field(params, "type") {
+        req.resource_type = Some(kind.to_string());
     }
     st.apply_extra_headers(request_id);
 }
@@ -528,6 +534,44 @@ mod tests {
         let mut st = state.lock().await;
         let headers = st.find_request_mut("r2").unwrap().request_headers.clone();
         assert_eq!(headers, Some(json!({"Cookie": "late=1"})));
+    }
+
+    /// Chrome 158: of the script of a shared worker the tab's session gets
+    /// the request and its ExtraInfo, and no `responseReceived` (that goes
+    /// to the worker's own target, no tab's): its status is the
+    /// ExtraInfo's (it stayed `pending`), its type the request's. A
+    /// dedicated worker's, answered on its own session, waits for that.
+    #[tokio::test]
+    async fn a_shared_worker_script_has_the_status_of_its_extra_info() {
+        // Given the events of a shared worker's and of a worker's script
+        let state = Arc::new(Mutex::new(NetworkState::default()));
+        for (id, destination) in [("shared", "sharedworker"), ("dedicated", "worker")] {
+            let sent = json!({"requestId": id, "type": "Script", "request": {"url": "http://a/w.js", "method": "GET", "headers": {}}});
+            process_network_event(&make_event("Network.requestWillBeSent", sent), &state).await;
+            let extra = json!({"requestId": id, "headers": {"Sec-Fetch-Dest": destination}});
+            let event = make_event("Network.requestWillBeSentExtraInfo", extra);
+            process_network_event(&event, &state).await;
+            // When the ExtraInfo of its answer comes, and nothing else
+            let extra = json!({"requestId": id, "statusCode": 200, "headers": {"Content-Type": "text/javascript"}, "headersText": "HTTP/1.1 200 OK\r\nContent-Type: text/javascript\r\n\r\n"});
+            let event = make_event("Network.responseReceivedExtraInfo", extra);
+            process_network_event(&event, &state).await;
+        }
+        let mut st = state.lock().await;
+        let answer = |request: &NetworkRequest| {
+            let text = request.response_status_text.clone();
+            (request.response_status, text, request.resource_type.clone())
+        };
+        // Then the shared worker's script is answered, as a script
+        let script = Some("Script".to_string());
+        assert_eq!(
+            answer(st.find_request_mut("shared").unwrap()),
+            (Some(200), Some("OK".to_string()), script.clone())
+        );
+        // And the worker's has its type, and no status yet
+        assert_eq!(
+            answer(st.find_request_mut("dedicated").unwrap()),
+            (None, None, script)
+        );
     }
 
     /// AUD-OB-14: a request is finished once Chrome says it loaded (or
