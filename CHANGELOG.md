@@ -8,7 +8,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 `browser-control-mcp` is the successor of `chrome-debug-mcp` 1.5.6 and starts
 from a copy of its code: entries describe the differences from that release.
 
-## [Unreleased]
+## [1.0.1] - 2026-12-01
+
+Fixes for the issues filed against 1.0.0 (#243 to #248) and for what they
+led to. The `value` `evaluate_js` returns for an object is what the page's
+`JSON.stringify` gives whatever its kind (a `Date`, a `Proxy`), by one
+rule for both browsers, and `evaluate_on_call_frame` on Firefox reads a
+value the same way: it answered with a preview of it, ten properties of
+an object. While the page is paused in the debugger, Chrome runs code with
+a top-level `await` and both browsers place an error in the code. A
+malformed line of the `--secrets` file no longer has its value in the
+start-up error. `navigate` on Firefox keeps the status of a page with an
+`<object>` document, `audit_page` reads the background painted under a
+text, and Chrome lists a shared worker's script with its status. Some
+replies change: a `Date`, a `Proxy` and an array-like that `evaluate_js`
+returns have a `value` where they had `null`, and `get_network_logs` on
+Chrome gives a request without an answer its type.
 
 ### Fixed
 
