@@ -61,6 +61,9 @@ CHANGED_BY_DESIGN = {
          "both browsers), and the script wants it refused",
     241: "Firefox reports a request the page canceled after its answer as completed, so a closed EventSource has no "
          "'canceled by the page' (documented; tests/differential/outcome_matrix.py skips that cell, saying why)",
+    247: "Firefox reports the request of an <object> or <embed> document and nothing after it, so it stays pending "
+         "(documented; tests/differential/outcome_matrix.py skips those cells, saying why; make e2e checks the "
+         "status navigate lost with it)",
 }
 
 
