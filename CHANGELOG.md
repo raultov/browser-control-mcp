@@ -8,7 +8,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 `browser-control-mcp` is the successor of `chrome-debug-mcp` 1.5.6 and starts
 from a copy of its code: entries describe the differences from that release.
 
-## [Unreleased]
+## [1.0.2] - 2026-12-02
+
+Fixes for the issues filed against 1.0.1 (#249 to #253). On Firefox, a
+JavaScript dialog a frame of the page opens is reported at once by the
+action that opened it, and a move back or forward in the history gives
+the document's status, as on Chrome. In `evaluate_js`, an object inside
+a preview (a `Date` in a `Map`) is its JSON form. The README now says
+that an error the agent's code raises in `evaluate_js` is the agent's:
+the call fails with what the browser reports, and the line and column
+are a hint. `evaluate_on_call_frame` on Firefox reads values through
+`bidi-browser-lite` 0.1.9. Some replies change: a history move on Firefox
+has `status` and `browser.navigation`, and a preview holds the JSON form
+of the objects inside it where it had their own properties.
 
 ### Fixed
 
