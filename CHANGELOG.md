@@ -28,6 +28,13 @@ from a copy of its code: entries describe the differences from that release.
   move within the same document (`pushState`) gives its document's status
   on both browsers (#253).
 
+### Changed
+
+- README: an error the code of `evaluate_js` (or `evaluate_on_call_frame`)
+  raises is the agent's. The call fails with what the browser reports;
+  the message's wording, and the line and column the server adds when it
+  can place the error, are a hint, not a promise (#251).
+
 ### Development
 
 - `bidi-browser-lite` 0.1.9 (with `bidi-lite` 0.1.8): `evaluate_on_call_frame`

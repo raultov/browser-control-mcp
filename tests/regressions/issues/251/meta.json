@@ -1,0 +1,10 @@
+{
+ "number": 251,
+ "title": "evaluate_js on Chrome while paused: an error before the first await has no line and column",
+ "family": "other",
+ "command": [
+  "repro_paused_await_error_pos.py"
+ ],
+ "bug_regex": "BUG: the paused error has no line and column",
+ "exit_on_bug": true
+}

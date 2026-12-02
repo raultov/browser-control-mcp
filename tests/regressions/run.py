@@ -64,6 +64,8 @@ CHANGED_BY_DESIGN = {
     247: "Firefox reports the request of an <object> or <embed> document and nothing after it, so it stays pending "
          "(documented; tests/differential/outcome_matrix.py skips those cells, saying why; make e2e checks the "
          "status navigate lost with it)",
+    251: "an error the agent's code raises is the agent's: evaluate_js fails with what the browser reports, and the "
+         "line and column the server adds are a hint, not promised (documented), which the script wants",
 }
 
 
