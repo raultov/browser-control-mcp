@@ -220,6 +220,8 @@ pub(crate) async fn traverse(
     step: HistoryStep,
 ) -> Result<NavigationOutcome, BackendError> {
     let deadline = tokio::time::Instant::now() + LOAD_TIMEOUT;
+    // Subscribed first: Firefox answers once the entry is committed.
+    let mut events = tab.on_module("browsingContext");
     let method = "browsingContext.traverseHistory";
     let params = json!({"context": tab.context_id(), "delta": step.delta()});
     unless_prompt(tab, method, tab.send_raw_command(method, params))
@@ -231,11 +233,58 @@ pub(crate) async fn traverse(
             other => protocol_error(method, &other),
         })?;
     let loaded = tokio::time::timeout_at(deadline, evaluate(tab, crate::util::js::LOADED)).await;
-    let mut outcome = settled(tab, json!({}), "").await;
+    // Its id names the document's request, whose status the reply gives (#253).
+    let browser = match navigation_seen(&mut events).await {
+        Some(navigation) => json!({"navigation": navigation}),
+        None => json!({}),
+    };
+    let mut outcome = settled(tab, browser, "").await;
     if !matches!(loaded, Ok(Ok(_))) {
         outcome.notes.push(NOT_LOADED_NOTE.to_string());
     }
     Ok(outcome)
+}
+
+/// The id of the last navigation `events` (the tab's `browsingContext`
+/// events) already announced, by the time the move loaded: `None` for an
+/// entry of the same document (`pushState`, a fragment), which starts none.
+async fn navigation_seen(
+    events: &mut (
+             impl tokio_stream::Stream<
+        Item = bidi_browser_lite::BidiResult<bidi_browser_lite::WsResponse>,
+    > + Unpin
+         ),
+) -> Option<String> {
+    use tokio_stream::StreamExt;
+    let mut seen = None;
+    // Only what came already: a later navigation is not this move's.
+    while let Ok(Some(event)) = tokio::time::timeout(std::time::Duration::ZERO, events.next()).await
+    {
+        let Ok(event) = event else { continue };
+        let started = matches!(
+            event.method.as_deref(),
+            Some("browsingContext.navigationStarted" | "browsingContext.navigationCommitted")
+        );
+        if let (true, Some(params)) = (started, event.params.as_ref())
+            && let Some(navigation) = params.get("navigation").and_then(Value::as_str)
+        {
+            seen = Some(navigation.to_string());
+        }
+    }
+    seen
+}
+
+/// The HTTP status of the document the tab shows at `url`, as its
+/// navigation timing entry gives it: for a history move within the same
+/// document, whose request was logged under a navigation id the move does
+/// not name. `None` for a URL that is not http(s), or a page that tells
+/// none.
+pub(crate) async fn document_status(tab: &Tab, url: &str) -> Option<i64> {
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return None;
+    }
+    let status = evaluate(tab, crate::util::js::DOCUMENT_STATUS).await.ok()?;
+    status.as_i64().filter(|status| *status > 0)
 }
 
 /// How long to wait before retrying a reload Firefox aborted with
@@ -1347,5 +1396,41 @@ mod tests {
             }
         }
         ts::stop(&handler).await;
+    }
+
+    /// #253 (Firefox): a history move names the navigation Firefox
+    /// announced for it (whose request holds the document's status), the
+    /// last one when a redirect started another; an entry of the same
+    /// document announces none.
+    #[tokio::test]
+    async fn a_history_move_names_its_navigation() {
+        let event = |method: &str, navigation: &str| {
+            Ok(bidi_browser_lite::WsResponse {
+                method: Some(method.to_string()),
+                params: Some(
+                    json!({"context": "ctx-0", "navigation": navigation, "url": "http://a/"}),
+                ),
+                ..Default::default()
+            })
+        };
+        // Given the events of a move, of a redirected one, and of a same-document one
+        let moved = vec![
+            event("browsingContext.navigationStarted", "n1"),
+            event("browsingContext.navigationCommitted", "n1"),
+            event("browsingContext.load", "n1"),
+        ];
+        let redirected = vec![
+            event("browsingContext.navigationStarted", "n1"),
+            event("browsingContext.navigationStarted", "n2"),
+        ];
+        let same_document = vec![event("browsingContext.historyUpdated", "n9")];
+        // When the navigation each announced is read
+        let seen = async |events: Vec<_>| navigation_seen(&mut tokio_stream::iter(events)).await;
+        // Then it is its last one, and none for the same document
+        assert_eq!(seen(moved).await.as_deref(), Some("n1"));
+        assert_eq!(seen(redirected).await.as_deref(), Some("n2"));
+        assert_eq!(seen(same_document).await, None);
+        // And the page tells the status of a same-document move
+        assert!(crate::util::js::DOCUMENT_STATUS.contains("responseStatus"));
     }
 }

@@ -1087,7 +1087,10 @@ and the values without a JSON form) must have the `value` the page's own
 on both browsers, from `evaluate_js` and, with `--paused`, from
 `evaluate_on_call_frame` in a frame of a paused page (each kind with a
 JSON form also as the item of a Map and of a Set, whose preview holds
-that form), and
+that form), and `navigation_matrix.py`: each way a tab gets its document
+(a URL, a redirect, a reload, a move back or forward, to another document
+or within the same one, a page holding an `<object>`) must answer the
+status the server gave it, with the note from 400 up, and
 `pipelined_matrix.py`: calls sent at once to `emulate`, `set_offline`,
 `mock_route`, `remove_route`, `open_tab`, `close_tab` and `cookies` must
 each answer and each hold, and `headers.py`:

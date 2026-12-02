@@ -347,6 +347,11 @@ pub fn html5_drag(path: &[(f64, f64)], pause_ms: u128) -> String {
 /// no `load` (it is already complete).
 pub const LOADED: &str = "document.readyState === 'complete' || new Promise(resolve => addEventListener('load', () => resolve(true), { once: true }))";
 
+/// The HTTP status of the document's own request, from its navigation
+/// timing entry (`responseStatus`), or `null`: a history move within the
+/// same document starts no navigation whose request names it (#253).
+pub const DOCUMENT_STATUS: &str = "(() => { try { const entry = performance.getEntriesByType('navigation')[0]; return (entry && entry.responseStatus) || null; } catch (e) { return null; } })()";
+
 /// What `fill_form` does with the element `selector` names:
 /// `{status: 'missing'}`, `{status: 'box', checked, radio}` for a checkbox
 /// or radio (it is clicked when its state differs, then read again), or

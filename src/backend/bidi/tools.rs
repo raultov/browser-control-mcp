@@ -214,7 +214,14 @@ async fn traverse_history(
     };
     let outcome = unless_paused_replacing(&session, on, "navigate", traversal).await?;
     let document = navigation_document(&tab, &outcome, &outcome.url).await;
-    let outcome = outcome.with_status(document.and_then(|d| d.response_status));
+    let status = match document.and_then(|d| d.response_status) {
+        // An entry of the same document starts no navigation (#253).
+        None if outcome.browser.get("navigation").is_none() => {
+            page::document_status(&tab.tab, &outcome.url).await
+        }
+        status => status,
+    };
+    let outcome = outcome.with_status(status);
     Ok(outcome.reply(&format!("{} {}.", step.went(), outcome.url), Some(&id)))
 }
 

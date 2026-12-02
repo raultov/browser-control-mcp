@@ -22,6 +22,11 @@ from a copy of its code: entries describe the differences from that release.
   when it is returned alone: a `Date` inside a Map was `{}`, and is its ISO
   string; a `URL` its `href` (#252). One without a JSON form, or with one
   over the reply's limit, keeps its own properties, as before.
+- `navigate` with `history` on Firefox gives the document's `status`, and
+  the note of an error status, as on Chrome: the reply had neither, and
+  its `browser` was empty. It now holds the move's `navigation` id, and a
+  move within the same document (`pushState`) gives its document's status
+  on both browsers (#253).
 
 ### Development
 
@@ -31,6 +36,9 @@ from a copy of its code: entries describe the differences from that release.
   with hermetic tests against the mock's scripted evaluations (#249).
 - `tests/differential/value_matrix.py` also holds each kind with a JSON
   form as the item of a Map and of a Set (#252).
+- `tests/differential/navigation_matrix.py` (in `make e2e`): each way a tab
+  gets its document must answer the status the server gave it, on both
+  browsers (#253).
 
 ## [1.0.1] - 2026-12-01
 

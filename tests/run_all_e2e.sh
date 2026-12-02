@@ -60,6 +60,8 @@ status=$?
 # every kind of value evaluate_js returns must have the JSON form the page's
 # own JSON.stringify gives, or be described (value_matrix.py), and so must
 # what evaluate_on_call_frame returns in a paused frame (--paused),
+# every way a tab gets its document must answer the status the server
+# gave it (navigation_matrix.py),
 # calls sent at once against a tab's state must each hold (pipelined_matrix.py),
 # credential headers sent and answered must be hidden
 # and standard ones shown (headers.py), and a secret the page writes
@@ -70,6 +72,7 @@ visible=()
 for check in "fuzz_tla.py:top-level await" "ws_matrix.py:WebSocket closes" "target_matrix.py:target matrix" \
     "outcome_matrix.py:request outcomes" "value_matrix.py:evaluated values" \
     "value_matrix.py --paused:values in a paused frame" \
+    "navigation_matrix.py:navigation status" \
     "pipelined_matrix.py:calls sent at once" \
     "headers.py:header redaction" "secrets.py:secret masking"; do
   for browser in chrome firefox; do

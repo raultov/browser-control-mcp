@@ -1,0 +1,10 @@
+{
+ "number": 253,
+ "title": "navigate history back/forward on Firefox omits \"status\" and the error-status note",
+ "family": "other",
+ "command": [
+  "repro_hist_status.py"
+ ],
+ "bug_regex": "BUG: history back reply has no status",
+ "exit_on_bug": true
+}
