@@ -1,0 +1,10 @@
+{
+ "number": 250,
+ "title": "click_element on Firefox: a dialog opened from a same-origin iframe gives a 10 s performActions timeout",
+ "family": "other",
+ "command": [
+  "repro_iframe_dialog_click.py"
+ ],
+ "bug_regex": "BUG: the click opened the alert",
+ "exit_on_bug": true
+}

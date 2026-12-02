@@ -44,22 +44,61 @@ pub(crate) async fn unless_prompt<T>(
 }
 
 /// Runs `command` unless the tab opens a JavaScript dialog first: then the
-/// dialog, for input actions whose effect happened anyway.
+/// dialog, for input actions whose effect happened anyway. A dialog one of
+/// the tab's frames opens counts too: Firefox names that frame's context
+/// in the event, not the tab's, and the command waited for its timeout
+/// (#250).
 async fn race_prompt<T>(
     tab: &Tab,
     command: impl std::future::Future<Output = T>,
 ) -> Result<T, Interruption> {
     let opened = |event: &bidi_browser_lite::BidiResult<bidi_browser_lite::WsResponse>| match event
     {
-        Ok(event) if event.method.as_deref() == Some("browsingContext.userPromptOpened") => event
-            .params
-            .as_ref()
-            .map(crate::handler::dialogs::OpenDialog::from_firefox),
+        Ok(event) if event.method.as_deref() == Some("browsingContext.userPromptOpened") => {
+            event.params.clone()
+        }
         _ => None,
     };
-    crate::handler::dialogs::unless_blocked(command, tab.on_module("browsingContext"), opened)
-        .await
-        .map_err(Interruption::Dialog)
+    let mut events = tab.client().on_module("browsingContext");
+    let mut command = std::pin::pin!(command);
+    loop {
+        let raced = crate::handler::dialogs::unless_blocked(&mut command, &mut events, opened);
+        let params = match raced.await {
+            Ok(out) => return Ok(out),
+            Err(params) => params,
+        };
+        if opens_in(tab, &params).await {
+            let dialog = crate::handler::dialogs::OpenDialog::from_firefox(&params);
+            return Err(Interruption::Dialog(dialog));
+        }
+    }
+}
+
+/// Whether the dialog `params` announce opened in `tab` or in one of its
+/// frames (another tab's goes on without it).
+async fn opens_in(tab: &Tab, params: &Value) -> bool {
+    let Some(context) = params.get("context").and_then(Value::as_str) else {
+        return false;
+    };
+    if context == tab.context_id() {
+        return true;
+    }
+    // Sent as is: `command` races a prompt itself.
+    let tree = json!({"root": tab.context_id()});
+    let tree = tab.send_raw_command("browsingContext.getTree", tree).await;
+    tree.ok()
+        .and_then(|reply| reply.result)
+        .is_some_and(|tree| lists_context(&tree, context))
+}
+
+/// Whether a `browsingContext.getTree` result lists `context`, at any depth.
+fn lists_context(tree: &Value, context: &str) -> bool {
+    tree.get("context").and_then(Value::as_str) == Some(context)
+        || ["contexts", "children"]
+            .iter()
+            .filter_map(|key| tree.get(key).and_then(Value::as_array))
+            .flatten()
+            .any(|child| lists_context(child, context))
 }
 
 /// `browsingContext.navigate` waiting for `load` (spike H2). A network
@@ -1268,5 +1307,45 @@ mod tests {
             jpeg["format"],
             json!({"type": "image/jpeg", "quality": 0.8})
         );
+    }
+
+    /// #250 (Firefox): a dialog one of the tab's frames opens ends the
+    /// race at once (Firefox names the frame's context in the event, not
+    /// the tab's); another tab's dialog does not.
+    #[tokio::test]
+    async fn a_dialog_of_a_frame_ends_the_race() {
+        use super::super::test_support as ts;
+        // Given a tab holding a frame, and another tab
+        let mock = bidi_browser_lite::test_support::MockFirefox::start(false)
+            .await
+            .unwrap();
+        mock.bidi().respond_with("browsingContext.getTree", |_| {
+            json!({"contexts": [{"context": "ctx-0", "children": [{"context": "frame-1", "children": []}]}]})
+        });
+        let handler = ts::handler(&mock);
+        let session = handler.firefox(None).await.unwrap();
+        let (_, tab) = session.tab(None).await.unwrap();
+        let alert = |context: &str| json!({"context": context, "type": "alert", "message": "hi", "handler": "ignore"});
+        for (context, ends) in [("frame-1", true), ("other-tab", false)] {
+            // When a command that never answers races a dialog of that context
+            let opening = async {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                mock.bidi()
+                    .emit("browsingContext.userPromptOpened", alert(context));
+            };
+            let raced = race_prompt(&tab.tab, std::future::pending::<()>());
+            let raced = tokio::time::timeout(std::time::Duration::from_millis(500), raced);
+            let (raced, ()) = tokio::join!(raced, opening);
+            // Then the frame's dialog ends it, and the other tab's does not
+            match raced {
+                Ok(Err(Interruption::Dialog(dialog))) => {
+                    assert!(ends, "{context}");
+                    assert_eq!(dialog.message, "hi");
+                }
+                Err(_) => assert!(!ends, "{context}: not ended by the dialog"),
+                Ok(_) => panic!("{context}: the command answered"),
+            }
+        }
+        ts::stop(&handler).await;
     }
 }

@@ -10,6 +10,14 @@ from a copy of its code: entries describe the differences from that release.
 
 ## [Unreleased]
 
+### Fixed
+
+- `click_element`, and the other input tools, on Firefox report a
+  JavaScript dialog that a frame of the page opens (a same-origin
+  `<iframe>`'s `alert()`) at once, as on Chrome: Firefox names the frame,
+  not the tab, in its event, and the click waited 10 s for its protocol
+  timeout, then failed though it had happened (#250).
+
 ### Development
 
 - `bidi-browser-lite` 0.1.9 (with `bidi-lite` 0.1.8): `evaluate_on_call_frame`
