@@ -8,6 +8,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 `browser-control-mcp` is the successor of `chrome-debug-mcp` 1.5.6 and starts
 from a copy of its code: entries describe the differences from that release.
 
+## [Unreleased]
+
+### Development
+
+- `bidi-browser-lite` 0.1.9 (with `bidi-lite` 0.1.8): `evaluate_on_call_frame`
+  on Firefox reads a value through their API (an evaluation on an object,
+  the read of a long string) instead of sending those RDP requests itself,
+  with hermetic tests against the mock's scripted evaluations (#249).
+
 ## [1.0.1] - 2026-12-01
 
 Fixes for the issues filed against 1.0.0 (#243 to #248) and for what they

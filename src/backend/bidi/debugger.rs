@@ -1131,7 +1131,7 @@ pub(crate) async fn evaluate_on_call_frame(
         // Read as evaluate_js reads a value: a grip only previews it.
         let console = super::frame_value::Console {
             rdp: &rdp,
-            actor: thread.console_actor(),
+            thread: &thread,
         };
         super::frame_value::read(&console, &evaluation.result).await
     })
@@ -1955,6 +1955,183 @@ mod tests {
             error.contains("frame_index 9 is past the paused stack, which has 2 frame(s)"),
             "{error}"
         );
+        ts::stop(&handler).await;
+    }
+
+    /// The default tab, paused at a breakpoint.
+    async fn paused_tab() -> (MockFirefox, McpHandler) {
+        let mock = ts::firefox_with_debugger().await;
+        let handler = ts::handler(&mock);
+        set_breakpoint(breakpoint(0, None), &handler).await.unwrap();
+        mock.rdp().unwrap().pause("breakpoint", None);
+        let session = handler.firefox(None).await.unwrap();
+        wait_paused(&session, "tab-1").await;
+        (mock, handler)
+    }
+
+    /// Scripts the evaluations: one in a frame answers `grip`, one on an
+    /// object bound as `_self` answers `read` (its page function's answer).
+    fn evaluations_answer(mock: &MockFirefox, grip: Value, read: Value) {
+        mock.rdp().unwrap().respond_to_evaluations(move |request| {
+            match (
+                request.get("frameActor"),
+                request.get("selectedObjectActor"),
+            ) {
+                (Some(_), _) => json!({"result": grip}),
+                (None, Some(_)) => read.clone(),
+                (None, None) => json!({}),
+            }
+        });
+    }
+
+    /// `evaluate_on_call_frame` of `order` in the paused frame: its reply,
+    /// and the evaluations the tab's console got for it.
+    async fn evaluate_order(
+        mock: &MockFirefox,
+        handler: &McpHandler,
+    ) -> (Result<Value, String>, Vec<Value>) {
+        let rdp = mock.rdp().unwrap();
+        rdp.clear_requests();
+        let call = ts::call("evaluate_on_call_frame", json!({"expression": "order"}));
+        let reply = evaluate_on_call_frame(call, handler).await;
+        let reply = reply.map(|r| ts::json_of(&r)).map_err(|e| e.to_string());
+        let console = session_console(&handler.firefox(None).await.unwrap()).await;
+        let sent = rdp.requests_to(&console).into_iter();
+        let sent = sent.filter(|r| r.request_type == "evaluateJSAsync");
+        (reply, sent.map(|r| r.params).collect())
+    }
+
+    /// An object grip, as Firefox answers an evaluation in a frame.
+    fn object_grip(class: &str, preview: Value) -> Value {
+        json!({"type": "object", "actor": "server1.conn1.child2/obj30", "class": class, "preview": preview})
+    }
+
+    /// ISSUE-249: an object is read whole by its actor, bound as `_self`
+    /// in the page (no frame), and the reply is the JSON form the page
+    /// answered: a `Date` as its ISO string, an object of 12 keys whole
+    /// where the grip previews ten.
+    #[tokio::test]
+    async fn a_frame_object_is_read_whole_by_its_actor() {
+        // Given a paused tab
+        let (mock, handler) = paused_tab().await;
+        let keys: serde_json::Map<String, Value> =
+            (0..12).map(|i| (format!("k{i}"), json!(i))).collect();
+        let date = r#"{"__bcm_class__":"Date","__bcm_value__":"1970-01-01T00:00:00.000Z"}"#;
+        let cases = [
+            ("Date", date.to_string(), json!("1970-01-01T00:00:00.000Z")),
+            (
+                "Object",
+                Value::Object(keys.clone()).to_string(),
+                Value::Object(keys),
+            ),
+        ];
+        for (class, page, value) in cases {
+            // When the frame's value is a grip of that object
+            evaluations_answer(
+                &mock,
+                object_grip(class, json!({})),
+                json!({"result": page}),
+            );
+            let (reply, sent) = evaluate_order(&mock, &handler).await;
+            // Then the reply is the page's JSON form
+            assert_eq!(reply.unwrap()["value"], value, "{class}");
+            // And the second evaluation bound the grip's object, in no frame
+            assert_eq!(sent.len(), 2, "{class}: {sent:?}");
+            assert_eq!(sent[1]["selectedObjectActor"], "server1.conn1.child2/obj30");
+            assert!(sent[1].get("frameActor").is_none(), "{sent:?}");
+            let text = sent[1]["text"].as_str().unwrap();
+            assert!(text.ends_with(").call(_self, 100000))"), "{text}");
+        }
+        ts::stop(&handler).await;
+    }
+
+    /// ISSUE-249: a long answer comes as a `longString` and is fetched
+    /// whole with `substring`, from 0 to its length: the page's JSON text
+    /// of an object, and a long string the expression returned (read with
+    /// no second evaluation).
+    #[tokio::test]
+    async fn a_long_frame_value_is_fetched_whole() {
+        // Given a paused tab
+        let (mock, handler) = paused_tab().await;
+        let rdp = mock.rdp().unwrap();
+        let long = "x".repeat(20_000);
+        let page = json!({"s": long}).to_string();
+        // When an object's JSON text, then a string the frame gives, are long
+        let cases = [
+            (
+                object_grip("Object", json!({})),
+                page.clone(),
+                json!({"s": long}),
+                2,
+            ),
+            (json!(long), String::new(), json!(long), 1),
+        ];
+        for (grip, page, value, evaluations) in cases {
+            evaluations_answer(&mock, grip, json!({"result": page}));
+            let (reply, sent) = evaluate_order(&mock, &handler).await;
+            // Then the reply holds it whole
+            assert_eq!(reply.unwrap()["value"], value);
+            assert_eq!(sent.len(), evaluations, "{sent:?}");
+            // And it was asked of its actor from 0 to its length
+            let fetched = rdp.requests().into_iter();
+            let fetched: Vec<_> = fetched.filter(|r| r.request_type == "substring").collect();
+            assert_eq!(fetched.len(), 1, "{fetched:?}");
+            let whole = value.as_str().map_or(page.len(), str::len);
+            let range = (&fetched[0].params["start"], &fetched[0].params["end"]);
+            assert_eq!(range, (&json!(0), &json!(whole)));
+        }
+        ts::stop(&handler).await;
+    }
+
+    /// ISSUE-249: a read whose page function throws falls back to what the
+    /// grip previews, as evaluate_on_call_frame answered before it read
+    /// values whole.
+    #[tokio::test]
+    async fn a_read_that_throws_answers_the_preview() {
+        // Given a paused tab whose page function throws on the object
+        let (mock, handler) = paused_tab().await;
+        let preview = json!({"kind": "Object", "ownProperties": {"a": {"value": 1}}});
+        let thrown = json!({
+            "exception": {"type": "object", "class": "ReferenceError", "actor": "obj31"},
+            "exceptionMessage": "ReferenceError: _self is not defined",
+        });
+        evaluations_answer(&mock, object_grip("Object", preview), thrown);
+        // When the frame's value is read
+        let (reply, sent) = evaluate_order(&mock, &handler).await;
+        // Then the reply is the grip's preview, not an error
+        assert_eq!(reply.unwrap()["value"], json!({"a": 1}));
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        ts::stop(&handler).await;
+    }
+
+    /// ISSUE-249: a kind that is described (a RegExp, a node) and a
+    /// primitive are answered from the grip, with no second evaluation.
+    #[tokio::test]
+    async fn a_described_frame_value_is_not_read_again() {
+        // Given a paused tab
+        let (mock, handler) = paused_tab().await;
+        let node = json!({"kind": "DOMNode", "nodeName": "DIV", "attributes": {"id": "x"}});
+        let mut regexp = object_grip("RegExp", json!({}));
+        regexp["displayString"] = json!("/a/g");
+        let cases = [
+            (regexp, json!({"subtype": "regexp", "description": "/a/g"})),
+            (
+                object_grip("HTMLDivElement", node),
+                json!({"subtype": "node", "description": "div#x"}),
+            ),
+            (json!(42), json!({"type": "number", "value": 42})),
+        ];
+        for (grip, expected) in cases {
+            // When the frame's value is that grip
+            evaluations_answer(&mock, grip, json!({"result": "{}"}));
+            let (reply, sent) = evaluate_order(&mock, &handler).await;
+            // Then it is answered from the grip alone
+            let reply = reply.unwrap();
+            for (key, value) in expected.as_object().unwrap() {
+                assert_eq!(&reply[key], value, "{reply}");
+            }
+            assert_eq!(sent.len(), 1, "{sent:?}");
+        }
         ts::stop(&handler).await;
     }
 
