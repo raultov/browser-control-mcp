@@ -5,11 +5,13 @@ JSON form of the result, what `JSON.stringify` gives, and `null` with a
 description when there is none. Each browser hands a result over in its
 own protocol's kinds (CDP subtypes, WebDriver BiDi types), and the issues
 about them were found one kind at a time: a Map, a Set and an Error (#88),
-then a Date (#246), with a Proxy and an array-like behind it. Here the page
-is the oracle: for each kind with a JSON form, `value` must be what
-`JSON.stringify` gives in that page, and the rest of the reply the same on
-both browsers; a kind without one must be described, or previewed. A cell
-a browser cannot answer is skipped, saying why (each in the README).
+then a Date (#246), with a Proxy and an array-like behind it, then a Date
+inside a Map's preview (#252). Here the page is the oracle: for each kind
+with a JSON form, `value` must be what `JSON.stringify` gives in that page,
+held alone and as the item of a Map and of a Set (previewed, each item its
+JSON form), and the rest of the reply the same on both browsers; a kind
+without one must be described, or previewed. A cell a browser cannot
+answer is skipped, saying why (each in the README).
 
 With --paused the same kinds are returned by evaluate_on_call_frame, in a
 frame of a page paused on a breakpoint: Firefox answers it on another
@@ -149,6 +151,15 @@ def cells(server, tool):
         yield kind, expression, wanted
     for kind, (expression, reply) in OTHER.items():
         yield kind, expression, lambda reply=reply: reply
+    # The same kinds as the item of a preview, which holds its JSON form.
+    for holder, wrap in (("Map", "new Map([['k', %s]])"), ("Set", "new Set([%s])")):
+        for kind, (expression, _) in JSON_FORM.items():
+            held = wrap % expression
+            def wanted(held=held, holder=holder):
+                said = evaluate(server, "JSON.stringify(Array.from(%s))" % held, tool)
+                return {"value": json.loads(said["value"]), "type": "object", "subtype": holder.lower(),
+                        "description": holder + "(1)", "preview": True}
+            yield "in-%s-%s" % (holder.lower(), kind), held, wanted
 
 
 def main():
@@ -176,7 +187,7 @@ def main():
             count += 1
             gap = PAUSED_GAPS.get(kind) if args.paused else GAPS.get((args.browser, kind))
             if gap:
-                print("SKIP %-18s %s" % (kind, gap), flush=True)
+                print("SKIP %-26s %s" % (kind, gap), flush=True)
                 continue
             try:
                 expected, got = wanted(), evaluate(server, expression, tool)
@@ -184,7 +195,7 @@ def main():
             except Exception as error:  # a cell that cannot run is a failure
                 ok, detail = False, str(error)[:220]
             failures += not ok
-            print("%s %-18s %s" % ("PASS" if ok else "FAIL", kind, "" if ok else detail), flush=True)
+            print("%s %-26s %s" % ("PASS" if ok else "FAIL", kind, "" if ok else detail), flush=True)
         if args.paused:
             server.call("resume")
     finally:

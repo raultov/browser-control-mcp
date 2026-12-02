@@ -1,0 +1,10 @@
+{
+ "number": 252,
+ "title": "evaluate_js: a Date or URL inside a Map or Set preview is shown as {}",
+ "family": "other",
+ "command": [
+  "repro_map_date_preview.py"
+ ],
+ "bug_regex": "BUG: the Date inside the Map is previewed as \\{\\}",
+ "exit_on_bug": true
+}

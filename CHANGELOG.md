@@ -17,6 +17,11 @@ from a copy of its code: entries describe the differences from that release.
   `<iframe>`'s `alert()`) at once, as on Chrome: Firefox names the frame,
   not the tab, in its event, and the click waited 10 s for its protocol
   timeout, then failed though it had happened (#250).
+- `evaluate_js`: an object or array inside a preview (a Map's value, a
+  Set's item, a property of an object with a cycle) is its JSON form, as
+  when it is returned alone: a `Date` inside a Map was `{}`, and is its ISO
+  string; a `URL` its `href` (#252). One without a JSON form, or with one
+  over the reply's limit, keeps its own properties, as before.
 
 ### Development
 
@@ -24,6 +29,8 @@ from a copy of its code: entries describe the differences from that release.
   on Firefox reads a value through their API (an evaluation on an object,
   the read of a long string) instead of sending those RDP requests itself,
   with hermetic tests against the mock's scripted evaluations (#249).
+- `tests/differential/value_matrix.py` also holds each kind with a JSON
+  form as the item of a Map and of a Set (#252).
 
 ## [1.0.1] - 2026-12-01
 

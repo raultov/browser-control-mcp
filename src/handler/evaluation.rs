@@ -60,8 +60,11 @@ const PREVIEW_KEY: &str = "__bcm_preview__";
 /// value without a JSON form, `{PREVIEW_KEY: preview, CLASS: label}`, or
 /// `{TOO_LARGE: length}` when its JSON is over `limit` (ISSUE-88). A Map
 /// is its `[key, value]` pairs, a Set or a typed array its items, an Error
-/// `{name, message, stack}`, a node `[its class]`; objects and arrays keep
-/// their own enumerable properties. A cycle is `"[Circular]"`, a getter
+/// `{name, message, stack}`, a node `[its class]`; an object or array
+/// inside it is its JSON form, as a value returned alone (`toJSON` counts:
+/// a `Date` inside a Map was `{}`, #252), and without one (a cycle, a
+/// BigInt inside) or with one over `limit`, its own enumerable properties.
+/// A cycle is `"[Circular]"`, a getter
 /// that throws `"[Thrown: message]"`, a BigInt `"10n"`, a function
 /// `"[function name]"`; at most 100 items a level, 6 levels and 500 values.
 /// `label` is how Chrome names the value: `Map(2)`, `Uint8Array(3)`,
@@ -85,6 +88,7 @@ macro_rules! previewer {
          if (v instanceof Map) return Array.from(v).slice(0, 100).map(([k, x]) => [walk(k, depth + 1), walk(x, depth + 1)]); \
          if (v instanceof Set) return Array.from(v).slice(0, 100).map(x => walk(x, depth + 1)); \
          if (ArrayBuffer.isView(v) && !(v instanceof DataView)) return Array.from(v.slice(0, 100), leaf); \
+         if (depth > 0) { let form; try { form = JSON.stringify(v); } catch (e) {} if (form !== undefined && form.length <= limit) return JSON.parse(form); } \
          if (Array.isArray(v)) return v.slice(0, 100).map(x => walk(x, depth + 1)); \
          const out = {}; for (const key of Object.keys(v).slice(0, 100)) { \
            try { out[key] = walk(v[key], depth + 1); } catch (e) { out[key] = '[Thrown: ' + ((e && e.message) || e) + ']'; } } \
@@ -584,6 +588,9 @@ mod tests {
         assert!(PREVIEW.contains("[Thrown: "));
         assert!(MEASURE.contains("bcmPreview(this, limit)"));
         assert!(!PREVIEW.contains("JSON.parse(json)"));
+        // An object inside a preview is its JSON form (#252), when it has one
+        assert!(PREVIEW.contains("form = JSON.stringify(v)"));
+        assert!(PREVIEW.contains("form.length <= limit) return JSON.parse(form)"));
         // And over the limit it is described as before
         let large = from_measured("object", Some("map"), json!({TOO_LARGE: 9}));
         assert!(large.truncated && !large.preview);
