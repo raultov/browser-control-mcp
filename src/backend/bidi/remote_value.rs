@@ -103,7 +103,7 @@ fn node_description(value: Option<&Value>) -> String {
     description
 }
 
-fn capitalised(word: &str) -> String {
+pub(crate) fn capitalised(word: &str) -> String {
     let mut chars = word.chars();
     chars
         .next()

@@ -6,7 +6,8 @@ description when there is none. Each browser hands a result over in its
 own protocol's kinds (CDP subtypes, WebDriver BiDi types), and the issues
 about them were found one kind at a time: a Map, a Set and an Error (#88),
 then a Date (#246), with a Proxy and an array-like behind it, then a Date
-inside a Map's preview (#252). Here the page is the oracle: for each kind
+inside a Map's preview (#252), then a revoked Proxy inside one, which
+throws when read (#258). Here the page is the oracle: for each kind
 with a JSON form, `value` must be what `JSON.stringify` gives in that page,
 held alone and as the item of a Map and of a Set (previewed, each item its
 JSON form), and the rest of the reply the same on both browsers; a kind
@@ -39,6 +40,7 @@ from mcp_client import Server  # noqa: E402
 from siteserver import Site  # noqa: E402
 
 EPOCH = "new Date(0)"
+REVOKED = "(() => { const r = Proxy.revocable({}, {}); r.revoke(); return r.proxy; })()"
 TOKENS = "(() => { const e = document.createElement('i'); e.className = 'a b'; return e.classList; })()"
 
 # Each kind with a JSON form: the expression, and the reply but for its
@@ -103,12 +105,27 @@ OTHER = {
     "cycle": ("(() => { const o = {n: 1}; o.self = o; return o; })()",
               {"value": {"n": 1, "self": "[Circular]"}, "type": "object", "description": "Object", "preview": True}),
     "bigint-inside": ("({n: 1n})", {"value": {"n": "1n"}, "type": "object", "description": "Object", "preview": True}),
+    # A part that throws when read is "[Thrown: <the browser's message>]"
+    # (compared as "[Thrown]": each browser words its own errors).
+    "getter-throws": ("({get g() { throw new Error('no'); }})",
+                      {"value": {"g": "[Thrown]"}, "type": "object", "description": "Object", "preview": True}),
+    "revoked-proxy": (REVOKED, {"value": None, "type": "object", "subtype": "proxy", "description": "Proxy"}),
+    "revoked-in-object": ("({p: %s})" % REVOKED,
+                          {"value": {"p": "[Thrown]"}, "type": "object", "description": "Object", "preview": True}),
+    "revoked-in-array": ("[%s]" % REVOKED, {"value": ["[Thrown]"], "type": "object", "subtype": "array",
+                                            "description": "Array(1)", "preview": True}),
+    "revoked-in-map": ("new Map([['p', %s]])" % REVOKED, {"value": [["p", "[Thrown]"]], "type": "object",
+                                                          "subtype": "map", "description": "Map(1)", "preview": True}),
+    "revoked-in-set": ("new Set([%s])" % REVOKED, {"value": ["[Thrown]"], "type": "object", "subtype": "set",
+                                                   "description": "Set(1)", "preview": True}),
 }
 
 # The cells a browser cannot answer, and why (each in the README's
 # evaluate_js notes): skipped, not failed.
 GAPS = {
     ("firefox", "date-invalid"): "Firefox cannot hand over an invalid Date: the call fails saying so",
+    ("chrome", "revoked-proxy"): "a revoked Proxy cannot be returned: Chrome reads its `then`, which throws (#257)",
+    ("firefox", "revoked-proxy"): "a revoked Proxy cannot be returned: Firefox's serialiser throws on it (#257)",
 }
 
 # The cells evaluate_on_call_frame cannot answer as evaluate_js does.
@@ -118,6 +135,17 @@ PAUSED_GAPS = {
 
 # Where --paused stops: in probeLib.log of the test site's probe-lib.js.
 BREAK_LINE = 5
+
+
+def thrown(value):
+    """`value` with each "[Thrown: ...]" as "[Thrown]"."""
+    if isinstance(value, str) and value.startswith("[Thrown: "):
+        return "[Thrown]"
+    if isinstance(value, list):
+        return [thrown(item) for item in value]
+    if isinstance(value, dict):
+        return {key: thrown(item) for key, item in value.items()}
+    return value
 
 
 def evaluate(server, expression, tool="evaluate_js"):
@@ -191,7 +219,7 @@ def main():
                 continue
             try:
                 expected, got = wanted(), evaluate(server, expression, tool)
-                ok, detail = got == expected, "got %s, wanted %s" % (json.dumps(got)[:260], json.dumps(expected)[:260])
+                ok, detail = thrown(got) == expected, "got %s, wanted %s" % (json.dumps(got)[:260], json.dumps(expected)[:260])
             except Exception as error:  # a cell that cannot run is a failure
                 ok, detail = False, str(error)[:220]
             failures += not ok

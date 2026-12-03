@@ -64,8 +64,9 @@ const PREVIEW_KEY: &str = "__bcm_preview__";
 /// inside it is its JSON form, as a value returned alone (`toJSON` counts:
 /// a `Date` inside a Map was `{}`, #252), and without one (a cycle, a
 /// BigInt inside) or with one over `limit`, its own enumerable properties.
-/// A cycle is `"[Circular]"`, a getter
-/// that throws `"[Thrown: message]"`, a BigInt `"10n"`, a function
+/// A cycle is `"[Circular]"`, a getter,
+/// or an item that throws when read (a revoked `Proxy`, #258),
+/// `"[Thrown: message]"`, a BigInt `"10n"`, a function
 /// `"[function name]"`; at most 100 items a level, 6 levels and 500 values.
 /// `label` is how Chrome names the value: `Map(2)`, `Uint8Array(3)`,
 /// `TypeError: bad`, its class.
@@ -85,14 +86,16 @@ macro_rules! previewer {
        if (typeof Node !== 'undefined' && v instanceof Node) return '[' + label(v) + ']'; \
        path.add(v); try { \
          if (v instanceof Error) return { name: v.name, message: v.message, stack: String(v.stack || '').split('\\n').slice(0, 10).join('\\n') }; \
-         if (v instanceof Map) return Array.from(v).slice(0, 100).map(([k, x]) => [walk(k, depth + 1), walk(x, depth + 1)]); \
-         if (v instanceof Set) return Array.from(v).slice(0, 100).map(x => walk(x, depth + 1)); \
+         if (v instanceof Map) return Array.from(v).slice(0, 100).map(([k, x]) => [item(k, depth + 1), item(x, depth + 1)]); \
+         if (v instanceof Set) return Array.from(v).slice(0, 100).map(x => item(x, depth + 1)); \
          if (ArrayBuffer.isView(v) && !(v instanceof DataView)) return Array.from(v.slice(0, 100), leaf); \
          if (depth > 0) { let form; try { form = JSON.stringify(v); } catch (e) {} if (form !== undefined && form.length <= limit) return JSON.parse(form); } \
-         if (Array.isArray(v)) return v.slice(0, 100).map(x => walk(x, depth + 1)); \
+         if (Array.isArray(v)) return v.slice(0, 100).map(x => item(x, depth + 1)); \
          const out = {}; for (const key of Object.keys(v).slice(0, 100)) { \
-           try { out[key] = walk(v[key], depth + 1); } catch (e) { out[key] = '[Thrown: ' + ((e && e.message) || e) + ']'; } } \
+           try { out[key] = walk(v[key], depth + 1); } catch (e) { out[key] = thrown(e); } } \
          return out; } finally { path.delete(v); } }; \
+     const thrown = e => '[Thrown: ' + ((e && e.message) || e) + ']'; \
+     const item = (x, depth) => { try { return walk(x, depth); } catch (e) { return thrown(e); } }; \
      const preview = walk(root, 0), json = JSON.stringify(preview); \
      if (json.length > limit) return { __bcm_too_large__: json.length }; \
      return { __bcm_preview__: preview, __bcm_class__: label(root) }; };"

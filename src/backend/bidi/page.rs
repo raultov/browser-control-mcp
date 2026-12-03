@@ -493,8 +493,25 @@ fn evaluation_error(error: &BidiError) -> BackendError {
         {
             BackendError::InvalidArgument(INVALID_DATE.into())
         }
+        BidiError::ProtocolError { error, message, .. }
+            if error == codes::UNKNOWN_ERROR && is_script_error(message) =>
+        {
+            BackendError::InvalidArgument(format!(
+                "Firefox could not hand over the value the expression returned or threw (its serialiser failed: '{message}'); the code ran. Return a part of it, or text, instead"
+            ))
+        }
         other => protocol_error("script.evaluate", other),
     }
+}
+
+/// Whether a protocol error's `message` is a JavaScript error Firefox's
+/// own serialiser threw handing a value over (`TypeError: illegal operation
+/// attempted on a revoked proxy`, #257), which reads as the agent's code
+/// failing in a raw protocol error otherwise.
+fn is_script_error(message: &str) -> bool {
+    message.split_once(": ").is_some_and(|(name, _)| {
+        name.ends_with("Error") && name.chars().all(|c| c.is_ascii_alphabetic())
+    })
 }
 
 /// Reads a value held by a handle as it is (for those without a JSON form:
@@ -568,7 +585,9 @@ async fn measured(tab: &Tab, remote: &Value) -> Result<Evaluation, BackendError>
         "resultOwnership": "none",
     });
     let reply = command(tab, "script.callFunction", params).await?;
-    thrown(&reply)?;
+    if is_exception(&reply) {
+        return Ok(unread(kind.unwrap_or("object")));
+    }
     let read = &reply["result"];
     if let Some(described @ ("symbol" | "function")) = kind {
         let text = read["value"].as_str().unwrap_or(described);
@@ -580,6 +599,18 @@ async fn measured(tab: &Tab, remote: &Value) -> Result<Evaluation, BackendError>
     };
     let subtype = kind.and_then(subtype_of);
     Ok(evaluation::from_measured("object", subtype, json))
+}
+
+/// What stands for an object of BiDi type `kind` whose read in the page
+/// threw: a read that throws is the server's, not the agent's code, so the
+/// value is described, as on Chrome (#258), by its kind alone (its length,
+/// unread, is unknown).
+fn unread(kind: &str) -> Evaluation {
+    let name = match kind {
+        "typedarray" => "TypedArray".to_string(),
+        other => remote_value::capitalised(other),
+    };
+    Evaluation::described("object", subtype_of(kind), &name)
 }
 
 /// The value of a `script.evaluate` reply, or its exception as an error.
@@ -1115,6 +1146,25 @@ mod tests {
                 .to_string()
                 .contains("protocol error")
         );
+    }
+
+    /// #257 (Firefox): a value Firefox's serialiser throws on (a revoked
+    /// Proxy) fails saying the value could not be handed over and the code
+    /// ran, with the serialiser's error, not as a raw protocol error.
+    #[test]
+    fn a_value_firefox_cannot_hand_over_is_worded() {
+        let error = BidiError::ProtocolError {
+            error: "unknown error".into(),
+            message: "TypeError: illegal operation attempted on a revoked proxy".into(),
+            stacktrace: None,
+        };
+        let text = evaluation_error(&error).to_string();
+        assert!(
+            text.starts_with("Firefox could not hand over the value the expression returned or threw (its serialiser failed: 'TypeError: illegal operation attempted on a revoked proxy'); the code ran."),
+            "{text}"
+        );
+        assert!(!is_script_error("something else: Error"));
+        assert!(!is_script_error("Browser Error: x"));
     }
 
     /// ISSUE-81 (Firefox): a newline typed as a key (in a textarea or

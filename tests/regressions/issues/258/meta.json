@@ -1,0 +1,10 @@
+{
+ "number": 258,
+ "title": "evaluate_js on Firefox fails with a TypeError when the returned array, Map or Set holds a revoked Proxy",
+ "family": "other",
+ "command": [
+  "repro_revoked_proxy_array.py"
+ ],
+ "bug_regex": "BUG: the code threw nothing, but evaluate_js failed",
+ "exit_on_bug": true
+}

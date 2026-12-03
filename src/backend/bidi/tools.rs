@@ -2891,6 +2891,35 @@ mod tests {
         ts::stop(&handler).await;
     }
 
+    /// #258 (Firefox): a read of the result that throws in the page is the
+    /// server's, not the agent's code: the value is described, as on
+    /// Chrome, and the call does not fail.
+    #[tokio::test]
+    async fn a_read_that_throws_describes_the_value() {
+        // Given an array whose read throws (a revoked Proxy inside)
+        let mock = MockFirefox::start(false).await.unwrap();
+        mock.bidi().respond_with("script.evaluate", |_| {
+            evaluate_success(json!({"type": "array", "handle": "h1"}))
+        });
+        mock.bidi().respond_with("script.callFunction", |_| {
+            let error = json!({"type": "error", "handle": "e1"});
+            let details = json!({"text": "TypeError: illegal operation attempted on a revoked proxy", "lineNumber": 0, "columnNumber": 1145, "exception": error, "stackTrace": {"callFrames": []}});
+            json!({"type": "success", "result": {"type": "exception", "exceptionDetails": details, "realm": "r1"}})
+        });
+        let handler = ts::handler(&mock);
+        // When evaluate_js returns it
+        let args = json!({"expression": "[p]"});
+        let reply = evaluate_js(call("evaluate_js", args), &handler)
+            .await
+            .unwrap();
+        // Then it is described, without a length the server does not know
+        let body: Value = serde_json::from_str(&ts::text(&reply)).unwrap();
+        let described =
+            json!({"value": null, "type": "object", "subtype": "array", "description": "Array"});
+        assert_eq!(body, described);
+        ts::stop(&handler).await;
+    }
+
     /// #121 (Firefox): `user_gesture: true` runs the expression with user
     /// activation (`userActivation`, also when it runs as an async
     /// function); without it, and for the server's own reads, none is sent.

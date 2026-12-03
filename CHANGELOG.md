@@ -30,11 +30,27 @@ from a copy of its code: entries describe the differences from that release.
   same-origin iframe, reached with `>>>`, as it refuses those of frames of
   another origin: it pressed in one document and released in the other,
   and answered `Dragged` (#256).
+- `evaluate_js`: a revoked `Proxy` inside a returned array, Map or Set is
+  `"[Thrown: ...]"` in the preview, as inside an object, on both browsers:
+  on Firefox the server's own preview code threw and the call failed, and
+  on Chrome the array was described without its items (#258). On Firefox,
+  a read of a value that throws in the page describes the value, as on
+  Chrome, instead of failing the call.
+
+### Changed
+
+- README: a revoked `Proxy` cannot be returned by `evaluate_js` on either
+  browser (Chrome reads its `then`, Firefox's serialiser fails on it): the
+  call fails with that `TypeError`, and on Firefox the error now says the
+  value could not be handed over and the code ran (#257).
 
 ### Development
 
 - `tests/differential/pipelined_matrix.py`: clicks and keys sent at once
   must each reach the page (#254).
+- `tests/differential/value_matrix.py`: a getter that throws, a revoked
+  `Proxy` alone (skipped, saying why) and inside an object, an array, a
+  Map and a Set (#257, #258).
 
 ## [1.0.2] - 2026-12-02
 

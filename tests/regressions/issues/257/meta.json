@@ -1,0 +1,11 @@
+{
+ "number": 257,
+ "title": "evaluate_js fails with a TypeError when the code returns a revoked Proxy (both browsers)",
+ "family": "other",
+ "command": [
+  "repro_revoked_proxy_value.py",
+  "chrome"
+ ],
+ "bug_regex": "BUG: the code threw nothing, but evaluate_js failed",
+ "exit_on_bug": true
+}
