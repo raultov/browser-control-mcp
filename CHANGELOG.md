@@ -8,7 +8,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 `browser-control-mcp` is the successor of `chrome-debug-mcp` 1.5.6 and starts
 from a copy of its code: entries describe the differences from that release.
 
-## [Unreleased]
+## [1.0.3] - 2026-12-03
+
+Fixes for the issues filed against 1.0.2 (#254 to #259). Input actions
+sent at once act one after another, and a click checks its element again
+with the mouse on it, so the press reaches the element the reply names.
+`drag` refuses an element of a same-origin iframe and one of the page as
+two documents. In `evaluate_js`, a revoked `Proxy` inside a returned
+value is `"[Thrown: ...]"` on both browsers; returned alone, the call
+fails with the browser's error (documented). On Firefox a console call
+made without arguments reads as on Chrome. Some replies change: a
+preview holding a revoked `Proxy` on Chrome (described before), a
+console call that prints nothing on Firefox (no longer listed), and a
+click on an element that moved under the mouse (followed, or refused).
 
 ### Fixed
 
