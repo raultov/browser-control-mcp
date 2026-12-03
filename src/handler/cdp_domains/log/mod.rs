@@ -628,6 +628,24 @@ pub(crate) fn canonical_level(level: &str) -> String {
     }
 }
 
+/// The text of a console call made without arguments, as Chrome reports
+/// it: `console.trace()` is `console.trace`, as are `assert`, `group`,
+/// `groupCollapsed`, `groupEnd` and `clear`. `None` for any other method
+/// (`console.log()`, `console.table()`): it prints nothing, and Chrome
+/// reports no message for it. Firefox reports these calls with no text
+/// (#259); its counters and timers have a text of their own.
+pub(crate) fn bare_call_text(method: &str) -> Option<String> {
+    const NAMED: [&str; 6] = [
+        "trace",
+        "assert",
+        "group",
+        "groupCollapsed",
+        "groupEnd",
+        "clear",
+    ];
+    NAMED.contains(&method).then(|| format!("console.{method}"))
+}
+
 /// The URL of a new top-level document (`Page.frameNavigated` of the main
 /// frame, which Chrome sends at commit, before the page's scripts run).
 pub(crate) fn main_frame_commit<'a>(method: &str, params: &'a Value) -> Option<&'a str> {

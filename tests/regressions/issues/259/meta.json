@@ -1,0 +1,10 @@
+{
+ "number": 259,
+ "title": "get_console_logs on Firefox lists console.trace() and console.assert(false) with no text",
+ "family": "other",
+ "command": [
+  "repro_console_trace_empty.py"
+ ],
+ "bug_regex": "BUG: console messages listed with no text",
+ "exit_on_bug": true
+}

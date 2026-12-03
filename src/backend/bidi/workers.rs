@@ -19,7 +19,7 @@
 //! ended`).
 
 use crate::handler::cdp_domains::log::{
-    Channel, ConsoleMessage, array_preview, canonical_level, object_preview, quoted,
+    Channel, ConsoleMessage, array_preview, bare_call_text, canonical_level, object_preview, quoted,
 };
 use crate::util::bounded::BoundedMap;
 use crate::util::json::str_field;
@@ -153,7 +153,9 @@ impl WorkerConsole {
                     _ => time,
                 })
             }
-            "groupEnd" if printed.is_empty() => None,
+            // A call without arguments is named as on Chrome, or is no
+            // message (#259).
+            _ if printed.is_empty() => bare_call_text(level),
             _ => Some(printed.join(" ")),
         }
     }
@@ -304,6 +306,21 @@ mod tests {
     /// 160), read as the page's do: arguments previewed, the level in the
     /// console's words, the script and its 1-based line, and a service
     /// worker's marked as its.
+    /// #259 (Firefox): a worker's console call made without arguments is
+    /// named as Chrome names it, or is no message when it prints nothing.
+    #[test]
+    fn bare_worker_calls_read_as_on_chrome() {
+        let mut console = WorkerConsole::default();
+        let mut bare = |level: &str, stamp: f64| {
+            let call = serde_json::json!({"level": level, "arguments": [], "timeStamp": stamp, "filename": "http://a/w.js", "lineNumber": 2});
+            console.message(DEDICATED, &call).map(|m| m.text)
+        };
+        assert_eq!(bare("trace", 1.0).as_deref(), Some("console.trace"));
+        assert_eq!(bare("groupEnd", 2.0).as_deref(), Some("console.groupEnd"));
+        assert_eq!(bare("log", 3.0), None);
+        assert_eq!(bare("count", 4.0).as_deref(), Some("default: 1"));
+    }
+
     #[test]
     fn worker_messages_read_as_the_pages() {
         // Given a dedicated worker's console.warn with an object and its
@@ -425,8 +442,9 @@ mod tests {
     }
 
     /// #213: the targets send a timer's time empty: it is read from the
-    /// stamps, as Firefox's text on the page gives it; `console.time` and
-    /// an empty `console.groupEnd` print nothing.
+    /// stamps, as Firefox's text on the page gives it; `console.time`
+    /// prints nothing, and an empty `console.groupEnd` reads as on Chrome
+    /// (#259).
     #[test]
     fn timers_read_as_firefox_prints_them() {
         // When a worker times, ends an unknown timer and groups
@@ -452,7 +470,7 @@ mod tests {
                 line("timeend", "t: 12.51ms - timer ended"),
                 line("timeend", "t"),
                 line("group", "g"),
-                None,
+                line("groupend", "console.groupEnd"),
             ]
         );
     }

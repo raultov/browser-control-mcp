@@ -842,11 +842,23 @@ outside it, it is not.
   of them (the worker a copy names, an exception without its value, the
   millisecond and first line Firefox stamps on both its copies, the
   worker and microsecond stamp of what Firefox sends again each time it
-  announces a worker), never by a message's text alone. Not promised:
+  announces a worker), never by a message's text alone. A console call
+  has the text Chrome's console gives it: made without arguments,
+  `console.trace()`, `console.assert(false)`, `console.group()` and
+  `console.groupCollapsed()` read `console.trace` and so on, and one that
+  prints nothing (`console.log()`, `console.table()`) is no message and is
+  not listed (Chrome reports none); `console.log('')` is listed with the
+  empty text it logged. Not promised:
   - the same words on both browsers. Each words its own messages
     (`Uncaught str` and `uncaught exception: str`, a `TypeError`'s text,
     the names in a stack), and only Chrome gives an error's `cause`
     chain. The feature matrix states the differences known;
+  - the same level: it is each browser's name for the call (Chrome's
+    `startgroup` is Firefox's `group`, and Chrome's `log` for
+    `console.timeLog` Firefox's `timelog`);
+  - a call a browser does not report: on Firefox, a page's
+    `console.groupEnd()` and `console.clear()` (its workers' are listed);
+    on Chrome, `console.countReset()`;
   - on Firefox, a message's final form while its second copy is on its
     way: for some milliseconds after an error it can read without
     `(in promise)`, with BiDi's stack and a whole-millisecond timestamp.
@@ -1113,6 +1125,9 @@ Set), and `navigation_matrix.py`: each way a tab gets its document
 (a URL, a redirect, a reload, a move back or forward, to another document
 or within the same one, a page holding an `<object>`) must answer the
 status the server gave it, with the note from 400 up, and
+`console_matrix.py`: each console method, called with and without
+arguments, must be listed with the text Chrome's console gives it, or not
+at all when it prints nothing, and
 `pipelined_matrix.py`: calls sent at once to `emulate`, `set_offline`,
 `mock_route`, `remove_route`, `open_tab`, `close_tab` and `cookies` must
 each answer and each hold, and clicks and keys sent at once must each

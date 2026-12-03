@@ -4,7 +4,7 @@
 
 use super::session::{FirefoxTabs, GeolocationGrants};
 use crate::handler::NetworkRequest;
-use crate::handler::cdp_domains::log::ConsoleMessage;
+use crate::handler::cdp_domains::log::{ConsoleMessage, bare_call_text};
 use crate::util::json::{opt_string, str_field, string_or_empty};
 use crate::util::sync::{read, write};
 use bidi_browser_lite::{BrowserClient, WsResponse};
@@ -196,6 +196,9 @@ async fn on_browsing_context(
 /// Keeps a console message in the tab owning the event's context; a
 /// CORS block it reports marks the request (see [`cors_block`]).
 async fn on_log(params: &Value, state: &PumpState) {
+    if prints_nothing(params) {
+        return;
+    }
     let message = console_message(params);
     if let Some((url, reason)) = cors_block(&message.text)
         && let Some(network) = tab_part(state, params, |t| t.network.clone())
@@ -510,16 +513,36 @@ fn args_text(params: &Value) -> Option<String> {
     Some(printed?.join(" "))
 }
 
+/// The console methods whose text Firefox writes (the count or the time
+/// after the label), not their arguments (ISSUE-80).
+const OWN_TEXT: [&str; 4] = ["count", "countReset", "timeEnd", "timeLog"];
+
 /// The text of a `log.entryAdded`: its arguments as Chrome prints them,
 /// except for `console.count` and the timers, whose arguments are only the
-/// label: Firefox's text has the count or the time (ISSUE-80).
+/// label: Firefox's text has the count or the time (ISSUE-80). A call made
+/// without arguments is named as Chrome names it (`console.trace`, #259).
 fn console_text(params: &Value) -> String {
-    const OWN_TEXT: [&str; 4] = ["count", "countReset", "timeEnd", "timeLog"];
-    let own = str_field(params, "method").is_some_and(|method| OWN_TEXT.contains(&method));
-    match own {
-        true => string_or_empty(params, "text"),
-        false => args_text(params).unwrap_or_else(|| string_or_empty(params, "text")),
+    let method = str_field(params, "method").unwrap_or_default();
+    if OWN_TEXT.contains(&method) {
+        return string_or_empty(params, "text");
     }
+    if is_bare_call(params) {
+        return bare_call_text(method).unwrap_or_default();
+    }
+    args_text(params).unwrap_or_else(|| string_or_empty(params, "text"))
+}
+
+/// Whether a `log.entryAdded` is a console call made without arguments.
+fn is_bare_call(params: &Value) -> bool {
+    let args = params.get("args").and_then(Value::as_array);
+    str_field(params, "type") == Some("console") && args.is_some_and(Vec::is_empty)
+}
+
+/// Whether a `log.entryAdded` is a console call that prints nothing
+/// (`console.log()`): no message, as Chrome reports none (#259).
+fn prints_nothing(params: &Value) -> bool {
+    let method = str_field(params, "method").unwrap_or_default();
+    is_bare_call(params) && !OWN_TEXT.contains(&method) && bare_call_text(method).is_none()
 }
 
 /// A BiDi remote value as the console prints it: at the top level strings
@@ -872,6 +895,38 @@ mod tests {
         assert_eq!(messages.len(), 1);
         assert!(messages[0].text.contains("hello from probe"));
         assert_eq!(messages[0].source, "console-api");
+    }
+
+    /// #259 (Firefox): a console call made without arguments is named as
+    /// Chrome names it (`console.trace`, `console.assert`), or, when it
+    /// prints nothing (`console.log()`), is no message, as on Chrome; a
+    /// call with arguments, and a bare counter, keep their text.
+    #[test]
+    fn bare_console_calls_read_as_on_chrome() {
+        // Given console calls made without arguments, as Firefox reports them
+        let bare = |method: &str, text: &str| {
+            json!({"type": "console", "method": method, "level": "info", "text": text,
+            "args": [], "source": {"realm": "r", "context": "c"}, "timestamp": 1})
+        };
+        // Then trace, assert and group are named, log prints nothing
+        assert_eq!(console_message(&bare("trace", "")).text, "console.trace");
+        assert_eq!(console_message(&bare("assert", "")).text, "console.assert");
+        assert_eq!(console_message(&bare("group", "")).text, "console.group");
+        assert!(!prints_nothing(&bare("trace", "")));
+        assert!(prints_nothing(&bare("log", "")));
+        assert!(prints_nothing(&bare("table", "")));
+        // And a bare counter, a call with arguments and an error keep theirs
+        assert!(!prints_nothing(&bare("count", "default: 1")));
+        assert_eq!(
+            console_message(&bare("count", "default: 1")).text,
+            "default: 1"
+        );
+        let with_label = json!({"type": "console", "method": "trace", "level": "debug", "text": "T1",
+            "args": [{"type": "string", "value": "T1"}], "source": {"realm": "r", "context": "c"}, "timestamp": 1});
+        assert_eq!(console_message(&with_label).text, "T1");
+        let error = json!({"type": "javascript", "level": "error", "text": "Error: x",
+            "source": {"realm": "r", "context": "c"}, "timestamp": 1});
+        assert!(!prints_nothing(&error));
     }
 
     /// ISSUE-80 (Firefox): `console.count` and `console.timeEnd` keep

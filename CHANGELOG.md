@@ -36,6 +36,12 @@ from a copy of its code: entries describe the differences from that release.
   on Chrome the array was described without its items (#258). On Firefox,
   a read of a value that throws in the page describes the value, as on
   Chrome, instead of failing the call.
+- `get_console_logs` on Firefox: `console.trace()`, `console.assert(false)`,
+  `console.group()` and `console.groupCollapsed()` without arguments read
+  `console.trace` and so on, as on Chrome, instead of an empty text, and a
+  call that prints nothing (`console.log()`, `console.table()`) is not
+  listed, as Chrome reports none; a worker's `console.groupEnd()` reads
+  `console.groupEnd` (#259).
 
 ### Changed
 
@@ -43,6 +49,10 @@ from a copy of its code: entries describe the differences from that release.
   browser (Chrome reads its `then`, Firefox's serialiser fails on it): the
   call fails with that `TypeError`, and on Firefox the error now says the
   value could not be handed over and the code ran (#257).
+- README: the console calls each browser does not report (on Firefox a
+  page's `console.groupEnd()` and `console.clear()`, on Chrome
+  `console.countReset()`), and the level of a call, each browser's name
+  for it.
 
 ### Development
 
@@ -51,6 +61,10 @@ from a copy of its code: entries describe the differences from that release.
 - `tests/differential/value_matrix.py`: a getter that throws, a revoked
   `Proxy` alone (skipped, saying why) and inside an object, an array, a
   Map and a Set (#257, #258).
+- `tests/differential/console_matrix.py` (in `make e2e`), after #75, #80
+  and #259: each console method, called with and without arguments, must
+  be listed with the text Chrome's console gives it, or not at all when it
+  prints nothing, on both browsers.
 
 ## [1.0.2] - 2026-12-02
 
