@@ -8,7 +8,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 `browser-control-mcp` is the successor of `chrome-debug-mcp` 1.5.6 and starts
 from a copy of its code: entries describe the differences from that release.
 
-## [Unreleased]
+## [1.0.4] - 2026-12-03
+
+`--idle-timeout` (#260): the browsers the server launched headless, on a
+fresh profile, are closed after a time with no tool call and launched
+again when a call needs one; the first call to reach the instance says
+so. Off by default: nothing changes without the flag, except that
+`list_instances` shows the current port and profile of a secondary or
+Firefox instance.
 
 ### Added
 
