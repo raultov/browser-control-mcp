@@ -3,8 +3,10 @@
 An MCP client may pipeline its requests, and the server runs them as they
 come, side by side. Each tool that keeps state for a tab (its emulation,
 its offline switch, its routes, its tabs, its cookies) must then keep what
-every call answered it did: the issues of this family were found one at a
-time (#195, #226, #231, #237; and state composed wrongly in #187, #190).
+every call answered it did, and the input tools, which share the mouse and
+keyboard, must each act: the issues of this family were found one at a
+time (#195, #226, #231, #237, #254; and state composed wrongly in #187,
+#190).
 Each case sends a batch at once, then checks that every call answered,
 that calls setting different things all hold, and, for calls setting the
 same thing, that one of them holds (README, `emulate`: calls sent at once
@@ -171,6 +173,25 @@ def cookies(server, browser, site):
     return not missing, "missing %s in %r" % (missing, jar)
 
 
+def input_actions(server, browser, site):
+    """Input actions sent at once each reach the page, one after another:
+    every click a call answered is counted, every key typed (#254: on
+    Chrome the presses of clicks sent at once interleaved, and the page
+    counted fewer)."""
+    value(server, "(() => { const b = document.createElement('button'); b.id = 'pipe-b'; b.textContent = 'b';"
+                  " b.onclick = () => { window.pipeN = (window.pipeN || 0) + 1; };"
+                  " const i = document.createElement('input'); i.id = 'pipe-i';"
+                  " document.body.prepend(b, i); return true; })()")
+    clicks = at_once(server, [("click_element", {"selector": "#pipe-b"}) for _ in range(BATCH * 2)])
+    keys = at_once(server, [("press_key", {"selector": "#pipe-i", "key": "a"}) for _ in range(BATCH)])
+    if failed(clicks + keys):
+        return False, "; ".join(failed(clicks + keys))
+    counted, typed = value(server, "window.pipeN"), value(server, "document.getElementById('pipe-i').value")
+    ok = counted == len(clicks) and typed == "a" * len(keys)
+    return ok, "%d clicks answered, the page counted %s; %d keys answered, the field holds %r" % (
+        len(clicks), counted, len(keys), typed)
+
+
 CASES = {
     "emulate-keys": emulate_keys,
     "emulate-same": emulate_same,
@@ -178,6 +199,7 @@ CASES = {
     "routes": routes,
     "tabs": tabs,
     "cookies": cookies,
+    "input-actions": input_actions,
 }
 
 # The cases a browser cannot run, and why: skipped, not failed.

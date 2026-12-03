@@ -1210,6 +1210,9 @@ pub(crate) struct BrowserSession {
     /// The browser connection the tabs' `Fetch` sessions run over, made on
     /// first use (see [`Self::fetch_client`]).
     fetch_connection: Arc<Mutex<Option<cdp_browser_lite::BrowserClient>>>,
+    /// The instance's mouse and keyboard, held by one input action at a
+    /// time (see `registry::input_turn`, #254).
+    pub(crate) input: Arc<Mutex<()>>,
 }
 
 impl BrowserSession {
@@ -1280,6 +1283,7 @@ impl BrowserSession {
             frames: Default::default(),
             downloads: Default::default(),
             fetch_connection: Default::default(),
+            input: Default::default(),
         }
     }
 

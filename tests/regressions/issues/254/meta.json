@@ -1,0 +1,11 @@
+{
+ "number": 254,
+ "title": "click_element on Chrome: calls sent at once each report success, but the page receives fewer clicks",
+ "family": "other",
+ "command": [
+  "repro_concurrent_clicks.py",
+  "5"
+ ],
+ "bug_regex": "BUG: click_element reported \\d+ successful clicks, the page counted",
+ "exit_on_bug": true
+}

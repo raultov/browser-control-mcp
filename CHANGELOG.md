@@ -8,6 +8,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 `browser-control-mcp` is the successor of `chrome-debug-mcp` 1.5.6 and starts
 from a copy of its code: entries describe the differences from that release.
 
+## [Unreleased]
+
+### Fixed
+
+- `click_element`, and the other input tools, sent at once (an MCP client
+  may pipeline its calls) act one after another, in the order they came:
+  on Chrome the presses and releases of clicks sent at once interleaved,
+  and the page counted fewer clicks than the calls answered (20 calls, 8
+  to 11 clicks). The instance's mouse and keyboard are held by one action
+  at a time, with its wait for the page to settle (#254).
+
+### Development
+
+- `tests/differential/pipelined_matrix.py`: clicks and keys sent at once
+  must each reach the page (#254).
+
 ## [1.0.2] - 2026-12-02
 
 Fixes for the issues filed against 1.0.1 (#249 to #253). On Firefox, a

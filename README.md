@@ -265,7 +265,9 @@ see the note.
 After `click_element`, `hover`, `drag`, `fill_input`, `fill_form` and
 `press_key` the server waits for the page to settle before answering: until its DOM
 stays unchanged for 50 ms (style changes, often animations, aside) and the
-requests the action started finished, at most 1 s, on both browsers. An
+requests the action started finished, at most 1 s, on both browsers.
+These actions share the instance's mouse and keyboard: sent at once, they
+run one after another, in the order they came, each with its own wait. An
 action nothing reacts to costs those 50 ms and keeps its reply; otherwise
 the reply adds `The page reacted (the DOM changed, 1 request(s)) and settled
 after 134 ms.`, or says the page was still changing after 1 s. A click that
@@ -1105,7 +1107,8 @@ or within the same one, a page holding an `<object>`) must answer the
 status the server gave it, with the note from 400 up, and
 `pipelined_matrix.py`: calls sent at once to `emulate`, `set_offline`,
 `mock_route`, `remove_route`, `open_tab`, `close_tab` and `cookies` must
-each answer and each hold, and `headers.py`:
+each answer and each hold, and clicks and keys sent at once must each
+reach the page, and `headers.py`:
 credential request, response and cookie headers are hidden and standard
 ones shown, by default and in one request's details, and `secrets.py`:
 a secret the page writes through its encoders into 34 places a tool reads

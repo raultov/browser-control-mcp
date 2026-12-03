@@ -494,6 +494,7 @@ async fn dispatch(
     if !INPUT_TOOLS.contains(&params.name.as_str()) {
         return run(&entry, browser, params, handler).await;
     }
+    let _turn = input_turn(handler, browser, &target_args(&params)).await;
     if let Some(paused) = paused_target(handler, browser, &params).await {
         return Err(CallToolError::from_message(debugging::paused_input(
             &params.name,
@@ -523,6 +524,33 @@ async fn run(
             params.name
         ))),
     }
+}
+
+/// The mouse and keyboard of the instance `ids` address, held while an
+/// input action runs and its page settles: input actions sent at once act
+/// one after another, in the order they came, as one hand would. On Chrome
+/// the presses and releases of clicks sent at once interleaved, and the
+/// page counted fewer clicks than the calls answered (#254); each reply's
+/// note on how the page reacted is its own action's too. `None` when the
+/// instance cannot be resolved (the tool reports why).
+async fn input_turn(
+    handler: &McpHandler,
+    browser: BrowserKind,
+    ids: &TargetArgs,
+) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+    let input = match browser {
+        BrowserKind::Chrome => handler
+            .session(ids.instance_id.clone())
+            .await
+            .ok()?
+            .input
+            .clone(),
+        BrowserKind::Firefox => {
+            let session = handler.firefox(ids.instance_id.as_deref()).await.ok()?;
+            session.input.clone()
+        }
+    };
+    Some(input.lock_owned().await)
 }
 
 /// The `instance_id` / `tab_id` a call addresses.
@@ -1607,6 +1635,35 @@ The page reacted (the DOM changed) and settled after ",
             );
             assert_eq!(noted, mutations > 0, "{text}");
         }
+    }
+
+    /// #254 (Chrome): input actions sent at once act one after another:
+    /// each click's press and release come before the next click's press,
+    /// so the page gets every click the calls answered.
+    #[tokio::test]
+    async fn input_actions_sent_at_once_act_one_after_another() {
+        use crate::handler::cdp_domains::tests::{mock_handler, spawn_recording_mock};
+        // Given a page with a button
+        let mock = spawn_recording_mock().await;
+        mock.respond_with("Runtime.evaluate", |params| page_reacting(params, 0));
+        let handler = mock_handler(mock.http_port);
+        // When three clicks are sent at once
+        let click = || {
+            call(
+                &handler,
+                params("click_element", serde_json::json!({"selector": "#b"})),
+            )
+        };
+        let (a, b, c) = tokio::join!(click(), click(), click());
+        assert!(a.is_ok() && b.is_ok() && c.is_ok());
+        // Then each press is followed by its release before the next press
+        let buttons: Vec<String> = mock
+            .commands_named("Input.dispatchMouseEvent")
+            .iter()
+            .filter_map(|c| c.params["type"].as_str().map(str::to_string))
+            .filter(|kind| kind != "mouseMoved")
+            .collect();
+        assert_eq!(buttons, ["mousePressed", "mouseReleased"].repeat(3));
     }
 
     /// ISSUE-65 (Chrome): a handler that pauses in the debugger after an

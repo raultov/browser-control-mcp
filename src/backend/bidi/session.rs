@@ -417,6 +417,9 @@ pub(crate) struct FirefoxSession {
     pub(crate) frames: crate::handler::frames::FrameTables,
     /// The files the instance's pages downloaded, and where (#77).
     pub(crate) downloads: Arc<tokio::sync::Mutex<crate::handler::downloads::DownloadState>>,
+    /// The instance's mouse and keyboard, held by one input action at a
+    /// time (see `registry::input_turn`, #254).
+    pub(crate) input: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl FirefoxSession {
@@ -441,6 +444,7 @@ impl FirefoxSession {
             pump_client: RwLock::new(None),
             crashed: Default::default(),
             frames: Default::default(),
+            input: Default::default(),
         }
     }
 
