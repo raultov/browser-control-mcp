@@ -70,6 +70,27 @@ impl DragTool {
         crate::handler::frames::one_frame([self.from.as_str(), self.to.as_str()]).map(|_| ())
     }
 
+    /// The snippet telling whether `from` and `to` are in two documents
+    /// of the frame the drag runs in ([`Self::check_documents`]).
+    pub(crate) fn documents_check(&self) -> String {
+        crate::util::js::in_two_documents(&self.from, &self.to)
+    }
+
+    /// Refuses `from` and `to` the page found in two documents (`apart`,
+    /// from [`Self::documents_check`]): a same-origin iframe's element,
+    /// reached with `>>>`, and the page's are not told apart by their
+    /// selectors as a frame of another origin's are (`fN`), and a drag
+    /// presses and releases in one document (#256).
+    pub(crate) fn check_documents(&self, apart: &serde_json::Value) -> Result<(), CallToolError> {
+        if apart != &json!(true) {
+            return Ok(());
+        }
+        Err(CallToolError::from_message(format!(
+            "'{}' and '{}' are in different documents (an iframe's and the page's, or two iframes'): a drag presses and releases in one document; nothing was dragged.",
+            self.from, self.to
+        )))
+    }
+
     /// The viewport point to drop on, from the drop-point snippet
     /// (`util::js::drop_point`), or why there is none. The target is not
     /// scrolled: that could take the element to drag out of view.
@@ -95,6 +116,8 @@ impl DragTool {
             crate::handler::args_and_target(params, handler, ids, |a: &Self| Some(a.from.clone()))
                 .await?;
         args.check_frames()?;
+        let apart = crate::handler::snippet_value(&target, &args.documents_check()).await?;
+        args.check_documents(&apart)?;
         let settled = json!({"expression": crate::util::js::ANIMATIONS_DONE, "awaitPromise": true, "returnByValue": true});
         crate::handler::send_or(&target, "Runtime.evaluate", settled, "CDP Error").await?;
         let start = super::click_element::checked_point(&target, &args.from, "dragged").await?;
@@ -205,6 +228,36 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("'#far' is outside the viewport"), "{error}");
+        assert!(mock.commands_named("Input.dispatchMouseEvent").is_empty());
+    }
+
+    /// #256: 'from' in a same-origin iframe (reached with `>>>`) and 'to'
+    /// in the page are refused as two documents, as the page tells them,
+    /// before anything is checked, moved or pressed.
+    #[tokio::test]
+    async fn a_drag_across_two_documents_is_refused() {
+        // Given a page answering that the two elements are in two documents
+        let mock = spawn_recording_mock().await;
+        mock.respond_with(
+            "Runtime.evaluate",
+            |_| json!({"result": {"result": {"type": "boolean", "value": true}}}),
+        );
+        let handler = mock_handler(mock.http_port);
+        // When one is dragged onto the other
+        let args = json!({"from": "#fr >>> #x", "to": "#dst"});
+        let error = DragTool::handle(call("drag", args), &handler)
+            .await
+            .unwrap_err()
+            .to_string();
+        // Then it fails naming both, after the one check
+        assert_eq!(
+            error,
+            "'#fr >>> #x' and '#dst' are in different documents (an iframe's and the page's, or two iframes'): a drag presses and releases in one document; nothing was dragged."
+        );
+        let checks = mock.commands_named("Runtime.evaluate");
+        assert_eq!(checks.len(), 1);
+        let expression = checks[0].params["expression"].as_str().unwrap_or_default();
+        assert!(expression.contains("ownerDocument !== b.ownerDocument"));
         assert!(mock.commands_named("Input.dispatchMouseEvent").is_empty());
     }
 

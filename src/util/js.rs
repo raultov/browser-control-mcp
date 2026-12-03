@@ -265,6 +265,17 @@ const ELEMENT_BOX: &str = "let win = el.ownerDocument.defaultView; \
     } \
     return { status: 'ok', x: at.left, y: at.upper, width: at.width, height: at.height, cut: at.cut };";
 
+/// Whether the elements `a` and `b` name are in two documents, such as a
+/// same-origin iframe's (reached with `>>>`) and the page's: `true` or
+/// `false`, and `false` when either names nothing (the tool then says so).
+pub fn in_two_documents(a: &str, b: &str) -> String {
+    format!(
+        "(function() {{ {RESOLVE} const a = resolve({}), b = resolve({}); return !!(a && b && a.ownerDocument !== b.ownerDocument); }})()",
+        string_literal(a),
+        string_literal(b)
+    )
+}
+
 /// The viewport centre of the first element matching `selector`, where
 /// `drag` drops: `{status: 'ok', x, y}` in the top window (offset by the
 /// frames it is in), or `missing`, `hidden` or `outside`. Nothing is

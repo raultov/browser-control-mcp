@@ -1,0 +1,10 @@
+{
+ "number": 256,
+ "title": "drag: a source in a same-origin iframe (`>>>`) and a target in the page are not refused as two documents",
+ "family": "other",
+ "command": [
+  "repro_drag_two_docs.py"
+ ],
+ "bug_regex": "BUG: drag accepted selectors of two documents",
+ "exit_on_bug": true
+}

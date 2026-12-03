@@ -766,6 +766,9 @@ impl OnTab<'_> {
     /// script along the rest of the path (`util::js::DRAG_ARM`): Firefox's
     /// WebDriver input never drops it and leaves the page mid-drag.
     pub(crate) async fn drag(&self, args: &DragTool) -> ToolResult {
+        let documents = args.documents_check();
+        let checking = page::run_snippet(self.tab, &documents);
+        args.check_documents(&unless_paused(self.session, self.id, "drag", checking).await?)?;
         let settling = page::run_snippet(self.tab, crate::util::js::ANIMATIONS_DONE);
         unless_paused(self.session, self.id, "drag", settling).await?;
         let start = self.point(&args.from, "dragged").await?;

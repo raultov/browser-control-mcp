@@ -18,6 +18,10 @@ from a copy of its code: entries describe the differences from that release.
   and the page counted fewer clicks than the calls answered (20 calls, 8
   to 11 clicks). The instance's mouse and keyboard are held by one action
   at a time, with its wait for the page to settle (#254).
+- `drag` refuses a `from` and a `to` in two documents when one is in a
+  same-origin iframe, reached with `>>>`, as it refuses those of frames of
+  another origin: it pressed in one document and released in the other,
+  and answered `Dragged` (#256).
 
 ### Development
 
