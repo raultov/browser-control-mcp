@@ -7,6 +7,7 @@ pub(crate) mod dialogs;
 pub(crate) mod downloads;
 pub(crate) mod evaluation;
 pub(crate) mod frames;
+pub(crate) mod idle;
 pub(crate) mod insights;
 pub(crate) mod interruption;
 pub(crate) mod issues;
@@ -1819,6 +1820,9 @@ pub struct McpHandler {
     pub(crate) tool_groups: Vec<crate::cli::ToolGroup>,
     /// `--secrets`: masked in every tool outcome, typed by `<secret:NAME>`.
     pub(crate) secrets: crate::secrets::Secrets,
+    /// `--idle-timeout`: the gate every tool call holds, and the notes
+    /// owed to the instances whose browser was closed for being idle.
+    pub(crate) idle: Arc<idle::Idle>,
 }
 
 /// The session of the default Chrome instance, launched in `pool`.
@@ -1903,6 +1907,12 @@ impl McpHandler {
                 .get_firefox(id)
                 .ok_or_else(|| CallToolError::from_message(e)),
         }
+    }
+
+    /// The task closing the browsers idle for `--idle-timeout`, to spawn
+    /// once the handler is owned by the MCP runtime; `None` without it.
+    pub(crate) fn idle_reaper(&self) -> Option<impl Future<Output = ()> + Send + 'static> {
+        self.idle.clone().reaper(self.registry.clone())
     }
 
     /// What stops this handler's browsers once the handler is owned by the
@@ -2030,6 +2040,7 @@ impl McpHandler {
             downloads_dir: options.upload.downloads_dir,
             tool_groups: options.tools.tool_groups,
             secrets: options.secrets,
+            idle: Arc::default(),
         }
     }
 
@@ -2072,6 +2083,7 @@ impl McpHandler {
             downloads_dir: None,
             tool_groups: Vec::new(),
             secrets: Default::default(),
+            idle: Arc::default(),
         }
     }
 }

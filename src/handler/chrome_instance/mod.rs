@@ -112,6 +112,13 @@ pub trait ChromeManager: Send + Sync {
     async fn crashed(&self) -> bool {
         false
     }
+    /// Whether `--idle-timeout` may stop the browser (#260): one this
+    /// manager launched and still runs, headless, on a fresh profile. The
+    /// user's profile and a copy of their cookies are left alone: a
+    /// relaunch would not bring the copy back. Defaults to `false`.
+    async fn idle_stoppable(&self) -> bool {
+        false
+    }
     /// Sets or clears the seed profile report for the next launch.
     fn set_seed_profile(&mut self, _seed: Option<SeedReport>) {}
     /// Downcasting hook for tests (inspecting a `MockChromeManager`).
@@ -130,6 +137,8 @@ pub struct MockChromeManager {
     /// Where `browser_client` connects, when a test serves the browser-level
     /// endpoint too (a `MockDevTools`); none refuses it.
     browser_addr: Option<String>,
+    /// How long `stop_instance` takes, for tests of what waits for a stop.
+    stop_delay: std::time::Duration,
 }
 
 impl MockChromeManager {
@@ -143,7 +152,14 @@ impl MockChromeManager {
             attached: false,
             seed_report: None,
             browser_addr: None,
+            stop_delay: std::time::Duration::ZERO,
         }
+    }
+
+    /// Makes `stop_instance` take `delay`.
+    #[cfg(test)]
+    pub fn set_stop_delay(&mut self, delay: std::time::Duration) {
+        self.stop_delay = delay;
     }
 
     /// Makes `browser_client` connect to the mock DevTools server on the
@@ -184,6 +200,9 @@ impl ChromeManager for MockChromeManager {
     }
 
     async fn stop_instance(&mut self) -> crate::handler::chrome_instance::ManagerResult<()> {
+        if !self.stop_delay.is_zero() {
+            tokio::time::sleep(self.stop_delay).await;
+        }
         self.running = false;
         self.crashed = false;
         self.seed_report = None;
@@ -246,6 +265,10 @@ impl ChromeManager for MockChromeManager {
 
     async fn crashed(&self) -> bool {
         self.crashed
+    }
+
+    async fn idle_stoppable(&self) -> bool {
+        self.running && !self.attached && !self.crashed && self.seed_report.is_none()
     }
 
     fn set_seed_profile(&mut self, seed: Option<SeedReport>) {

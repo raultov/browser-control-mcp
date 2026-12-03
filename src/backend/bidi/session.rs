@@ -384,6 +384,12 @@ impl FirefoxTabs {
     }
 }
 
+/// Whether `spec` launches a Firefox of its own, headless, on a fresh
+/// profile: the ones `--idle-timeout` may stop.
+fn owns_a_fresh_headless_browser(spec: &FirefoxSpec) -> bool {
+    spec.firefox.firefox_port.is_none() && spec.browser.headless && !spec.browser.user_profile
+}
+
 /// One Firefox instance, launched (or attached) lazily on first use.
 pub(crate) struct FirefoxSession {
     pub(crate) spec: Mutex<FirefoxSpec>,
@@ -679,6 +685,14 @@ impl FirefoxSession {
         self.downloads.lock().await.reset();
     }
 
+    /// Whether `--idle-timeout` may stop the browser (#260): one this
+    /// session launched (not attached with `--firefox-port`) and still has,
+    /// headless, on a fresh profile.
+    pub(crate) async fn idle_stoppable(&self) -> bool {
+        let launched = owns_a_fresh_headless_browser(&*self.spec.lock().await);
+        launched && !self.crashed.load(Ordering::SeqCst) && self.browser.lock().await.is_some()
+    }
+
     /// `(host, BiDi port, profile dir)` of the running browser.
     pub(crate) async fn address(&self) -> Option<(String, u16, Option<std::path::PathBuf>)> {
         let browser = self.browser.lock().await.clone()?;
@@ -756,6 +770,33 @@ pub(crate) mod tests {
         tokio::task::yield_now().await;
         assert!(pump.iter().all(|h| h.is_finished()));
         assert!(read(&session.tabs).tabs.is_empty());
+    }
+
+    /// IDLE-03 (#260): `--idle-timeout` stops only a Firefox the session
+    /// launched and has, headless, on a fresh profile: never one attached
+    /// with --firefox-port, a headed one, or a session that runs none.
+    #[tokio::test]
+    async fn only_launched_headless_firefoxes_are_idle_stoppable() {
+        // Given the specs of a launched headless Firefox and of the others
+        let mut spec = FirefoxSpec::default();
+        spec.browser.headless = true;
+        let mut headed = spec.clone();
+        headed.browser.headless = false;
+        let mut found = spec.clone();
+        found.firefox.firefox_port = Some(9444);
+        // Then only the first one is the server's to stop
+        assert!(owns_a_fresh_headless_browser(&spec));
+        assert!(!owns_a_fresh_headless_browser(&headed));
+        assert!(!owns_a_fresh_headless_browser(&found));
+        // And a session that launched nothing yet is left alone
+        assert!(!FirefoxSession::new(spec).idle_stoppable().await);
+        // And so is one attached to a running Firefox, even headless
+        let mock = MockBidi::start(MockBidiBehavior::Ready).await.unwrap();
+        let session = attached(&mock);
+        session.spec.lock().await.browser.headless = true;
+        session.browser().await.unwrap();
+        assert!(!session.idle_stoppable().await);
+        session.stop().await.unwrap();
     }
 
     /// BID-05: list_instances shows the Firefox version.

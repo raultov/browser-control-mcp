@@ -605,6 +605,35 @@ To debug JavaScript, add `--tool-groups debug` (see [Tool groups](#tool-groups))
   `stop_browser` and every server shutdown path end it, so the next run can
   attach again.
 
+### Idle timeout
+
+MCP clients keep the server running for a whole session, often long after
+the last browser task. With `--idle-timeout`, a browser the server launched
+headless, on a fresh profile, is closed once no tool call came for that
+long, and the next call that needs it launches a new one, as on first use.
+The first call that reaches the instance (the one its `instance_id` names,
+or the default instance) gets a second content block saying so, once; its
+first block is the usual reply, or the usual error (an old tab id is
+refused: tab ids are never reused).
+
+- **What is lost** with the browser: its tabs and their ids, refs, console
+  and network logs, mocks, emulation, breakpoints, the cookies of its
+  profile and the downloads saved in it (those in `--downloads-dir` stay).
+  A relaunched instance gets another port and profile directory;
+  `list_instances` shows the current ones.
+- **What counts as activity**: tool calls only. A call in flight, however
+  long, keeps every browser; a call that comes while browsers are being
+  closed waits until they are, then runs as a first call does. A browser
+  with a download in progress is kept until the download ends. A paused
+  debugger or an open dialog counts as idle.
+- **Never closed**: a browser attached with `--port` (one already running
+  there) or `--firefox-port`, a headed one (without `--headless`, or
+  `open_instance` with `headless: false`), `--user-profile`, and an
+  instance with imported cookies (`copy_cookies`), which a relaunch would
+  not bring back. These keep their memory and CPU until `stop_browser`,
+  `close_instance` or the end of the server. How much memory a closed
+  browser frees was not measured.
+
 ## CLI flags
 
 | Flag | Default | Chrome | Firefox |
@@ -616,6 +645,7 @@ To debug JavaScript, add `--tool-groups debug` (see [Tool groups](#tool-groups))
 | `--host <HOST>` | `127.0.0.1` | debugging host | debugging host |
 | `--port <PORT>` | none (launch) | without it the default instance launches a Chrome of its own on a free port (`list_instances` shows it); with it, it attaches to the Chrome already running on that port, or launches one there (a remote `--host`, or `--user-profile`, attach on 9222 when no port is given) | ignored (use `--firefox-port`) |
 | `--max-instances <N>` | `8` | instance cap, the default instance included (its slot is held before its first use) | shared with Chrome |
+| `--idle-timeout <MINUTES>` | `0` (never) | closes the browsers the server launched headless, on a fresh profile, once no tool call came for that long: minutes (`30`), or `90s`, `30m`, `2h`, at most 30 days (see [Idle timeout](#idle-timeout)) | same |
 | `--enable-automation` | off | shows the automation infobar | ignored; `list_instances` shows a warning |
 | `--user-profile` | off | your default profile (no `--user-data-dir`) | only with `--firefox-port` (attach to your running Firefox) |
 | `--allow-cookie-import` | off | exposes `copy_cookies` | capability error |
@@ -1080,7 +1110,8 @@ make compare      # the same tasks on this and other browser MCP servers (tests/
 
 `make check` is hermetic: it never starts a browser or touches the network.
 `make e2e` runs `tests/run_all_e2e.sh`: the launched-mode smoke for both
-browsers, then the attach mode against browsers started by `tests/chrome.sh`
+browsers (`--idle-timeout` closing and relaunching them, keeping attached
+ones), then the attach mode against browsers started by `tests/chrome.sh`
 and `tests/firefox.sh` (Chrome 156 or later: it records a video and
 evaluates in an enclosing scope), then the differential checks of
 [tests/differential](tests/differential), where the browser itself is the

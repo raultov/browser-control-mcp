@@ -8,6 +8,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 `browser-control-mcp` is the successor of `chrome-debug-mcp` 1.5.6 and starts
 from a copy of its code: entries describe the differences from that release.
 
+## [Unreleased]
+
+### Added
+
+- `--idle-timeout <MINUTES>` (#260, after chrome-devtools-mcp 1.15.0's
+  `--idleTimeout`): a browser the server launched headless, on a fresh
+  profile, is closed once no tool call came for that long (`30`, `90s`,
+  `30m`, `2h`; `0`, the default, never), and the next call that needs it
+  launches a new one. The first call that reaches the instance gets a
+  second content block saying so, once. A call in flight keeps every
+  browser and one that comes during the closing waits for it; a download
+  in progress keeps its browser. Attached and headed browsers,
+  `--user-profile` and imported cookies are never closed.
+
+### Changed
+
+- `list_instances` shows the port and profile directory a secondary
+  instance, or a Firefox instance, runs with now: a browser launched again
+  (`restart_browser` on Chrome, or after `--idle-timeout`) kept the ones of
+  its first launch.
+
+### Development
+
+- `stop_browser`'s stop sequence on Chrome is shared with the idle
+  timeout (`stop_chrome::stop`). Tokio's `test-util` feature (a paused
+  clock) is a dev-dependency.
+
 ## [1.0.3] - 2026-12-03
 
 Fixes for the issues filed against 1.0.2 (#254 to #259). Input actions

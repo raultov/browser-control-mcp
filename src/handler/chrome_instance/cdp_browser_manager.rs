@@ -151,6 +151,15 @@ impl crate::handler::chrome_instance::ChromeManager for CdpBrowserManager {
         }
     }
 
+    async fn idle_stoppable(&self) -> bool {
+        let browser = &self.params.browser;
+        let fresh = browser.headless && !browser.user_profile && self.seed_report.is_none();
+        match self.browser.as_ref() {
+            Some(running) if fresh => running.is_alive().await && running.is_managed().await,
+            _ => false,
+        }
+    }
+
     fn set_seed_profile(&mut self, seed: Option<SeedReport>) {
         if let Some(ref s) = seed {
             self.params.set_seed_profile(Some(s.dir.clone()));
@@ -487,6 +496,65 @@ mod tests {
         mgr.stop_instance().await.unwrap();
         mgr.ensure_instance().await.unwrap();
         assert!(mgr.is_attached().await);
+    }
+
+    /// IDLE-02 (#260): `--idle-timeout` stops only a Chrome this manager
+    /// launched and runs, headless, on a fresh profile: never one it
+    /// attached to, a headed one, the user's profile or a copy of their
+    /// cookies, a dead one, or none.
+    #[tokio::test]
+    async fn only_launched_headless_fresh_chromes_are_idle_stoppable() {
+        // Given managers in each of those states
+        let launched = |params: LaunchParams, browser: FakeBrowser| {
+            let mut mgr = CdpBrowserManager::new(params, Box::new(FakeLauncher::new(browser)));
+            async move {
+                mgr.ensure_instance().await.unwrap();
+                mgr
+            }
+        };
+        let flags = |headless, user_profile| {
+            let browser = crate::cli::BrowserFlags {
+                headless,
+                user_profile,
+                ..Default::default()
+            };
+            LaunchParams::new("127.0.0.1".into(), 9222, browser)
+        };
+        let owned = launched(params(9222), FakeBrowser::new(9222)).await;
+        let found = FakeBrowser::new(9222);
+        found
+            .attached
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let attached = launched(params(9222), found).await;
+        let headed = launched(flags(false, false), FakeBrowser::new(9222)).await;
+        let user = launched(flags(true, true), FakeBrowser::new(9222)).await;
+        let mut seeded = CdpBrowserManager::new(
+            params(9222),
+            Box::new(FakeLauncher::new(FakeBrowser::new(9222))),
+        );
+        seeded.set_seed_profile(Some(
+            crate::handler::chrome_instance::cookie_seed::test_seed(),
+        ));
+        seeded.ensure_instance().await.unwrap();
+        let dead = launched(params(9222), FakeBrowser::new(9222)).await;
+        let fake: &FakeLauncher = dead.launcher.as_any().downcast_ref().unwrap();
+        fake.launched.lock().unwrap()[0].kill();
+        let idle = CdpBrowserManager::new(
+            params(9222),
+            Box::new(FakeLauncher::new(FakeBrowser::new(9222))),
+        );
+        // Then only the launched, headless, fresh one may be stopped
+        assert!(owned.idle_stoppable().await);
+        for (name, mgr) in [
+            ("attached", attached),
+            ("headed", headed),
+            ("user profile", user),
+            ("seeded", seeded),
+            ("dead", dead),
+            ("not launched", idle),
+        ] {
+            assert!(!mgr.idle_stoppable().await, "{name}");
+        }
     }
 
     #[tokio::test]

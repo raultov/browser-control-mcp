@@ -42,6 +42,7 @@ pub async fn run(args: Args) -> std::process::ExitCode {
     };
     let handler = build_handler(args, secrets);
     let shutdown = handler.shutdown_hook();
+    let reaper = handler.idle_reaper().map(tokio::spawn);
     let server = server_runtime::create_server(mcp_server::McpServerOptions {
         server_details: server_info::initialize_result(&handler),
         transport,
@@ -57,8 +58,23 @@ pub async fn run(args: Args) -> std::process::ExitCode {
     if let Err(e) = &served {
         tracing::error!(error = %e, "server stopped with an error");
     }
+    shut_down(&shutdown, reaper, served.is_ok()).await
+}
+
+/// Ends the `--idle-timeout` reaper, then stops every browser: one the
+/// reaper was stopping is stopped (again) with the others. Success when
+/// the server `served` without an error and every browser stopped.
+async fn shut_down(
+    shutdown: &handler::shutdown::ShutdownHook,
+    reaper: Option<tokio::task::JoinHandle<()>>,
+    served: bool,
+) -> std::process::ExitCode {
+    if let Some(reaper) = reaper {
+        reaper.abort();
+        let _ = reaper.await;
+    }
     let failures = shutdown.stop_all(std::time::Duration::from_secs(5)).await;
-    if served.is_ok() && failures.is_empty() {
+    if served && failures.is_empty() {
         std::process::ExitCode::SUCCESS
     } else {
         std::process::ExitCode::FAILURE
@@ -130,7 +146,8 @@ fn checked_proxy_server(args: &mut Args) -> Result<(), String> {
 fn build_handler(args: Args, secrets: secrets::Secrets) -> McpHandler {
     tracing::info!(args = ?args, "starting browser-control-mcp");
     let max_instances = args.max_instances;
-    let handler = McpHandler::new_with_params(HandlerParams {
+    let idle_timeout = args.idle_timeout;
+    let mut handler = McpHandler::new_with_params(HandlerParams {
         host: args.host,
         port: args.port,
         default_browser: args.browser_kind,
@@ -146,6 +163,7 @@ fn build_handler(args: Args, secrets: secrets::Secrets) -> McpHandler {
         .registry
         .max_instances
         .store(max_instances, std::sync::atomic::Ordering::SeqCst);
+    handler.idle = std::sync::Arc::new(handler::idle::Idle::new(idle_timeout));
     handler
 }
 

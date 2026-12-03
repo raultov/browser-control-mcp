@@ -452,14 +452,35 @@ pub(crate) fn listed_tools(handler: &McpHandler) -> Vec<Tool> {
 
 /// Runs the tool named in `params` with `--secrets` applied: a
 /// `<secret:NAME>` the typing tools get becomes its value, and the secrets'
-/// values are masked in the outcome.
+/// values are masked in the outcome. The call holds its turn of
+/// `--idle-timeout` throughout, and gets the note owed to the instance it
+/// reaches, if any (#260).
 pub(crate) async fn call(
     handler: &McpHandler,
     params: CallToolRequestParams,
 ) -> Result<CallToolResult, CallToolError> {
+    let _turn = handler.idle.turn().await;
+    let owed = handler.idle.owes_notes();
+    let reached = owed.then(|| reached_instance(&params)).flatten();
     let params = handler.secrets.reveal(params)?;
     let outcome = dispatch(handler, params).await;
+    let outcome = handler.idle.noted(reached.as_deref(), outcome);
     handler.secrets.mask_outcome(outcome)
+}
+
+/// The instance a call reaches: its `instance_id`, else the default one
+/// for a tool that takes an `instance_id`; none for a tool that takes
+/// none (`list_instances`, `open_instance`) or an unknown one.
+fn reached_instance(params: &CallToolRequestParams) -> Option<String> {
+    let entry = table()
+        .into_iter()
+        .find(|entry| (entry.tool)().name == params.name)?;
+    let takes_one = (entry.tool)()
+        .input_schema
+        .properties
+        .is_some_and(|properties| properties.contains_key("instance_id"));
+    let named = argument(params, "instance_id").and_then(|v| v.as_str().map(str::to_string));
+    takes_one.then(|| named.unwrap_or_else(|| "default".to_string()))
 }
 
 /// Runs the tool named in `params`: flag gate, then the target instance's
@@ -2004,6 +2025,24 @@ The page reacted (the DOM changed) and settled after ",
         let message = error_of(&handler, "list_instances", serde_json::json!({})).await;
         // Then it is refused
         assert!(message.contains("shutting down"), "{message}");
+    }
+
+    /// IDLE-10 (#260): the note of --idle-timeout goes to the instance a
+    /// call reaches: the one it names, else the default one for a tool
+    /// that takes an instance; a tool that takes none reaches none.
+    #[test]
+    fn calls_reach_the_instance_they_name_or_the_default_one() {
+        let reached = |name: &str, arguments| reached_instance(&params(name, arguments));
+        let id = |id: &str| Some(id.to_string());
+        assert_eq!(reached("list_tabs", serde_json::json!({})), id("default"));
+        let named = serde_json::json!({"instance_id": "b", "tab_id": "tab-1"});
+        assert_eq!(reached("evaluate_js", named), id("b"));
+        let closed = serde_json::json!({"instance_id": "c"});
+        assert_eq!(reached("close_instance", closed), id("c"));
+        assert_eq!(reached("list_instances", serde_json::json!({})), None);
+        let opened = serde_json::json!({"label": "d"});
+        assert_eq!(reached("open_instance", opened), None);
+        assert_eq!(reached("no_such_tool", serde_json::json!({})), None);
     }
 
     /// TOL-01: The tool list has the 0.1.0 names.

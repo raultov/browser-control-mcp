@@ -362,6 +362,18 @@ mod e2e {
             (ok, text)
         }
 
+        /// Calls a tool; returns (ok, every text block of the reply).
+        async fn call_blocks(&mut self, name: &str, arguments: Value) -> (bool, Vec<String>) {
+            let reply = self
+                .request("tools/call", json!({"name": name, "arguments": arguments}))
+                .await;
+            let result = &reply["result"];
+            let ok = reply.get("error").is_none() && result["isError"] != json!(true);
+            let blocks = result["content"].as_array().into_iter().flatten();
+            let texts = blocks.filter_map(|block| block["text"].as_str().map(String::from));
+            (ok, texts.collect())
+        }
+
         /// Records one PASS/FAIL line.
         fn report(&mut self, label: &str, passed: bool, text: &str) {
             println!("{} {label}", if passed { "PASS" } else { "FAIL" });
@@ -4647,6 +4659,114 @@ mod e2e {
         assert!(failures.is_empty(), "{browser}: failed steps {failures:?}");
     }
 
+    /// The server arguments of the #260 checks: a 3 s `--idle-timeout`,
+    /// headless (unless `BCM_E2E_ARGS` already says so), and `extra`.
+    fn idle_args(extra: &str) -> Vec<String> {
+        let mut args = format!("--idle-timeout 3s {extra}");
+        if !std::env::var("BCM_E2E_ARGS").is_ok_and(|a| a.contains("--headless")) {
+            args.push_str(" --headless");
+        }
+        args.split_whitespace().map(String::from).collect()
+    }
+
+    /// Longer than the 3 s of [`idle_args`], with the stop's time.
+    const IDLE_WAIT: Duration = Duration::from_secs(5);
+
+    /// The tab ids a `list_tabs` reply lists.
+    fn tab_ids(reply: &str) -> Vec<String> {
+        let reply: Value = serde_json::from_str(reply).unwrap_or_default();
+        let tabs = reply["tabs"].as_array().cloned().unwrap_or_default();
+        tabs.iter()
+            .filter_map(|t| t["tab_id"].as_str().map(String::from))
+            .collect()
+    }
+
+    /// The `profile_dir` of instance `id` in an `open_instance` or
+    /// `list_instances` reply.
+    fn profile_in(reply: &str, id: &str) -> Option<String> {
+        let rows = reply.split("\n\n").next().unwrap_or_default();
+        let rows: Value = serde_json::from_str(rows).unwrap_or_default();
+        let row = match rows.as_array() {
+            Some(rows) => rows.iter().find(|r| r["id"] == id).cloned()?,
+            None => rows,
+        };
+        row["profile_dir"].as_str().map(String::from)
+    }
+
+    /// #260: with `--idle-timeout`, the browsers the server launched
+    /// headless (the default instance and a secondary one) are closed once
+    /// no tool call came for the timeout: the next call launches a new
+    /// browser, with new tab ids, and the first call to reach each instance
+    /// carries the note in a block of its own, once; an old tab id is
+    /// refused; `list_instances` shows the new profile.
+    async fn idle_relaunch(browser: &str) {
+        let args = idle_args(&format!("--browser {browser}"));
+        let mut mcp = Mcp::start(&args.iter().map(String::as_str).collect::<Vec<_>>()).await;
+        let (before, _) = mcp.tabs().await;
+        let open = json!({"browser": browser, "label": "idle", "headless": true});
+        let (ok, opened) = mcp.call("open_instance", open).await;
+        mcp.report("#260 open a headless instance", ok, &opened);
+        tokio::time::sleep(IDLE_WAIT).await;
+        let (ok, blocks) = mcp.call_blocks("list_tabs", json!({})).await;
+        let ids = tab_ids(blocks.first().map_or("", String::as_str));
+        let fresh = !ids.is_empty() && ids.iter().all(|id| !before.contains(id));
+        let text = blocks.join(" | ");
+        mcp.report("#260 list_tabs relaunches, new tab ids", ok && fresh, &text);
+        let note = "The browser of instance 'default' was closed after 3 seconds";
+        let noted = blocks.len() == 2 && blocks[1].contains(note);
+        mcp.report("#260 its reply carries the note", noted, &text);
+        let old = json!({"tab_id": before.first(), "expression": "1"});
+        let (ok, blocks) = mcp.call_blocks("evaluate_js", old).await;
+        let once = !ok && blocks.len() == 1;
+        mcp.report(
+            "#260 an old tab id is refused, noted once",
+            once,
+            &blocks.join(" | "),
+        );
+        let (ok, blocks) = mcp
+            .call_blocks("list_tabs", json!({"instance_id": "idle"}))
+            .await;
+        let noted = ok
+            && blocks
+                .get(1)
+                .is_some_and(|n| n.contains("instance 'idle' was closed"));
+        mcp.report("#260 the other instance's note", noted, &blocks.join(" | "));
+        let (_, listed) = mcp.call("list_instances", json!({})).await;
+        let profile = profile_in(&listed, "idle");
+        let moved = profile.is_some() && profile != profile_in(&opened, "idle");
+        mcp.report("#260 list_instances shows its new profile", moved, &listed);
+        let close = json!({"instance_id": "idle"});
+        mcp.step(
+            ("#260 close it", "close_instance"),
+            close,
+            "\"stopped\":true",
+        )
+        .await;
+        let failures = mcp.finish().await;
+        assert!(failures.is_empty(), "{browser}: failed steps {failures:?}");
+    }
+
+    /// #260: a browser the server attached to is never closed for being
+    /// idle: its page keeps its state and no note comes.
+    async fn idle_attached(args: &str) {
+        let args = idle_args(args);
+        let mut mcp = Mcp::start(&args.iter().map(String::as_str).collect::<Vec<_>>()).await;
+        let mark = json!({"expression": "window.__idle260 = 260; 1"});
+        mcp.step(("#260 mark the attached page", "evaluate_js"), mark, "1")
+            .await;
+        tokio::time::sleep(IDLE_WAIT).await;
+        let read = json!({"expression": "window.__idle260"});
+        let (ok, blocks) = mcp.call_blocks("evaluate_js", read).await;
+        let kept = ok && blocks.len() == 1 && blocks[0].contains("260");
+        mcp.report(
+            "#260 an attached browser is kept",
+            kept,
+            &blocks.join(" | "),
+        );
+        let failures = mcp.finish().await;
+        assert!(failures.is_empty(), "{args:?}: failed steps {failures:?}");
+    }
+
     /// What `stop_browser` answers in the attach suite of `variable`: Chrome
     /// only disconnects from a browser it did not launch and says so;
     /// Firefox ends its automation session.
@@ -4719,6 +4839,7 @@ mod e2e {
             .await;
         failures.extend(again.finish().await);
         assert!(failures.is_empty(), "{variable}: failed steps {failures:?}");
+        idle_attached(&std::env::var(variable).unwrap_or_default()).await;
     }
 
     #[tokio::test]
@@ -4733,6 +4854,13 @@ mod e2e {
     async fn e2e_firefox() {
         smoke("firefox").await;
         sigterm_then_relaunch("firefox").await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires real Chrome and Firefox installations"]
+    async fn e2e_idle_timeout() {
+        idle_relaunch("chrome").await;
+        idle_relaunch("firefox").await;
     }
 
     /// #165: on Chrome 158+, `fill_input` and `press_key` act in a frame

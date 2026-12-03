@@ -36,6 +36,10 @@ pub struct Args {
     #[arg(long, default_value_t = 8)]
     pub max_instances: usize,
 
+    /// Closes the browsers the server launched headless, on a profile of its own, after this long with no tool call: minutes (30), or 90s, 30m, 2h; 0 (the default) never closes them. The next call that needs one launches a new browser, and the first call to reach the instance says so: its tabs and their ids, refs, logs, mocks, emulation, breakpoints, its profile's cookies and the downloads saved in it are lost. A paused debugger or an open dialog counts as idle. Browsers attached with --port or --firefox-port, headed ones, --user-profile and imported cookies are never closed.
+    #[arg(long, value_name = "MINUTES", default_value = "0", value_parser = parse_idle_timeout)]
+    pub idle_timeout: std::time::Duration,
+
     /// Proxy every browser goes through.
     #[command(flatten)]
     pub proxy: ProxyArgs,
@@ -276,6 +280,33 @@ impl std::fmt::Debug for ProxyArgs {
 /// What a secret prints as in logs and `Debug` output.
 pub const REDACTED: &str = "<redacted>";
 
+/// The longest `--idle-timeout` taken (30 days): a deadline far beyond it
+/// would overflow the clock, and closing nothing is `0`.
+pub const MAX_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30 * 24 * 3600);
+
+/// `--idle-timeout`: a whole number of minutes, or of seconds, minutes or
+/// hours with `s`, `m` or `h` (`90s`, `30m`, `2h`), at most
+/// [`MAX_IDLE_TIMEOUT`]. `0` turns it off.
+pub fn parse_idle_timeout(text: &str) -> Result<std::time::Duration, String> {
+    let (number, unit) = match text.char_indices().last() {
+        Some((at, 's')) => (&text[..at], 1),
+        Some((at, 'm')) => (&text[..at], 60),
+        Some((at, 'h')) => (&text[..at], 3600),
+        _ => (text, 60),
+    };
+    let invalid = || {
+        format!(
+            "'{text}' is not a duration: give whole minutes (30), or seconds, minutes or hours (90s, 30m, 2h)"
+        )
+    };
+    let count: u64 = number.parse().map_err(|_| invalid())?;
+    let timeout = count
+        .checked_mul(unit)
+        .map(std::time::Duration::from_secs)
+        .filter(|timeout| *timeout <= MAX_IDLE_TIMEOUT);
+    timeout.ok_or_else(|| format!("'{text}' is longer than 30 days; 0 never closes the browsers"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -297,6 +328,36 @@ mod tests {
         assert_eq!(args.server, ServerFlags::default(), "every server flag off");
         assert_eq!(args.proxy, ProxyArgs::default(), "no proxy");
         assert_eq!(args.browser_kind, crate::backend::BrowserKind::Chrome);
+        assert!(args.idle_timeout.is_zero(), "no idle timeout");
+    }
+
+    /// IDLE-01 (#260): --idle-timeout takes whole minutes, or seconds,
+    /// minutes or hours with a unit, up to 30 days; anything else is a CLI
+    /// error that says what it takes.
+    #[test]
+    fn idle_timeout_flag_parses() {
+        // Given the values an operator may write
+        let parsed = |value: &str| {
+            let flag = format!("--idle-timeout={value}");
+            Args::try_parse_from(["browser-control-mcp", &flag])
+                .map(|args| args.idle_timeout.as_secs())
+                .map_err(|e| e.to_string())
+        };
+        // Then minutes are the default unit and 0 turns it off
+        assert_eq!(parsed("30"), Ok(1800));
+        assert_eq!(parsed("90s"), Ok(90));
+        assert_eq!(parsed("15m"), Ok(900));
+        assert_eq!(parsed("2h"), Ok(7200));
+        assert_eq!(parsed("0"), Ok(0));
+        assert_eq!(parsed("720h"), Ok(MAX_IDLE_TIMEOUT.as_secs()));
+        // And other shapes are refused, saying what is taken
+        for bad in ["", "s", "1.5", "-5", "5d", "10 m", "abc"] {
+            let error = parsed(bad).unwrap_err();
+            assert!(error.contains("90s, 30m, 2h"), "{bad}: {error}");
+        }
+        let error = parsed("721h").unwrap_err();
+        assert!(error.contains("longer than 30 days"), "{error}");
+        assert!(parsed("99999999999999999999h").is_err());
     }
 
     /// WIN-03: --window-size parses `<width>x<height>`; anything else is a

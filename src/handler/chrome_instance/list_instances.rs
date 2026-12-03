@@ -27,6 +27,12 @@ impl ListInstancesTool {
             if let (Some(port), Some(map)) = (running_port(handler, desc), row.as_object_mut()) {
                 map.insert("port".into(), serde_json::json!(port));
             }
+            if let (Some((port, profile)), Some(map)) =
+                (relaunched_at(handler, desc).await, row.as_object_mut())
+            {
+                map.insert("port".into(), serde_json::json!(port));
+                map.insert("profile_dir".into(), serde_json::json!(profile));
+            }
             if let Some(session) = handler.registry.get_firefox(&desc.id)
                 && let (Some(version), Some(map)) = (session.version().await, row.as_object_mut())
             {
@@ -88,6 +94,32 @@ fn running_port(handler: &McpHandler, desc: &super::registry::InstanceDescriptor
     let session = handler.registry.get_session(&desc.id)?;
     let manager = session.chrome_manager.try_lock().ok()?;
     Some(manager.get_port()).filter(|port| *port != 0)
+}
+
+/// The port and profile the browser of the secondary instance `desc` runs
+/// with now, which `open_instance` published at its first launch: a
+/// browser launched again (after `--idle-timeout` closed it, or
+/// `restart_browser`) gets new ones (#260). Firefox instances, the
+/// default one included, as `restart_browser` records them. `None` while
+/// nothing runs, or its manager is busy (a launch in progress).
+async fn relaunched_at(
+    handler: &McpHandler,
+    desc: &super::registry::InstanceDescriptor,
+) -> Option<(u16, Option<std::path::PathBuf>)> {
+    match desc.browser {
+        crate::backend::BrowserKind::Chrome if !desc.is_default => {
+            let session = handler.registry.get_session(&desc.id)?;
+            let manager = session.chrome_manager.try_lock().ok()?;
+            let port = Some(manager.get_port()).filter(|port| *port != 0)?;
+            Some((port, manager.profile_dir().await))
+        }
+        crate::backend::BrowserKind::Chrome => None,
+        crate::backend::BrowserKind::Firefox => {
+            let session = handler.registry.get_firefox(&desc.id)?;
+            let (_, port, profile) = session.address().await?;
+            Some((port, profile))
+        }
+    }
 }
 
 /// A warning for an outdated browser, or a note when the product is not

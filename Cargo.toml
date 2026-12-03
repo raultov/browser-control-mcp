@@ -103,3 +103,5 @@ cdp-browser-lite = { version = "0.4.3", features = ["test-support"] }
 # WebSocket echo server of the E2E smoke (already in the tree via the lifecycle crates).
 futures-util = "0.3.34"
 tokio-tungstenite = "0.30.0"
+# A paused clock for the tests of --idle-timeout (#260).
+tokio = { version = "1.53.2", features = ["test-util"] }

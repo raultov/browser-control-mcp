@@ -151,6 +151,14 @@ impl DownloadState {
         self.list.iter_mut().find(|d| d.id == id)
     }
 
+    /// Whether a download the browser reported is still running: the idle
+    /// timeout waits for it, as stopping the browser would cut it (#260).
+    pub(crate) fn in_progress(&self) -> bool {
+        self.list
+            .iter()
+            .any(|d| d.state == DownloadStatus::InProgress)
+    }
+
     /// How many downloads began so far (see [`Self::since`]).
     pub(crate) fn begun(&self) -> u64 {
         self.begun
