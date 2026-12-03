@@ -165,8 +165,9 @@ pub fn scroll_by(left: &str, top: &str) -> String {
 
 /// Scrolls the first element matching `selector` into view and returns the
 /// viewport point a click should use, once checked that a click there
-/// reaches the element: `{status: 'ok', x, y, disabled}` (`disabled`: a
-/// disabled control, whose click handler never runs), or `missing`, `hidden` (no
+/// reaches the element: `{status: 'ok', x, y, disabled, width, height}`
+/// (`disabled`: a disabled control, whose click handler never runs; `width`
+/// and `height`: its box's part in the viewport), or `missing`, `hidden` (no
 /// visible box), `outside` (not in the viewport even after scrolling) or
 /// `covered` (with `by`, the element on top, and `x`, `y`). A pointer click
 /// lands on whatever is at the point, so without the check an overlay, or
@@ -208,7 +209,7 @@ const CLICK_POINT: &str = "el.scrollIntoView({ behavior: 'instant', block: 'cent
         const over = frame.getRootNode().elementFromPoint(x, y); \
         if (over && over !== frame) return covered(over); \
     } \
-    return { status: 'ok', x, y, disabled };";
+    return { status: 'ok', x, y, disabled, width: right - left, height: bottom - top };";
 
 /// Scrolls the first element matching `selector` into view (so lazily
 /// drawn content is drawn) and measures it for `capture_screenshot`:
@@ -1176,7 +1177,9 @@ mod tests {
             "{expression}"
         );
         assert!(
-            expression.contains("return { status: 'ok', x, y, disabled };"),
+            expression.contains(
+                "return { status: 'ok', x, y, disabled, width: right - left, height: bottom - top };"
+            ),
             "{expression}"
         );
     }

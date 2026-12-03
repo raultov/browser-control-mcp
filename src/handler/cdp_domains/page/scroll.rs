@@ -213,9 +213,11 @@ mod tests {
         let reply = wheel(json!({"selector": "#map", "wheel": true, "y": 120}))
             .await
             .unwrap();
+        // (after the mouse reached the element, to check it there: #255)
         let sent = mock.commands_named("Input.dispatchMouseEvent");
+        assert_eq!(sent[0].params["type"], "mouseMoved");
         assert_eq!(
-            sent[0].params,
+            sent[1].params,
             json!({"type": "mouseWheel", "x": 30.0, "y": 40.0, "deltaX": 0, "deltaY": 120})
         );
         assert_eq!(
@@ -224,7 +226,7 @@ mod tests {
         );
         wheel(json!({"wheel": true})).await.unwrap();
         let sent = mock.commands_named("Input.dispatchMouseEvent");
-        assert_eq!(sent[1].params["deltaY"], 100);
+        assert_eq!(sent[2].params["deltaY"], 100);
         let error = wheel(json!({"wheel": true, "pages": 1}))
             .await
             .unwrap_err()

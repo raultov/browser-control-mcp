@@ -197,11 +197,12 @@ mod tests {
             .map(|c| c.params)
             .collect();
         let kinds: Vec<&str> = events.iter().filter_map(|e| e["type"].as_str()).collect();
-        assert_eq!(kinds.len(), 3 + DRAG_STEPS as usize, "{kinds:?}");
-        assert_eq!(&kinds[..2], ["mouseMoved", "mousePressed"]);
+        // (the first move is the check's, with the mouse on 'from': #255)
+        assert_eq!(kinds.len(), 4 + DRAG_STEPS as usize, "{kinds:?}");
+        assert_eq!(&kinds[..3], ["mouseMoved", "mouseMoved", "mousePressed"]);
         assert_eq!(kinds.last(), Some(&"mouseReleased"));
         assert_eq!(
-            (events[1]["x"].clone(), events[1]["buttons"].clone()),
+            (events[2]["x"].clone(), events[2]["buttons"].clone()),
             (json!(10.0), json!(1))
         );
         let last_move = &events[events.len() - 2];
@@ -228,7 +229,11 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("'#far' is outside the viewport"), "{error}");
-        assert!(mock.commands_named("Input.dispatchMouseEvent").is_empty());
+        let pressed = mock
+            .commands_named("Input.dispatchMouseEvent")
+            .into_iter()
+            .any(|c| c.params["type"] != "mouseMoved");
+        assert!(!pressed);
     }
 
     /// #256: 'from' in a same-origin iframe (reached with `>>>`) and 'to'

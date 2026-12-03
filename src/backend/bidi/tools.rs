@@ -2033,8 +2033,9 @@ mod tests {
         let handler = ts::handler(&mock);
         let args = json!({"selector": "#map", "wheel": true, "x": 5, "y": -120});
         let reply = scroll(call("scroll", args), &handler).await.unwrap();
+        // (after the mouse reached the element, to check it there: #255)
         let sent = mock.bidi().commands_named("input.performActions");
-        let wheel = &sent[0].params["actions"][0];
+        let wheel = &sent[1].params["actions"][0];
         assert_eq!(
             (wheel["type"].clone(), wheel["id"].clone()),
             (json!("wheel"), json!("wheel"))
@@ -2074,9 +2075,10 @@ mod tests {
         // Then the pointer presses, moves every step and releases
         let actions = pointer_actions(&mock);
         let kinds: Vec<&str> = actions.iter().filter_map(|a| a["type"].as_str()).collect();
-        assert_eq!(&kinds[..2], ["pointerMove", "pointerDown"]);
+        // (the first move is the check's, with the mouse on '#knob': #255)
+        assert_eq!(&kinds[..3], ["pointerMove", "pointerMove", "pointerDown"]);
         assert_eq!(kinds.last(), Some(&"pointerUp"));
-        assert_eq!(kinds.iter().filter(|k| **k == "pointerMove").count(), 11);
+        assert_eq!(kinds.iter().filter(|k| **k == "pointerMove").count(), 12);
         assert_eq!(kinds.iter().filter(|k| **k == "pause").count(), 11);
         let last_move = actions
             .iter()
@@ -2107,7 +2109,10 @@ mod tests {
             .iter()
             .filter(|a| a["type"] == "pointerMove")
             .count();
-        assert_eq!(moves, 3, "start, first step, target: {actions:?}");
+        assert_eq!(
+            moves, 4,
+            "the check's (#255), start, first step, target: {actions:?}"
+        );
         let text = ts::text(&reply);
         assert!(
             text.contains("dispatched by script along the path; the target accepted the drop"),
@@ -2198,16 +2203,15 @@ mod tests {
         let reply = click_element(call("click_element", json!({"selector": "#go"})), &handler)
             .await
             .unwrap();
-        // Then one check, pointer actions at that viewport point, release
+        // Then a check, the mouse on the point and a check there (#255),
+        // pointer actions at that viewport point, release
         assert!(ts::text(&reply).contains("(5, 7)"), "{}", ts::text(&reply));
-        assert_eq!(
-            script_and_input(&mock),
-            [
-                "script.evaluate",
-                "input.performActions",
-                "input.releaseActions"
-            ]
-        );
+        let checked = [
+            "script.evaluate",
+            "input.performActions",
+            "input.releaseActions",
+        ];
+        assert_eq!(script_and_input(&mock), checked.repeat(2));
         let actions = &mock.bidi().commands_named("input.performActions")[0].params;
         let first = &actions["actions"][0]["actions"][0];
         assert_eq!(
@@ -2434,7 +2438,9 @@ mod tests {
         let args = json!({"selector": "#go", "key": "Enter", "modifiers": ["Control"]});
         let reply = press_key(call("press_key", args), &handler).await.unwrap();
         // Then the click's pointer and key sources, and the key's actions
+        // (after the move that checks the point with the mouse on it, #255)
         let sent = mock.bidi().commands_named("input.performActions");
+        let sent = &sent[1..];
         let pointer: Vec<&str> = sent[0].params["actions"][0]["actions"]
             .as_array()
             .unwrap()

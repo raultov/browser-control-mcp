@@ -64,7 +64,8 @@ mod tests {
         let started = std::time::Instant::now();
         super::HoverTool::handle(params, &handler).await.unwrap();
         assert!(started.elapsed() < std::time::Duration::from_secs(1));
-        assert_eq!(mock.commands_named("Runtime.evaluate").len(), 1);
+        // (checked once, then once more with the mouse on it: #255)
+        assert_eq!(mock.commands_named("Runtime.evaluate").len(), 2);
     }
 
     use super::*;
@@ -104,6 +105,7 @@ mod tests {
             .to_string();
         assert!(error.contains("nothing was hovered"), "{error}");
         // The covered element only got the reveal move (ISSUE-26), and failed
-        assert_eq!(mock.commands_named("Input.dispatchMouseEvent").len(), 2);
+        // (#menu got two: the check's with the mouse on it, #255, and the hover)
+        assert_eq!(mock.commands_named("Input.dispatchMouseEvent").len(), 3);
     }
 }

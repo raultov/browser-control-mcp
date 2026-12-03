@@ -1,0 +1,11 @@
+{
+ "number": 255,
+ "title": "click_element reports clicking an element that moved when its move un-hovered a :hover menu above it",
+ "family": "other",
+ "command": [
+  "repro_click_hover_shift.py",
+  "chrome"
+ ],
+ "bug_regex": "BUG: click_element reported clicking #target, but the click reached",
+ "exit_on_bug": true
+}

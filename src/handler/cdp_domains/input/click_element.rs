@@ -225,7 +225,8 @@ pub(crate) trait PointCheck {
 /// element gets the mouse first and is checked again ([`covered_at`]); one
 /// not there yet or disabled is checked again for up to [`APPEAR_WAIT`]
 /// ([`not_ready`]); then [`click_point`] says whether it can be used, and a
-/// failure after a wait says so.
+/// failure after a wait says so. The point is then checked with the mouse
+/// on it ([`under_mouse`]).
 pub(crate) async fn ready_point(
     page: &impl PointCheck,
     selector: &str,
@@ -246,14 +247,55 @@ pub(crate) async fn ready_point(
             polled = true;
             continue;
         }
-        return click_point(&point, selector, action).map_err(|error| {
+        let at = click_point(&point, selector, action).map_err(|error| {
             if !polled {
                 return error;
             }
             let secs = waited.as_secs_f64();
             CallToolError::from_message(format!("{error} (waited {secs:.1} s for it)"))
-        });
+        })?;
+        return under_mouse(page, at, selector, action).await;
     }
+}
+
+/// How many times the mouse follows an element that moved when the mouse
+/// reached it ([`under_mouse`]).
+const FOLLOW_MOVES: usize = 3;
+
+/// The point `at` once the mouse is on it: the mouse moves there and the
+/// element is checked again, as a hand reaches an element before pressing
+/// it. The mouse arriving can move the element (it leaves a `:hover` menu
+/// above it, which closes and lifts it): a press without the move hit
+/// what the move brought there, another element or none (#255). An
+/// element still under the mouse is used at its point; one that moved
+/// away is followed, at most [`FOLLOW_MOVES`] times; one covered once the
+/// mouse is on it fails as covered.
+async fn under_mouse(
+    page: &impl PointCheck,
+    mut at: (f64, f64),
+    selector: &str,
+    action: &str,
+) -> Result<(f64, f64), CallToolError> {
+    for _ in 0..FOLLOW_MOVES {
+        page.reveal(at).await?;
+        let checked = page.check().await?;
+        let now = click_point(&checked, selector, action)?;
+        if still_under(&checked, now, at) {
+            return Ok(now);
+        }
+        at = now;
+    }
+    Err(CallToolError::from_message(format!(
+        "Element '{selector}' moved each time the mouse reached it (the page moves it on hover); nothing was {action}."
+    )))
+}
+
+/// Whether the mouse at `at` is on the element the click check `checked`
+/// answered for at `now`: within half its visible `width` and `height` of
+/// that point. A small move (a button lifted on hover) keeps it there.
+fn still_under(checked: &Value, now: (f64, f64), at: (f64, f64)) -> bool {
+    let half = |key: &str| (checked[key].as_f64().unwrap_or(0.0) / 2.0).max(1.0);
+    (now.0 - at.0).abs() < half("width") && (now.1 - at.1).abs() < half("height")
 }
 
 /// How long the page gets to show what a pointer over a covered element
@@ -409,7 +451,9 @@ mod tests {
                 Some("mouseMoved"),
                 "{events:?}"
             );
-            assert_eq!(checks.load(std::sync::atomic::Ordering::SeqCst), 2);
+            // (a revealed one is checked once more with the mouse on it: #255)
+            let expected = if revealed { 3 } else { 2 };
+            assert_eq!(checks.load(std::sync::atomic::Ordering::SeqCst), expected);
             assert_eq!(
                 events.contains(&"mousePressed".to_string()),
                 revealed,
@@ -448,6 +492,88 @@ mod tests {
             .collect()
     }
 
+    /// A click check finding the element free at (`x`, `y`), 60×20 px.
+    fn free_at(x: u32, y: u32) -> Value {
+        json!({"status": "ok", "x": x, "y": y, "width": 60, "height": 20})
+    }
+
+    /// The mouse events the mock received, with their points.
+    fn mouse_events_at(
+        mock: &cdp_browser_lite::test_support::mock_devtools::MockDevTools,
+    ) -> Vec<(String, f64, f64)> {
+        mock.commands_named("Input.dispatchMouseEvent")
+            .iter()
+            .map(|c| {
+                let at = |key: &str| c.params[key].as_f64().unwrap_or(-1.0);
+                let kind = c.params["type"].as_str().unwrap_or_default();
+                (kind.to_string(), at("x"), at("y"))
+            })
+            .collect()
+    }
+
+    /// #255: an element the mouse's arrival moves (a `:hover` menu above
+    /// it closes once the mouse leaves it) is followed: the mouse goes to
+    /// its new point, and the click lands there, not on what the move
+    /// brought under the old one.
+    #[tokio::test]
+    async fn an_element_the_mouse_moves_is_followed() {
+        // Given #b at (35, 80), which moves to (35, 40) once the mouse is there
+        let (mock, checks) = page_answering_in_turn(vec![free_at(35, 80), free_at(35, 40)]).await;
+        // When it is clicked
+        let reply = click(mock).await.unwrap();
+        // Then the mouse followed it, and pressed at its new point
+        let text = crate::handler::cdp_domains::tests::reply_text(&reply);
+        assert_eq!(
+            text,
+            "Successfully clicked on element '#b' at coordinates (35, 40)"
+        );
+        let moved = |x, y| ("mouseMoved".to_string(), x, y);
+        let events = mouse_events_at(mock);
+        assert_eq!(events[..2], [moved(35.0, 80.0), moved(35.0, 40.0)]);
+        assert_eq!(events[2], ("mousePressed".to_string(), 35.0, 40.0));
+        assert_eq!(checks.load(std::sync::atomic::Ordering::SeqCst), 3);
+    }
+
+    /// #255: an element moved a little by the mouse (a button lifted on
+    /// hover) is still under it: clicked at its new point, after one move.
+    #[tokio::test]
+    async fn an_element_lifted_on_hover_stays_under_the_mouse() {
+        let (mock, checks) = page_answering_in_turn(vec![free_at(35, 80), free_at(35, 78)]).await;
+        click(mock).await.unwrap();
+        let events = mouse_events_at(mock);
+        assert_eq!(events[0], ("mouseMoved".to_string(), 35.0, 80.0));
+        assert_eq!(events[1], ("mousePressed".to_string(), 35.0, 78.0));
+        assert_eq!(checks.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    /// #255: an element that moves away each time the mouse reaches it
+    /// fails without a press; one covered once the mouse is on it fails as
+    /// covered.
+    #[tokio::test]
+    async fn an_element_running_from_the_mouse_is_not_clicked() {
+        // Given an element 100 px further each time it is checked
+        let answers = (0..6).map(|n| free_at(35, 40 + 100 * n)).collect();
+        let (mock, _) = page_answering_in_turn(answers).await;
+        // When it is clicked
+        let error = click(mock).await.unwrap_err().to_string();
+        // Then it fails, and the mouse only moved
+        assert_eq!(
+            error,
+            "Element '#b' moved each time the mouse reached it (the page moves it on hover); nothing was clicked."
+        );
+        assert!(mouse_events(mock).iter().all(|kind| kind == "mouseMoved"));
+        assert_eq!(mouse_events(mock).len(), FOLLOW_MOVES);
+        // Given an element a tooltip covers once the mouse is on it
+        let tooltip = json!({"status": "covered", "by": "div.tip", "x": 35, "y": 80});
+        let (mock, _) = page_answering_in_turn(vec![free_at(35, 80), tooltip]).await;
+        let error = click(mock).await.unwrap_err().to_string();
+        assert!(
+            error.starts_with("Element '#b' is covered by 'div.tip'"),
+            "{error}"
+        );
+        assert_eq!(mouse_events(mock), ["mouseMoved"]);
+    }
+
     /// ISSUE-37: a disabled control is not clicked: the click waits for it
     /// to be enabled, and fails without input when it stays disabled.
     #[tokio::test]
@@ -457,9 +583,10 @@ mod tests {
         let enabled = json!({"status": "ok", "x": 5, "y": 6, "disabled": false});
         let (mock, checks) =
             page_answering_in_turn(vec![disabled.clone(), disabled.clone(), enabled]).await;
-        // When it is clicked, Then it is clicked once enabled
+        // When it is clicked, Then it is clicked once enabled (checked once
+        // more with the mouse on it, #255)
         click(mock).await.unwrap();
-        assert_eq!(checks.load(std::sync::atomic::Ordering::SeqCst), 3);
+        assert_eq!(checks.load(std::sync::atomic::Ordering::SeqCst), 4);
         assert!(mouse_events(mock).contains(&"mousePressed".to_string()));
         // Given a button that stays disabled, When it is clicked
         let (mock, _) = page_answering_in_turn(vec![disabled]).await;
@@ -485,7 +612,7 @@ mod tests {
         let found = json!({"status": "ok", "x": 5, "y": 6});
         let (mock, checks) = page_answering_in_turn(vec![missing.clone(), found]).await;
         click(mock).await.unwrap();
-        assert_eq!(checks.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(checks.load(std::sync::atomic::Ordering::SeqCst), 3);
         let (mock, checks) = page_answering_in_turn(vec![missing]).await;
         let handler = crate::handler::cdp_domains::tests::mock_handler(mock.http_port);
         let params =
@@ -549,12 +676,20 @@ mod tests {
             .to_string();
         assert!(expression.contains("scrollIntoView"), "{expression}");
         assert!(expression.contains("elementFromPoint"), "{expression}");
+        // The mouse reaches the point, and the element is checked there
+        // again (#255), before the press and release
         let events = mock.commands_named("Input.dispatchMouseEvent");
-        assert_eq!(events.len(), 2);
         assert_eq!(
-            (events[0].params["x"].clone(), events[0].params["y"].clone()),
-            (json!(16.0), json!(497.0))
+            mouse_events(mock),
+            ["mouseMoved", "mousePressed", "mouseReleased"]
         );
+        for event in &events {
+            assert_eq!(
+                (event.params["x"].clone(), event.params["y"].clone()),
+                (json!(16.0), json!(497.0))
+            );
+        }
+        assert_eq!(mock.commands_named("Runtime.evaluate").len(), 2);
     }
 
     /// ISSUE-7 (Chrome): a double right click with Control sends two
@@ -572,8 +707,12 @@ mod tests {
             text,
             "Successfully clicked (right button, 2 clicks, with Control) on element '#b' at coordinates (16, 497)"
         );
-        let events: Vec<(String, u64)> = mock
+        let pressing: Vec<_> = mock
             .commands_named("Input.dispatchMouseEvent")
+            .into_iter()
+            .filter(|e| e.params["type"] != "mouseMoved")
+            .collect();
+        let events: Vec<(String, u64)> = pressing
             .iter()
             .map(|e| {
                 (
@@ -589,7 +728,7 @@ mod tests {
             ("mouseReleased", 2),
         ];
         assert_eq!(events, expected.map(|(k, n)| (k.to_string(), n)));
-        let first = &mock.commands_named("Input.dispatchMouseEvent")[0].params;
+        let first = &pressing[0].params;
         assert_eq!(
             (first["button"].clone(), first["modifiers"].clone()),
             (json!("right"), json!(2))
@@ -650,16 +789,14 @@ mod tests {
         assert!(click(mock).await.is_err());
         // Then the release follows in the background
         for _ in 0..100 {
-            if mock.commands_named("Input.dispatchMouseEvent").len() == 2 {
+            if mock.commands_named("Input.dispatchMouseEvent").len() == 3 {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
-        let kinds: Vec<Value> = mock
-            .commands_named("Input.dispatchMouseEvent")
-            .iter()
-            .map(|c| c.params["type"].clone())
-            .collect();
-        assert_eq!(kinds, [json!("mousePressed"), json!("mouseReleased")]);
+        assert_eq!(
+            mouse_events(mock),
+            ["mouseMoved", "mousePressed", "mouseReleased"]
+        );
     }
 }

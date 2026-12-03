@@ -18,6 +18,14 @@ from a copy of its code: entries describe the differences from that release.
   and the page counted fewer clicks than the calls answered (20 calls, 8
   to 11 clicks). The instance's mouse and keyboard are held by one action
   at a time, with its wait for the page to settle (#254).
+- `click_element` checks the element again with the mouse on it before
+  pressing: an element the mouse's arrival moved (it left a `:hover` menu
+  above the element, which closed and lifted it) was missed, and the
+  press reached another element or none while the reply said it was
+  clicked. The mouse now follows the element to its new point, at most 3
+  times, then fails without a press; an element covered once the mouse is
+  on it fails as covered. The same holds for `hover`, `drag`'s `from` and
+  a `scroll` wheel (#255).
 - `drag` refuses a `from` and a `to` in two documents when one is in a
   same-origin iframe, reached with `>>>`, as it refuses those of frames of
   another origin: it pressed in one document and released in the other,
