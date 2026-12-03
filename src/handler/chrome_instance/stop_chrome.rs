@@ -1,4 +1,4 @@
-use crate::handler::McpHandler;
+use crate::handler::{BrowserSession, McpHandler};
 use rust_mcp_sdk::{
     macros,
     schema::{CallToolError, CallToolRequestParams, CallToolResult},
@@ -25,19 +25,9 @@ impl StopChromeTool {
         .map_err(|e| CallToolError::from_message(format!("Failed to parse arguments: {}", e)))?;
 
         let session = handler.session(tool.instance_id.clone()).await?;
-        // Before taking the manager: a first connection holds the client
-        // slot while it waits for the manager (one lock order everywhere).
-        session.reset_connection_state().await;
-        let mut manager = session.chrome_manager.lock().await;
-        let attached = manager.is_attached().await;
-        let port = manager.get_port();
-
-        if let Err(e) = manager.stop_instance().await {
-            return Err(CallToolError::from_message(format!(
-                "Failed to stop Chrome: {}",
-                e
-            )));
-        }
+        let Stopped { attached, port } = stop(&session)
+            .await
+            .map_err(|e| CallToolError::from_message(format!("Failed to stop Chrome: {}", e)))?;
 
         let text = if attached {
             format!(
@@ -48,6 +38,28 @@ impl StopChromeTool {
         };
         Ok(CallToolResult::text_content(vec![text.into()]))
     }
+}
+
+/// What [`stop`] stopped.
+pub(crate) struct Stopped {
+    /// The browser was one this server attached to: it was only left.
+    pub(crate) attached: bool,
+    /// The port it ran on.
+    pub(crate) port: u16,
+}
+
+/// Forgets the instance's connections and tabs, then stops its browser
+/// (or leaves one it attached to): `stop_browser`, and `--idle-timeout`
+/// (#260). The connections go before the manager is taken: a first
+/// connection holds the client slot while it waits for the manager (one
+/// lock order everywhere).
+pub(crate) async fn stop(session: &BrowserSession) -> super::ManagerResult<Stopped> {
+    session.reset_connection_state().await;
+    let mut manager = session.chrome_manager.lock().await;
+    let attached = manager.is_attached().await;
+    let port = manager.get_port();
+    manager.stop_instance().await?;
+    Ok(Stopped { attached, port })
 }
 
 #[cfg(test)]
