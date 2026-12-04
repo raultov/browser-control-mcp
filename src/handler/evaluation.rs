@@ -74,8 +74,8 @@ const PREVIEW_KEY: &str = "__bcm_preview__";
 /// iterator. `label` is how Chrome names the value: `Map(2)`,
 /// `Uint8Array(3)`, `TypeError: bad`, its class. Also declares
 /// `bcmWellFormed(json)`: a lone surrogate (`\ud800`, half of a pair)
-/// in `JSON.stringify`'s text as U+FFFD, which Chrome refuses to hand
-/// over by value (`value: null`) and Firefox's connection cannot carry.
+/// in `JSON.stringify`'s text as U+FFFD: Chrome refuses to hand such an
+/// object over by value (`value: null`).
 macro_rules! previewer {
     () => {
         "const bcmWellFormed = json => json.replace(/\\\\(?:\\\\|u(d[89a-f][0-9a-f]{2}))/g, (m, half) => half ? '\\\\ufffd' : m); \

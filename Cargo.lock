@@ -142,9 +142,9 @@ checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
 
 [[package]]
 name = "bidi-browser-lite"
-version = "0.1.9"
+version = "0.1.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c2efd845a66547ac5fc631b9032bc273748d51160cc4a123f54524d2fadcc0af"
+checksum = "9d2eb8675c8850f12a00b1e9d31d2116945dd3a1f110856d403a3f6057bb3245"
 dependencies = [
  "bidi-lite",
  "futures-util",
@@ -161,9 +161,9 @@ dependencies = [
 
 [[package]]
 name = "bidi-lite"
-version = "0.1.8"
+version = "0.1.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cbd7e936903310ece417b4163ff6a0b172061e660955030aac6f916904ddbece"
+checksum = "2293394a0ead48ddacbfdc89c38cc4efb0a49b6148bc429422b147ff535d0522"
 dependencies = [
  "futures-util",
  "oneshot 0.2.1",
@@ -307,9 +307,9 @@ dependencies = [
 
 [[package]]
 name = "cdp-browser-lite"
-version = "0.4.3"
+version = "0.4.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a4b08b780d7d235a18e9a14b2b1f7b24f881a626cca1dadfab41b963bdfe954a"
+checksum = "f3f1c9165edd1fdc946482cd8710cc9b49d34d5a960503228ce952002be3e000"
 dependencies = [
  "cdp-lite",
  "futures-util",
@@ -324,9 +324,9 @@ dependencies = [
 
 [[package]]
 name = "cdp-lite"
-version = "0.3.2"
+version = "0.3.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4276a36146301a7082840dc6bfb9fb0f30dd312478382bbe249d7a213ea8eacb"
+checksum = "05f8312ecafb6d8a003e71f2a6266948c986cdf2af296e53973d1789389c16fb"
 dependencies = [
  "futures-util",
  "log",

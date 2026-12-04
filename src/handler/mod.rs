@@ -950,9 +950,7 @@ pub(crate) async fn send_or(
 
 /// A CDP error as the agent reads it: `"<failure>: <error text>"`, or the
 /// message alone for a command something interrupted (a JavaScript dialog,
-/// a debugger pause, a crash or a closing tab). A dropped connection names
-/// what drops it: a reply over the client's size limit, or a message
-/// holding a lone surrogate, which the protocol client cannot parse (#262).
+/// a debugger pause, a crash or a closing tab).
 pub(crate) fn cdp_failure(failure: &str, error: &cdp_browser_lite::CdpError) -> String {
     match error {
         cdp_browser_lite::CdpError::ProtocolError { message, .. }
@@ -961,7 +959,7 @@ pub(crate) fn cdp_failure(failure: &str, error: &cdp_browser_lite::CdpError) -> 
             message.clone()
         }
         cdp_browser_lite::CdpError::Disconnected => format!(
-            "{failure}: the DevTools connection to Chrome dropped. A reply over 256 MB (a huge evaluate_js result, page, script or response body) closes it: keep results small (slice strings, query the DOM). So does text holding a lone UTF-16 surrogate (half of a pair, which a script can make: 'a\\ud800'), returned, thrown, logged or in the page: return such a string with .toWellFormed(). The next call reconnects; tab ids are re-assigned (call list_tabs)."
+            "{failure}: the DevTools connection to Chrome dropped. A reply over 256 MB (a huge evaluate_js result, page, script or response body) closes it: keep results small (slice strings, query the DOM). The next call reconnects; tab ids are re-assigned (call list_tabs)."
         ),
         other => format!("{failure}: {other}"),
     }

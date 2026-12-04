@@ -59,8 +59,8 @@ aho-corasick = "1.1.5"
 async-trait = "0.1.92"
 # Mocked bodies (Fetch.fulfillRequest) and PDFs (Page.printToPDF) travel in base64.
 base64 = "0.23.1"
-cdp-browser-lite = "0.4.3"
-bidi-browser-lite = "0.1.9"
+cdp-browser-lite = "0.4.5"
+bidi-browser-lite = "0.1.10"
 # Output files (save_pdf, record_video, profile_page_performance) are written
 # through a handle on their upload root, never by path again: a directory
 # swapped for a symlink after the check cannot redirect the write (#115).
@@ -97,9 +97,9 @@ zune-jpeg = "0.5.15"
 
 [dev-dependencies]
 # In-process BiDi/RDP mocks (MockBidi, MockRdp, MockFirefox).
-bidi-browser-lite = { version = "0.1.9", features = ["test-support"] }
+bidi-browser-lite = { version = "0.1.10", features = ["test-support"] }
 # In-process DevTools mocks for the unit tests only (specs D31).
-cdp-browser-lite = { version = "0.4.3", features = ["test-support"] }
+cdp-browser-lite = { version = "0.4.5", features = ["test-support"] }
 # WebSocket echo server of the E2E smoke (already in the tree via the lifecycle crates).
 futures-util = "0.3.34"
 tokio-tungstenite = "0.30.0"

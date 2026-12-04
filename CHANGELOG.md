@@ -36,6 +36,12 @@ from a copy of its code: entries describe the differences from that release.
 - `evaluate_js`: a lone surrogate (half of a UTF-16 pair) in a string
   inside a returned object, array, Map or Set is U+FFFD: Chrome answered
   `value: null`, and Firefox failed after 10 s (#262).
+- A lone surrogate a page made, in a string `evaluate_js` returns alone,
+  throws or rejects with, in a console message, or in page text that
+  `snapshot`, `inspect_dom` or `web_storage` read, dropped Chrome's
+  connection (tab ids re-assigned) and was lost on Firefox (a 10 s
+  timeout): the protocol clients could not parse it. It now reads as
+  U+FFFD on both browsers (#262, #263).
 - `snapshot` left out what a modal `<dialog>` made inert only when the
   dialog was in the document itself: one in an open shadow root left the
   whole page listed (content slotted into it, too). `inert` on the body
@@ -47,13 +53,10 @@ from a copy of its code: entries describe the differences from that release.
 
 ### Changed
 
-- A lone surrogate that a page made, in a string `evaluate_js` returns
-  alone, throws or rejects with, in a console message, or in page text
-  `snapshot`, `inspect_dom` or `web_storage` reads, still drops Chrome's
-  connection and is lost on Firefox (a 10 s timeout): the protocol
-  clients cannot parse it yet. Documented in Limitations; the errors of a
-  dropped Chrome connection and of Firefox's evaluation timeout name this
-  cause and `.toWellFormed()` (#262, #263).
+- `cdp-browser-lite` 0.4.5 (`cdp-lite` 0.3.3) and `bidi-browser-lite`
+  0.1.10 (`bidi-lite` 0.1.9): a message holding a lone surrogate escape is
+  read with U+FFFD in its place, and on Chrome a message that cannot be
+  parsed is skipped instead of dropping the connection.
 
 ### Added
 

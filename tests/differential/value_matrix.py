@@ -8,8 +8,9 @@ about them were found one kind at a time: a Map, a Set and an Error (#88),
 then a Date (#246), with a Proxy and an array-like behind it, then a Date
 inside a Map's preview (#252), then a revoked Proxy inside one, which
 throws when read (#258), then an Error or a Map whose own getter throws
-at the root of the preview (#264), and a lone surrogate (half of a pair)
-inside an object, which Chrome refuses to hand over (#262). Here the page is the oracle: for each kind
+at the root of the preview (#264), and a lone surrogate (half of a pair),
+which Chrome refuses to hand over inside an object and the protocol
+clients could not read at all (#262). Here the page is the oracle: for each kind
 with a JSON form, `value` must be what `JSON.stringify` gives in that page,
 held alone and as the item of a Map and of a Set (previewed, each item its
 JSON form), and the rest of the reply the same on both browsers; a kind
@@ -144,8 +145,7 @@ OTHER = {
     "constructor-throws": ("({a: 1n, get constructor() { throw new Error('c'); }})",
                            {"value": {"a": "1n", "constructor": "[Thrown]"}, "type": "object", "description": "Object",
                             "preview": True}),
-    # A lone surrogate inside an object is U+FFFD (#262); returned alone,
-    # see GAPS.
+    # A lone surrogate is U+FFFD, inside an object and alone (#262).
     "lone-surrogate-inside": ("['x\\ud83dy', {k: 'p\\udfffq'}]",
                               {"value": ["x\ufffdy", {"k": "p\ufffdq"}], "type": "object", "subtype": "array"}),
     "lone-surrogate-in-map": ("new Map([['a\\ud800', 1]])",
@@ -156,10 +156,7 @@ OTHER = {
 
 # The cells a browser cannot answer, and why (each in the README's
 # evaluate_js notes): skipped, not failed.
-LONE = "a string holding a lone surrogate, returned alone: the protocol client cannot read the browser's reply (README, Limitations)"
 GAPS = {
-    ("chrome", "lone-surrogate"): LONE,
-    ("firefox", "lone-surrogate"): LONE,
     ("firefox", "date-invalid"): "Firefox cannot hand over an invalid Date: the call fails saying so",
     ("chrome", "revoked-proxy"): "a revoked Proxy cannot be returned: Chrome reads its `then`, which throws (#257)",
     ("firefox", "revoked-proxy"): "a revoked Proxy cannot be returned: Firefox's serialiser throws on it (#257)",
@@ -167,13 +164,8 @@ GAPS = {
 
 # The cells evaluate_on_call_frame cannot answer as evaluate_js does (on
 # every browser, or on one).
-FIREFOX_PREVIEW = ("Firefox's debugger previews the value in its own reply, which holds the lone surrogate: "
-                   "the protocol client cannot read it (README, Limitations)")
 PAUSED_GAPS = {
     "date-promised": "an evaluation in a frame awaits no promise",
-    "lone-surrogate": LONE,
-    ("firefox", "lone-surrogate-inside"): FIREFOX_PREVIEW,
-    ("firefox", "lone-surrogate-in-map"): FIREFOX_PREVIEW,
 }
 
 # Where --paused stops: in probeLib.log of the test site's probe-lib.js.
