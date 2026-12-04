@@ -998,6 +998,19 @@ that is missing or has no text.
 - `get_network_logs` with `include_details: true` has no total size limit (each
   Firefox body is capped at 2 MB): use `url_filter` on busy pages.
 - The Docker image is amd64 only.
+- A lone UTF-16 surrogate (half of a pair, which a script can make:
+  `'a\ud800'`) in a message from the browser cannot be read by the
+  protocol clients (`cdp-lite`, `bidi-lite`) yet: on Chrome the connection
+  drops (the call fails, the next one reconnects and tab ids are
+  re-assigned), on Firefox the message is lost and the call fails after
+  10 s. Measured on Chrome 158 and Firefox 161 with `evaluate_js`
+  returning, throwing or rejecting such a string, `snapshot`,
+  `inspect_dom` and `web_storage` reading page text that holds one, and
+  `console.log` of one (Chrome drops the connection; Firefox lists no
+  message). `evaluate_js` returns one inside an object, array, Map or Set
+  as U+FFFD (`evaluate_on_call_frame` on Firefox cannot), and text the
+  server cuts (names in the outline, storage values, `inspect_dom`) is
+  never cut inside a pair. Return such a string with `.toWellFormed()`.
 - Frames of another origin: `evaluate_js` runs in the page only, and
   `capture_screenshot` cannot clip to an element inside such a frame (pass
   the iframe's ref instead); `snapshot` reads at most 20 of them, 5 deep;

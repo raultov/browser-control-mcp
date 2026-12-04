@@ -18,6 +18,14 @@ from a copy of its code: entries describe the differences from that release.
   now numbers its refs across its pages (and a frame of another origin
   across its documents), so a ref of an earlier page fails as stale
   (#261).
+- `snapshot` and `find_in_snapshot` failed on a text longer than its cut
+  (300 characters for a paragraph, 100 for a name) when the cut fell
+  inside an emoji, and `web_storage get` on a value cut at 2000: the cut
+  left half of a UTF-16 pair, which drops Chrome's connection and is
+  lost on Firefox's (a 10 s timeout). Every text the server cuts in the
+  page (also `inspect_dom`, a function's source on Firefox, the causes of
+  an error in the console, the URLs of performance insights) is cut
+  between pairs (#266, #268).
 - `snapshot` left out what a modal `<dialog>` made inert only when the
   dialog was in the document itself: one in an open shadow root left the
   whole page listed (content slotted into it, too). `inert` on the body
@@ -26,6 +34,16 @@ from a copy of its code: entries describe the differences from that release.
   shadow roots, and containment follows the flat tree (#267).
 - `list_instances` showed no `profile_dir` for the default Chrome
   instance, before or after an `--idle-timeout` relaunch (#265).
+
+### Changed
+
+- A lone surrogate that a page made, in a string `evaluate_js` returns
+  alone, throws or rejects with, in a console message, or in page text
+  `snapshot`, `inspect_dom` or `web_storage` reads, still drops Chrome's
+  connection and is lost on Firefox (a 10 s timeout): the protocol
+  clients cannot parse it yet. Documented in Limitations; the errors of a
+  dropped Chrome connection and of Firefox's evaluation timeout name this
+  cause and `.toWellFormed()` (#262, #263).
 
 ### Added
 

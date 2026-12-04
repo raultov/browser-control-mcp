@@ -1,0 +1,10 @@
+{
+ "number": 268,
+ "title": "web_storage get fails when a value's 2000-character cut splits an emoji (Chrome: CDP drop; Firefox: timeout)",
+ "family": "other",
+ "command": [
+  "repro_web_storage_emoji_cut.py"
+ ],
+ "bug_regex": "BUG: web_storage get fails",
+ "exit_on_bug": true
+}

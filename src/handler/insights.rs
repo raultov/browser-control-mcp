@@ -12,7 +12,10 @@ use serde_json::{Value, json};
 /// frame's parts are only those the browser reports (Chrome 157 adds
 /// `styleDuration` and `forcedStyleDuration`): a missing one is left out,
 /// never 0 (#152). A function of `since`, see [`snippet`].
-const SNIPPET: &str = r#"((since) => {
+const SNIPPET: &str = concat!(
+    "((since) => { ",
+    crate::util::js::slice_text!(),
+    r#"
     const types = (window.PerformanceObserver && PerformanceObserver.supportedEntryTypes) || [];
     const take = type => {
         if (!types.includes(type)) return null;
@@ -22,7 +25,7 @@ const SNIPPET: &str = r#"((since) => {
         return entries;
     };
     const ms = n => n == null || !isFinite(n) ? null : Math.round(n * 10) / 10;
-    const url = text => !text ? null : text.length > 150 ? text.slice(0, 149) + '…' : text;
+    const url = text => !text ? null : text.length > 150 ? bcmSlice(text, 0, 149) + '…' : text;
     const describe = el => {
         if (!el || !el.tagName) return null;
         let name = el.tagName.toLowerCase();
@@ -147,7 +150,8 @@ const SNIPPET: &str = r#"((since) => {
     return { document: document_, lcp, inp, cls, render_blocking: blocking, long_frames: longFrames, long_scripts: scripts, slowest_resources: slowest,
         dom_size: domSize, images, third_parties: thirdParties,
         lcp_supported: types.includes('largest-contentful-paint'), inp_supported: types.includes('event') };
-})"#;
+})"#
+);
 
 /// The page's clock (Unix time, ms) when a profile starts: [`snippet`]
 /// keeps the long frames that ended after it (#159).

@@ -1,0 +1,10 @@
+{
+ "number": 266,
+ "title": "snapshot fails on a paragraph whose 300-character cut splits an emoji (Chrome: CDP drop; Firefox: timeout)",
+ "family": "other",
+ "command": [
+  "repro_snapshot_emoji_cut.py"
+ ],
+ "bug_regex": "BUG: snapshot fails",
+ "exit_on_bug": true
+}

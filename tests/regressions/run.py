@@ -33,6 +33,9 @@ ROOT = os.path.dirname(os.path.dirname(HERE))
 # with a documented deviation, or as outside what the feature promises (the
 # README's "Scope of the convenience features"). Reported as SKIP, never run.
 CHANGED_BY_DESIGN = {
+    262: "a string holding a lone surrogate, returned alone, cannot be read by the protocol clients (cdp-lite, "
+         "bidi-lite): documented in Limitations until they parse it; inside an object it is U+FFFD",
+    263: "the same as #262 (a string holding a lone surrogate, returned alone): documented in Limitations",
     181: "--secrets masks whole values only: a value cut by evaluate_js's 100 000-character limit is a part of one",
     182: "--secrets masks whole values only: an inspect_dom window chosen to end inside a value shows a part of one",
     183: "--secrets masks whole values only: a value cut by inspect_dom's 100 000-character limit is a part of one",

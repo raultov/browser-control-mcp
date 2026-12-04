@@ -54,7 +54,10 @@ const MAX_DEPTH: u32 = 1000;
 /// call (`el.labels` scanned the whole document for each element:
 /// ISSUE-104); and the text helpers `clean`, `cut`, `textOf` (with the text slotted
 /// into a shadow tree, which `innerText` misses) and `idText`.
-const ELEMENT_HELPERS: &str = r#"const refsKey = Symbol.for('browser-control-mcp.refs'), refKey = Symbol.for('browser-control-mcp.ref');
+const ELEMENT_HELPERS: &str = concat!(
+    super::js::slice_text!(),
+    "\n",
+    r#"const refsKey = Symbol.for('browser-control-mcp.refs'), refKey = Symbol.for('browser-control-mcp.ref');
 const countKey = Symbol.for('browser-control-mcp.ref-count');
 if (!(window[countKey] >= refFloor)) window[countKey] = refFloor;
 const refCount = () => window[countKey];
@@ -69,7 +72,7 @@ const refOf = el => {
     return ref;
 };
 const clean = text => (text || '').replace(/\s+/g, ' ').trim();
-const cut = (text, max) => text.length > max ? text.slice(0, max - 1) + '…' : text;
+const cut = (text, max) => text.length > max ? bcmSlice(text, 0, max - 1) + '…' : text;
 const FROM_CONTENT = new Set(['button', 'link', 'heading', 'tab', 'menuitem', 'menuitemcheckbox', 'menuitemradio',
     'option', 'switch', 'clickable', 'checkbox', 'radio']);
 const flatText = node => {
@@ -122,7 +125,8 @@ const nameOf = (el, role) => {
     if (FROM_CONTENT.has(role)) { const named = textOf(el); if (named) return named; }
     if (role === 'treeitem') { const own = ownText(el); if (own) return own; }
     return clean(el.getAttribute('title') || el.getAttribute('placeholder'));
-};"#;
+};"#
+);
 
 /// [`ELEMENT_HELPERS`], numbering new refs above `floor`, the highest
 /// number the tab's documents gave (`handler::frames::TabRefs`): each

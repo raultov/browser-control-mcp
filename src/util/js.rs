@@ -7,6 +7,25 @@ pub fn string_literal(value: &str) -> String {
     serde_json::Value::String(value.to_owned()).to_string()
 }
 
+/// Declares `bcmSlice(text, from, to)`: `text.slice(from, to)`, moved in
+/// by one where an end would split a surrogate pair (an emoji). Text the
+/// server cuts in the page is cut with it: half a pair is a lone surrogate,
+/// which the browser connection cannot carry (#266, #268).
+macro_rules! slice_text {
+    () => {
+        "const bcmSlice = (s, from, to) => { \
+         const half = (i, bits) => (s.charCodeAt(i) & 0xFC00) === bits; \
+         from = Math.max(0, from); to = Math.min(s.length, to); \
+         if (from > 0 && half(from, 0xDC00) && half(from - 1, 0xD800)) from++; \
+         if (to < s.length && half(to - 1, 0xD800) && half(to, 0xDC00)) to--; \
+         return s.slice(from, to); };"
+    };
+}
+pub(crate) use slice_text;
+
+/// [`slice_text`] as a constant, for snippets built with `format!`.
+pub(crate) const SLICE_TEXT: &str = slice_text!();
+
 /// The separator of a selector that descends into an open shadow root or a
 /// same-origin iframe: `host >>> inner`, chainable.
 pub const PIERCE: &str = ">>>";
@@ -393,8 +412,8 @@ pub fn web_storage(action: &str, kind: &str, key: Option<&str>, value: Option<&s
     let literal = |v: Option<&str>| v.map_or_else(|| "null".to_string(), string_literal);
     format!(
         "(() => {{ const action = {}, key = {}, value = {}; \
-         const store = {kind} === 'session' ? sessionStorage : localStorage, origin = location.origin; \
-         const item = k => {{ const v = store.getItem(k); return [k, v.slice(0, {STORAGE_MAX_VALUE}), v.length]; }}; \
+         const store = {kind} === 'session' ? sessionStorage : localStorage, origin = location.origin; {SLICE_TEXT} \
+         const item = k => {{ const v = store.getItem(k); return [k, bcmSlice(v, 0, {STORAGE_MAX_VALUE}), v.length]; }}; \
          if (action === 'get') {{ \
            if (key !== null) return {{ origin, total: store.getItem(key) === null ? 0 : 1, items: store.getItem(key) === null ? [] : [item(key)] }}; \
            const items = []; for (let i = 0; i < store.length && i < {STORAGE_MAX_ITEMS}; i++) items.push(item(store.key(i))); \
@@ -741,12 +760,12 @@ pub fn dom_query(query: Option<&str>, before: usize, after: usize) -> String {
     let (before, after) = (before.min(DOM_MAX_CONTEXT), after.min(DOM_MAX_CONTEXT));
     let serialize = serialize_document();
     format!(
-        "(() => {{ {serialize} const html = serialize(document, 0); const query = {query}; \
+        "(() => {{ {serialize} {SLICE_TEXT} const html = serialize(document, 0); const query = {query}; \
          const skipped_frames = state.skipped; \
-         if (query === null) return {{ total: html.length, html: html.slice(0, {DOM_MAX_CHARS}), skipped_frames }}; \
+         if (query === null) return {{ total: html.length, html: bcmSlice(html, 0, {DOM_MAX_CHARS}), skipped_frames }}; \
          const position = html.indexOf(query); \
          if (position < 0) return {{ total: html.length, found: false, skipped_frames }}; \
-         const context = html.slice(Math.max(0, position - {before}), position + query.length + {after}); \
+         const context = bcmSlice(html, position - {before}, position + query.length + {after}); \
          return {{ total: html.length, found: true, position, context, skipped_frames }}; }})()"
     )
 }
@@ -863,6 +882,55 @@ pub use super::top_level_await::{async_form, has_top_level_await, with_top_level
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #266, #268: the text the server cuts in the page is cut between
+    /// surrogate pairs (half of an emoji's pair is a lone surrogate, which
+    /// the browser connection cannot carry): each snippet that cuts text
+    /// declares `bcmSlice` and cuts with it, at both ends of a window.
+    #[test]
+    fn text_is_cut_between_surrogate_pairs() {
+        assert!(
+            SLICE_TEXT
+                .contains("if (to < s.length && half(to - 1, 0xD800) && half(to, 0xDC00)) to--;")
+                && SLICE_TEXT.contains(
+                    "if (from > 0 && half(from, 0xDC00) && half(from - 1, 0xD800)) from++;"
+                ),
+            "{SLICE_TEXT}"
+        );
+        let cuts = [
+            (
+                web_storage("get", "local", None, None),
+                "bcmSlice(v, 0, 2000)",
+            ),
+            (dom_query(None, 0, 0), "bcmSlice(html, 0, 100000)"),
+            (
+                dom_query(Some("q"), 5, 5),
+                "bcmSlice(html, position - 5, position + query.length + 5)",
+            ),
+            (
+                crate::util::outline::snapshot(None, None, 100, 0),
+                "bcmSlice(text, 0, max - 1)",
+            ),
+            (
+                crate::handler::insights::snippet(None),
+                "bcmSlice(text, 0, 149)",
+            ),
+            (
+                crate::backend::bidi::page::DESCRIBE_FUNCTION.to_string(),
+                "bcmSlice(s, 0, 999)",
+            ),
+        ];
+        for (snippet, cut) in cuts {
+            assert!(
+                snippet.contains(SLICE_TEXT) && snippet.contains(cut),
+                "{cut}: {snippet}"
+            );
+            assert!(
+                !snippet.contains(".slice(0, 2000)") && !snippet.contains("html.slice("),
+                "{snippet}"
+            );
+        }
+    }
 
     /// The argument of `resolve(..)` in `expression`, parsed back as JSON.
     fn embedded_selector(expression: &str) -> String {

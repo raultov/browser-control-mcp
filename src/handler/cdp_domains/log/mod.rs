@@ -412,14 +412,17 @@ const CAUSE_QUEUE: usize = 64;
 /// most `max` links ([`MAX_CAUSES`]), a loop ended by `[Circular]`. It reads `cause`
 /// through its property descriptor, so no getter of the page runs for it
 /// (a `cause` getter is shown `(...)`, as a preview shows one).
-const CAUSE_CHAIN: &str = r#"function (max) {
+const CAUSE_CHAIN: &str = concat!(
+    "function (max) { ",
+    crate::util::js::slice_text!(),
+    r#"
   const CHARS = 2000;
   const isObject = v => v !== null && (typeof v === 'object' || typeof v === 'function');
-  const cut = s => s.length > CHARS ? s.slice(0, CHARS) + '…' : s;
+  const cut = s => s.length > CHARS ? bcmSlice(s, 0, CHARS) + '…' : s;
   const cause = o => {
     try { return Object.getOwnPropertyDescriptor(o, 'cause') || null; } catch (_) { return null; }
   };
-  const brief = v => typeof v === 'string' ? "'" + (v.length > 100 ? v.slice(0, 100) + '…' : v) + "'"
+  const brief = v => typeof v === 'string' ? "'" + (v.length > 100 ? bcmSlice(v, 0, 100) + '…' : v) + "'"
     : Array.isArray(v) ? 'Array(' + v.length + ')' : isObject(v) ? 'Object' : String(v);
   const text = v => {
     try {
@@ -450,7 +453,8 @@ const CAUSE_CHAIN: &str = r#"function (max) {
     at = found.value;
   }
   return chain;
-}"#;
+}"#
+);
 
 /// An uncaught error whose `cause` chain is to be read (Chrome): the
 /// error's remote object, and how to find its entry in the buffer again.
@@ -1149,6 +1153,14 @@ mod tests {
         assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 1);
         drop(reader);
         assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    /// #266: a link's text is cut between surrogate pairs.
+    #[test]
+    fn cause_texts_are_cut_between_pairs() {
+        assert!(CAUSE_CHAIN.contains(crate::util::js::SLICE_TEXT));
+        assert!(CAUSE_CHAIN.contains("bcmSlice(s, 0, CHARS)"));
+        assert!(CAUSE_CHAIN.contains("bcmSlice(v, 0, 100)"));
     }
 
     /// #192: a reader waits for the cause chains being read, and no longer

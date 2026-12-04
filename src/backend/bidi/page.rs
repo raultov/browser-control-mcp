@@ -479,14 +479,15 @@ const INVALID_DATE: &str = "the expression returned or threw an invalid Date, wh
 
 /// A failed `script.evaluate` as the agent should read it: without a
 /// result in time a script may still run, and Firefox offers no way to stop
-/// it from outside (Chrome stops it). Firefox 161 fails the command itself
+/// it from outside (Chrome stops it), or the reply held a lone surrogate,
+/// which the protocol client cannot parse and drops (#262). Firefox 161 fails the command itself
 /// when the value to hand over, returned or thrown, is an invalid `Date`
 /// (its serialiser calls `toISOString`): the raw protocol error read as a
 /// `RangeError` of the agent's code, which reports one as an exception.
 fn evaluation_error(error: &BidiError) -> BackendError {
     match error {
         BidiError::Timeout { .. } => BackendError::InvalidArgument(
-            "no result after 10 s: the expression waits for a promise that never settles, or a script still runs (an endless loop freezes the tab, and Firefox cannot stop it from outside). If the tab no longer answers, close it with close_tab.".into(),
+            "no result after 10 s: the expression waits for a promise that never settles, or a script still runs (an endless loop freezes the tab, and Firefox cannot stop it from outside), or what it returned or threw holds a lone UTF-16 surrogate (half of a pair, as in 'a\\ud800'), which the connection cannot carry: return such a string with .toWellFormed(). If the tab no longer answers, close it with close_tab.".into(),
         ),
         BidiError::ProtocolError { error, message, .. }
             if error == codes::UNKNOWN_ERROR && message.contains("RangeError: invalid date") =>
@@ -523,7 +524,11 @@ const DESCRIBE_SYMBOL: &str = "function () { return this.toString(); }";
 
 /// The source of a function held by a handle, at most 1000 characters (as
 /// Chrome describes a function; Firefox's said `function`, ISSUE-88).
-pub(crate) const DESCRIBE_FUNCTION: &str = "function () { const s = Function.prototype.toString.call(this); return s.length > 1000 ? s.slice(0, 999) + '…' : s; }";
+pub(crate) const DESCRIBE_FUNCTION: &str = concat!(
+    "function () { ",
+    crate::util::js::slice_text!(),
+    " const s = Function.prototype.toString.call(this); return s.length > 1000 ? bcmSlice(s, 0, 999) + '…' : s; }"
+);
 
 /// Chrome's `subtype` of an object of BiDi type `kind`: `None` for a plain
 /// object or a class instance, and for a type the two browsers do not

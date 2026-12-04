@@ -1,0 +1,10 @@
+{
+ "number": 262,
+ "title": "evaluate_js: a string with a lone surrogate drops the CDP connection (Chrome) or times out (Firefox)",
+ "family": "other",
+ "command": [
+  "repro_eval_lone_surrogate.py"
+ ],
+ "bug_regex": "BUG: evaluate_js of a string with a lone surrogate fails",
+ "exit_on_bug": true
+}
