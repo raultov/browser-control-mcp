@@ -8,7 +8,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 `browser-control-mcp` is the successor of `chrome-debug-mcp` 1.5.6 and starts
 from a copy of its code: entries describe the differences from that release.
 
-## [Unreleased]
+## [1.0.5] - 2026-12-04
+
+Fixes for the issues filed against 1.0.4 (#261 to #268). A ref of an
+earlier page no longer names an element of the next one: a tab numbers
+its refs across its pages. A lone surrogate (half of a UTF-16 pair) no
+longer drops Chrome's connection or times out on Firefox: it reads as
+U+FFFD everywhere, through `cdp-browser-lite` 0.4.5 and
+`bidi-browser-lite` 0.1.10, and text the server cuts is cut between
+pairs. `snapshot` hides what a modal dialog in a shadow root, or `inert`
+on the body, makes inert; `evaluate_js` previews a value whose own
+getter throws; `list_instances` shows the default Chrome instance's
+profile. Some replies change: refs after a navigation keep counting up
+(`e7`, not `e1`), and a lone surrogate shows as U+FFFD.
 
 ### Fixed
 
