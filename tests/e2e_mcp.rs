@@ -4748,14 +4748,22 @@ mod e2e {
 
     /// #260: a browser the server attached to is never closed for being
     /// idle: its page keeps its state and no note comes.
+    /// A tab of its own is marked: the suite leaves a page that closes
+    /// itself, which an attaching server may list first.
     async fn idle_attached(args: &str) {
         let args = idle_args(args);
         let mut mcp = Mcp::start(&args.iter().map(String::as_str).collect::<Vec<_>>()).await;
-        let mark = json!({"expression": "window.__idle260 = 260; 1"});
+        let (_, opened) = mcp.call("open_tab", json!({"url": "about:blank"})).await;
+        let opened: Value = opened
+            .find('{')
+            .and_then(|at| serde_json::from_str(&opened[at..]).ok())
+            .unwrap_or_default();
+        let tab = opened["tab_id"].as_str().unwrap_or_default().to_string();
+        let mark = json!({"tab_id": tab, "expression": "window.__idle260 = 260; 1"});
         mcp.step(("#260 mark the attached page", "evaluate_js"), mark, "1")
             .await;
         tokio::time::sleep(IDLE_WAIT).await;
-        let read = json!({"expression": "window.__idle260"});
+        let read = json!({"tab_id": tab, "expression": "window.__idle260"});
         let (ok, blocks) = mcp.call_blocks("evaluate_js", read).await;
         let kept = ok && blocks.len() == 1 && blocks[0].contains("260");
         mcp.report(
@@ -4763,6 +4771,7 @@ mod e2e {
             kept,
             &blocks.join(" | "),
         );
+        let _ = mcp.call("close_tab", json!({"tab_id": tab})).await;
         let failures = mcp.finish().await;
         assert!(failures.is_empty(), "{args:?}: failed steps {failures:?}");
     }
