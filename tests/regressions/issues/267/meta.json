@@ -1,0 +1,10 @@
+{
+ "number": 267,
+ "title": "snapshot: a modal <dialog> inside an open shadow root does not hide the page outside it",
+ "family": "other",
+ "command": [
+  "repro_shadow_modal.py"
+ ],
+ "bug_regex": "BUG: snapshot lists OutsideBtn",
+ "exit_on_bug": true
+}

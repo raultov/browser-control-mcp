@@ -18,8 +18,20 @@ from a copy of its code: entries describe the differences from that release.
   now numbers its refs across its pages (and a frame of another origin
   across its documents), so a ref of an earlier page fails as stale
   (#261).
+- `snapshot` left out what a modal `<dialog>` made inert only when the
+  dialog was in the document itself: one in an open shadow root left the
+  whole page listed (content slotted into it, too). `inert` on the body
+  or the root element, or above a `selector` scope, was not seen either,
+  nor a modal dialog of a same-origin iframe. The modal is found in
+  shadow roots, and containment follows the flat tree (#267).
 - `list_instances` showed no `profile_dir` for the default Chrome
   instance, before or after an `--idle-timeout` relaunch (#265).
+
+### Added
+
+- `tests/differential/inert_matrix.py` (in `make e2e`): a button must be
+  listed by `snapshot` exactly when the browser lets it take the focus,
+  for a modal dialog or `inert` in 16 places (9 of them failed before).
 
 ## [1.0.4] - 2026-12-03
 

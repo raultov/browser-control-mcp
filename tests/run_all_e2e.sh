@@ -65,7 +65,9 @@ status=$?
 # every console method, with and without arguments, must be listed with
 # Chrome's text or not at all (console_matrix.py),
 # calls sent at once against a tab's state must each hold, and input
-# actions sent at once must each act (pipelined_matrix.py),
+# actions sent at once must each act (pipelined_matrix.py), snapshot must
+# list a button exactly when the browser lets it take the focus, wherever
+# a modal dialog or `inert` makes it inert (inert_matrix.py),
 # credential headers sent and answered must be hidden
 # and standard ones shown (headers.py), and a secret the page writes
 # through its encoders must show in no reply (secrets.py). One PASS or FAIL
@@ -78,6 +80,7 @@ for check in "fuzz_tla.py:top-level await" "ws_matrix.py:WebSocket closes" "targ
     "navigation_matrix.py:navigation status" \
     "console_matrix.py:console calls" \
     "pipelined_matrix.py:calls sent at once" \
+    "inert_matrix.py:inert content" \
     "headers.py:header redaction" "secrets.py:secret masking"; do
   for browser in chrome firefox; do
     read -r -a script <<< "${check%%:*}"

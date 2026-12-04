@@ -161,9 +161,29 @@ const snippetOf = el => { const html = el.outerHTML || '', end = html.indexOf('>
 const OUTLINE: &str = r#"const outline = (root, maxDepth, maxChars, maxOptions) => {
     const lines = [], foreign = [];
     let size = 0, truncated = false, pending = '', pendingDepth = 0;
-    const doc = root.nodeType === 9 ? root : root.ownerDocument;
-    let modal = null; try { modal = doc.querySelector('dialog:modal'); } catch (e) {}
-    const outsideModal = node => !!modal && node.ownerDocument === doc && !modal.contains(node) && !(node.nodeType === 1 && node.contains(modal));
+    const shadowOf = node => node.shadowRoot || (typeof __bcm_closed_roots__ !== 'undefined' && __bcm_closed_roots__.get(node));
+    const up = node => {
+        if (node.assignedSlot) return node.assignedSlot;
+        const parent = node.parentNode;
+        if (!parent) return null;
+        if (parent.nodeType === 11) return parent.host || null;
+        if (parent.nodeType !== 9) return parent;
+        try { return parent.defaultView ? parent.defaultView.frameElement : null; } catch (e) { return null; }
+    };
+    const holds = (outer, node) => { for (let n = node; n; n = up(n)) if (n === outer) return true; return false; };
+    const findModal = scope => {
+        let found = null; try { found = scope.querySelector('dialog:modal'); } catch (e) { return null; }
+        if (found) return found;
+        for (const el of scope.querySelectorAll('*')) { const shadow = shadowOf(el); if (shadow && (found = findModal(shadow))) return found; }
+        return null;
+    };
+    const modals = new Map();
+    const modalOf = doc => { if (!modals.has(doc)) modals.set(doc, findModal(doc)); return modals.get(doc); };
+    const outsideModal = node => {
+        const modal = modalOf(node.ownerDocument);
+        return !!modal && !holds(modal, node) && !(node.nodeType === 1 && holds(node, modal));
+    };
+    const inertFrom = el => { for (let n = el; n; n = up(n)) if (n.nodeType === 1 && n.inert) return true; return false; };
     const push = (depth, text) => {
         if (truncated) return;
         const line = '  '.repeat(depth) + '- ' + text;
@@ -323,7 +343,7 @@ const OUTLINE: &str = r#"const outline = (root, maxDepth, maxChars, maxOptions) 
         if (more) push(depth, 'text: … ' + more + ' more options (find_in_snapshot searches them; fill_input picks one by its label or value)');
     };
     const childrenOf = node => {
-        const shadow = node.shadowRoot || (typeof __bcm_closed_roots__ !== 'undefined' && __bcm_closed_roots__.get(node));
+        const shadow = shadowOf(node);
         if (shadow) return Array.from(shadow.childNodes);
         if (node.tagName === 'SLOT') { const assigned = node.assignedNodes({ flatten: true }); return assigned.length ? assigned : Array.from(node.childNodes); }
         return Array.from(node.childNodes);
@@ -379,7 +399,8 @@ const OUTLINE: &str = r#"const outline = (root, maxDepth, maxChars, maxOptions) 
         if (NAMED_BY_TEXT.has(role) && !name) foldText(at, depth, role);
         if (role === 'treeitem' && name) dropText(at, depth, name);
     };
-    if (root.nodeType === 9) walk(root.body || root.documentElement, 0); else visit(root, 0);
+    const start = root.nodeType === 9 ? root.body || root.documentElement : root;
+    if (start && !inertFrom(start)) { if (root.nodeType === 9) walk(start, 0); else visit(start, 0); }
     flush();
     return { lines, truncated, foreign };
 };"#;
