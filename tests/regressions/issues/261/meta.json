@@ -1,0 +1,10 @@
+{
+ "number": 261,
+ "title": "click_element: a ref from the previous page clicks another element of the new page instead of failing as stale",
+ "family": "other",
+ "command": [
+  "repro_stale_ref.py"
+ ],
+ "bug_regex": "BUG: a ref taken before navigation clicked",
+ "exit_on_bug": true
+}

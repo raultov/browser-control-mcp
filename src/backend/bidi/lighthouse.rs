@@ -81,11 +81,29 @@ fn metrics_of(vitals: &Value) -> LoadMetrics {
 
 /// Loads `url` from `about:blank` in the device's viewport, the cache
 /// bypassed, and reads what the report needs.
+/// What the page's checks found, when the report scores them, the refs of
+/// their elements numbered as `refs` says.
+async fn checks(
+    args: &LighthouseReportTool,
+    tab: &super::session::FirefoxTab,
+    refs: crate::handler::frames::TabRefs<'_>,
+) -> Result<Option<serde_json::Value>, BackendError> {
+    let Some(audit) = args.audit() else {
+        return Ok(None);
+    };
+    let found = page::run_snippet(&tab.tab, &audit.snippet(refs)).await?;
+    refs.saw(&found);
+    Ok(Some(found))
+}
+
 /// With `local` (`--local`), a load redirected to an address that is not
 /// local fails (#105).
 async fn examine(
     args: &LighthouseReportTool,
-    tab: &super::session::FirefoxTab,
+    (tab, refs): (
+        &super::session::FirefoxTab,
+        crate::handler::frames::TabRefs<'_>,
+    ),
     url: &str,
     local: bool,
 ) -> Result<Findings, BackendError> {
@@ -98,10 +116,7 @@ async fn examine(
         outcome.status = status.and_then(|s| s.as_i64()).filter(|s| *s > 0);
     }
     tokio::time::sleep(SETTLE).await;
-    let page = match args.audit() {
-        Some(audit) => Some(page::run_snippet(&tab.tab, &audit.snippet()).await?),
-        None => None,
-    };
+    let page = checks(args, tab, refs).await?;
     let mut findings = args.findings(outcome, page, (&tab.log, since)).await;
     if args.wants_performance() {
         let vitals = page::run_snippet(&tab.tab, crate::util::js::PAGE_VITALS).await?;
@@ -140,7 +155,8 @@ pub(crate) async fn report(
     let c = args.device().conditions();
     set_viewport(&tab.tab, Some((c.width.into(), c.height.into(), c.scale))).await?;
     super::performance::set_cache_behavior(&tab.tab, "bypass").await?;
-    let found = examine(&args, &tab, &url, handler.flags.local).await;
+    let refs = crate::handler::frames::TabRefs::page(&session.frames, Some(&id));
+    let found = examine(&args, (&tab, refs), &url, handler.flags.local).await;
     let _ = super::performance::set_cache_behavior(&tab.tab, "default").await;
     restore_viewport(&tab.tab, before).await;
     Ok(args.report("Firefox", found?))

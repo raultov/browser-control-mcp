@@ -41,10 +41,12 @@ pub const FIND_MAX_OPTIONS: usize = 10_000;
 const MAX_DEPTH: u32 = 1000;
 
 /// What the outline and the page audit (`handler::audit`) share, declared
-/// at the top of their snippets: `refOf(el)`, an element's ref, kept in the
-/// top window's map (the one `js::RESOLVE` reads), the same for an element
-/// across outlines and audits while it is in the page (entries of removed
-/// elements are dropped); `nameOf(el, role)`, its accessible name
+/// at the top of their snippets ([`element_helpers`]): `refOf(el)`, an
+/// element's ref, kept in the top window's map (the one `js::RESOLVE`
+/// reads), the same for an element across outlines and audits while it is
+/// in the page (entries of removed elements are dropped), numbered above
+/// `refFloor`, and `refCount()`, the highest number given so far;
+/// `nameOf(el, role)`, its accessible name
 /// (approximate: aria-labelledby, aria-label, labels, alt, an input
 /// button's value, the content for roles named by it, a tree item's own
 /// text without its nested items', title, placeholder);
@@ -52,8 +54,10 @@ const MAX_DEPTH: u32 = 1000;
 /// call (`el.labels` scanned the whole document for each element:
 /// ISSUE-104); and the text helpers `clean`, `cut`, `textOf` (with the text slotted
 /// into a shadow tree, which `innerText` misses) and `idText`.
-pub(crate) const ELEMENT_HELPERS: &str = r#"const refsKey = Symbol.for('browser-control-mcp.refs'), refKey = Symbol.for('browser-control-mcp.ref');
+const ELEMENT_HELPERS: &str = r#"const refsKey = Symbol.for('browser-control-mcp.refs'), refKey = Symbol.for('browser-control-mcp.ref');
 const countKey = Symbol.for('browser-control-mcp.ref-count');
+if (!(window[countKey] >= refFloor)) window[countKey] = refFloor;
+const refCount = () => window[countKey];
 const refs = window[refsKey] || (window[refsKey] = new Map());
 for (const [ref, weak] of refs) { const known = weak.deref(); if (!known || !known.isConnected) refs.delete(ref); }
 const refOf = el => {
@@ -119,6 +123,14 @@ const nameOf = (el, role) => {
     if (role === 'treeitem') { const own = ownText(el); if (own) return own; }
     return clean(el.getAttribute('title') || el.getAttribute('placeholder'));
 };"#;
+
+/// [`ELEMENT_HELPERS`], numbering new refs above `floor`, the highest
+/// number the tab's documents gave (`handler::frames::TabRefs`): each
+/// document's window counts from 0, and a ref of the page before (`e2`)
+/// named an element of the next one (#261).
+pub(crate) fn element_helpers(floor: u64) -> String {
+    format!("const refFloor = {floor};\n{ELEMENT_HELPERS}")
+}
 
 /// An element's CSS selector and opening tag, declared after
 /// [`ELEMENT_HELPERS`] (they use its `clean` and `cut`): `selectorOf(el)`,
@@ -374,9 +386,16 @@ const OUTLINE: &str = r#"const outline = (root, maxDepth, maxChars, maxOptions) 
 
 /// `snapshot`'s outline of the page, or of the element `selector` names
 /// (CSS, `>>>`, or a ref), at most `depth` levels deep and `max_chars`
-/// long: `{status: 'missing'}` or `{status: 'ok', url, title, text,
-/// truncated, foreign}` (`foreign`: see the outline).
-pub fn snapshot(selector: Option<&str>, depth: Option<u32>, max_chars: usize) -> String {
+/// long, its new refs numbered above `floor`: `{status: 'missing'}` or
+/// `{status: 'ok', url, title, text, truncated, foreign, refs}`
+/// (`foreign`: see the outline; `refs`: the highest ref number given).
+pub fn snapshot(
+    selector: Option<&str>,
+    depth: Option<u32>,
+    max_chars: usize,
+    floor: u64,
+) -> String {
+    let helpers = element_helpers(floor);
     let target = selector.map_or_else(|| "null".to_string(), string_literal);
     let depth = depth.unwrap_or(MAX_DEPTH);
     // A budget above the snapshot's is a whole page read for a search.
@@ -385,23 +404,25 @@ pub fn snapshot(selector: Option<&str>, depth: Option<u32>, max_chars: usize) ->
         false => SNAPSHOT_MAX_OPTIONS,
     };
     format!(
-        "(() => {{ {RESOLVE} {ELEMENT_HELPERS} {OUTLINE} const target = {target}; \
+        "(() => {{ {RESOLVE} {helpers} {OUTLINE} const target = {target}; \
          const root = target === null ? document : resolve(target); \
          if (!root) return {{ status: 'missing' }}; \
          const result = outline(root, {depth}, {max_chars}, {options}); \
-         return {{ status: 'ok', url: location.href, title: document.title, text: result.lines.join('\\n'), truncated: result.truncated, foreign: result.foreign }}; }})()"
+         return {{ status: 'ok', url: location.href, title: document.title, text: result.lines.join('\\n'), truncated: result.truncated, foreign: result.foreign, refs: refCount() }}; }})()"
     )
 }
 
 /// `find_in_snapshot`'s search of the whole page's outline: the lines that
 /// contain `text` (case-insensitive) or match `regex`, each under its
 /// ancestors, at most [`FIND_MAX_MATCHES`] of them (a `- …` line marks
-/// skipped lines): `{status: 'ok', url, matches, text, foreign}` (the
-/// unreadable frames, see the outline). An invalid regex throws.
-pub fn find(text: Option<&str>, regex: Option<&str>) -> String {
+/// skipped lines): `{status: 'ok', url, matches, text, foreign, refs}`
+/// (the unreadable frames, see the outline; new refs numbered above
+/// `floor`, as by [`snapshot`]). An invalid regex throws.
+pub fn find(text: Option<&str>, regex: Option<&str>, floor: u64) -> String {
+    let helpers = element_helpers(floor);
     format!(
-        "(() => {{ {ELEMENT_HELPERS} {OUTLINE} const {{ lines, foreign }} = outline(document, {MAX_DEPTH}, {FIND_MAX_CHARS}, {FIND_MAX_OPTIONS}); \
-         return Object.assign({}, {{ foreign }}); }})()",
+        "(() => {{ {helpers} {OUTLINE} const {{ lines, foreign }} = outline(document, {MAX_DEPTH}, {FIND_MAX_CHARS}, {FIND_MAX_OPTIONS}); \
+         return Object.assign({}, {{ foreign, refs: refCount() }}); }})()",
         filter_call("lines", text, regex)
     )
 }
@@ -459,7 +480,7 @@ mod tests {
     /// map the resolver reads, and never prints a password.
     #[test]
     fn outline_follows_the_rendered_tree() {
-        let expression = snapshot(None, None, SNAPSHOT_MAX_CHARS);
+        let expression = snapshot(None, None, SNAPSHOT_MAX_CHARS, 0);
         for needle in [
             "node.shadowRoot",
             "assignedNodes({ flatten: true })",
@@ -639,14 +660,14 @@ mod tests {
             ),
             "{OUTLINE}"
         );
-        let snap = snapshot(None, None, SNAPSHOT_MAX_CHARS);
+        let snap = snapshot(None, None, SNAPSHOT_MAX_CHARS, 0);
         assert!(
             snap.contains(&format!(
                 "outline(root, 1000, {SNAPSHOT_MAX_CHARS}, {SNAPSHOT_MAX_OPTIONS})"
             )),
             "{snap}"
         );
-        let search = find(Some("x"), None);
+        let search = find(Some("x"), None, 0);
         assert!(
             search.contains(&format!(
                 "outline(document, 1000, {FIND_MAX_CHARS}, {FIND_MAX_OPTIONS})"
@@ -654,7 +675,7 @@ mod tests {
             "{search}"
         );
         // The whole page read for a search across frames sees them all too
-        let whole = snapshot(None, None, FIND_MAX_CHARS);
+        let whole = snapshot(None, None, FIND_MAX_CHARS, 0);
         assert!(whole.contains(&format!(", {FIND_MAX_OPTIONS})")), "{whole}");
     }
 
@@ -791,7 +812,7 @@ mod tests {
             OUTLINE.contains("return { lines, truncated, foreign };"),
             "{OUTLINE}"
         );
-        let budget = snapshot(None, None, 1234);
+        let budget = snapshot(None, None, 1234, 0);
         assert!(budget.contains("outline(root, 1000, 1234, "), "{budget}");
         assert!(budget.contains("foreign: result.foreign"), "{budget}");
         let lines = find_in_lines(&["- button \"a\" [ref=f2e1]"], Some("a"), None);
@@ -799,7 +820,7 @@ mod tests {
             lines.contains(r#"const lines = ["- button \"a\" [ref=f2e1]"]"#),
             "{lines}"
         );
-        let page = find(Some("a"), None);
+        let page = find(Some("a"), None, 0);
         assert!(
             page.contains("const { lines, foreign } = outline(document"),
             "{page}"
@@ -810,15 +831,15 @@ mod tests {
     #[test]
     fn scope_and_search_are_literals() {
         let crafted = r#"a"); window.__pwned = 1; ("#;
-        let scoped = snapshot(Some(crafted), Some(2), SNAPSHOT_MAX_CHARS);
+        let scoped = snapshot(Some(crafted), Some(2), SNAPSHOT_MAX_CHARS, 0);
         assert_eq!(literal_after(&scoped, "const target = "), crafted);
         assert!(scoped.contains("outline(root, 2, "), "{scoped}");
-        let found = find(Some(crafted), None);
+        let found = find(Some(crafted), None, 0);
         assert_eq!(literal_after(&found, "})(lines, "), crafted);
         assert!(
             found.contains(&format!("{}, null)", string_literal(crafted))),
             "{found}"
         );
-        assert!(find(None, Some("^button")).contains("})(lines, null, \"^button\")"));
+        assert!(find(None, Some("^button"), 0).contains("})(lines, null, \"^button\")"));
     }
 }

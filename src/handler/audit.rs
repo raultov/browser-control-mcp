@@ -6,7 +6,8 @@
 
 use crate::handler::McpHandler;
 use crate::handler::cdp_domains::log::{LogState, canonical_level};
-use crate::util::outline::{ELEMENT_HELPERS, ELEMENT_LOCATORS};
+use crate::handler::frames::TabRefs;
+use crate::util::outline::{ELEMENT_LOCATORS, element_helpers};
 use rust_mcp_sdk::{
     macros,
     schema::{CallToolError, CallToolRequestParams, CallToolResult},
@@ -101,10 +102,11 @@ pub(crate) const CHECK_IDS: [(&str, &str); 23] = [
 
 /// Declares `audit(wanted, maxElements)`: `{url, audits: [{category, id,
 /// title, checked, count, elements: [{ref?, selector?, snippet?,
-/// detail?}]}], notes}` for the categories in `wanted`. `checked` is how
+/// detail?}]}], notes, refs}` for the categories in `wanted` (`refs`: the
+/// highest ref number given, see `handler::frames::TabRefs`). `checked` is how
 /// many things a check looked at (0: it did not apply), `count` how many
 /// failed. It walks the document and its open shadow roots (at most 20 000
-/// elements) and needs [`ELEMENT_HELPERS`] and [`ELEMENT_LOCATORS`]
+/// elements) and needs [`element_helpers`] and [`ELEMENT_LOCATORS`]
 /// declared before it.
 const AUDIT: &str = r#"const audit = (wanted, maxElements) => {
     const doc = document, notes = [], audits = [], elements = [], MAX = 20000;
@@ -318,7 +320,7 @@ const AUDIT: &str = r#"const audit = (wanted, maxElements) => {
             pictures.filter(({ el, rect }) => { const natural = el.naturalWidth / el.naturalHeight; return Math.abs(rect.width / rect.height - natural) / natural > 0.1; })
                 .map(({ el, rect }) => ({ el, detail: 'shown ' + (rect.width / rect.height).toFixed(2) + ', natural ' + (el.naturalWidth / el.naturalHeight).toFixed(2) })), pictures.length);
     }
-    return { url: location.href, audits, notes };
+    return { url: location.href, audits, notes, refs: refCount() };
 };"#;
 
 impl AuditPageTool {
@@ -332,12 +334,15 @@ impl AuditPageTool {
         }
     }
 
-    /// The page's checks for the categories asked for.
-    pub(crate) fn snippet(&self) -> String {
+    /// The page's checks for the categories asked for, with the refs of
+    /// the elements it finds numbered as `refs` says, which keeps the
+    /// highest number they got.
+    pub(crate) fn snippet(&self, refs: TabRefs<'_>) -> String {
         let wanted: Vec<&str> = self.wanted().into_iter().map(AuditCategory::name).collect();
         let wanted = serde_json::to_string(&wanted).unwrap_or_else(|_| "[]".into());
+        let helpers = element_helpers(refs.floor());
         format!(
-            "(() => {{ {ELEMENT_HELPERS} {ELEMENT_LOCATORS} {AUDIT} return audit({wanted}, {MAX_ELEMENTS}); }})()"
+            "(() => {{ {helpers} {ELEMENT_LOCATORS} {AUDIT} return audit({wanted}, {MAX_ELEMENTS}); }})()"
         )
     }
 
@@ -376,7 +381,10 @@ impl AuditPageTool {
         let args: AuditPageTool = crate::handler::parse_args(params)?;
         let session = handler.session(args.instance_id.clone()).await?;
         let target = session.target(args.tab_id.clone()).await?;
-        let found = crate::handler::snippet_value(&target, &args.snippet()).await?;
+        let tab = target.page_tab().map(|tab| tab.target_id().to_string());
+        let refs = TabRefs::page(&session.frames, tab.as_deref());
+        let found = crate::handler::snippet_value(&target, &args.snippet(refs)).await?;
+        refs.saw(&found);
         let log = session.log_state(args.tab_id.clone())?;
         Ok(args.report(found, &log).await)
     }
@@ -565,10 +573,13 @@ mod tests {
     /// are snapshot's) and the categories asked for, all by default.
     #[test]
     fn snippet_runs_the_categories_asked_for() {
-        let all = tool(json!({})).snippet();
+        let tables = crate::handler::frames::FrameTables::default();
+        let refs = TabRefs::page(&tables, None);
+        let all = tool(json!({})).snippet(refs);
         assert!(
             all.starts_with(&format!(
-                "(() => {{ {ELEMENT_HELPERS} {ELEMENT_LOCATORS} {AUDIT}"
+                "(() => {{ {} {ELEMENT_LOCATORS} {AUDIT}",
+                element_helpers(0)
             )),
             "{all}"
         );
@@ -576,7 +587,7 @@ mod tests {
             all.ends_with(r#"return audit(["accessibility","seo","best_practices"], 10); })()"#),
             "{all}"
         );
-        let seo = tool(json!({"categories": ["seo", "accessibility"]})).snippet();
+        let seo = tool(json!({"categories": ["seo", "accessibility"]})).snippet(refs);
         assert!(
             seo.ends_with(r#"return audit(["accessibility","seo"], 10); })()"#),
             "{seo}"

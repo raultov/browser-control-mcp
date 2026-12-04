@@ -7,7 +7,7 @@
 
 use crate::handler::cdp_domains::cdp_target::CdpTarget;
 use crate::handler::cdp_domains::log::{ConsoleMessage, LogState};
-use crate::util::outline::{ELEMENT_HELPERS, ELEMENT_LOCATORS};
+use crate::util::outline::{ELEMENT_LOCATORS, element_helpers};
 use rust_mcp_sdk::{
     macros,
     schema::{CallToolError, CallToolRequestParams, CallToolResult},
@@ -449,7 +449,9 @@ impl GetIssuesTool {
         };
         issues.retain(|issue| code_matches(code, &issue.code));
         let tab = target.page_tab().map(|tab| tab.session_id().to_string());
-        resolve_elements(&target, tab.as_deref(), &mut issues).await;
+        let key = target.page_tab().map(|tab| tab.target_id().to_string());
+        let refs = crate::handler::frames::TabRefs::page(&session.frames, key.as_deref());
+        resolve_elements(&target, (tab.as_deref(), refs), &mut issues).await;
         Ok(args.reply(&issues, &[]))
     }
 }
@@ -462,10 +464,14 @@ const LOCATE_GROUP: &str = "browser-control-mcp-issues";
 
 /// Fills the elements of the issues the tab's session (`tab`: `None` for a
 /// connection to the page itself) reported from their backend node ids: their ref, selector and opening tag, as
-/// `audit_page` gives them. A frame's node ids belong to its own process,
+/// `audit_page` gives them, their refs numbered as `refs` says. A frame's node ids belong to its own process,
 /// and a node of a document that is gone no longer resolves: both are
 /// left out (ISSUE-85).
-async fn resolve_elements(target: &CdpTarget, tab: Option<&str>, issues: &mut [Issue]) {
+async fn resolve_elements(
+    target: &CdpTarget,
+    (tab, refs): (Option<&str>, crate::handler::frames::TabRefs<'_>),
+    issues: &mut [Issue],
+) {
     let ours = |issue: &Issue| issue.session.as_deref() == tab;
     if !issues
         .iter()
@@ -473,8 +479,9 @@ async fn resolve_elements(target: &CdpTarget, tab: Option<&str>, issues: &mut [I
     {
         return;
     }
+    let helpers = element_helpers(refs.floor());
     let locate = format!(
-        "function() {{ if (this.nodeType !== 1) return null; {ELEMENT_HELPERS} {ELEMENT_LOCATORS} return {{ ref: refOf(this), selector: selectorOf(this), snippet: snippetOf(this) }}; }}"
+        "function() {{ if (this.nodeType !== 1) return null; {helpers} {ELEMENT_LOCATORS} return {{ ref: refOf(this), selector: selectorOf(this), snippet: snippetOf(this), refs: refCount() }}; }}"
     );
     let mut budget = MAX_RESOLVED;
     for issue in issues.iter_mut() {
@@ -484,9 +491,14 @@ async fn resolve_elements(target: &CdpTarget, tab: Option<&str>, issues: &mut [I
         let nodes: Vec<u64> = issue.nodes.iter().copied().take(budget).collect();
         budget -= nodes.len();
         for node in nodes {
-            issue
-                .elements
-                .extend(locate_node(target, node, &locate).await);
+            let Some(mut element) = locate_node(target, node, &locate).await else {
+                continue;
+            };
+            refs.saw(&element);
+            if let Some(fields) = element.as_object_mut() {
+                fields.remove("refs");
+            }
+            issue.elements.push(element);
         }
     }
     let release = json!({ "objectGroup": LOCATE_GROUP });

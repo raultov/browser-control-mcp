@@ -91,11 +91,36 @@ pub(crate) struct FrameEntry {
     pub(crate) owner: String,
 }
 
-/// The frames of one tab, by number.
+/// The frames of one tab, by number, and the highest ref number the
+/// documents of the page and of each frame gave ([`TabRefs`]).
 #[derive(Debug, Default)]
 pub(crate) struct FrameTable {
     entries: crate::util::bounded::BoundedMap<usize, FrameEntry, MAX_FRAMES>,
     last: usize,
+    page_refs: u64,
+    frame_refs: crate::util::bounded::BoundedMap<usize, u64, MAX_FRAMES>,
+}
+
+impl FrameTable {
+    /// The highest ref number the documents of frame `frame` (0: the
+    /// page) gave.
+    fn refs(&self, frame: usize) -> u64 {
+        match frame {
+            0 => self.page_refs,
+            _ => self.frame_refs.get(&frame).copied().unwrap_or(0),
+        }
+    }
+
+    /// Keeps `given` as frame `frame`'s highest ref number, when higher.
+    fn saw_refs(&mut self, frame: usize, given: u64) {
+        let highest = self.refs(frame).max(given);
+        match frame {
+            0 => self.page_refs = highest,
+            _ => {
+                self.frame_refs.insert(frame, highest);
+            }
+        }
+    }
 }
 
 impl FrameTable {
@@ -131,6 +156,53 @@ impl FrameTable {
             current = entry.parent;
         }
         Ok(chain)
+    }
+}
+
+/// How a tab's refs are numbered (#261): a document counts its refs in its
+/// own window, from 0, so the page after a navigation gave `e2` again,
+/// and a ref of the page before clicked an element of the new one. Each
+/// snippet that gives refs (`util::outline::element_helpers`) numbers them
+/// above the highest number the documents of the same page or frame gave,
+/// and answers its own (`refs`), kept here: a ref names one element of one
+/// document. A frame's refs are prefixed with its number (`f2e5`), never
+/// reused, so each frame counts on its own, from `e1` in its first
+/// document.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TabRefs<'a> {
+    /// The tables of the tab's instance.
+    pub(crate) tables: &'a FrameTables,
+    /// The tab's key in them; `None` for a target that is no tab (the
+    /// browser connection), whose refs follow no numbering.
+    pub(crate) tab: Option<&'a str>,
+    /// The frame whose documents give the refs (0: the tab's page).
+    pub(crate) frame: usize,
+}
+
+impl<'a> TabRefs<'a> {
+    /// The refs of the page of the tab `tab` in `tables`.
+    pub(crate) fn page(tables: &'a FrameTables, tab: Option<&'a str>) -> Self {
+        Self {
+            tables,
+            tab,
+            frame: 0,
+        }
+    }
+
+    /// The number the next new ref is numbered above.
+    pub(crate) fn floor(&self) -> u64 {
+        self.tab.map_or(0, |tab| {
+            self.tables.with(tab, |table| table.refs(self.frame))
+        })
+    }
+
+    /// Keeps the highest ref number `outcome` (a snippet's value) gave.
+    pub(crate) fn saw(&self, outcome: &Value) {
+        let given = outcome.get("refs").and_then(Value::as_u64);
+        if let (Some(tab), Some(given)) = (self.tab, given) {
+            self.tables
+                .with(tab, |table| table.saw_refs(self.frame, given));
+        }
     }
 }
 
@@ -334,6 +406,15 @@ pub(crate) struct Bounds {
 }
 
 impl<R: FrameReader> TabFrames<'_, R> {
+    /// How the tab numbers the refs of frame `frame` (0: its page).
+    fn refs(&self, frame: usize) -> TabRefs<'_> {
+        TabRefs {
+            tables: self.tables,
+            tab: Some(self.tab),
+            frame,
+        }
+    }
+
     /// Enters frame `number` (a number `snapshot` gave): from the page,
     /// through each `<iframe>` on the way (scrolled into view), checking it
     /// still shows the frame the snapshot read.
@@ -377,21 +458,24 @@ impl<R: FrameReader> TabFrames<'_, R> {
                 ((inside.frame, Some(route.frame)), scope)
             }
         };
-        let expression = crate::util::outline::snapshot(scope, depth, bounds.budget);
+        let refs = self.refs(base.0);
+        let expression = crate::util::outline::snapshot(scope, depth, bounds.budget, refs.floor());
         let outcome = self.reader.outline(base.1.as_ref(), &expression).await?;
+        refs.saw(&outcome);
         Ok(self.with_frames(base, outcome, bounds).await)
     }
 
-    /// `find_in_snapshot`'s search (`expression`, of `text` or `regex`,
-    /// see `util::outline::find`). When the page has frames of another
-    /// origin the search runs again over the whole outline with them in
-    /// place.
+    /// `find_in_snapshot`'s search of `text` or `regex` (see
+    /// `util::outline::find`). When the page has frames of another origin
+    /// the search runs again over the whole outline with them in place.
     pub(crate) async fn find(
         &self,
-        expression: &str,
         (text, regex): (Option<&str>, Option<&str>),
     ) -> Result<Value, CallToolError> {
-        let found = self.reader.outline(None, expression).await?;
+        let refs = self.refs(0);
+        let expression = crate::util::outline::find(text, regex, refs.floor());
+        let found = self.reader.outline(None, &expression).await?;
+        refs.saw(&found);
         if unreadable(&found).is_empty() {
             return Ok(found);
         }
@@ -399,8 +483,9 @@ impl<R: FrameReader> TabFrames<'_, R> {
             depth: None,
             budget: crate::util::outline::FIND_MAX_CHARS,
         };
-        let page = crate::util::outline::snapshot(None, None, bounds.budget);
+        let page = crate::util::outline::snapshot(None, None, bounds.budget, refs.floor());
         let page = self.reader.outline(None, &page).await?;
+        refs.saw(&page);
         let whole = self.with_frames((0, None), page, bounds).await;
         let lines: Vec<&str> = whole["text"].as_str().unwrap_or_default().lines().collect();
         let search = crate::util::outline::find_in_lines(&lines, text, regex);
@@ -491,12 +576,14 @@ impl<R: FrameReader> TabFrames<'_, R> {
             owner: next.owner.clone(),
         };
         let number = self.tables.with(self.tab, |table| table.register(entry));
+        let refs = self.refs(number);
         let expression = format!(
             "({}, {})",
             crate::util::js::frame_mark(number),
-            crate::util::outline::snapshot(None, depth, room)
+            crate::util::outline::snapshot(None, depth, room, refs.floor())
         );
         let child = self.reader.evaluate(Some(&frame), &expression).await.ok()?;
+        refs.saw(&child);
         Some((number, frame, child))
     }
 }
@@ -629,13 +716,21 @@ mod tests {
 
     /// A page with two frames of another origin: "pay" (with a nested
     /// frame "inner") and "ad". Frames are named; each evaluation and
-    /// child lookup is recorded.
+    /// child lookup is recorded, and the ref floor of each outline. Each
+    /// outline gives refs up to its floor plus 7.
     struct FakeReader {
         calls: std::sync::Mutex<Vec<String>>,
+        floors: std::sync::Mutex<Vec<u64>>,
     }
 
     fn outcome(text: &str, foreign: &[&str]) -> Value {
         serde_json::json!({"status": "ok", "url": "http://a/", "title": "", "text": text, "truncated": false, "foreign": foreign})
+    }
+
+    /// The `refFloor` an outline snippet declares.
+    fn floor_in(expression: &str) -> Option<u64> {
+        let (_, rest) = expression.split_once("const refFloor = ")?;
+        rest.split(';').next()?.parse().ok()
     }
 
     impl FrameReader for FakeReader {
@@ -655,7 +750,9 @@ mod tests {
             if !expression.contains("outline(") {
                 return Ok(Value::Null);
             }
-            Ok(match frame {
+            let floor = floor_in(expression).unwrap_or_default();
+            self.floors.lock().unwrap().push(floor);
+            let mut outcome = match frame {
                 "pay" => outcome(
                     "- textbox \"Card\" [ref=e1]\n- iframe [ref=e2]\n  - text: (another origin: not readable)",
                     &["e2"],
@@ -663,7 +760,9 @@ mod tests {
                 "inner" => outcome("- button \"OK\" [ref=e1]", &[]),
                 "page" => outcome(PAGE, &["e2", "e4"]),
                 _ => outcome("- link \"Ad\" [ref=e1]", &[]),
-            })
+            };
+            outcome["refs"] = serde_json::json!(floor + 7);
+            Ok(outcome)
         }
 
         async fn child(
@@ -704,7 +803,35 @@ mod tests {
     fn reader() -> FakeReader {
         FakeReader {
             calls: std::sync::Mutex::default(),
+            floors: std::sync::Mutex::default(),
         }
+    }
+
+    /// #261: a tab numbers its refs across its documents, as each document
+    /// counts its own from 0: every outline numbers its new refs above the
+    /// highest number the outlines of the same page or frame gave, so a ref
+    /// of the page before never names an element of the next one. Each
+    /// frame counts on its own (its refs are prefixed), and another tab
+    /// keeps its own numbering.
+    #[tokio::test]
+    async fn refs_continue_across_documents() {
+        // Given a tab whose page and frames were outlined once
+        let (reader, tables) = (reader(), FrameTables::default());
+        of(&reader, &tables).snapshot(None, None).await.unwrap();
+        let first = std::mem::take(&mut *reader.floors.lock().unwrap());
+        // When it is outlined again, and searched
+        of(&reader, &tables).snapshot(None, None).await.unwrap();
+        let again = std::mem::take(&mut *reader.floors.lock().unwrap());
+        of(&reader, &tables).find((Some("x"), None)).await.unwrap();
+        let searched = reader.floors.lock().unwrap().clone();
+        // Then each outline starts above every number its page or frame gave
+        assert_eq!(first, [0, 0, 0, 0], "page, pay, inner, ad");
+        assert_eq!(again, [7, 7, 7, 7]);
+        assert_eq!(searched.first(), Some(&14), "{searched:?}");
+        assert_eq!(TabRefs::page(&tables, Some("other")).floor(), 0);
+        let none = TabRefs::page(&tables, None);
+        none.saw(&serde_json::json!({"refs": 99}));
+        assert_eq!(none.floor(), 0);
     }
 
     /// ISSUE-27: the outline of each frame of another origin replaces its
@@ -797,10 +924,7 @@ mod tests {
     #[tokio::test]
     async fn searches_cover_the_frames() {
         let (reader, tables) = (reader(), FrameTables::default());
-        let found = of(&reader, &tables)
-            .find("outline(", (Some("x"), None))
-            .await
-            .unwrap();
+        let found = of(&reader, &tables).find((Some("x"), None)).await.unwrap();
         assert_eq!(found["searched"], true, "{found}");
     }
 

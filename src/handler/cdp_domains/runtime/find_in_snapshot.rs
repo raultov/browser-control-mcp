@@ -40,9 +40,11 @@ impl FindInSnapshotTool {
         self.needle().map(|_| ())
     }
 
-    /// The JavaScript that searches the outline (shared by every browser).
+    /// The JavaScript that searches the outline of a target that is no
+    /// tab, whose refs follow no tab's numbering (a tab's search:
+    /// `handler::frames::TabFrames::find`).
     pub(crate) fn expression(&self) -> String {
-        crate::util::outline::find(self.text.as_deref(), self.regex.as_deref())
+        crate::util::outline::find(self.text.as_deref(), self.regex.as_deref(), 0)
     }
 
     /// The reply from the search (shared by every browser).
@@ -74,13 +76,12 @@ impl FindInSnapshotTool {
         let outcome = match frames_of(&target) {
             Some((frames, tab)) => {
                 let search = (args.text.as_deref(), args.regex.as_deref());
-                let expression = args.expression();
                 crate::handler::frames::TabFrames {
                     reader: &frames,
                     tables: &session.frames,
                     tab: &tab,
                 }
-                .find(&expression, search)
+                .find(search)
                 .await?
             }
             None => crate::handler::snippet_value(&target, &args.expression()).await?,

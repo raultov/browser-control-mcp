@@ -12,6 +12,12 @@ from a copy of its code: entries describe the differences from that release.
 
 ### Fixed
 
+- `click_element`, and every tool taking a ref, with a ref from the page
+  before a navigation acted on another element of the new page once that
+  page had a snapshot: each document numbered its refs from `e1`. A tab
+  now numbers its refs across its pages (and a frame of another origin
+  across its documents), so a ref of an earlier page fails as stale
+  (#261).
 - `list_instances` showed no `profile_dir` for the default Chrome
   instance, before or after an `--idle-timeout` relaunch (#265).
 

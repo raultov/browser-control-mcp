@@ -583,7 +583,10 @@ To debug JavaScript, add `--tool-groups debug` (see [Tool groups](#tool-groups))
   and `drag` a `from` and a `to` in two documents, a same-origin iframe's
   reached with `>>>` too). An element keeps its ref
   in later snapshots while it is in the page; refs end when the page
-  navigates (a stale ref fails saying so). Roles and names are computed in
+  navigates (a stale ref fails saying so). A tab numbers refs across its
+  pages (a frame of another origin, across its documents): the next
+  page's refs continue after the last page's, so a ref of an earlier page
+  is never found on a later one. Roles and names are computed in
   the page, an approximation of the browser's accessibility tree that is
   the same on both browsers; password values never appear.
 - **Per-tab state.** Console logs, network traffic, breakpoints and custom

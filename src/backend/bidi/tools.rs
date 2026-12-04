@@ -384,13 +384,12 @@ pub(crate) async fn find_in_snapshot(
     let (session, id, tab) = target(handler, &ids(&args.instance_id, &args.tab_id)).await?;
     let frames = super::frames::FirefoxFrames { page: tab.tab };
     let search = (args.text.as_deref(), args.regex.as_deref());
-    let expression = args.expression();
     let outcome = crate::handler::frames::TabFrames {
         reader: &frames,
         tables: &session.frames,
         tab: &id,
     }
-    .find(&expression, search)
+    .find(search)
     .await?;
     args.reply(&outcome)
 }
@@ -944,7 +943,9 @@ pub(crate) async fn audit_page(params: CallToolRequestParams, handler: &McpHandl
     let args: AuditPageTool = parse_args(params)?;
     let (session, id, tab) = target(handler, &ids(&args.instance_id, &args.tab_id)).await?;
     super::debugger::watch_session_tab(&session, &id, &tab).await;
-    let found = page::run_snippet(&tab.tab, &args.snippet()).await?;
+    let refs = crate::handler::frames::TabRefs::page(&session.frames, Some(&id));
+    let found = page::run_snippet(&tab.tab, &args.snippet(refs)).await?;
+    refs.saw(&found);
     Ok(args.report(found, &tab.log).await)
 }
 

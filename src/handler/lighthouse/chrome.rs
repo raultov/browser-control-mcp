@@ -41,7 +41,9 @@ const QUIET: Duration = Duration::from_secs(1);
 const QUIET: Duration = Duration::from_millis(10);
 
 /// The tab's states the report uses.
-struct States {
+struct States<'a> {
+    /// How the tab numbers the refs of the elements the checks find.
+    refs: crate::handler::frames::TabRefs<'a>,
     emulation: Arc<Mutex<Emulation>>,
     dialog: Arc<Mutex<DialogState>>,
     network: Arc<Mutex<NetworkState>>,
@@ -141,7 +143,7 @@ fn emulation(conditions: Conditions, throttle: bool) -> Vec<(&'static str, Value
 /// load with a dialog or a pause (#122), as `navigate` does.
 async fn navigation(
     target: &CdpTarget,
-    states: &States,
+    states: &States<'_>,
     url: &str,
 ) -> Result<NavigationOutcome, String> {
     let work = load_and_wait(target, &states.network, url);
@@ -197,7 +199,7 @@ async fn traced<T>(
 /// coverage, when `perf`.
 async fn record(
     target: &CdpTarget,
-    states: &States,
+    states: &States<'_>,
     url: &str,
     (conditions, perf): (Conditions, bool),
 ) -> Result<Recorded, String> {
@@ -283,19 +285,24 @@ async fn performance(
 async fn examine(
     args: &LighthouseReportTool,
     target: &CdpTarget,
-    log: &Arc<Mutex<LogState>>,
+    states: &States<'_>,
     recorded: Recorded,
 ) -> Result<Findings, String> {
     let page = match args.audit() {
         Some(audit) => Some(
-            crate::handler::snippet_value(target, &audit.snippet())
+            crate::handler::snippet_value(target, &audit.snippet(states.refs))
                 .await
                 .map_err(|e| e.to_string())?,
         ),
         None => None,
     };
+    if let Some(page) = &page {
+        states.refs.saw(page);
+    }
     let since = recorded.since;
-    let mut found = args.findings(recorded.outcome, page, (log, since)).await;
+    let mut found = args
+        .findings(recorded.outcome, page, (&states.log, since))
+        .await;
     if let (true, Some(raw)) = (args.wants_performance(), &recorded.trace) {
         performance(target, raw, recorded.unused, &mut found).await;
     }
@@ -307,7 +314,7 @@ async fn examine(
 async fn run(
     args: &LighthouseReportTool,
     target: &CdpTarget,
-    states: &States,
+    states: &States<'_>,
     url: &str,
 ) -> Result<Findings, String> {
     let before = states.emulation.lock().await.clone();
@@ -323,7 +330,7 @@ async fn run(
     }
     let mut failed = send_each(target, &back, false).await;
     let found = match recorded {
-        Ok(recorded) => examine(args, target, &states.log, recorded).await,
+        Ok(recorded) => examine(args, target, states, recorded).await,
         Err(why) => Err(why),
     };
     failed.extend(send_each(target, &before.viewport_commands(), false).await);
@@ -378,7 +385,9 @@ impl LighthouseReportTool {
             None => Self::checked_page(current_page(&target).await?, handler.flags.local)?,
         };
         let tab = || args.tab_id.clone();
+        let key = target.page_tab().map(|tab| tab.target_id().to_string());
         let states = States {
+            refs: crate::handler::frames::TabRefs::page(&session.frames, key.as_deref()),
             emulation: session.emulation_state(tab())?,
             dialog: session.dialog_state(tab())?,
             network: session.network_state(tab())?,

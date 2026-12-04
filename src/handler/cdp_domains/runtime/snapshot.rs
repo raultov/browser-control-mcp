@@ -24,9 +24,12 @@ pub struct SnapshotTool {
 }
 
 impl SnapshotTool {
-    /// The JavaScript that outlines the page (shared by every browser).
+    /// The JavaScript that outlines a target that is no tab, whose refs
+    /// follow no tab's numbering (a tab's outline:
+    /// `handler::frames::TabFrames::snapshot`).
     pub(crate) fn expression(&self) -> String {
-        crate::util::outline::snapshot(self.selector.as_deref(), self.depth, SNAPSHOT_MAX_CHARS)
+        let (selector, depth) = (self.selector.as_deref(), self.depth);
+        crate::util::outline::snapshot(selector, depth, SNAPSHOT_MAX_CHARS, 0)
     }
 
     /// The reply from the outline (shared by every browser).
