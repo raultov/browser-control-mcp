@@ -1,0 +1,10 @@
+{
+ "number": 265,
+ "title": "list_instances: the default Chrome instance shows no profile_dir, before or after an --idle-timeout relaunch",
+ "family": "other",
+ "command": [
+  "repro_idle_profile_dir.py"
+ ],
+ "bug_regex": "BUG: list_instances shows no profile_dir",
+ "exit_on_bug": true
+}

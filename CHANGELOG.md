@@ -8,6 +8,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 `browser-control-mcp` is the successor of `chrome-debug-mcp` 1.5.6 and starts
 from a copy of its code: entries describe the differences from that release.
 
+## [Unreleased]
+
+### Fixed
+
+- `list_instances` showed no `profile_dir` for the default Chrome
+  instance, before or after an `--idle-timeout` relaunch (#265).
+
 ## [1.0.4] - 2026-12-03
 
 `--idle-timeout` (#260): the browsers the server launched headless, on a

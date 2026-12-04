@@ -139,6 +139,8 @@ pub struct MockChromeManager {
     browser_addr: Option<String>,
     /// How long `stop_instance` takes, for tests of what waits for a stop.
     stop_delay: std::time::Duration,
+    /// The profile directory `profile_dir` answers.
+    profile: Option<std::path::PathBuf>,
 }
 
 impl MockChromeManager {
@@ -153,7 +155,14 @@ impl MockChromeManager {
             seed_report: None,
             browser_addr: None,
             stop_delay: std::time::Duration::ZERO,
+            profile: None,
         }
+    }
+
+    /// Makes `profile_dir` answer `profile`.
+    #[cfg(test)]
+    pub fn set_profile_dir(&mut self, profile: &str) {
+        self.profile = Some(profile.into());
     }
 
     /// Makes `stop_instance` take `delay`.
@@ -207,6 +216,10 @@ impl ChromeManager for MockChromeManager {
         self.crashed = false;
         self.seed_report = None;
         Ok(())
+    }
+
+    async fn profile_dir(&self) -> Option<std::path::PathBuf> {
+        self.profile.clone()
     }
 
     async fn client(&self) -> crate::handler::chrome_instance::ManagerResult<CdpClient> {

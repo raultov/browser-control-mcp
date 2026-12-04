@@ -4706,6 +4706,7 @@ mod e2e {
         let open = json!({"browser": browser, "label": "idle", "headless": true});
         let (ok, opened) = mcp.call("open_instance", open).await;
         mcp.report("#260 open a headless instance", ok, &opened);
+        let (_, first) = mcp.call("list_instances", json!({})).await;
         tokio::time::sleep(IDLE_WAIT).await;
         let (ok, blocks) = mcp.call_blocks("list_tabs", json!({})).await;
         let ids = tab_ids(blocks.first().map_or("", String::as_str));
@@ -4723,6 +4724,23 @@ mod e2e {
             once,
             &blocks.join(" | "),
         );
+        relaunched_profiles(&mut mcp, &opened, &first).await;
+        let close = json!({"instance_id": "idle"});
+        mcp.step(
+            ("#260 close it", "close_instance"),
+            close,
+            "\"stopped\":true",
+        )
+        .await;
+        let failures = mcp.finish().await;
+        assert!(failures.is_empty(), "{browser}: failed steps {failures:?}");
+    }
+
+    /// #260, #265: after the relaunch the first call to the instance
+    /// "idle" carries its note, and `list_instances` shows the new profile
+    /// of that instance (`opened` gave its first) and of the default one
+    /// (`first` listed its first).
+    async fn relaunched_profiles(mcp: &mut Mcp, opened: &str, first: &str) {
         let (ok, blocks) = mcp
             .call_blocks("list_tabs", json!({"instance_id": "idle"}))
             .await;
@@ -4733,17 +4751,11 @@ mod e2e {
         mcp.report("#260 the other instance's note", noted, &blocks.join(" | "));
         let (_, listed) = mcp.call("list_instances", json!({})).await;
         let profile = profile_in(&listed, "idle");
-        let moved = profile.is_some() && profile != profile_in(&opened, "idle");
+        let moved = profile.is_some() && profile != profile_in(opened, "idle");
         mcp.report("#260 list_instances shows its new profile", moved, &listed);
-        let close = json!({"instance_id": "idle"});
-        mcp.step(
-            ("#260 close it", "close_instance"),
-            close,
-            "\"stopped\":true",
-        )
-        .await;
-        let failures = mcp.finish().await;
-        assert!(failures.is_empty(), "{browser}: failed steps {failures:?}");
+        let (before, after) = (profile_in(first, "default"), profile_in(&listed, "default"));
+        let moved = before.is_some() && after.is_some() && before != after;
+        mcp.report("#265 and the default instance's", moved, &listed);
     }
 
     /// #260: a browser the server attached to is never closed for being

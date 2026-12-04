@@ -24,11 +24,8 @@ impl ListInstancesTool {
         let mut rows = Vec::new();
         for desc in &descriptors {
             let mut row = describe(handler, desc);
-            if let (Some(port), Some(map)) = (running_port(handler, desc), row.as_object_mut()) {
-                map.insert("port".into(), serde_json::json!(port));
-            }
             if let (Some((port, profile)), Some(map)) =
-                (relaunched_at(handler, desc).await, row.as_object_mut())
+                (running_at(handler, desc).await, row.as_object_mut())
             {
                 map.insert("port".into(), serde_json::json!(port));
                 map.insert("profile_dir".into(), serde_json::json!(profile));
@@ -83,37 +80,23 @@ fn describe(handler: &McpHandler, desc: &super::registry::InstanceDescriptor) ->
     row
 }
 
-/// The port the Chrome of the instance `desc` describes runs on, once
-/// launched: the default instance launches its own on a port Chrome picks,
-/// so its descriptor holds 0 (ISSUE-96). `None` while its manager is busy
-/// (a launch in progress) or nothing runs yet.
-fn running_port(handler: &McpHandler, desc: &super::registry::InstanceDescriptor) -> Option<u16> {
-    if desc.browser != crate::backend::BrowserKind::Chrome {
-        return None;
-    }
-    let session = handler.registry.get_session(&desc.id)?;
-    let manager = session.chrome_manager.try_lock().ok()?;
-    Some(manager.get_port()).filter(|port| *port != 0)
-}
-
-/// The port and profile the browser of the secondary instance `desc` runs
-/// with now, which `open_instance` published at its first launch: a
-/// browser launched again (after `--idle-timeout` closed it, or
-/// `restart_browser`) gets new ones (#260). Firefox instances, the
-/// default one included, as `restart_browser` records them. `None` while
+/// The port and profile the browser of the instance `desc` runs with now,
+/// which its descriptor does not follow: the default Chrome instance
+/// launches on a port Chrome picks, registered as 0 (ISSUE-96), with no
+/// profile (#265), and a browser launched again (after `--idle-timeout`
+/// closed it, or `restart_browser`) gets new ones (#260). `None` while
 /// nothing runs, or its manager is busy (a launch in progress).
-async fn relaunched_at(
+async fn running_at(
     handler: &McpHandler,
     desc: &super::registry::InstanceDescriptor,
 ) -> Option<(u16, Option<std::path::PathBuf>)> {
     match desc.browser {
-        crate::backend::BrowserKind::Chrome if !desc.is_default => {
+        crate::backend::BrowserKind::Chrome => {
             let session = handler.registry.get_session(&desc.id)?;
             let manager = session.chrome_manager.try_lock().ok()?;
             let port = Some(manager.get_port()).filter(|port| *port != 0)?;
             Some((port, manager.profile_dir().await))
         }
-        crate::backend::BrowserKind::Chrome => None,
         crate::backend::BrowserKind::Firefox => {
             let session = handler.registry.get_firefox(&desc.id)?;
             let (_, port, profile) = session.address().await?;
@@ -187,6 +170,26 @@ mod tests {
         let rows: Vec<serde_json::Value> = serde_json::from_str(&text).unwrap();
         // Then its row has the port Chrome runs on
         assert_eq!(rows[0]["port"], 9999, "{text}");
+    }
+
+    /// #265: the default Chrome instance's row shows the profile its
+    /// Chrome runs with, as a secondary instance's does.
+    #[tokio::test]
+    async fn the_default_instance_shows_its_profile() {
+        // Given a default instance whose Chrome runs with profile /tmp/p-265
+        let mut handler = McpHandler::new_test();
+        let mut manager = super::super::MockChromeManager::new(9999);
+        manager.set_profile_dir("/tmp/p-265");
+        let session = std::sync::Arc::get_mut(&mut handler.default_session).unwrap();
+        session.chrome_manager = std::sync::Arc::new(tokio::sync::Mutex::new(manager));
+        let _ = handler.session(None).await.unwrap();
+        // When list_instances is called
+        let params = serde_json::from_value(serde_json::json!({"name": "list_instances"})).unwrap();
+        let result = ListInstancesTool::handle(params, &handler).await.unwrap();
+        let text = result.content[0].as_text_content().unwrap().text.clone();
+        let rows: Vec<serde_json::Value> = serde_json::from_str(&text).unwrap();
+        // Then its row has that profile
+        assert_eq!(rows[0]["profile_dir"], "/tmp/p-265", "{text}");
     }
 
     /// CLI-05: --enable-automation on Firefox is reported, not silently dropped.
