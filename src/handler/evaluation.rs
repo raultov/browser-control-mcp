@@ -68,16 +68,30 @@ const PREVIEW_KEY: &str = "__bcm_preview__";
 /// or an item that throws when read (a revoked `Proxy`, #258),
 /// `"[Thrown: message]"`, a BigInt `"10n"`, a function
 /// `"[function name]"`; at most 100 items a level, 6 levels and 500 values.
-/// `label` is how Chrome names the value: `Map(2)`, `Uint8Array(3)`,
-/// `TypeError: bad`, its class.
+/// Every read is guarded, the root's too (an Error's `stack` getter that
+/// throws is its `stack`, #264), and a Map, a Set or a typed array is
+/// read through the built-in accessors, not a subclass's own `size` or
+/// iterator. `label` is how Chrome names the value: `Map(2)`,
+/// `Uint8Array(3)`, `TypeError: bad`, its class. Also declares
+/// `bcmWellFormed(json)`: a lone surrogate (`\ud800`, half of a pair)
+/// in `JSON.stringify`'s text as U+FFFD, which Chrome refuses to hand
+/// over by value (`value: null`) and Firefox's connection cannot carry.
 macro_rules! previewer {
     () => {
-        "const bcmPreview = (root, limit) => { const path = new WeakSet(); let room = 500; \
-     const label = v => { if (v instanceof Error) return (v.name || 'Error') + (v.message ? ': ' + v.message : ''); \
-       if (v instanceof Map) return 'Map(' + v.size + ')'; if (v instanceof Set) return 'Set(' + v.size + ')'; \
-       if (ArrayBuffer.isView(v) && !(v instanceof DataView)) return ((v.constructor && v.constructor.name) || 'TypedArray') + '(' + v.length + ')'; \
-       if (Array.isArray(v)) return 'Array(' + v.length + ')'; \
-       return (v.constructor && v.constructor.name) || Object.prototype.toString.call(v).slice(8, -1); }; \
+        "const bcmWellFormed = json => json.replace(/\\\\(?:\\\\|u(d[89a-f][0-9a-f]{2}))/g, (m, half) => half ? '\\\\ufffd' : m); \
+     const bcmPreview = (root, limit) => { const path = new WeakSet(); let room = 500; \
+     const thrown = e => { let m; try { m = (e && e.message) || String(e); } catch (x) { m = 'unreadable'; } return '[Thrown: ' + m + ']'; }; \
+     const read = (v, key) => { try { return v[key]; } catch (e) { return thrown(e); } }; \
+     const own = (proto, key, v) => Object.getOwnPropertyDescriptor(proto, key).get.call(v); \
+     const typed = v => ArrayBuffer.isView(v) && !(v instanceof DataView); \
+     const length = v => own(Object.getPrototypeOf(Int8Array.prototype), 'length', v); \
+     const first = (items, n) => { const out = []; for (const x of items) { if (out.length >= n) break; out.push(x); } return out; }; \
+     const named = v => { try { return (v.constructor && v.constructor.name) || Object.prototype.toString.call(v).slice(8, -1); } catch (e) { return 'Object'; } }; \
+     const label = v => { try { if (v instanceof Error) { const name = read(v, 'name'), message = read(v, 'message'); return (name || 'Error') + (message ? ': ' + message : ''); } \
+       if (v instanceof Map) return 'Map(' + own(Map.prototype, 'size', v) + ')'; if (v instanceof Set) return 'Set(' + own(Set.prototype, 'size', v) + ')'; \
+       if (typed(v)) return named(v) + '(' + length(v) + ')'; \
+       if (Array.isArray(v)) return 'Array(' + v.length + ')'; } catch (e) {} \
+       return named(v); }; \
      const leaf = v => { const t = typeof v; if (t === 'bigint') return v + 'n'; if (t === 'symbol') return v.toString(); \
        if (t === 'number' && !isFinite(v)) return String(v); if (t === 'function') return '[function ' + (v.name || 'anonymous') + ']'; \
        return v === undefined ? null : v; }; \
@@ -85,20 +99,20 @@ macro_rules! previewer {
        if (path.has(v)) return '[Circular]'; if (--room < 0) return '[…]'; if (depth > 5) return '[' + label(v) + ']'; \
        if (typeof Node !== 'undefined' && v instanceof Node) return '[' + label(v) + ']'; \
        path.add(v); try { \
-         if (v instanceof Error) return { name: v.name, message: v.message, stack: String(v.stack || '').split('\\n').slice(0, 10).join('\\n') }; \
-         if (v instanceof Map) return Array.from(v).slice(0, 100).map(([k, x]) => [item(k, depth + 1), item(x, depth + 1)]); \
-         if (v instanceof Set) return Array.from(v).slice(0, 100).map(x => item(x, depth + 1)); \
-         if (ArrayBuffer.isView(v) && !(v instanceof DataView)) return Array.from(v.slice(0, 100), leaf); \
+         if (v instanceof Error) { const stack = read(v, 'stack'); \
+           return { name: item(read(v, 'name'), depth + 1), message: item(read(v, 'message'), depth + 1), \
+             stack: typeof stack === 'string' ? stack.split('\\n').slice(0, 10).join('\\n') : String(stack || '') }; } \
+         if (v instanceof Map) return first(Map.prototype.entries.call(v), 100).map(([k, x]) => [item(k, depth + 1), item(x, depth + 1)]); \
+         if (v instanceof Set) return first(Set.prototype.values.call(v), 100).map(x => item(x, depth + 1)); \
+         if (typed(v)) { const out = []; for (let i = 0; i < Math.min(100, length(v)); i++) out.push(leaf(v[i])); return out; } \
          if (depth > 0) { let form; try { form = JSON.stringify(v); } catch (e) {} if (form !== undefined && form.length <= limit) return JSON.parse(form); } \
-         if (Array.isArray(v)) return v.slice(0, 100).map(x => item(x, depth + 1)); \
-         const out = {}; for (const key of Object.keys(v).slice(0, 100)) { \
-           try { out[key] = walk(v[key], depth + 1); } catch (e) { out[key] = thrown(e); } } \
+         if (Array.isArray(v)) return Array.prototype.slice.call(v, 0, 100).map(x => item(x, depth + 1)); \
+         const out = {}; for (const key of Object.keys(v).slice(0, 100)) out[key] = item(read(v, key), depth + 1); \
          return out; } finally { path.delete(v); } }; \
-     const thrown = e => '[Thrown: ' + ((e && e.message) || e) + ']'; \
      const item = (x, depth) => { try { return walk(x, depth); } catch (e) { return thrown(e); } }; \
-     const preview = walk(root, 0), json = JSON.stringify(preview); \
+     const preview = item(root, 0), json = JSON.stringify(preview); \
      if (json.length > limit) return { __bcm_too_large__: json.length }; \
-     return { __bcm_preview__: preview, __bcm_class__: label(root) }; };"
+     return JSON.parse(bcmWellFormed(JSON.stringify({ __bcm_preview__: preview, __bcm_class__: label(root) }))); };"
     };
 }
 
@@ -122,7 +136,8 @@ pub(crate) const PREVIEW: &str =
 /// length as Chrome names it, an object whose `toJSON` gives nothing
 /// (it was returned as it was, which each browser serialises its own
 /// way), and a `Date` whose JSON form is `null`, an invalid one, named as
-/// it reads (`Invalid Date`). Read with [`from_measured`].
+/// it reads (`Invalid Date`). A lone surrogate inside is U+FFFD
+/// (`bcmWellFormed`). Read with [`from_measured`].
 pub(crate) const MEASURE: &str = concat_preview!(
     "function (limit) { ",
     "const name = () => { try { return (this.constructor && this.constructor.name) || Object.prototype.toString.call(this).slice(8, -1); } catch (e) { return 'Object'; } }; \
@@ -132,7 +147,7 @@ pub(crate) const MEASURE: &str = concat_preview!(
      if (json === undefined) return { __bcm_class__: name() }; \
      if (json === 'null' && Object.prototype.toString.call(this) === '[object Date]') return { __bcm_class__: String(this) }; \
      if (json.length > limit) return { __bcm_too_large__: json.length }; \
-     const value = JSON.parse(json), proto = Object.getPrototypeOf(this); \
+     const value = JSON.parse(bcmWellFormed(json)), proto = Object.getPrototypeOf(this); \
      if (proto === Object.prototype || proto === null || Array.isArray(this)) return value; \
      return { __bcm_class__: name(), __bcm_value__: value }; }"
 );
@@ -545,7 +560,7 @@ mod tests {
     /// too large, with the markers the readers look for.
     #[test]
     fn measure_uses_the_markers() {
-        assert!(MEASURE.contains("JSON.parse(json)"));
+        assert!(MEASURE.contains("JSON.parse(bcmWellFormed(json))"));
         assert!(MEASURE.contains(CLASS) && MEASURE.contains(VALUE));
         assert!(MEASURE.contains(TOO_LARGE));
         assert_eq!(measured_length(&json!({TOO_LARGE: 7})), Some(7));
@@ -590,13 +605,36 @@ mod tests {
         assert!(PREVIEW.contains(PREVIEW_KEY) && PREVIEW.contains("[Circular]"));
         assert!(PREVIEW.contains("[Thrown: "));
         assert!(MEASURE.contains("bcmPreview(this, limit)"));
-        assert!(!PREVIEW.contains("JSON.parse(json)"));
+        assert!(!PREVIEW.contains("JSON.parse(bcmWellFormed(json))"));
         // An object inside a preview is its JSON form (#252), when it has one
         assert!(PREVIEW.contains("form = JSON.stringify(v)"));
         assert!(PREVIEW.contains("form.length <= limit) return JSON.parse(form)"));
         // And over the limit it is described as before
         let large = from_measured("object", Some("map"), json!({TOO_LARGE: 9}));
         assert!(large.truncated && !large.preview);
+    }
+
+    /// #264: every read of a preview is guarded, the root's too (an
+    /// Error's own `stack` getter that throws dropped the whole preview),
+    /// and a Map, a Set or a typed array is read through the built-in
+    /// accessors, not a subclass's own. #262: a lone surrogate inside the
+    /// answer is U+FFFD, which both browsers hand over.
+    #[test]
+    fn previews_guard_every_read() {
+        assert!(PREVIEW.contains("const preview = item(root, 0)"));
+        assert!(PREVIEW.contains("const stack = read(v, 'stack')"));
+        assert!(PREVIEW.contains("message: item(read(v, 'message'), depth + 1)"));
+        assert!(PREVIEW.contains("own(Map.prototype, 'size', v)"));
+        assert!(PREVIEW.contains("first(Map.prototype.entries.call(v), 100)"));
+        assert!(PREVIEW.contains("first(Set.prototype.values.call(v), 100)"));
+        assert!(PREVIEW.contains("own(Object.getPrototypeOf(Int8Array.prototype), 'length', v)"));
+        assert!(PREVIEW.contains("out[key] = item(read(v, key), depth + 1)"));
+        assert!(PREVIEW.contains(
+            "JSON.parse(bcmWellFormed(JSON.stringify({ __bcm_preview__: preview, __bcm_class__: label(root) })))"
+        ));
+        assert!(MEASURE.contains(
+            r"json.replace(/\\(?:\\|u(d[89a-f][0-9a-f]{2}))/g, (m, half) => half ? '\\ufffd' : m)"
+        ));
     }
 
     /// ISSUE-88: an exception's position outside the expression's lines is

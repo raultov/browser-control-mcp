@@ -1,0 +1,10 @@
+{
+ "number": 264,
+ "title": "evaluate_js: an Error or Map whose stack/size getter throws gets value null, not a preview with \"[Thrown: ...]\"",
+ "family": "other",
+ "command": [
+  "repro_eval_throwing_root_getter.py"
+ ],
+ "bug_regex": "BUG: evaluate_js returns value null",
+ "exit_on_bug": true
+}

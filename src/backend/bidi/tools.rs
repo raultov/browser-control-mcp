@@ -2983,7 +2983,7 @@ mod tests {
         });
         mock.bidi().respond_with("script.callFunction", |params| {
             let declaration = params["functionDeclaration"].as_str().unwrap_or_default();
-            if declaration.contains("JSON.parse(json)") {
+            if declaration.contains("JSON.parse(bcmWellFormed(json))") {
                 evaluate_success(ts::remote(
                     &json!({"__bcm_class__": "URL", "__bcm_value__": "http://a/"}),
                 ))
@@ -3035,7 +3035,7 @@ mod tests {
         mock.bidi().respond_with("script.callFunction", |params| {
             let asked = params["functionDeclaration"]
                 .as_str()
-                .is_some_and(|declaration| declaration.contains("JSON.parse(json)"));
+                .is_some_and(|declaration| declaration.contains("JSON.parse(bcmWellFormed(json))"));
             let answer = match (params["this"]["handle"].as_str(), asked) {
                 (Some("date"), true) => ts::remote(
                     &json!({"__bcm_class__": "Date", "__bcm_value__": "1970-01-01T00:00:00.000Z"}),

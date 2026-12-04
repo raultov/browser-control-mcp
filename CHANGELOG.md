@@ -26,6 +26,16 @@ from a copy of its code: entries describe the differences from that release.
   page (also `inspect_dom`, a function's source on Firefox, the causes of
   an error in the console, the URLs of performance insights) is cut
   between pairs (#266, #268).
+- `evaluate_js`: an Error whose own `stack` getter throws, and a Map
+  whose subclass's `size` getter throws, had `value: null` and no
+  preview, described differently on each browser: the preview read them
+  unguarded. Every read of the preview is guarded (`"[Thrown: ...]"`),
+  the value's own too, and a Map, a Set or a typed array is read through
+  the built-in accessors, not a subclass's own `size`, iterator or
+  `length` (#264).
+- `evaluate_js`: a lone surrogate (half of a UTF-16 pair) in a string
+  inside a returned object, array, Map or Set is U+FFFD: Chrome answered
+  `value: null`, and Firefox failed after 10 s (#262).
 - `snapshot` left out what a modal `<dialog>` made inert only when the
   dialog was in the document itself: one in an open shadow root left the
   whole page listed (content slotted into it, too). `inert` on the body
@@ -50,6 +60,8 @@ from a copy of its code: entries describe the differences from that release.
 - `tests/differential/inert_matrix.py` (in `make e2e`): a button must be
   listed by `snapshot` exactly when the browser lets it take the focus,
   for a modal dialog or `inert` in 16 places (9 of them failed before).
+- `tests/differential/value_matrix.py` adds the values whose own getters
+  throw and the lone surrogates inside an object or a Map.
 
 ## [1.0.4] - 2026-12-03
 
