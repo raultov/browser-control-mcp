@@ -88,10 +88,12 @@ impl Issue {
         }
     }
 
-    /// `selector [ref=eN], ...`.
+    /// `selector [ref=eN], ...`; an element without a selector (in a frame
+    /// of another origin) by its opening tag.
     fn element_list(&self) -> String {
         let named = self.elements.iter().map(|element| {
-            let selector = element["selector"].as_str().unwrap_or("?");
+            let text = |key: &str| element[key].as_str();
+            let selector = text("selector").or(text("snippet")).unwrap_or("?");
             match element["ref"].as_str() {
                 Some(r) => format!("{selector} [ref={r}]"),
                 None => selector.to_string(),
@@ -479,10 +481,7 @@ async fn resolve_elements(
     {
         return;
     }
-    let helpers = element_helpers(refs.floor());
-    let locate = format!(
-        "function() {{ if (this.nodeType !== 1) return null; {helpers} {ELEMENT_LOCATORS} return {{ ref: refOf(this), selector: selectorOf(this), snippet: snippetOf(this), refs: refCount() }}; }}"
-    );
+    let locate = locate_function(refs.floor());
     let mut budget = MAX_RESOLVED;
     for issue in issues.iter_mut() {
         if !ours(issue) {
@@ -505,6 +504,27 @@ async fn resolve_elements(
     let _ = target
         .send_raw_command("Runtime.releaseObjectGroup", release)
         .await;
+}
+
+/// The page function `get_issues` runs on an element (`this`), numbering
+/// new refs above `floor`: `{ref, selector, snippet, refs}`. An element of
+/// a same-origin iframe runs in the iframe's window, whose own map
+/// numbered its ref (`e3` named an element of the page, #272): the helpers
+/// keep it in the map of the page above it instead (`window` there), as
+/// `snapshot` does, and its selector runs from there through each
+/// `<iframe>` (`iframe >>> label`). Up a frame of another origin no page
+/// is reached: such an element has no ref or selector, only its tag.
+fn locate_function(floor: u64) -> String {
+    let helpers = element_helpers(floor);
+    format!(
+        "function() {{ if (this.nodeType !== 1) return null; \
+         const frames = []; let view = this.ownerDocument.defaultView; \
+         for (let n = 0; n < 32; n++) {{ let frame = null; try {{ frame = view.frameElement; }} catch (e) {{}} \
+           if (!frame) break; frames.unshift(frame); view = frame.ownerDocument.defaultView; }} \
+         const window = view; {helpers} {ELEMENT_LOCATORS} \
+         if (view !== view.top) return {{ ref: null, selector: null, snippet: snippetOf(this) }}; \
+         return {{ ref: refOf(this), selector: frames.concat(this).map(selectorOf).join(' >>> '), snippet: snippetOf(this), refs: refCount() }}; }}"
+    )
 }
 
 /// Backend node `node` located by `locate` (`{ref, selector, snippet}`),
@@ -845,6 +865,33 @@ mod tests {
             serde_json::from_value(json!({"include_details": true})).unwrap();
         let body: Value = serde_json::from_str(&text_of(&detailed.reply(&[issue], &[]))).unwrap();
         assert_eq!(body["issues"][0]["elements"][0]["ref"], "e5");
+    }
+
+    /// #272: an element of a same-origin iframe is located from the page,
+    /// as `snapshot` does: its ref in the page's map (it was numbered in
+    /// the iframe's own, and `e3` named an element of the page), its
+    /// selector through its `<iframe>` (`iframe >>> label`). One of a frame
+    /// of another origin has neither, and is named by its opening tag.
+    #[test]
+    fn iframe_elements_are_located_from_the_page() {
+        // Given the function get_issues locates an element with
+        let locate = locate_function(7);
+        // Then the helpers keep refs in the window of the page above the
+        // element, its selector runs from there, and refs number above 7
+        let window = locate.find("const window = view;").unwrap();
+        assert!(window < locate.find("const refFloor = 7;").unwrap());
+        assert!(locate.contains("view.frameElement"), "{locate}");
+        assert!(
+            locate.contains("frames.concat(this).map(selectorOf).join(' >>> ')"),
+            "{locate}"
+        );
+        assert!(locate.contains("if (view !== view.top) return { ref: null, selector: null"));
+        // And such an element is named by its opening tag
+        let mut issue = form_issue("FormLabelForMatchesNonExistingIdError", 9);
+        issue.elements =
+            vec![json!({"ref": null, "selector": null, "snippet": "<label for=\"x\">"})];
+        let text = issue.line();
+        assert!(text.ends_with("elements: <label for=\"x\">"), "{text}");
     }
 
     /// ISSUE-85 (Chrome): get_issues resolves the elements of the tab's own

@@ -16,6 +16,11 @@ from a copy of its code: entries describe the differences from that release.
   and closed, a tab's numbering restarted at `e1`, and a ref of its
   earlier page clicked an element of the next one. A tab's numbering, and
   its frames, now go with the tab, on every way it closes (#273).
+- `get_issues` (Chrome): an element of a same-origin iframe got a ref and
+  a selector that named an element of the page. It is located from the
+  page, as `snapshot` gives it (`iframe >>> label`, a ref of the page's
+  numbering); one in a frame of another origin is named by its opening
+  tag alone (#272).
 
 ## [1.0.5] - 2026-12-04
 

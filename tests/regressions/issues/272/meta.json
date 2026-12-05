@@ -1,0 +1,10 @@
+{
+ "number": 272,
+ "title": "get_issues: an element in a same-origin iframe gets a ref and selector that press an element of the top page",
+ "family": "other",
+ "command": [
+  "repro_issues_iframe_locator.py"
+ ],
+ "bug_regex": "BUG: the locator get_issues gives for the iframe's label pressed another element",
+ "exit_on_bug": true
+}
