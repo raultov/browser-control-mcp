@@ -86,12 +86,14 @@ impl EvaluateJsTool {
         };
         // `await` at the top level is refused by a script, or read as a
         // call (#135): it runs as an async function, as on Firefox (not
-        // `replMode`, whose `const`s outlive the call). Code not parsed
+        // `replMode`, whose `const`s outlive the call); so does code with
+        // a top-level `return`, `let`, `const` or `class` (a script refuses
+        // the one and keeps the others for the next call). Code not parsed
         // (too long, or not JavaScript) runs once, as written (#188).
         // While paused too (#245: as a script it was a SyntaxError): the
         // function's promise is then read from its state, like any other.
         let form = crate::util::js::async_form(&args.expression);
-        let code = match form.awaits {
+        let code = match form.runs_wrapped() {
             true => form.wrapped.as_str(),
             false => args.expression.as_str(),
         };
@@ -860,6 +862,43 @@ mod tests {
         // Then the reply is its value
         let body: Value = serde_json::from_str(&reply_text(&reply)).unwrap();
         assert_eq!(body, json!({"value": {"a": 5}, "type": "object"}));
+    }
+
+    /// AUD-EV-25: code declaring a `const` at its top level runs as a
+    /// function, so the same code runs again (as a script its `const`
+    /// stayed in the page, and the second run failed: "Identifier 'm' has
+    /// already been declared").
+    #[tokio::test]
+    async fn top_level_declarations_run_as_a_function() {
+        // Given a page answering wrapped code with 2, anything else with
+        // the error a second declaration gives
+        let mock = spawn_recording_mock().await;
+        mock.respond_with("Runtime.evaluate", |params| {
+            match params["expression"].as_str().unwrap_or_default().starts_with("(async () =>") {
+                true => json!({"result": {"result": {"type": "number", "value": 2, "description": "2"}}}),
+                false => json!({"result": {"result": {"type": "object"}, "exceptionDetails": {"text": "Uncaught",
+                    "lineNumber": 0, "columnNumber": 0, "exception": {"type": "object", "subtype": "error",
+                    "description": "SyntaxError: Identifier 'm' has already been declared"}}}}),
+            }
+        });
+        let handler = mock_handler(mock.http_port);
+        // When the same code runs twice
+        for _ in 0..2 {
+            let args = json!({"expression": "const m = 1; m + 1"});
+            let reply = EvaluateJsTool::handle(call("evaluate_js", args), &handler)
+                .await
+                .unwrap();
+            // Then each run answers its value
+            let body: Value = serde_json::from_str(&reply_text(&reply)).unwrap();
+            assert_eq!(body["value"], 2);
+        }
+        // And it ran as an async function returning its last expression
+        let sent = mock.commands_named("Runtime.evaluate");
+        let wrapped = crate::util::js::with_top_level_await("const m = 1; m + 1");
+        assert!(
+            sent.iter()
+                .all(|c| c.params["expression"] == json!(wrapped))
+        );
     }
 
     /// AUD-EV-24: with a timeout_ms past what one command waits, the

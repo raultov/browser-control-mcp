@@ -3566,6 +3566,24 @@ mod e2e {
                 click("//button"),
                 "!XPath is not CSS",
             ),
+            (
+                "AUD-EV-25 code declaring a const runs",
+                "evaluate_js",
+                json!({"instance_id": i, "expression": "const m25 = 1; m25 + 1"}),
+                "\"value\": 2",
+            ),
+            (
+                "AUD-EV-25 the same code runs again",
+                "evaluate_js",
+                json!({"instance_id": i, "expression": "const m25 = 1; m25 + 1"}),
+                "\"value\": 2",
+            ),
+            (
+                "AUD-EV-25 a top-level return",
+                "evaluate_js",
+                json!({"instance_id": i, "expression": "{ const a = 5; return a * 2 }"}),
+                "\"value\": 10",
+            ),
         ]
     }
 

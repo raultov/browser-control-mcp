@@ -1,7 +1,9 @@
 //! Top-level `await` in the code `evaluate_js` runs: found by parsing the
 //! code, and run as an async function returning the last expression
 //! statement's value, as a console does (Firefox's `script.evaluate` has
-//! no top-level await, nor has Chrome's `Runtime.evaluate`).
+//! no top-level await, nor has Chrome's `Runtime.evaluate`). Code that
+//! only runs as a function body (a top-level `return`, `let`, `const` or
+//! `class`) runs so too ([`AsyncForm::body_only`]).
 //!
 //! The code is parsed by a JavaScript parser (oxc) as the body of an async
 //! function, so statements, regular expressions, templates, labels and
@@ -21,8 +23,8 @@
 
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
-    ArrowFunctionExpression, AwaitExpression, ForOfStatement, Function, FunctionBody, Statement,
-    VariableDeclaration, VariableDeclarationKind,
+    ArrowFunctionExpression, AwaitExpression, ForOfStatement, Function, FunctionBody,
+    ReturnStatement, Statement, VariableDeclaration, VariableDeclarationKind,
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_parser::Parser;
@@ -70,12 +72,28 @@ pub struct AsyncForm {
     /// a script refuses it, or reads `await (x)` as a call to a function
     /// named await (#135).
     pub awaits: bool,
+    /// Whether the code only runs as it should as a function body: it has
+    /// a `return` outside every function (a script refuses it: "Illegal
+    /// return statement"), or a `let`, `const` or `class` declared outside
+    /// every block, which a script keeps in the page's global scope after
+    /// the call, so the same name in a later call failed ("Identifier 'm'
+    /// has already been declared"). The code with an `await` already ran
+    /// as a function, its declarations ending with the call; now any does.
+    pub body_only: bool,
     /// The code as an async function called at once, returning its last
     /// expression statement's value (none when the last statement is a
-    /// declaration or a control statement). What runs when [`Self::awaits`]
-    /// (but on a page paused in Chrome's debugger, where nothing can be
-    /// awaited).
+    /// declaration or a control statement). What runs when
+    /// [`Self::runs_wrapped`] (also on a page paused in Chrome's debugger,
+    /// where its promise is read from its state).
     pub wrapped: String,
+}
+
+impl AsyncForm {
+    /// Whether the code runs as [`Self::wrapped`]: it awaits at its top
+    /// level, or only runs as a function body ([`Self::body_only`]).
+    pub fn runs_wrapped(&self) -> bool {
+        self.awaits || self.body_only
+    }
 }
 
 /// What [`AsyncForm::wrapped`] opens with.
@@ -99,7 +117,8 @@ pub fn async_form(code: &str) -> AsyncForm {
         None => format!("{WRAP_OPEN}{code}\n}})()"),
     };
     AsyncForm {
-        awaits: parsed.is_some_and(|p| p.awaits),
+        awaits: parsed.as_ref().is_some_and(|p| p.awaits),
+        body_only: parsed.is_some_and(|p| p.body_only),
         wrapped,
     }
 }
@@ -132,6 +151,8 @@ pub fn with_top_level_await(code: &str) -> String {
 /// What the parse of the code found.
 struct Parsed {
     awaits: bool,
+    /// [`AsyncForm::body_only`].
+    body_only: bool,
     /// The span of the last expression statement's expression, in the
     /// parsed source (after [`OPEN`]), when the last statement is one.
     last: Option<Span>,
@@ -173,8 +194,19 @@ fn parse(code: &str) -> Option<Parsed> {
     finder.visit_statements(&body.statements);
     Some(Parsed {
         awaits: finder.found,
+        body_only: finder.returns || body.statements.iter().any(declares_lexically),
         last: last_expression(body),
     })
+}
+
+/// Whether `statement` (one outside every block) declares a `let`,
+/// `const` or `class`, which a script would keep after the call.
+fn declares_lexically(statement: &Statement<'_>) -> bool {
+    match statement {
+        Statement::VariableDeclaration(it) => it.kind != VariableDeclarationKind::Var,
+        Statement::ClassDeclaration(_) => true,
+        _ => false,
+    }
 }
 
 /// The expression of the body's last statement (empty ones left out),
@@ -201,17 +233,24 @@ fn statement_expression(mut statement: &Statement<'_>) -> Option<Span> {
 }
 
 /// Finds `await` outside every function: in an expression, a
-/// `for await` loop or an `await using` declaration. Function bodies
-/// (with braces or an arrow's without) are not read; a class's computed
-/// keys are, as they run where the class is.
+/// `for await` loop or an `await using` declaration; and `return` outside
+/// every function. Function bodies (with braces or an arrow's without)
+/// are not read; a class's computed keys are, as they run where the class
+/// is.
 #[derive(Default)]
 struct AwaitFinder {
     found: bool,
+    returns: bool,
 }
 
 impl<'a> Visit<'a> for AwaitFinder {
     fn visit_await_expression(&mut self, _: &AwaitExpression<'a>) {
         self.found = true;
+    }
+
+    fn visit_return_statement(&mut self, it: &ReturnStatement<'a>) {
+        self.returns = true;
+        walk::walk_return_statement(self, it);
     }
 
     fn visit_for_of_statement(&mut self, it: &ForOfStatement<'a>) {
@@ -710,6 +749,54 @@ mod tests {
         assert!(wide.len() <= MAX_PARSED_LEN && has_top_level_await(&wide));
         let over = format!("{wide}\u{2003}\u{2003}");
         assert!(over.len() > MAX_PARSED_LEN && !has_top_level_await(&over));
+    }
+
+    /// AUD-EV-25: code with a `let`, `const` or `class` declared outside
+    /// every block, or a `return` outside every function, runs wrapped,
+    /// returning its last expression; a `var`, a block's own declarations
+    /// and a function's `return` leave code to run as written.
+    #[test]
+    fn declarations_and_returns_at_the_top_level_run_wrapped() {
+        // Given code that only runs as it should as a function body
+        for (code, wrapped) in [
+            (
+                "const m = 1; m + 1",
+                "(async () => { const m = 1; return (m + 1\n); })()",
+            ),
+            (
+                "let a = [1]\na.length",
+                "(async () => { let a = [1]\nreturn (a.length\n); })()",
+            ),
+            (
+                "class C {}; new C()",
+                "(async () => { class C {}; return (new C()\n); })()",
+            ),
+            (
+                "{ const a = 5; return a * 2 }",
+                "(async () => { { const a = 5; return a * 2 }\n})()",
+            ),
+            (
+                "if (x) return 1; 2",
+                "(async () => { if (x) return 1; return (2\n); })()",
+            ),
+        ] {
+            // Then it runs wrapped, though it awaits nothing
+            let form = async_form(code);
+            assert!(form.body_only && !form.awaits, "{code}");
+            assert!(form.runs_wrapped(), "{code}");
+            assert_eq!(form.wrapped, wrapped);
+        }
+        // Given code a script runs as it should
+        for code in [
+            "var v = 1; v",
+            "{ const a = 1; a } 2",
+            "function f() { return 1 } f()",
+            "(() => { const x = 1; return x })()",
+            "document.title",
+        ] {
+            // Then it runs as written
+            assert!(!async_form(code).runs_wrapped(), "{code}");
+        }
     }
 
     /// Syntax only an async function body accepts (`return` at the top

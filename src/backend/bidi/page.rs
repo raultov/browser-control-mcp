@@ -407,15 +407,16 @@ pub(crate) struct Run {
 /// `evaluate_js`: [`evaluate_once`], as an async function
 /// ([`crate::util::js::async_form`]) when the expression uses `await` at
 /// its top level, which `script.evaluate` refuses or reads as a call (#135;
-/// Chrome does the same). Code not parsed (too long, or not JavaScript)
-/// runs once, as written (#188).
+/// Chrome does the same), or only runs as a function body (a top-level
+/// `return`, `let`, `const` or `class`). Code not parsed (too long, or not
+/// JavaScript) runs once, as written (#188).
 pub(crate) async fn evaluate_js(
     tab: &Tab,
     expression: &str,
     run: Run,
 ) -> Result<Evaluation, BackendError> {
     let form = crate::util::js::async_form(expression);
-    let code = match form.awaits {
+    let code = match form.runs_wrapped() {
         true => form.wrapped.as_str(),
         false => expression,
     };
@@ -1221,6 +1222,35 @@ mod tests {
             error.contains("await is only valid") && error.contains("over 64 KB"),
             "{error}"
         );
+        ts::stop(&handler).await;
+    }
+
+    /// AUD-EV-25 (Firefox): code with a top-level `return` (or a `let`,
+    /// `const` or `class`) runs as a function: as a script Firefox refused
+    /// it ("return not in function").
+    #[tokio::test]
+    async fn top_level_returns_run_as_a_function() {
+        use super::super::test_support::{self as ts, evaluate_success};
+        // Given a page answering wrapped code with 10, anything else with
+        // the error a script's `return` gives
+        let mock = bidi_browser_lite::test_support::MockFirefox::start(false)
+            .await
+            .unwrap();
+        mock.bidi().respond_with("script.evaluate", |params| {
+            match params["expression"].as_str().unwrap_or_default().starts_with("(async () =>") {
+                true => evaluate_success(json!({"type": "number", "value": 10})),
+                false => json!({"type": "success", "result": {"type": "exception", "realm": "r1",
+                    "exceptionDetails": {"text": "SyntaxError: return not in function",
+                    "lineNumber": 0, "columnNumber": 0, "exception": {"type": "error"}, "stackTrace": {"callFrames": []}}}}),
+            }
+        });
+        let handler = ts::handler(&mock);
+        // When code returning from a block runs
+        let args = json!({"expression": "{ const a = 5; return a * 2 }"});
+        let call = ts::call("evaluate_js", args);
+        let reply = crate::backend::bidi::tools::evaluate_js(call, &handler).await;
+        // Then it answers its value
+        assert_eq!(ts::json_of(&reply.unwrap())["value"], 10);
         ts::stop(&handler).await;
     }
 

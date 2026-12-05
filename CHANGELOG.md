@@ -19,6 +19,16 @@ from a copy of its code: entries describe the differences from that release.
   Chrome stops a script after 8 s and Firefox cannot: the errors say it
   when it happens.
 
+### Changed
+
+- `evaluate_js`: code with a `let`, `const` or `class` declared at its
+  top level, or a `return` outside a function, runs as a function body,
+  as code with a top-level `await` already did. Running the same code
+  twice failed with "Identifier 'm' has already been declared" (a script
+  kept its declarations in the page), and a `return` with "Illegal return
+  statement". Such declarations now end with the call; a `var` stays
+  global, and `window.name = value` keeps a value between calls.
+
 ### Fixed
 
 - Every tool that takes a `selector`: one the browser refuses that is
