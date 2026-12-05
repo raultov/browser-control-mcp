@@ -1,4 +1,5 @@
 use crate::handler::McpHandler;
+use crate::handler::arguments::{JsonObject, object_or_empty};
 use rust_mcp_sdk::{
     macros,
     schema::{CallToolError, CallToolRequestParams, CallToolResult, ContentBlock, ImageContent},
@@ -24,8 +25,7 @@ pub struct InvokeWebmcpToolTool {
     pub tool_name: String,
 
     /// JSON object string matching its inputSchema. Default: '{}'.
-    #[serde(default = "default_empty_json_object")]
-    pub input: String,
+    pub input: Option<JsonObject>,
 
     /// Wait for the page tool's answer, 1 to 60000 ms. Default: 10000.
     pub timeout_ms: Option<u64>,
@@ -61,32 +61,6 @@ fn still_pending(tool_name: &str, invocation_id: &str, waited: std::time::Durati
     )
 }
 
-fn default_empty_json_object() -> String {
-    "{}".to_string()
-}
-
-fn parse_input_object(input: &str) -> Result<serde_json::Value, CallToolError> {
-    let trimmed = input.trim();
-    let value: serde_json::Value = if trimmed.is_empty() {
-        serde_json::json!({})
-    } else {
-        serde_json::from_str(trimmed).map_err(|e| {
-            CallToolError::from_message(format!(
-                "Invalid JSON in input: {}. Pass a JSON object string, e.g. \"{{}}\" or \"{{\\\"key\\\":\\\"value\\\"}}\".",
-                e
-            ))
-        })?
-    };
-
-    match value {
-        serde_json::Value::Object(_) => Ok(value),
-        other => Err(CallToolError::from_message(format!(
-            "WebMCP tool input must be a JSON object, got {}",
-            other
-        ))),
-    }
-}
-
 impl InvokeWebmcpToolTool {
     pub async fn handle(
         params: CallToolRequestParams,
@@ -97,7 +71,8 @@ impl InvokeWebmcpToolTool {
         ))
         .map_err(|e| CallToolError::from_message(format!("Failed to parse arguments: {}", e)))?;
         let session = handler.session(tool.instance_id.clone()).await?;
-        let input_obj = parse_input_object(&tool.input)?;
+        let input_obj =
+            object_or_empty(tool.input.as_ref(), "input").map_err(CallToolError::from_message)?;
         let target = session.target(tool.tab_id.clone()).await?;
         let webmcp_state = session.webmcp_state(tool.tab_id.clone())?;
         let frame_id = tool.frame(&webmcp_state).await?;
@@ -370,8 +345,8 @@ mod tests {
             "toolName": "myTool",
             "input": "{\"key\":\"value\"}"
         }));
-        assert!(tool.is_ok());
-        assert_eq!(tool.unwrap().input, "{\"key\":\"value\"}");
+        let input = tool.unwrap().input.unwrap().object("input");
+        assert_eq!(input, Ok(json!({"key": "value"})));
     }
 
     #[tokio::test]
@@ -478,6 +453,40 @@ mod tests {
         );
     }
 
+    /// AUD-RW-19: `input` given as a JSON object (clients that do not check
+    /// the schema send it so) is the page tool's input; null or no input
+    /// is the empty object, and the schema no longer requires it.
+    #[tokio::test]
+    async fn input_given_as_an_object_is_the_tools_input() {
+        use crate::handler::cdp_domains::tests::{call, mock_handler, spawn_recording_mock};
+        // Given a page whose tool invocations stay pending
+        let mock = spawn_recording_mock().await;
+        mock.respond_with("WebMCP.invokeTool", |_| json!({"invocationId": "i1"}));
+        let handler = mock_handler(mock.http_port);
+        // When the tool is invoked with an object, null, then no input
+        for input in [json!({"limit": 3}), Value::Null] {
+            let args = json!({"frameId": "f1", "toolName": "t", "timeout_ms": 1, "input": input});
+            let _ = InvokeWebmcpToolTool::handle(call("webmcp_invoke_tool", args), &handler).await;
+        }
+        let args = json!({"frameId": "f1", "toolName": "t", "timeout_ms": 1});
+        let _ = InvokeWebmcpToolTool::handle(call("webmcp_invoke_tool", args), &handler).await;
+        // Then the page got the object, then the empty one twice
+        let inputs: Vec<Value> = mock
+            .commands_named("WebMCP.invokeTool")
+            .into_iter()
+            .map(|c| c.params["input"].clone())
+            .collect();
+        assert_eq!(inputs, [json!({"limit": 3}), json!({}), json!({})]);
+        // And tools/list asks for the object's text, without requiring it
+        let tool = crate::handler::schema_compat::normalize_tool_with_options(
+            InvokeWebmcpToolTool::tool(),
+            false,
+        );
+        assert!(!tool.input_schema.required.contains(&"input".to_string()));
+        let properties = tool.input_schema.properties.unwrap_or_default();
+        assert_eq!(properties["input"]["type"], "string");
+    }
+
     #[tokio::test]
     async fn test_webmcp_invoke_tool_input_defaults_to_empty_object() {
         let tool: InvokeWebmcpToolTool = serde_json::from_value(json!({
@@ -485,21 +494,7 @@ mod tests {
             "toolName": "myTool"
         }))
         .unwrap();
-        assert_eq!(tool.input, "{}");
-    }
-
-    #[test]
-    fn test_parse_input_object_empty_and_object() {
-        assert_eq!(parse_input_object("{}").unwrap(), json!({}));
-        assert_eq!(parse_input_object("").unwrap(), json!({}));
-        assert_eq!(parse_input_object("{\"a\":1}").unwrap(), json!({"a": 1}));
-    }
-
-    #[test]
-    fn test_parse_input_object_rejects_non_object() {
-        assert!(parse_input_object("[]").is_err());
-        assert!(parse_input_object("\"x\"").is_err());
-        assert!(parse_input_object("not-json").is_err());
+        assert_eq!(object_or_empty(tool.input.as_ref(), "input"), Ok(json!({})));
     }
 
     #[test]
@@ -507,8 +502,7 @@ mod tests {
         let schema = InvokeWebmcpToolTool::json_schema();
         let props = schema.get("properties").unwrap().as_object().unwrap();
         let input = props.get("input").unwrap();
-        assert_eq!(input.get("type").and_then(|v| v.as_str()), Some("string"));
-        assert_ne!(input.get("type").and_then(|v| v.as_str()), Some("unknown"));
+        assert_eq!(input.get("type"), Some(&json!(["string", "null"])));
     }
 
     #[test]

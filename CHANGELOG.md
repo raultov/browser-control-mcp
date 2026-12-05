@@ -8,6 +8,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 `browser-control-mcp` is the successor of `chrome-debug-mcp` 1.5.6 and starts
 from a copy of its code: entries describe the differences from that release.
 
+## [Unreleased]
+
+### Fixed
+
+- `send_cdp_command`, `send_bidi_command`, `send_rdp_request` and
+  `webmcp_invoke_tool`: `params` (`input`) given as a JSON object instead
+  of its text failed with `invalid type: map, expected a string`, which
+  clients that do not check the schema met on every such call. The object
+  is taken as it is; the schema still asks for the text, which strict
+  tool-calling engines take. Params that are no object are refused naming
+  the argument, before the browser is asked.
+- `webmcp_invoke_tool`: `input` was listed as required though it defaults
+  to `{}`; it is optional, and `null` is the empty object too.
+
 ## [1.1.0] - 2026-12-05
 
 `evaluate_js` is simpler, and fixes for the issues filed against 1.0.5

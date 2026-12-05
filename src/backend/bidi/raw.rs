@@ -1,6 +1,7 @@
 //! Raw protocol access on Firefox: `send_bidi_command` and `send_rdp_request`.
 
 use super::session::FirefoxSession;
+use crate::handler::arguments::{JsonObject, object_or_empty};
 use crate::handler::cdp_domains::event_pump::ListenerHandles;
 use crate::handler::{CustomState, McpHandler, parse_args};
 use crate::util::sync::{read, write};
@@ -35,7 +36,7 @@ pub struct SendBidiCommandTool {
     pub method: String,
     /// JSON object as a string. Default: '{}'.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub params: Option<String>,
+    pub params: Option<JsonObject>,
 }
 
 #[macros::mcp_tool(
@@ -54,15 +55,11 @@ pub struct SendRdpRequestTool {
     pub request_type: String,
     /// JSON object as a string. Default: '{}'.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub params: Option<String>,
+    pub params: Option<JsonObject>,
 }
 
-fn json_params(raw: &Option<String>) -> Result<Value, CallToolError> {
-    match raw.as_deref().map(str::trim) {
-        None | Some("") => Ok(json!({})),
-        Some(text) => serde_json::from_str(text)
-            .map_err(|e| CallToolError::from_message(format!("Invalid JSON in params: {e}"))),
-    }
+fn json_params(given: Option<&JsonObject>) -> Result<Value, CallToolError> {
+    object_or_empty(given, "params").map_err(CallToolError::from_message)
 }
 
 /// Why a raw BiDi command is refused, if it is.
@@ -118,7 +115,7 @@ pub(crate) async fn send_bidi_command(
     handler: &McpHandler,
 ) -> Result<CallToolResult, CallToolError> {
     let args: SendBidiCommandTool = parse_args(params)?;
-    let bidi_params = json_params(&args.params)?;
+    let bidi_params = json_params(args.params.as_ref())?;
     if handler.flags.local
         && let Some(url) = crate::util::url::raw_navigation_url(&args.method, &bidi_params)
         && !crate::handler::is_local_address(url)
@@ -150,7 +147,7 @@ pub(crate) async fn send_rdp_request(
     handler: &McpHandler,
 ) -> Result<CallToolResult, CallToolError> {
     let args: SendRdpRequestTool = parse_args(params)?;
-    let rdp_params = json_params(&args.params)?;
+    let rdp_params = json_params(args.params.as_ref())?;
     if handler.flags.local
         && let Some(url) = crate::util::url::raw_navigation_url(&args.request_type, &rdp_params)
         && !crate::handler::is_local_address(url)
@@ -316,6 +313,37 @@ mod tests {
         let error = send_rdp_request(call, &handler).await.unwrap_err();
         // Then it is refused
         assert!(error.to_string().contains("--local"), "{error}");
+    }
+
+    /// AUD-RW-18 (Firefox): params given as a JSON object (clients that do
+    /// not check the schema send them so) are taken as that object, by
+    /// send_bidi_command and send_rdp_request alike.
+    #[tokio::test]
+    async fn params_given_as_an_object_are_taken() {
+        // Given a Firefox instance, and a server started with --local
+        let mock = MockBidi::start(MockBidiBehavior::Ready).await.unwrap();
+        let mut handler = crate::handler::test_handler();
+        handler.default_browser = crate::backend::BrowserKind::Firefox;
+        handler.firefox_spec.firefox.firefox_port = Some(mock.port());
+        let call = |name: &str, arguments: Value| {
+            serde_json::from_value(json!({"name": name, "arguments": arguments})).unwrap()
+        };
+        // When a BiDi command's params come as an object
+        let args = json!({"method": "browsingContext.getTree", "params": {"maxDepth": 0}});
+        send_bidi_command(call("send_bidi_command", args), &handler)
+            .await
+            .unwrap();
+        // Then Firefox gets that object
+        let sent = mock.commands_named("browsingContext.getTree");
+        assert_eq!(sent[0].params, json!({"maxDepth": 0}));
+        // And an RDP request's object params are read too (--local checks their URL)
+        handler.flags.local = true;
+        let args = json!({"to": "thread", "request_type": "navigateTo", "params": {"url": "https://example.com/"}});
+        let error = send_rdp_request(call("send_rdp_request", args), &handler)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("--local"), "{error}");
+        handler.firefox(None).await.unwrap().stop().await.unwrap();
     }
 
     /// BID-23 / BID-24: raw commands are sent untouched; agent subscriptions are remembered.

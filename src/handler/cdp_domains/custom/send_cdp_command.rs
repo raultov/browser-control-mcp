@@ -1,3 +1,4 @@
+use crate::handler::arguments::{JsonObject, object_or_empty};
 use crate::handler::{McpHandler, is_local_address};
 use rust_mcp_sdk::{
     macros,
@@ -50,7 +51,7 @@ pub struct SendCdpCommandTool {
     pub method: String,
     /// JSON object as a string. Default: '{}'.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub params: Option<String>,
+    pub params: Option<JsonObject>,
 }
 
 impl SendCdpCommandTool {
@@ -68,12 +69,8 @@ impl SendCdpCommandTool {
                 tool.method
             )));
         }
-        let parsed_params: serde_json::Value = match &tool.params {
-            Some(s) if !s.trim().is_empty() => serde_json::from_str(s).map_err(|e| {
-                CallToolError::from_message(format!("Invalid JSON in params: {}", e))
-            })?,
-            _ => serde_json::Value::Object(Default::default()),
-        };
+        let parsed_params =
+            object_or_empty(tool.params.as_ref(), "params").map_err(CallToolError::from_message)?;
 
         if handler.flags.local
             && let Some(url) = crate::util::url::raw_navigation_url(&tool.method, &parsed_params)
@@ -169,6 +166,38 @@ mod tests {
         assert_eq!(mock.commands_named("Fetch.enable").len(), 1);
         let text = reply_text(&reply);
         assert!(text.contains("Note: requests now pause"), "{text}");
+    }
+
+    /// AUD-RW-18: params given as a JSON object (clients that do not check
+    /// the schema send them so) are sent as that object; params that are
+    /// no object are refused before anything is sent, and the schema still
+    /// asks for the text, which strict tool-calling engines take.
+    #[tokio::test]
+    async fn params_given_as_an_object_are_sent() {
+        use crate::handler::cdp_domains::tests::{call, mock_handler, spawn_recording_mock};
+        // Given a page
+        let mock = spawn_recording_mock().await;
+        let handler = mock_handler(mock.http_port);
+        let send = |params: serde_json::Value| {
+            let args = json!({"method": "DOM.describeNode", "params": params});
+            SendCdpCommandTool::handle(call("send_cdp_command", args), &handler)
+        };
+        // When params come as an object
+        send(json!({"nodeId": 7})).await.unwrap();
+        // Then Chrome gets that object
+        let sent = mock.commands_named("DOM.describeNode");
+        assert_eq!(sent[0].params, json!({"nodeId": 7}));
+        // And params that are no object are refused, and not sent
+        let error = send(json!([7])).await.unwrap_err().to_string();
+        assert!(error.contains("'params' must be a JSON object"), "{error}");
+        assert_eq!(mock.commands_named("DOM.describeNode").len(), 1);
+        // And tools/list still asks for the object's text
+        let tool = crate::handler::schema_compat::normalize_tool_with_options(
+            SendCdpCommandTool::tool(),
+            false,
+        );
+        let properties = tool.input_schema.properties.unwrap_or_default();
+        assert_eq!(properties["params"]["type"], "string");
     }
 
     #[tokio::test]
