@@ -201,33 +201,57 @@ pub fn scroll_by(left: &str, top: &str) -> String {
 /// reaches the element: `{status: 'ok', x, y, disabled, width, height}`
 /// (`disabled`: a disabled control, whose click handler never runs; `width`
 /// and `height`: its box's part in the viewport), or `missing`, `hidden` (no
-/// visible box), `outside` (not in the viewport even after scrolling) or
-/// `covered` (with `by`, the element on top, and `x`, `y`). A pointer click
-/// lands on whatever is at the point, so without the check an overlay, or
-/// the page corner for a hidden element, would get it. The control's own
-/// label (or the element its `aria-labelledby` names) does not count as
-/// covering it: styled checkboxes and switches hide the input under their
-/// label's decoration, and clicking a label clicks its control. An element inside
-/// iframes is checked in its own document, then each frame in its parent's,
-/// and the point is the top window's.
+/// visible box), `outside` (not in the viewport even after scrolling),
+/// `covered` (with `by`, the element on top, and `x`, `y`) or `unreachable`
+/// (the point reaches an ancestor, `by`, instead: `off` names the
+/// outermost element of its chain that takes no pointer events (the value
+/// is inherited, so that is where it was set), `''` for the element itself,
+/// or is `null` when something the ancestor draws over it does, such as a
+/// `::after` loading layer; it read as "covered by 'main'", and closing
+/// `main` is no advice). A `hidden` or `outside` control with a visible
+/// `<label>` names it (`label: {css, text}`): clicking the label is how a
+/// user reaches it. A pointer click lands on whatever is at the point, so
+/// without the check an overlay, or the page corner for a hidden element,
+/// would get it. The control's own label (or the element its
+/// `aria-labelledby` names) does not count as covering it: styled
+/// checkboxes and switches hide the input under their label's decoration,
+/// and clicking a label clicks its control. An element inside iframes is
+/// checked in its own document, then each frame in its parent's, and the
+/// point is the top window's.
 pub fn click_point(selector: &str) -> String {
     status_of(selector, CLICK_POINT)
 }
 
 const CLICK_POINT: &str = "el.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' }); \
     let win = el.ownerDocument.defaultView; \
+    const shown = node => Array.from(node.getClientRects()).some(r => r.width > 0 && r.height > 0); \
+    const label = () => { \
+        const own = Array.from(el.labels || []).find(shown); \
+        if (!own) return undefined; \
+        const css = el.id && own.htmlFor === el.id ? 'label[for=\"' + CSS.escape(el.id) + '\"]' : own.id ? '#' + CSS.escape(own.id) : null; \
+        return { css, text: own.textContent.replace(/\\s+/g, ' ').trim().slice(0, 60) }; \
+    }; \
     const box = Array.from(el.getClientRects()).find(r => r.width > 0 && r.height > 0); \
-    if (!box || win.getComputedStyle(el).visibility !== 'visible') return { status: 'hidden' }; \
+    if (!box || win.getComputedStyle(el).visibility !== 'visible') return { status: 'hidden', label: label() }; \
     const disabled = el.matches(':disabled') || !!el.closest('button:disabled'); \
     const left = Math.max(box.left, 0), right = Math.min(box.right, win.innerWidth); \
     const top = Math.max(box.top, 0), bottom = Math.min(box.bottom, win.innerHeight); \
-    if (right <= left || bottom <= top) return { status: 'outside' }; \
+    if (right <= left || bottom <= top) return { status: 'outside', label: label() }; \
     const mid = (low, high) => { const c = Math.round((low + high) / 2); \
         return c >= high && c - 1 >= low ? c - 1 : c < low && c + 1 < high ? c + 1 : c; }; \
     let x = mid(left, right), y = mid(top, bottom); \
+    const name = node => { \
+        const kind = typeof node.className === 'string' && node.className.trim() ? '.' + node.className.trim().split(/\\s+/)[0] : ''; \
+        return node.tagName.toLowerCase() + (node.id ? '#' + node.id : '') + kind; \
+    }; \
     const covered = hit => { \
-        const kind = typeof hit.className === 'string' && hit.className.trim() ? '.' + hit.className.trim().split(/\\s+/)[0] : ''; \
-        return { status: 'covered', by: hit.tagName.toLowerCase() + (hit.id ? '#' + hit.id : '') + kind, x, y }; \
+        if (!hit.contains(el)) return { status: 'covered', by: name(hit), x, y }; \
+        let off = null; \
+        for (let node = el; node && node !== hit; node = node.parentElement) { \
+            if (win.getComputedStyle(node).pointerEvents !== 'none') break; \
+            off = node === el ? '' : name(node); \
+        } \
+        return { status: 'unreachable', by: name(hit), off, x, y }; \
     }; \
     const root = el.getRootNode(); \
     const named = (el.getAttribute('aria-labelledby') || '').split(/\\s+/).filter(Boolean).map(id => root.getElementById ? root.getElementById(id) : null); \
@@ -240,7 +264,7 @@ const CLICK_POINT: &str = "el.scrollIntoView({ behavior: 'instant', block: 'cent
         win = frame.ownerDocument.defaultView; \
         if (x < 0 || y < 0 || x >= win.innerWidth || y >= win.innerHeight) return { status: 'outside' }; \
         const over = frame.getRootNode().elementFromPoint(x, y); \
-        if (over && over !== frame) return covered(over); \
+        if (over && over !== frame) return { status: 'covered', by: name(over), x, y }; \
     } \
     return { status: 'ok', x, y, disabled, width: right - left, height: bottom - top };";
 
@@ -1103,6 +1127,23 @@ mod tests {
         }
         // And any other refused selector throws the browser's error as it is
         assert!(snippet.contains("if (!why) throw e;"));
+    }
+
+    /// AUD-IN-29, AUD-IN-30: a point that reaches an ancestor is told apart
+    /// from a cover, naming what takes no pointer events; a hidden or
+    /// out-of-view control names its visible label.
+    #[test]
+    fn click_point_tells_an_unreachable_element_from_a_covered_one() {
+        let snippet = click_point("#b");
+        assert!(snippet.contains("if (!hit.contains(el)) return { status: 'covered'"));
+        assert!(snippet.contains("return { status: 'unreachable', by: name(hit), off, x, y };"));
+        // (the outermost of the element's chain that takes none: it is inherited)
+        assert!(
+            snippet.contains("if (win.getComputedStyle(node).pointerEvents !== 'none') break;")
+        );
+        assert!(snippet.contains("return { status: 'hidden', label: label() };"));
+        assert!(snippet.contains("return { status: 'outside', label: label() };"));
+        assert!(snippet.contains("Array.from(el.labels || []).find(shown)"));
     }
 
     /// ISSUE-3: a click inside iframes is checked in each document up to

@@ -3547,7 +3547,7 @@ mod e2e {
     fn agent_error_steps(instance: &str, base: &str) -> Vec<Step> {
         let i = json!(instance);
         let click = |selector: &str| json!({"instance_id": i, "selector": selector});
-        vec![
+        let mut steps = vec![
             (
                 "AUD-IN-28 back to the test page",
                 "navigate",
@@ -3583,6 +3583,48 @@ mod e2e {
                 "evaluate_js",
                 json!({"instance_id": i, "expression": "{ const a = 5; return a * 2 }"}),
                 "\"value\": 10",
+            ),
+        ];
+        steps.extend(unreachable_steps(instance));
+        steps
+    }
+
+    /// AUD-IN-29, AUD-IN-30: a click whose point reaches an ancestor says
+    /// why, and an off-screen radio button names its visible label.
+    fn unreachable_steps(instance: &str) -> Vec<Step> {
+        let i = json!(instance);
+        let click = |selector: &str| json!({"instance_id": i, "selector": selector});
+        let fixtures = r#"document.body.insertAdjacentHTML('beforeend', '<style>#ov29{position:relative;display:block}#ov29::after{content:"";position:absolute;inset:0}</style><main id="pe29"><button id="b29" style="pointer-events:none">pe</button></main><main id="pa29" style="pointer-events:none"><button id="d29">inner</button></main><main id="ov29"><button id="c29">under</button></main><input type="radio" id="r30" style="position:absolute;left:-9999px"><label for="r30">r30 label</label>'); 1"#;
+        vec![
+            (
+                "AUD-IN-29 fixtures",
+                "evaluate_js",
+                json!({"instance_id": i, "expression": fixtures}),
+                "\"value\": 1",
+            ),
+            (
+                "AUD-IN-29 an element without pointer events says so",
+                "click_element",
+                click("#b29"),
+                "!it takes no pointer events (pointer-events: none), so its ancestor 'main#pe29' would",
+            ),
+            (
+                "AUD-IN-29 the ancestor without pointer events is named",
+                "click_element",
+                click("#d29"),
+                "!its ancestor 'main#pa29' takes no pointer events",
+            ),
+            (
+                "AUD-IN-29 a layer the ancestor draws over it",
+                "click_element",
+                click("#c29"),
+                "!'main#ov29' draws something over it",
+            ),
+            (
+                "AUD-IN-30 an off-screen radio button names its visible label",
+                "click_element",
+                click("#r30"),
+                r#"!Its label 'label[for="r30"]' ("r30 label") is visible"#,
             ),
         ]
     }

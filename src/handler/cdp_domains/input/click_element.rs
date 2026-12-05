@@ -354,17 +354,58 @@ pub(crate) fn click_point(
             crate::util::js::ref_hint(selector)
         )),
         (Some("hidden"), _) => fail(format!(
-            "Element '{selector}' is not visible (display:none, visibility:hidden or zero size); nothing was {action}. Click a visible element instead, such as its label."
+            "Element '{selector}' is not visible (display:none, visibility:hidden or zero size); nothing was {action}. {}",
+            label_hint(value)
+                .unwrap_or_else(|| "Click a visible element instead, such as its label.".into())
         )),
         (Some("outside"), _) => fail(format!(
-            "Element '{selector}' is outside the viewport even after scrolling it into view; nothing was {action}."
+            "Element '{selector}' is outside the viewport even after scrolling it into view; nothing was {action}.{}",
+            label_hint(value)
+                .map(|hint| format!(" {hint}"))
+                .unwrap_or_default()
         )),
         (Some("covered"), (Some(x), Some(y))) => fail(format!(
             "Element '{selector}' is covered by '{}' at ({x}, {y}); nothing was {action}. Close or remove the covering element first, or click it if that is the intent.",
             value["by"].as_str().unwrap_or("another element")
         )),
+        (Some("unreachable"), (Some(x), Some(y))) => {
+            fail(unreachable(value, (selector, action), (x, y)))
+        }
         _ => fail("Could not determine coordinates for the element.".to_string()),
     }
+}
+
+/// What a hidden or out-of-view control's visible label offers (`label`
+/// of the click check): the label takes the click for its control, as
+/// for a radio button styled off-screen behind its text.
+fn label_hint(value: &Value) -> Option<String> {
+    let label = value.get("label").filter(|label| label.is_object())?;
+    let text = label["text"].as_str().unwrap_or_default();
+    Some(match label["css"].as_str() {
+        Some(css) => format!(
+            "Its label '{css}' (\"{text}\") is visible and takes the click for it: click that instead."
+        ),
+        None => format!(
+            "Its label (\"{text}\") is visible and takes the click for it: click that instead (find_in_snapshot gives its ref)."
+        ),
+    })
+}
+
+/// Why an element the pointer does not reach at `(x, y)` (its ancestor
+/// `by` gets it, from the click check's `off`) was not `action`: being
+/// told it was covered by its own ancestor left the agent nothing to close.
+fn unreachable(value: &Value, (selector, action): (&str, &str), (x, y): (f64, f64)) -> String {
+    let by = value["by"].as_str().unwrap_or("an ancestor");
+    let why = match value["off"].as_str() {
+        Some("") => "it takes no pointer events (pointer-events: none)".to_string(),
+        Some(off) => format!("its ancestor '{off}' takes no pointer events (pointer-events: none)"),
+        None => format!(
+            "'{by}' draws something over it (a ::before or ::after layer, often while the page loads)"
+        ),
+    };
+    format!(
+        "Element '{selector}' does not get the pointer at ({x}, {y}): {why}, so its ancestor '{by}' would; nothing was {action}. Wait until the page lets it be clicked (wait_for), or call its click() with evaluate_js if that is the intent."
+    )
 }
 
 #[cfg(test)]
@@ -649,6 +690,64 @@ mod tests {
             .map(|c| c.params["type"].clone())
             .collect();
         assert_eq!(events, [json!("mouseMoved")]);
+    }
+
+    /// AUD-IN-29: an element whose point reaches an ancestor instead fails
+    /// saying why (it takes no pointer events, an ancestor takes none, or
+    /// the ancestor draws over it), not as covered by its own ancestor, and
+    /// nothing is pressed.
+    #[tokio::test]
+    async fn an_element_the_pointer_does_not_reach_says_why() {
+        for (off, why) in [
+            (
+                json!(""),
+                "it takes no pointer events (pointer-events: none)",
+            ),
+            (
+                json!("div.row"),
+                "its ancestor 'div.row' takes no pointer events",
+            ),
+            (
+                Value::Null,
+                "'main' draws something over it (a ::before or ::after layer",
+            ),
+        ] {
+            // Given "#b", whose point reaches its ancestor main
+            let answer =
+                json!({"status": "unreachable", "by": "main", "off": off, "x": 259, "y": 123});
+            let mock = page_answering(answer).await;
+            // When click_element targets it
+            let error = click(mock).await.unwrap_err().to_string();
+            // Then it fails saying why and what to do, and nothing is pressed
+            let start = "Element '#b' does not get the pointer at (259, 123): ";
+            assert!(error.starts_with(start), "{error}");
+            assert!(error.contains(why), "{error}");
+            assert!(error.contains("click() with evaluate_js"), "{error}");
+            assert!(!mouse_events(mock).contains(&"mousePressed".to_string()));
+        }
+    }
+
+    /// AUD-IN-30: a hidden or out-of-view control with a visible label
+    /// names the label, which takes the click for it.
+    #[tokio::test]
+    async fn a_hidden_control_names_its_visible_label() {
+        // Given a radio button whose label is visible, hidden or out of view
+        let label = json!({"css": "label[for=\"r1\"]", "text": "Precio de menor a mayor"});
+        for status in ["hidden", "outside"] {
+            let mock = page_answering(json!({"status": status, "label": label})).await;
+            // When it is clicked, then the error names its label
+            let error = click(mock).await.unwrap_err().to_string();
+            let named = "Its label 'label[for=\"r1\"]' (\"Precio de menor a mayor\") is visible";
+            assert!(error.contains(named), "{error}");
+        }
+        // And a label without a selector of its own is named by its text
+        let unnamed = json!({"status": "hidden", "label": {"css": null, "text": "Acepto"}});
+        let error = click(page_answering(unnamed).await).await.unwrap_err();
+        let error = error.to_string();
+        assert!(
+            error.contains("(\"Acepto\")") && error.contains("find_in_snapshot"),
+            "{error}"
+        );
     }
 
     /// AUD-IN-02: a hidden element fails (Chrome used to click at (0, 0)).

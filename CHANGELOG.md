@@ -37,6 +37,16 @@ from a copy of its code: entries describe the differences from that release.
   selector", which agents writing from Playwright's habits retried in
   other Playwright forms. The error now says which it is and to name the
   element by a ref from `snapshot` or `find_in_snapshot`, or by CSS.
+- `click_element`, `hover` and `drag`: an element whose point reaches
+  one of its ancestors failed as "covered by 'main'", with the advice to
+  close or remove `main`. The error now says why the ancestor gets the
+  pointer: the element, or the ancestor it names, takes no pointer events
+  (`pointer-events: none`), or the ancestor draws a layer over it (a
+  `::before` or `::after`, often while the page loads).
+- `click_element`, `hover` and `drag`: a hidden or off-screen control (a
+  radio button styled off-screen behind its text) with a visible
+  `<label>` names the label to click instead (`label[for="id"]`, or the
+  label's `#id`).
 - `evaluate_js`: a promise that took longer than 10 s failed with "the
   expression waits for a promise that never settles", and agents read it
   as a hang. The error now says how long it waited, that what the code
