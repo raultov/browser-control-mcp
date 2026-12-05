@@ -125,13 +125,8 @@ impl WaitForTool {
 
     /// How long to wait, or why `timeout_ms` is refused.
     fn timeout(&self) -> Result<Duration, CallToolError> {
-        match self.timeout_ms {
-            None => Ok(DEFAULT_TIMEOUT),
-            Some(ms @ 1..=MAX_TIMEOUT_MS) => Ok(Duration::from_millis(ms)),
-            Some(ms) => Err(CallToolError::from_message(format!(
-                "timeout_ms must be between 1 and {MAX_TIMEOUT_MS}, got {ms}"
-            ))),
-        }
+        crate::handler::arguments::wait(self.timeout_ms, DEFAULT_TIMEOUT, MAX_TIMEOUT_MS)
+            .map_err(CallToolError::from_message)
     }
 
     /// Checks the arguments (before any browser work).

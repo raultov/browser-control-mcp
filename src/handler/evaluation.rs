@@ -20,6 +20,8 @@
 use rust_mcp_sdk::schema::CallToolResult;
 use serde_json::Value;
 use serde_json::value::RawValue;
+use std::time::Duration;
+use tokio::time::Instant;
 
 /// Most characters a result's `value` may take in a reply: larger results
 /// flood the agent (and over 256 MB drop the browser connection).
@@ -34,9 +36,59 @@ pub(crate) const EVAL_TIMEOUT_MS: u64 = 8_000;
 pub(crate) const STOPPED: &str =
     "the script ran for more than 8 s (an endless loop?) and was stopped; the page keeps working";
 
-/// Why an evaluation got no result before the command timeout: no script
-/// runs any more (Chrome stops those), so it waits for something.
-pub(crate) const NO_RESULT: &str = "no result after 10 s: the expression waits for a promise that never settles; the page keeps working";
+/// How long `evaluate_js` waits for the code's promise without
+/// `timeout_ms`: what one protocol command waits (the clients' command
+/// timeout), so the command itself awaits it.
+pub(crate) const EVAL_WAIT: Duration = Duration::from_secs(10);
+
+/// The longest `timeout_ms` of `evaluate_js`: as for `wait_for`, past it an
+/// MCP client may give up on the call. Work that needs longer is split.
+pub(crate) const EVAL_MAX_WAIT_MS: u64 = 30_000;
+
+/// The longest one wait for a promise past [`EVAL_WAIT`]: below the
+/// protocol clients' command timeout, so the wait (not the client) ends
+/// it, and the next wait asks again.
+pub(crate) const WAIT_STEP: Duration = Duration::from_secs(5);
+
+/// Why an evaluation has no value after `waited`: its promise had not
+/// settled, or a script still ran. It said "a promise that never
+/// settles" when the promise only took longer (a loop of a few hundred
+/// fetches), and the agent read it as a hang; it now says how to wait
+/// longer, unless the wait was already the longest.
+pub(crate) fn unfinished(waited: Duration) -> String {
+    let longest = waited >= Duration::from_millis(EVAL_MAX_WAIT_MS);
+    let advice = match longest {
+        true => "split the work into shorter calls".to_string(),
+        false => {
+            format!("give it longer with timeout_ms (up to {EVAL_MAX_WAIT_MS}), or split the work")
+        }
+    };
+    format!(
+        "no result after {}: the code had not finished (the promise it returned had not settled, or a script still ran), and what it started may go on in the page. To get its value, {advice}.",
+        crate::handler::arguments::duration_text(waited)
+    )
+}
+
+/// Waits for an evaluation's promise past one command's wait: `once` (one
+/// command awaiting it) again and again, each wait at most [`WAIT_STEP`],
+/// until one answers, or `limit` from `started` passed (`None`). A wait
+/// that ends unanswered leaves nothing behind: the protocol clients free
+/// a command dropped before its reply.
+pub(crate) async fn until_settled<T, F: Future<Output = T>>(
+    started: Instant,
+    limit: Duration,
+    mut once: impl FnMut() -> F,
+) -> Option<T> {
+    loop {
+        let left = limit.saturating_sub(started.elapsed());
+        if left.is_zero() {
+            return None;
+        }
+        if let Ok(answer) = tokio::time::timeout(left.min(WAIT_STEP), once()).await {
+            return Some(answer);
+        }
+    }
+}
 
 /// The page function that reads an object result (`this`), called with
 /// [`EVAL_MAX_CHARS`] and the object's Chrome `subtype`. It answers the
@@ -344,6 +396,51 @@ fn thrown_value(value: &Value) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// AUD-EV-24: a promise awaited past one command's wait is asked for
+    /// again after each unanswered wait, each at most WAIT_STEP, until it
+    /// answers or the limit passes.
+    #[tokio::test(start_paused = true)]
+    async fn a_promise_is_awaited_in_steps_until_the_limit() {
+        // Given a promise that settles during its fourth wait
+        let started = Instant::now();
+        let mut waits = 0;
+        let settles_at = Duration::from_secs(17);
+        let once = || {
+            waits += 1;
+            let left = settles_at.saturating_sub(started.elapsed());
+            async move {
+                tokio::time::sleep(left).await;
+                "settled"
+            }
+        };
+        // When it is awaited for 30 s
+        let answer = until_settled(started, Duration::from_secs(30), once).await;
+        // Then it answers once settled, after three waits of WAIT_STEP
+        assert_eq!(answer, Some("settled"));
+        assert_eq!(waits, 4);
+        assert_eq!(started.elapsed(), settles_at);
+        // And one that does not settle in time gives up at the limit
+        let started = Instant::now();
+        let never = || std::future::pending::<()>();
+        let limit = Duration::from_millis(12_500);
+        assert_eq!(until_settled(started, limit, never).await, None);
+        assert_eq!(started.elapsed(), limit);
+    }
+
+    /// AUD-EV-24: an evaluation without a value in time says so without
+    /// claiming its promise never settles, and how to wait longer (unless
+    /// the wait was already the longest).
+    #[test]
+    fn an_unfinished_evaluation_says_how_to_wait_longer() {
+        let short = unfinished(Duration::from_secs(10));
+        assert!(short.starts_with("no result after 10 s: "), "{short}");
+        assert!(!short.contains("never settles"), "{short}");
+        assert!(short.contains("timeout_ms (up to 30000)"), "{short}");
+        let longest = unfinished(Duration::from_secs(30));
+        assert!(!longest.contains("timeout_ms"), "{longest}");
+        assert!(longest.contains("split the work"), "{longest}");
+    }
 
     /// What [`READ`] answers for a JSON form `value`, as its text.
     fn read_json(value: &Value) -> String {

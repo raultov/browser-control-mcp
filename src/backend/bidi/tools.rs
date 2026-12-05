@@ -333,10 +333,12 @@ async fn on_page(
 /// `evaluate_js`: the result in the shared shape.
 pub(crate) async fn evaluate_js(params: CallToolRequestParams, handler: &McpHandler) -> ToolResult {
     let args: EvaluateJsTool = parse_args(params)?;
+    let wait = args.wait()?;
     let ids = ids(&args.instance_id, &args.tab_id);
     let (session, id, tab) = target(handler, &ids).await?;
     let run = page::Run {
         user_gesture: args.user_gesture == Some(true),
+        wait,
     };
     let call = async {
         Ok(page::evaluate_js(&tab.tab, &args.expression, run)

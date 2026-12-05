@@ -1,4 +1,5 @@
 use crate::handler::McpHandler;
+use crate::handler::cdp_domains::runtime::evaluate_js::{Await, Request, evaluate_remote};
 use crate::handler::{debugging, evaluation};
 use rust_mcp_sdk::{
     macros,
@@ -127,12 +128,14 @@ impl EvaluateOnCallFrameTool {
         if let Some(scope) = scope {
             params["scopeNumber"] = json!(scope);
         }
-        let evaluated = crate::handler::cdp_domains::runtime::evaluate_js::evaluate_remote(
-            &paused,
-            "Debugger.evaluateOnCallFrame",
+        let request = Request {
+            method: "Debugger.evaluateOnCallFrame",
             params,
-            |details| debugging::frame_exception(&evaluation::cdp_thrown(details)),
-        )
+            awaiting: Await::Never,
+        };
+        let evaluated = evaluate_remote(&paused, request, |details| {
+            debugging::frame_exception(&evaluation::cdp_thrown(details))
+        })
         .await;
         evaluated
             .map(|evaluation| evaluation.reply())

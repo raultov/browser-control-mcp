@@ -10,7 +10,22 @@ from a copy of its code: entries describe the differences from that release.
 
 ## [Unreleased]
 
+### Added
+
+- `evaluate_js`: `timeout_ms` (1 to 30 000, default 10 000) is how long
+  the promise the code returns is awaited. Past one protocol command's
+  10 s the promise is awaited after the command, so a loop of fetches or
+  a slow page can take up to 30 s. The description no longer says that
+  Chrome stops a script after 8 s and Firefox cannot: the errors say it
+  when it happens.
+
 ### Fixed
+
+- `evaluate_js`: a promise that took longer than 10 s failed with "the
+  expression waits for a promise that never settles", and agents read it
+  as a hang. The error now says how long it waited, that what the code
+  started may go on in the page, and how to wait longer (`timeout_ms`) or
+  to split the work.
 
 - `send_cdp_command`, `send_bidi_command`, `send_rdp_request` and
   `webmcp_invoke_tool`: `params` (`input`) given as a JSON object instead

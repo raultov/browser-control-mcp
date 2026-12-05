@@ -6,10 +6,12 @@ use rust_mcp_sdk::{
     schema::{CallToolError, CallToolRequestParams, CallToolResult},
 };
 use serde_json::{Value, json};
+use std::time::Duration;
+use tokio::time::Instant;
 
 #[macros::mcp_tool(
     name = "evaluate_js",
-    description = "Runs JavaScript in the page; value is what JSON.stringify gives. Promises are awaited, and await works at the top level as in a console (const r = await fetch(u); r.status: the last statement is the value). A Map, Set, Error or cycle is null with a description (return [...map]); over 100000 characters it is cut. An exception fails with its message. Chrome stops a script after 8 s; Firefox cannot: close a frozen tab with close_tab."
+    description = "Runs JavaScript in the page; value is what JSON.stringify gives. Promises are awaited, and await works at the top level as in a console (const r = await fetch(u); r.status: the last statement is the value). A Map, Set, Error or cycle is null with a description (return [...map]); over 100000 characters it is cut. An exception fails with its message."
 )]
 #[derive(Debug, ::serde::Deserialize, ::serde::Serialize, macros::JsonSchema)]
 pub struct EvaluateJsTool {
@@ -22,6 +24,8 @@ pub struct EvaluateJsTool {
     /// Run it as if the user had just interacted, for APIs that need it
     /// (fullscreen, clipboard, popups). Default: false.
     pub user_gesture: Option<bool>,
+    /// 1 to 30000. Default: 10000.
+    pub timeout_ms: Option<u64>,
 }
 
 /// The object group of `evaluate_js`'s remote objects, released after each call.
@@ -33,16 +37,29 @@ const GROUP: &str = "browser-control-evaluate";
 const PENDING_WHILE_PAUSED: &str = "the expression returned a promise that cannot settle while the page is paused in the debugger (the code ran up to it, and goes on after 'resume'): call 'resume' first, or read the paused frame with 'evaluate_on_call_frame'";
 
 impl EvaluateJsTool {
+    /// How long to wait for the promise the code returns
+    /// ([`evaluation::EVAL_WAIT`] without `timeout_ms`), or why
+    /// `timeout_ms` is refused (before any browser work).
+    pub(crate) fn wait(&self) -> Result<Duration, CallToolError> {
+        let (default, max) = (evaluation::EVAL_WAIT, evaluation::EVAL_MAX_WAIT_MS);
+        crate::handler::arguments::wait(self.timeout_ms, default, max)
+            .map_err(CallToolError::from_message)
+    }
+
     pub async fn handle(
         params: CallToolRequestParams,
         handler: &McpHandler,
     ) -> Result<CallToolResult, CallToolError> {
         let args: EvaluateJsTool = crate::handler::parse_args(params)?;
+        let wait = args.wait()?;
         let session = handler.session(args.instance_id).await?;
         let target = session.target(args.tab_id.clone()).await?;
         // Chrome cannot await a promise while the page is paused in the
         // debugger (no microtask runs): the call would wait for the timeout.
-        let paused = target.is_paused().await;
+        let awaiting = match target.is_paused().await {
+            true => Await::State,
+            false => Await::For(wait),
+        };
         let gesture = args.user_gesture == Some(true);
         // The user interacts with the tab the browser shows, which has the
         // focus fullscreen and the clipboard need (#228: a headless Chrome
@@ -54,12 +71,18 @@ impl EvaluateJsTool {
                 .await;
         }
         let evaluate = |expression: &str| {
-            let mut params = json!({"expression": expression, "awaitPromise": !paused});
+            let mut params = json!({"expression": expression});
             // Opt-in only: it lets the page open popups or write the clipboard.
             if gesture {
                 params["userGesture"] = json!(true);
             }
-            evaluate_remote(&target, "Runtime.evaluate", params, evaluation::cdp_thrown)
+            let method = "Runtime.evaluate";
+            let request = Request {
+                method,
+                params,
+                awaiting,
+            };
+            evaluate_remote(&target, request, evaluation::cdp_thrown)
         };
         // `await` at the top level is refused by a script, or read as a
         // call (#135): it runs as an async function, as on Firefox (not
@@ -79,34 +102,81 @@ impl EvaluateJsTool {
     }
 }
 
-/// Runs an evaluation command (`Runtime.evaluate`,
-/// `Debugger.evaluateOnCallFrame`) by reference, so functions, nodes and
-/// symbols keep their description, then reads objects that have a JSON form
-/// by value; the remote objects are released afterwards. A thrown exception
-/// is an error worded by `thrown`. A promise not awaited (`awaitPromise:
-/// false`, the page being paused) is read from its state. Errors are text:
-/// the tool error type is not `Send` across the release.
+/// How an evaluation's promise is waited for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Await {
+    /// Not at all: a promise is the value (`Debugger.evaluateOnCallFrame`
+    /// takes no `awaitPromise`).
+    Never,
+    /// Read from its state: the page is paused in the debugger, and no
+    /// promise settles meanwhile (ISSUE-16).
+    State,
+    /// For up to this long: by the command itself when one command's wait
+    /// covers it ([`evaluation::EVAL_WAIT`]), else after it, in steps
+    /// ([`awaited_after`]): the protocol client gives one command 10 s.
+    For(Duration),
+}
+
+impl Await {
+    /// Whether the command itself awaits the promise (`awaitPromise`);
+    /// `None` for a command that takes no such parameter.
+    fn in_command(self) -> Option<bool> {
+        match self {
+            Self::Never => None,
+            Self::State => Some(false),
+            Self::For(limit) => Some(limit <= evaluation::EVAL_WAIT),
+        }
+    }
+}
+
+/// An evaluation command (`Runtime.evaluate`,
+/// `Debugger.evaluateOnCallFrame`), its params, and how the promise it
+/// gives is waited for.
+pub(crate) struct Request<'a> {
+    /// The CDP method.
+    pub(crate) method: &'a str,
+    /// Its params; those of every evaluation are added.
+    pub(crate) params: Value,
+    /// How its promise is waited for.
+    pub(crate) awaiting: Await,
+}
+
+/// Why an evaluation has no value: the text the agent gets, and whether a
+/// dialog or a pause blocks the page, whose remote objects then go with its
+/// realm (releasing them would wait for a timeout).
+enum Failure {
+    /// The page is blocked.
+    Blocked(String),
+    /// Anything else.
+    Said(String),
+}
+
+/// `error` as a [`Failure`]: blocked when a dialog or a pause interrupted
+/// the command, else what `said` words.
+fn failure(error: &cdp_browser_lite::CdpError, said: impl FnOnce() -> String) -> Failure {
+    match crate::handler::dialogs::interrupted(error) {
+        true => Failure::Blocked(crate::handler::cdp_failure("CDP Error", error)),
+        false => Failure::Said(said()),
+    }
+}
+
+/// Runs an evaluation command by reference, so functions, nodes and
+/// symbols keep their description, then reads objects that have a JSON
+/// form by value; the remote objects are released afterwards. A thrown
+/// exception is an error worded by `thrown`. A promise is waited for as
+/// `request.awaiting` says; one read from its state (the page being
+/// paused) stands for its value. Errors are text: the tool error type is
+/// not `Send` across the release.
 pub(crate) async fn evaluate_remote(
     target: &CdpTarget,
-    method: &str,
-    mut params: Value,
+    request: Request<'_>,
     thrown: impl Fn(&Value) -> String,
 ) -> Result<Evaluation, String> {
-    let unawaited = params["awaitPromise"] == json!(false);
-    params["returnByValue"] = json!(false);
-    params["objectGroup"] = json!(GROUP);
-    params["timeout"] = json!(evaluation::EVAL_TIMEOUT_MS);
-    let started = tokio::time::Instant::now();
-    let outcome = match target.send_raw_command(method, params).await {
-        Ok(reply) => {
-            let result = reply.result.unwrap_or_default();
-            read_outcome(target, result, &thrown, unawaited).await
-        }
-        // A dialog blocks the page: releasing would wait for a timeout.
-        Err(e) if crate::handler::dialogs::interrupted(&e) => {
-            return Err(crate::handler::cdp_failure("CDP Error", &e));
-        }
-        Err(e) => Err(evaluation_failure(&e, started.elapsed())),
+    let unawaited = request.awaiting == Await::State;
+    let outcome = match sent(target, request).await {
+        Ok(result) => read_outcome(target, result, &thrown, unawaited).await,
+        Err(Failure::Blocked(text)) => return Err(text),
+        Err(Failure::Said(text)) => Err(text),
     };
     let release = json!({"objectGroup": GROUP});
     let _ = target
@@ -115,20 +185,85 @@ pub(crate) async fn evaluate_remote(
     outcome
 }
 
+/// Sends `request` and gives its result (`{result, exceptionDetails?}`),
+/// its promise waited for as `request.awaiting` says. A wait that one
+/// command covers bounds the command; a longer one follows it.
+async fn sent(target: &CdpTarget, request: Request<'_>) -> Result<Value, Failure> {
+    let Request {
+        method,
+        mut params,
+        awaiting,
+    } = request;
+    params["returnByValue"] = json!(false);
+    params["objectGroup"] = json!(GROUP);
+    params["timeout"] = json!(evaluation::EVAL_TIMEOUT_MS);
+    if let Some(awaited) = awaiting.in_command() {
+        params["awaitPromise"] = json!(awaited);
+    }
+    let started = Instant::now();
+    let send = target.send_raw_command(method, params);
+    let reply = match awaiting {
+        Await::For(limit) if limit <= evaluation::EVAL_WAIT => tokio::time::timeout(limit, send)
+            .await
+            .map_err(|_| Failure::Said(evaluation::unfinished(limit)))?,
+        _ => send.await,
+    };
+    let result = match reply {
+        Ok(reply) => reply.result.unwrap_or_default(),
+        Err(e) => return Err(failure(&e, || evaluation_failure(&e, started.elapsed()))),
+    };
+    match awaiting {
+        Await::For(limit) if limit > evaluation::EVAL_WAIT => {
+            awaited_after(target, result, (started, limit)).await
+        }
+        _ => Ok(result),
+    }
+}
+
+/// The function an object is called on to hand itself back: called with
+/// `awaitPromise`, Chrome awaits what it returns as `Runtime.evaluate`
+/// does, a promise or a thenable.
+const ITSELF: &str = "function () { return this; }";
+
+/// `result`, whose promise the command did not await, with the promise
+/// awaited until `limit` from `started` passed: the object is called on
+/// to hand itself back, awaited, in waits of at most
+/// [`evaluation::WAIT_STEP`]. Any other value, or an exception, is as it is.
+async fn awaited_after(
+    target: &CdpTarget,
+    result: Value,
+    (started, limit): (Instant, Duration),
+) -> Result<Value, Failure> {
+    let remote = &result["result"];
+    let object = remote["objectId"]
+        .as_str()
+        .filter(|_| remote["type"] == "object");
+    let Some(id) = object.filter(|_| result.get("exceptionDetails").is_none()) else {
+        return Ok(result);
+    };
+    let params = json!({"objectId": id, "functionDeclaration": ITSELF, "awaitPromise": true, "returnByValue": false, "objectGroup": GROUP});
+    let once = || target.send_raw_command("Runtime.callFunctionOn", params.clone());
+    match evaluation::until_settled(started, limit, once).await {
+        Some(Ok(reply)) => Ok(reply.result.unwrap_or_default()),
+        Some(Err(e)) => Err(failure(&e, || crate::handler::cdp_failure("CDP Error", &e))),
+        None => Err(Failure::Said(evaluation::unfinished(limit))),
+    }
+}
+
 /// A failed evaluation command (after `elapsed`) as the agent should read
 /// it: a script Chrome stopped after `EVAL_TIMEOUT_MS`, or no result in
 /// time, say so. Chrome reports a stopped script as "Execution was
 /// terminated", or as a bare "Internal error" when the expression awaited a
 /// promise (Chrome 156), hence the elapsed time.
-fn evaluation_failure(error: &cdp_browser_lite::CdpError, elapsed: std::time::Duration) -> String {
-    let limit = std::time::Duration::from_millis(evaluation::EVAL_TIMEOUT_MS);
+fn evaluation_failure(error: &cdp_browser_lite::CdpError, elapsed: Duration) -> String {
+    let limit = Duration::from_millis(evaluation::EVAL_TIMEOUT_MS);
     match error {
         cdp_browser_lite::CdpError::ProtocolError { message, .. }
             if message.contains("Execution was terminated") || elapsed >= limit =>
         {
             evaluation::STOPPED.to_string()
         }
-        cdp_browser_lite::CdpError::Timeout { .. } => evaluation::NO_RESULT.to_string(),
+        cdp_browser_lite::CdpError::Timeout { timeout, .. } => evaluation::unfinished(*timeout),
         other => crate::handler::cdp_failure("CDP Error", other),
     }
 }
@@ -725,6 +860,78 @@ mod tests {
         // Then the reply is its value
         let body: Value = serde_json::from_str(&reply_text(&reply)).unwrap();
         assert_eq!(body, json!({"value": {"a": 5}, "type": "object"}));
+    }
+
+    /// AUD-EV-24: with a timeout_ms past what one command waits, the
+    /// command does not await the promise: it is awaited after, called on
+    /// to hand itself back, and the reply is its value (a rejection fails
+    /// with its reason).
+    #[tokio::test]
+    async fn a_long_timeout_awaits_the_promise_after_the_command() {
+        // Given a page where the code returns a promise that settles to 7
+        let mock = spawn_recording_mock().await;
+        mock.respond_with("Runtime.evaluate", |_| {
+            json!({"result": {"result": {"type": "object", "subtype": "promise", "className": "Promise", "objectId": "p1"}}})
+        });
+        mock.respond_with(
+            "Runtime.callFunctionOn",
+            |_| json!({"result": {"result": {"type": "number", "value": 7, "description": "7"}}}),
+        );
+        let handler = mock_handler(mock.http_port);
+        let evaluate = || {
+            let args = json!({"expression": "slow()", "timeout_ms": 20_000});
+            EvaluateJsTool::handle(call("evaluate_js", args), &handler)
+        };
+        // When evaluate_js runs it with 20 s to wait
+        let reply = evaluate().await.unwrap();
+        // Then the reply is the settled value
+        let body: Value = serde_json::from_str(&reply_text(&reply)).unwrap();
+        assert_eq!(body["value"], 7);
+        // And the command did not await it: the promise was awaited after
+        let evaluated = &mock.commands_named("Runtime.evaluate")[0].params;
+        assert_eq!(evaluated["awaitPromise"], false);
+        let awaited = &mock.commands_named("Runtime.callFunctionOn")[0].params;
+        assert_eq!(awaited["objectId"], "p1");
+        assert_eq!(awaited["functionDeclaration"], ITSELF);
+        assert_eq!(awaited["awaitPromise"], true);
+        // Given a promise that rejects instead
+        mock.respond_with("Runtime.callFunctionOn", |_| {
+            json!({"result": {"result": {"type": "object"}, "exceptionDetails": {"text": "Uncaught (in promise)",
+                "lineNumber": 0, "columnNumber": 0, "exception": {"type": "object", "subtype": "error", "description": "Error: no"}}}})
+        });
+        // When evaluate_js runs it, then it fails with the reason
+        let error = evaluate().await.unwrap_err().to_string();
+        assert!(error.contains("Error: no"), "{error}");
+    }
+
+    /// AUD-EV-24: a timeout_ms shorter than one command's wait bounds the
+    /// command, and the error says how long it waited and how to wait
+    /// longer; one outside its bounds is refused before anything is sent.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_short_timeout_bounds_the_command() {
+        // Given a page that answers the code after 1 s
+        let mock = spawn_recording_mock().await;
+        mock.respond_with("Runtime.evaluate", |params| {
+            if params["expression"] == "slow()" {
+                std::thread::sleep(Duration::from_secs(1));
+            }
+            json!({"result": {"result": {"type": "number", "value": 1}}})
+        });
+        let handler = mock_handler(mock.http_port);
+        let evaluate = |timeout_ms: u64| {
+            let args = json!({"expression": "slow()", "timeout_ms": timeout_ms});
+            EvaluateJsTool::handle(call("evaluate_js", args), &handler)
+        };
+        // When evaluate_js waits 100 ms for it
+        let error = evaluate(100).await.unwrap_err().to_string();
+        // Then it fails saying how long it waited and how to wait longer
+        assert!(error.starts_with("no result after 100 ms: "), "{error}");
+        assert!(error.contains("timeout_ms (up to 30000)"), "{error}");
+        // And a timeout_ms outside its bounds is refused, nothing sent
+        let sent = mock.commands_named("Runtime.evaluate").len();
+        let error = evaluate(30_001).await.unwrap_err().to_string();
+        assert!(error.contains("between 1 and 30000, got 30001"), "{error}");
+        assert_eq!(mock.commands_named("Runtime.evaluate").len(), sent);
     }
 
     /// AUD-EV-06: Chrome stops a script that runs too long (an endless loop

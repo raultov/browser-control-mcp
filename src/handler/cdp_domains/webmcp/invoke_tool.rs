@@ -52,10 +52,7 @@ impl InvokeWebmcpToolTool {
 
 /// The error of an invocation still pending after `waited`.
 fn still_pending(tool_name: &str, invocation_id: &str, waited: std::time::Duration) -> String {
-    let waited = match waited.as_millis() {
-        ms if ms % 1000 == 0 => format!("{} s", ms / 1000),
-        ms => format!("{ms} ms"),
-    };
+    let waited = crate::handler::arguments::duration_text(waited);
     format!(
         "Invocation '{tool_name}' is still pending after {waited} (the page tool may be waiting for user consent, e.g. a confirmation dialog). It has NOT been canceled: poll it with webmcp_get_invocation with invocationId=\"{invocation_id}\", or cancel it with webmcp_cancel_invocation."
     )

@@ -1,6 +1,28 @@
 //! Argument types several tools share.
 
 use serde_json::{Map, Value, json};
+use std::time::Duration;
+
+/// The wait a tool's `timeout_ms` asks for: `default` without one; one
+/// outside 1 to `max_ms` is refused, naming the bounds, before any
+/// browser work.
+pub fn wait(timeout_ms: Option<u64>, default: Duration, max_ms: u64) -> Result<Duration, String> {
+    match timeout_ms {
+        None => Ok(default),
+        Some(ms @ 1..) if ms <= max_ms => Ok(Duration::from_millis(ms)),
+        Some(ms) => Err(format!(
+            "timeout_ms must be between 1 and {max_ms}, got {ms}"
+        )),
+    }
+}
+
+/// `waited` as a reply says it: whole seconds as `10 s`, else as `500 ms`.
+pub fn duration_text(waited: Duration) -> String {
+    match waited.as_millis() {
+        ms if ms % 1000 == 0 => format!("{} s", ms / 1000),
+        ms => format!("{ms} ms"),
+    }
+}
 
 /// An argument that carries a JSON object for the browser (a raw command's
 /// `params`, a WebMCP tool's `input`). The schema asks for the object's
@@ -48,6 +70,26 @@ pub fn object_or_empty(given: Option<&JsonObject>, argument: &str) -> Result<Val
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// AUD-EV-24: a `timeout_ms` is the wait, within its bounds; none is
+    /// the default; one outside them is refused naming them.
+    #[test]
+    fn a_timeout_is_the_wait_within_its_bounds() {
+        // Given a tool that waits 10 s by default, 30 s at most
+        let asked = |ms: Option<u64>| wait(ms, Duration::from_secs(10), 30_000);
+        // Then no timeout_ms is the default, one within the bounds is the wait
+        assert_eq!(asked(None), Ok(Duration::from_secs(10)));
+        assert_eq!(asked(Some(30_000)), Ok(Duration::from_secs(30)));
+        // And one outside them is refused, naming them
+        assert_eq!(
+            asked(Some(0)),
+            Err("timeout_ms must be between 1 and 30000, got 0".into())
+        );
+        assert!(asked(Some(30_001)).unwrap_err().contains("got 30001"));
+        // And a wait is told in seconds when whole, else in milliseconds
+        assert_eq!(duration_text(Duration::from_secs(10)), "10 s");
+        assert_eq!(duration_text(Duration::from_millis(1500)), "1500 ms");
+    }
 
     fn given(value: Value) -> JsonObject {
         serde_json::from_value(value).unwrap()

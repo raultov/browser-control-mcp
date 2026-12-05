@@ -15,6 +15,8 @@ use crate::handler::navigation::{LOAD_TIMEOUT, NOT_LOADED_NOTE, NavigationOutcom
 use bidi_browser_lite::bidi_lite::error::codes;
 use bidi_browser_lite::{BidiError, ReadinessState, Tab};
 use serde_json::{Value, json};
+use std::time::Duration;
+use tokio::time::Instant;
 
 /// Sends a command on the tab's session, mapping errors. A prompt the page
 /// opens meanwhile fails the command at once (see [`unless_prompt`]).
@@ -391,10 +393,15 @@ pub(crate) async fn evaluate(tab: &Tab, expression: &str) -> Result<Value, Backe
 }
 
 /// How `evaluate_js` runs the agent's code.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct Run {
     /// With user activation, as after a click (#121).
     pub(crate) user_gesture: bool,
+    /// How long to wait for the promise the code returns: the command
+    /// awaits it when one command's wait covers it
+    /// ([`evaluation::EVAL_WAIT`]), else it is awaited after
+    /// ([`awaited_after`]).
+    pub(crate) wait: Duration,
 }
 
 /// `evaluate_js`: [`evaluate_once`], as an async function
@@ -430,35 +437,100 @@ pub(crate) async fn evaluate_js(
 /// longer clears an earlier one when it is false); the server's own
 /// evaluations never ask for it.
 async fn evaluate_once(tab: &Tab, expression: &str, run: Run) -> Result<Evaluation, BackendError> {
-    let mut params = json!({
-        "expression": expression,
-        "target": tab.script_target(),
-        "awaitPromise": true,
-        "resultOwnership": "root",
-        "serializationOptions": {"maxObjectDepth": 0},
-    });
-    if run.user_gesture {
-        params["userActivation"] = json!(true);
-    }
-    let method = "script.evaluate";
-    let reply = unless_prompt(tab, method, tab.send_raw_command(method, params))
-        .await?
-        .map(|reply| reply.result.unwrap_or(Value::Null))
-        .map_err(|e| evaluation_error(&e))?;
+    let reply = evaluated(tab, expression, run).await?;
     let outcome = match thrown(&reply) {
         Ok(()) => measured(tab, &reply["result"]).await,
         Err(error) => Err(error),
     };
+    disown(tab, &reply).await;
+    outcome
+}
+
+/// Releases the handles an evaluation `reply` holds (its result's and its
+/// exception's). Best effort: the handles also go with the page's realm.
+async fn disown(tab: &Tab, reply: &Value) {
     let handles: Vec<&Value> = [&reply["result"], &reply["exceptionDetails"]["exception"]]
         .into_iter()
         .filter_map(|remote| remote.get("handle"))
         .collect();
     if !handles.is_empty() {
         let release = json!({"handles": handles, "target": tab.script_target()});
-        // Best effort: the handles also go with the page's realm.
         let _ = command(tab, "script.disown", release).await;
     }
-    outcome
+}
+
+/// The `script.evaluate` reply of the agent's code, its promise awaited
+/// for up to `run.wait`: by the command when one command's wait covers it
+/// (the wait bounds the command), else after it ([`awaited_after`]).
+async fn evaluated(tab: &Tab, expression: &str, run: Run) -> Result<Value, BackendError> {
+    let in_command = run.wait <= evaluation::EVAL_WAIT;
+    let mut params = json!({
+        "expression": expression,
+        "target": tab.script_target(),
+        "awaitPromise": in_command,
+        "resultOwnership": "root",
+        "serializationOptions": {"maxObjectDepth": 0},
+    });
+    if run.user_gesture {
+        params["userActivation"] = json!(true);
+    }
+    let started = Instant::now();
+    let send = evaluation_command(tab, "script.evaluate", params);
+    let reply = match in_command {
+        true => tokio::time::timeout(run.wait, send)
+            .await
+            .map_err(|_| not_finished(run.wait))??,
+        false => send.await?,
+    };
+    match in_command {
+        true => Ok(reply),
+        false => awaited_after(tab, reply, (started, run.wait)).await,
+    }
+}
+
+/// One evaluation command (`script.evaluate`, `script.callFunction`) of the
+/// agent's code: its reply, or why it has none ([`evaluation_error`]).
+async fn evaluation_command(tab: &Tab, method: &str, params: Value) -> Result<Value, BackendError> {
+    unless_prompt(tab, method, tab.send_raw_command(method, params))
+        .await?
+        .map(|reply| reply.result.unwrap_or(Value::Null))
+        .map_err(|e| evaluation_error(&e))
+}
+
+/// `reply`, whose promise the command did not await, with the promise
+/// awaited until `limit` from `started` passed: called on to hand itself
+/// back, awaited, in waits of at most [`evaluation::WAIT_STEP`]. Only a
+/// promise is awaited, as Firefox's own `awaitPromise` does (a thenable is
+/// a value). The promise's handle is released.
+async fn awaited_after(
+    tab: &Tab,
+    reply: Value,
+    (started, limit): (Instant, Duration),
+) -> Result<Value, BackendError> {
+    let remote = &reply["result"];
+    let Some(handle) = remote.get("handle").filter(|_| remote["type"] == "promise") else {
+        return Ok(reply);
+    };
+    let params = json!({
+        "functionDeclaration": RETURN_THIS,
+        "this": {"handle": handle},
+        "target": tab.script_target(),
+        "awaitPromise": true,
+        "resultOwnership": "root",
+        "serializationOptions": {"maxObjectDepth": 0},
+    });
+    let once = || evaluation_command(tab, "script.callFunction", params.clone());
+    let answer = evaluation::until_settled(started, limit, once).await;
+    disown(tab, &reply).await;
+    answer.unwrap_or_else(|| Err(not_finished(limit)))
+}
+
+/// What a script still running means on Firefox, which cannot stop one.
+const FROZEN: &str = "A script still running freezes the tab, and Firefox cannot stop it from outside: if the tab no longer answers, close it with close_tab.";
+
+/// The error of an evaluation without a value after `waited`.
+fn not_finished(waited: Duration) -> BackendError {
+    BackendError::InvalidArgument(format!("{} {FROZEN}", evaluation::unfinished(waited)))
 }
 
 /// What `evaluate_js` answers when the code gave an invalid `Date`.
@@ -472,9 +544,7 @@ const INVALID_DATE: &str = "the expression returned or threw an invalid Date, wh
 /// `RangeError` of the agent's code, which reports one as an exception.
 fn evaluation_error(error: &BidiError) -> BackendError {
     match error {
-        BidiError::Timeout { .. } => BackendError::InvalidArgument(
-            "no result after 10 s: the expression waits for a promise that never settles, or a script still runs (an endless loop freezes the tab, and Firefox cannot stop it from outside). If the tab no longer answers, close it with close_tab.".into(),
-        ),
+        BidiError::Timeout { timeout, .. } => not_finished(*timeout),
         BidiError::ProtocolError { error, message, .. }
             if error == codes::UNKNOWN_ERROR && message.contains("RangeError: invalid date") =>
         {
@@ -1151,6 +1221,75 @@ mod tests {
             error.contains("await is only valid") && error.contains("over 64 KB"),
             "{error}"
         );
+        ts::stop(&handler).await;
+    }
+
+    /// AUD-EV-24 (Firefox): with a timeout_ms past what one command waits,
+    /// the command does not await the promise: it is awaited after, called
+    /// on to hand itself back, and its handle is released.
+    #[tokio::test]
+    async fn a_long_timeout_awaits_the_promise_after_the_command() {
+        use super::super::test_support::{self as ts, evaluate_success};
+        // Given a page where the code returns a promise that settles to 7
+        let mock = bidi_browser_lite::test_support::MockFirefox::start(false)
+            .await
+            .unwrap();
+        let promise = json!({"type": "promise", "handle": "p1"});
+        mock.bidi().respond_with("script.evaluate", move |_| {
+            evaluate_success(promise.clone())
+        });
+        mock.bidi().respond_with("script.callFunction", |_| {
+            evaluate_success(json!({"type": "number", "value": 7}))
+        });
+        let handler = ts::handler(&mock);
+        // When evaluate_js runs it with 20 s to wait
+        let args = json!({"expression": "slow()", "timeout_ms": 20_000});
+        let call = ts::call("evaluate_js", args);
+        let reply = crate::backend::bidi::tools::evaluate_js(call, &handler).await;
+        // Then the reply is the settled value
+        assert_eq!(ts::json_of(&reply.unwrap())["value"], 7);
+        // And the command did not await it: the promise was awaited after
+        let sent = |method: &str| mock.bidi().commands_named(method);
+        let evaluated = sent("script.evaluate");
+        assert_eq!(evaluated.last().unwrap().params["awaitPromise"], false);
+        let awaited = sent("script.callFunction");
+        let awaited = &awaited.last().unwrap().params;
+        assert_eq!(awaited["this"], json!({"handle": "p1"}));
+        assert_eq!(awaited["awaitPromise"], true);
+        // And the promise's handle was released
+        let disowned = sent("script.disown");
+        assert!(
+            disowned
+                .iter()
+                .any(|c| c.params["handles"] == json!(["p1"]))
+        );
+        ts::stop(&handler).await;
+    }
+
+    /// AUD-EV-24 (Firefox): a timeout_ms shorter than one command's wait
+    /// bounds the command, and the error says how long it waited.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_short_timeout_bounds_the_command() {
+        use super::super::test_support::{self as ts, evaluate_success};
+        // Given a page that answers the code after 1 s
+        let mock = bidi_browser_lite::test_support::MockFirefox::start(false)
+            .await
+            .unwrap();
+        mock.bidi().respond_with("script.evaluate", |params| {
+            if params["expression"] == "slow()" {
+                std::thread::sleep(Duration::from_secs(1));
+            }
+            evaluate_success(json!({"type": "number", "value": 1}))
+        });
+        let handler = ts::handler(&mock);
+        // When evaluate_js waits 100 ms for it
+        let args = json!({"expression": "slow()", "timeout_ms": 100});
+        let call = ts::call("evaluate_js", args);
+        let error = crate::backend::bidi::tools::evaluate_js(call, &handler).await;
+        // Then it fails saying how long it waited, and how to free the tab
+        let error = error.unwrap_err().to_string();
+        assert!(error.starts_with("no result after 100 ms: "), "{error}");
+        assert!(error.contains("close_tab"), "{error}");
         ts::stop(&handler).await;
     }
 
