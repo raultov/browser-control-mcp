@@ -8,7 +8,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 `browser-control-mcp` is the successor of `chrome-debug-mcp` 1.5.6 and starts
 from a copy of its code: entries describe the differences from that release.
 
-## [Unreleased]
+## [1.1.1] - 2026-12-05
+
+Fixes for the errors agents met in real sessions on both browsers.
+`evaluate_js` waits up to 30 s for a promise with `timeout_ms`, and code
+with a top-level `const`, `let`, `class` or `return` runs as a function
+body, so the same code runs twice. Errors that left the agent guessing
+now say what happened and what to do: a promise not settled in time, a
+page that navigated meanwhile, a Playwright selector or an XPath, a
+click whose point reaches an ancestor, a hidden control with a visible
+label, a `wait_for` on a hidden first match. Raw commands take their
+params as a JSON object as well as its text.
 
 ### Added
 
@@ -65,7 +75,6 @@ from a copy of its code: entries describe the differences from that release.
   as a hang. The error now says how long it waited, that what the code
   started may go on in the page, and how to wait longer (`timeout_ms`) or
   to split the work.
-
 - `send_cdp_command`, `send_bidi_command`, `send_rdp_request` and
   `webmcp_invoke_tool`: `params` (`input`) given as a JSON object instead
   of its text failed with `invalid type: map, expected a string`, which
