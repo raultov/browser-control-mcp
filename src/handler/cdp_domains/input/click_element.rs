@@ -222,7 +222,8 @@ pub(crate) trait PointCheck {
 
 /// The point where `selector`'s element can be `action` (clicked, hovered,
 /// dragged), on any browser (`page` checks and moves the mouse). A covered
-/// element gets the mouse first and is checked again ([`covered_at`]); one
+/// or unreachable element gets the mouse first and is checked again
+/// ([`covered_at`]); one
 /// not there yet or disabled is checked again for up to [`APPEAR_WAIT`]
 /// ([`not_ready`]); then [`click_point`] says whether it can be used, and a
 /// failure after a wait says so. The point is then checked with the mouse
@@ -302,11 +303,13 @@ fn still_under(checked: &Value, now: (f64, f64), at: (f64, f64)) -> bool {
 /// reveals (hover toolbars, menus) before the point is checked again.
 pub(crate) const HOVER_REVEAL: std::time::Duration = std::time::Duration::from_millis(100);
 
-/// The point of a `covered` click check, where the mouse goes before the
-/// check runs again: controls shown only on hover (a message's actions, a
-/// row's toolbar) are under an element that gives way once hovered.
+/// The point of a `covered` or `unreachable` click check, where the mouse
+/// goes before the check runs again: controls shown only on hover (a
+/// message's actions, a row's toolbar) are under an element that gives
+/// way once hovered, or take no pointer events until then (ISSUE-26's
+/// toolbar: `pointer-events: none` until its row is hovered).
 pub(crate) fn covered_at(value: &Value) -> Option<(f64, f64)> {
-    (value["status"].as_str() == Some("covered"))
+    matches!(value["status"].as_str(), Some("covered" | "unreachable"))
         .then(|| Some((value["x"].as_f64()?, value["y"].as_f64()?)))
         .flatten()
 }
@@ -725,6 +728,24 @@ mod tests {
             assert!(error.contains("click() with evaluate_js"), "{error}");
             assert!(!mouse_events(mock).contains(&"mousePressed".to_string()));
         }
+    }
+
+    /// AUD-IN-29, ISSUE-26: an element the pointer does not reach gets the
+    /// mouse first, as a covered one does: a control shown only on hover
+    /// takes no pointer events until hovered, then is clicked.
+    #[tokio::test]
+    async fn an_unreachable_element_gets_the_mouse_first() {
+        // Given a toolbar button without pointer events until its row is hovered
+        let unreachable =
+            json!({"status": "unreachable", "by": "div.row", "off": "", "x": 35, "y": 80});
+        let answers = vec![unreachable, free_at(35, 80), free_at(35, 80)];
+        let (mock, _) = page_answering_in_turn(answers).await;
+        // When it is clicked
+        click(mock).await.unwrap();
+        // Then the mouse went there first, and the click followed
+        let events = mouse_events(mock);
+        assert_eq!(events.first().map(String::as_str), Some("mouseMoved"));
+        assert!(events.contains(&"mousePressed".to_string()), "{events:?}");
     }
 
     /// AUD-IN-30: a hidden or out-of-view control with a visible label

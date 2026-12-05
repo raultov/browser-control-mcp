@@ -42,7 +42,9 @@ from a copy of its code: entries describe the differences from that release.
   close or remove `main`. The error now says why the ancestor gets the
   pointer: the element, or the ancestor it names, takes no pointer events
   (`pointer-events: none`), or the ancestor draws a layer over it (a
-  `::before` or `::after`, often while the page loads).
+  `::before` or `::after`, often while the page loads). Such an element
+  gets the mouse first, as a covered one does, so a control that takes
+  pointer events only while hovered is still clicked.
 - `click_element`, `hover` and `drag`: a hidden or off-screen control (a
   radio button styled off-screen behind its text) with a visible
   `<label>` names the label to click instead (`label[for="id"]`, or the
