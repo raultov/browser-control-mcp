@@ -8,7 +8,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 `browser-control-mcp` is the successor of `chrome-debug-mcp` 1.5.6 and starts
 from a copy of its code: entries describe the differences from that release.
 
-## [Unreleased]
+## [1.1.0] - 2026-12-05
+
+`evaluate_js` is simpler, and fixes for the issues filed against 1.0.5
+(#270 to #273). A value's JSON form now crosses the connection as the
+page's own text and is returned as it is, at any depth: a value nested
+more than 124 levels deep (62 on Firefox) gave `value: null` or a
+timeout. A value without a JSON form (a Map, a Set, a typed array, an
+Error, a cycle) is described instead of previewed, and an error is what
+the browser reported, without a line and column. A tab's ref numbering
+now lives as long as the tab, and `get_issues` locates an element of a
+same-origin iframe from the page. Some replies change: `value` is
+compact JSON, a Map is `value: null` with `"description": "Map(2)"`,
+and `preview` is gone.
 
 ### Changed
 
