@@ -21,6 +21,12 @@ from a copy of its code: entries describe the differences from that release.
 
 ### Fixed
 
+- Every tool that takes a `selector`: one the browser refuses that is
+  Playwright's syntax (`button:has-text("Save")`, `text=Save`, `a >> b`)
+  or an XPath (`//button`) failed with the browser's bare "is not a valid
+  selector", which agents writing from Playwright's habits retried in
+  other Playwright forms. The error now says which it is and to name the
+  element by a ref from `snapshot` or `find_in_snapshot`, or by CSS.
 - `evaluate_js`: a promise that took longer than 10 s failed with "the
   expression waits for a promise that never settles", and agents read it
   as a hang. The error now says how long it waited, that what the code

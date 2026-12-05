@@ -3530,6 +3530,45 @@ mod e2e {
         ]
     }
 
+    /// Steps on pages other than the test page, form issues, then the
+    /// errors agents' mistakes get, back on the test page.
+    fn other_page_and_error_steps(instance: &str, base: &str, chrome: bool) -> Vec<Step> {
+        [
+            other_page_steps(instance, base),
+            form_issue_steps(instance, base, chrome),
+            agent_error_steps(instance, base),
+        ]
+        .concat()
+    }
+
+    /// Mistakes agents made in real sessions, each answered with what went
+    /// wrong and what to do instead, on both browsers (back on the test
+    /// page first: the steps before may have left it).
+    fn agent_error_steps(instance: &str, base: &str) -> Vec<Step> {
+        let i = json!(instance);
+        let click = |selector: &str| json!({"instance_id": i, "selector": selector});
+        vec![
+            (
+                "AUD-IN-28 back to the test page",
+                "navigate",
+                json!({"instance_id": i, "url": format!("{base}/")}),
+                "Navigated to",
+            ),
+            (
+                "AUD-IN-28 a Playwright selector says what it is",
+                "click_element",
+                click("button:has-text(\"Go\")"),
+                "!':has-text' is Playwright syntax, not CSS",
+            ),
+            (
+                "AUD-IN-28 an XPath says what it is",
+                "click_element",
+                click("//button"),
+                "!XPath is not CSS",
+            ),
+        ]
+    }
+
     /// The steps on widgets that need more than a plain click or typing:
     /// ARIA values, late or disabled elements, valued inputs, custom
     /// editors, iframes, appended text.
@@ -4620,8 +4659,7 @@ mod e2e {
             worker_and_cause_steps("e2e", browser == "chrome"),
             request_detail_steps("e2e"),
             websocket_steps("e2e", &base),
-            other_page_steps("e2e", &base),
-            form_issue_steps("e2e", &base, browser == "chrome"),
+            other_page_and_error_steps("e2e", &base, browser == "chrome"),
             debugger_steps("e2e", &base, browser == "chrome"),
             own_instance_steps(browser, &base),
             closing_steps(browser),

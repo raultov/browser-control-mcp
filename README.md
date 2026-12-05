@@ -574,7 +574,11 @@ To debug JavaScript, add `--tool-groups debug` (see [Tool groups](#tool-groups))
   their ancestors. The `selector` of `click_element`, `fill_input`,
   `scroll` and `wait_for` takes such a ref, a CSS selector, or
   `host >>> inner` to reach into an open shadow root or a same-origin
-  iframe (`#checkout >>> #card-number`, chainable). A frame of another
+  iframe (`#checkout >>> #card-number`, chainable). A selector the
+  browser refuses that is Playwright's syntax (`:has-text()`, `text=`,
+  `a >> b`) or an XPath (`//a`) fails with the browser's error, saying
+  which it is and to give a ref or CSS instead (measured on both
+  browsers). A frame of another
   origin (a payment form, an embedded editor) is read as well, through its
   own target on Chrome and its own browsing context on Firefox: its iframe
   line says `[frame=f2]` and its elements have refs such as `f2e5`, which

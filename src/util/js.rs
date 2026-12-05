@@ -69,7 +69,21 @@ pub fn ref_hint(selector: &str) -> &'static str {
 /// Otherwise each `>>>`-separated part is a CSS selector matched inside
 /// what the previous part matched (its open shadow root, or its document
 /// when it is a same-origin iframe); anything else there throws, naming it.
-pub(crate) const RESOLVE: &str = "const resolve = target => { \
+/// A part the browser refuses as CSS that is Playwright's syntax
+/// (`button:has-text("x")`, `text=x`, `a >> b`) or an XPath throws the
+/// browser's error with what it is and what to give instead: agents wrote
+/// them from Playwright's habits, and the browser's "is not a valid
+/// selector" alone did not say why. Only a refused part is looked at, so
+/// valid CSS is never taken for one.
+pub(crate) const RESOLVE: &str = "const bcmQuery = (scope, part) => { \
+        try { return scope.querySelector(part); } catch (e) { \
+            const playwright = /:(?:has-text|text(?:-is|-matches)?|visible|nth-match|left-of|right-of|above|below|near)(?![\\w-])|^(?:text|role|css|xpath|id|data-testid|internal:[\\w-]+)=|>>/.exec(part); \
+            const why = /^\\(*\\.?\\//.test(part) ? 'XPath is not CSS' : playwright && `'${playwright[0]}' is Playwright syntax, not CSS`; \
+            if (!why) throw e; \
+            throw new SyntaxError(`${e.message} (${why}: name the element by a ref from snapshot or find_in_snapshot, or by a CSS selector)`); \
+        } \
+    }; \
+    const resolve = target => { \
         const framed = /^\\s*f(\\d+)(?:\\s*>>>\\s*([\\s\\S]*\\S)|(e\\d+))?\\s*$/.exec(target); \
         if (framed) { \
             if (String(window[Symbol.for('browser-control-mcp.frame')]) !== framed[1] || !(framed[2] || framed[3])) return null; \
@@ -88,7 +102,7 @@ pub(crate) const RESOLVE: &str = "const resolve = target => { \
                 else if (el.contentDocument) scope = el.contentDocument; \
                 else throw new Error(`'${parts[i - 1]}' is neither an open shadow host nor a same-origin iframe, so '>>>' cannot descend into it`); \
             } \
-            el = scope.querySelector(part); \
+            el = bcmQuery(scope, part); \
             if (!el) return null; \
         } \
         return el; \
@@ -1067,6 +1081,28 @@ mod tests {
         assert!(RESOLVE.contains("found.isConnected"));
         assert!(ref_hint("e3").contains("take a new snapshot"));
         assert_eq!(ref_hint("#e3"), "");
+    }
+
+    /// AUD-IN-28: a selector the browser refuses that is Playwright's
+    /// syntax or an XPath fails with the browser's error, what it is and
+    /// what to give instead; only a refused part is looked at.
+    #[test]
+    fn refused_playwright_and_xpath_selectors_say_what_they_are() {
+        // Given every element snippet, which resolves its selector so
+        let snippet = click_point("button:has-text(\"Save\")");
+        // Then a part querySelector throws on is looked at, and only then
+        assert!(snippet.contains("try { return scope.querySelector(part); } catch (e) {"));
+        assert!(snippet.contains("el = bcmQuery(scope, part);"));
+        // And Playwright's syntax and XPath are named, with what to use
+        for said in [
+            "is Playwright syntax, not CSS",
+            "'XPath is not CSS'",
+            "name the element by a ref from snapshot or find_in_snapshot, or by a CSS selector",
+        ] {
+            assert!(snippet.contains(said), "{said}");
+        }
+        // And any other refused selector throws the browser's error as it is
+        assert!(snippet.contains("if (!why) throw e;"));
     }
 
     /// ISSUE-3: a click inside iframes is checked in each document up to
