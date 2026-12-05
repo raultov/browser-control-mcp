@@ -53,6 +53,11 @@ from a copy of its code: entries describe the differences from that release.
   the wait timed out after 15 s). A timeout on a selector that matches
   several elements, the first without a visible box, now says so. And
   `state` given with a `text` and no `selector` points to `text_gone`.
+- `evaluate_js`: code that navigated the page while it awaited failed
+  with the protocol's words ("CDP Error: Chrome returned an error (code
+  -32000): Inspected target navigated or closed", or Firefox's "no such
+  frame"). The error now says the page navigated, that what the code did
+  before still happened, and how to read the new page.
 - `evaluate_js`: a promise that took longer than 10 s failed with "the
   expression waits for a promise that never settles", and agents read it
   as a hang. The error now says how long it waited, that what the code

@@ -534,6 +534,10 @@ fn not_finished(waited: Duration) -> BackendError {
     BackendError::InvalidArgument(format!("{} {FROZEN}", evaluation::unfinished(waited)))
 }
 
+/// The BiDi error of a handle whose realm is gone (bidi-lite names no
+/// constant for it).
+const NO_SUCH_HANDLE: &str = "no such handle";
+
 /// What `evaluate_js` answers when the code gave an invalid `Date`.
 const INVALID_DATE: &str = "the expression returned or threw an invalid Date, which Firefox cannot hand over (it fails to serialise one: 'RangeError: invalid date'); the code ran. Return it as text or as a number instead, e.g. String(date) or date.getTime()";
 
@@ -546,6 +550,14 @@ const INVALID_DATE: &str = "the expression returned or threw an invalid Date, wh
 fn evaluation_error(error: &BidiError) -> BackendError {
     match error {
         BidiError::Timeout { timeout, .. } => not_finished(*timeout),
+        // The page went away while the code ran: its context ("no such
+        // frame"), or, awaited after the command, its promise's realm
+        // ("no such handle").
+        BidiError::ProtocolError { error, .. }
+            if error == codes::NO_SUCH_FRAME || error == NO_SUCH_HANDLE =>
+        {
+            BackendError::InvalidArgument(evaluation::NAVIGATED.into())
+        }
         BidiError::ProtocolError { error, message, .. }
             if error == codes::UNKNOWN_ERROR && message.contains("RangeError: invalid date") =>
         {
@@ -1144,6 +1156,26 @@ mod tests {
         assert!(!is_script_error("Browser Error: x"));
     }
 
+    /// AUD-EV-26 (Firefox): code that navigates the page while it awaits
+    /// fails saying so (Firefox's "no such frame", or "no such handle"
+    /// for a promise awaited after the command).
+    #[test]
+    fn a_page_navigated_meanwhile_is_said() {
+        let error = BidiError::ProtocolError {
+            error: "no such frame".into(),
+            message: "DiscardedBrowsingContextError: Actor 'MessageHandlerFrame' destroyed before query 'MessageHandlerFrameParent:sendCommand' was resolved".into(),
+            stacktrace: None,
+        };
+        assert_eq!(evaluation_error(&error).to_string(), evaluation::NAVIGATED);
+        // And awaited after the command, its promise's realm is gone
+        let gone = BidiError::ProtocolError {
+            error: "no such handle".into(),
+            message: "Unable to find an object reference for \"handle\" fe24".into(),
+            stacktrace: None,
+        };
+        assert_eq!(evaluation_error(&gone).to_string(), evaluation::NAVIGATED);
+    }
+
     /// ISSUE-81 (Firefox): a newline typed as a key (in a textarea or
     /// contenteditable) is the Enter key.
     #[test]
@@ -1298,20 +1330,22 @@ mod tests {
 
     /// AUD-EV-24 (Firefox): a timeout_ms shorter than one command's wait
     /// bounds the command, and the error says how long it waited.
-    #[tokio::test(flavor = "multi_thread")]
+    #[tokio::test]
     async fn a_short_timeout_bounds_the_command() {
         use super::super::test_support::{self as ts, evaluate_success};
         // Given a page that answers the code after 1 s
-        let mock = bidi_browser_lite::test_support::MockFirefox::start(false)
-            .await
-            .unwrap();
+        let start = || async {
+            let started = bidi_browser_lite::test_support::MockFirefox::start(false).await;
+            started.unwrap()
+        };
+        let mock = crate::handler::cdp_domains::tests::on_own_runtime(start);
         mock.bidi().respond_with("script.evaluate", |params| {
             if params["expression"] == "slow()" {
                 std::thread::sleep(Duration::from_secs(1));
             }
             evaluate_success(json!({"type": "number", "value": 1}))
         });
-        let handler = ts::handler(&mock);
+        let handler = ts::handler(mock);
         // When evaluate_js waits 100 ms for it
         let args = json!({"expression": "slow()", "timeout_ms": 100});
         let call = ts::call("evaluate_js", args);

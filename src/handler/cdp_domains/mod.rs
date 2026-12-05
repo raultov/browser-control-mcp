@@ -68,6 +68,30 @@ pub(crate) mod tests {
         Box::leak(Box::new(mock))
     }
 
+    /// Starts a mock server (`start`) on a runtime of its own, kept for the
+    /// test run, so a responder that sleeps holds only that runtime: on the
+    /// test's, the reply it delayed could reach a waiting call at the same
+    /// poll as the call's timer, and the call took the reply.
+    pub(crate) fn on_own_runtime<T, F>(start: impl FnOnce() -> F + Send + 'static) -> &'static T
+    where
+        T: Send + Sync + 'static,
+        F: std::future::Future<Output = T>,
+    {
+        let (sent, received) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async move {
+                let mock: &'static T = Box::leak(Box::new(start().await));
+                sent.send(mock).unwrap();
+                std::future::pending::<()>().await;
+            });
+        });
+        received.recv().unwrap()
+    }
+
     /// Emits `Page.loadEventFired` on the session of the next `command` the
     /// mock receives, as Chrome does after a navigation or a reload.
     pub(crate) fn fire_load_after(

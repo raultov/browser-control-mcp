@@ -247,19 +247,24 @@ async fn awaited_after(
     let once = || target.send_raw_command("Runtime.callFunctionOn", params.clone());
     match evaluation::until_settled(started, limit, once).await {
         Some(Ok(reply)) => Ok(reply.result.unwrap_or_default()),
-        Some(Err(e)) => Err(failure(&e, || crate::handler::cdp_failure("CDP Error", &e))),
+        Some(Err(e)) => Err(failure(&e, || evaluation_failure(&e, Duration::ZERO))),
         None => Err(Failure::Said(evaluation::unfinished(limit))),
     }
 }
 
 /// A failed evaluation command (after `elapsed`) as the agent should read
-/// it: a script Chrome stopped after `EVAL_TIMEOUT_MS`, or no result in
-/// time, say so. Chrome reports a stopped script as "Execution was
+/// it: a page that navigated meanwhile, a script Chrome stopped after
+/// `EVAL_TIMEOUT_MS`, or no result in time, say so. Chrome reports a stopped script as "Execution was
 /// terminated", or as a bare "Internal error" when the expression awaited a
 /// promise (Chrome 156), hence the elapsed time.
 fn evaluation_failure(error: &cdp_browser_lite::CdpError, elapsed: Duration) -> String {
     let limit = Duration::from_millis(evaluation::EVAL_TIMEOUT_MS);
     match error {
+        cdp_browser_lite::CdpError::ProtocolError { message, .. }
+            if message.contains("Inspected target navigated or closed") =>
+        {
+            evaluation::NAVIGATED.to_string()
+        }
         cdp_browser_lite::CdpError::ProtocolError { message, .. }
             if message.contains("Execution was terminated") || elapsed >= limit =>
         {
@@ -946,10 +951,12 @@ mod tests {
     /// AUD-EV-24: a timeout_ms shorter than one command's wait bounds the
     /// command, and the error says how long it waited and how to wait
     /// longer; one outside its bounds is refused before anything is sent.
-    #[tokio::test(flavor = "multi_thread")]
+    #[tokio::test]
     async fn a_short_timeout_bounds_the_command() {
         // Given a page that answers the code after 1 s
-        let mock = spawn_recording_mock().await;
+        use cdp_browser_lite::test_support::mock_devtools::{MockDevTools, MockWsBehavior};
+        let start = || MockDevTools::start(MockWsBehavior::StayOpen);
+        let mock = crate::handler::cdp_domains::tests::on_own_runtime(start);
         mock.respond_with("Runtime.evaluate", |params| {
             if params["expression"] == "slow()" {
                 std::thread::sleep(Duration::from_secs(1));
@@ -971,6 +978,33 @@ mod tests {
         let error = evaluate(30_001).await.unwrap_err().to_string();
         assert!(error.contains("between 1 and 30000, got 30001"), "{error}");
         assert_eq!(mock.commands_named("Runtime.evaluate").len(), sent);
+    }
+
+    /// AUD-EV-26: code that navigates the page while it awaits fails
+    /// saying so (Chrome's "Inspected target navigated or closed"), not as
+    /// a script stopped, however long it ran.
+    #[tokio::test]
+    async fn a_page_navigated_meanwhile_is_said() {
+        // Given a page that navigates while the code awaits
+        let mock = spawn_recording_mock().await;
+        mock.respond_with("Runtime.evaluate", |_| {
+            json!({"error": {"code": -32000, "message": "Inspected target navigated or closed"}})
+        });
+        let handler = mock_handler(mock.http_port);
+        // When evaluate_js runs it
+        let args = json!({"expression": "location.reload(); await sleep(2000); 1"});
+        let error = EvaluateJsTool::handle(call("evaluate_js", args), &handler)
+            .await
+            .unwrap_err();
+        // Then the error says the page navigated
+        assert_eq!(error.to_string(), evaluation::NAVIGATED);
+        // And so it does after the time a stopped script takes
+        let navigated = cdp_browser_lite::CdpError::ProtocolError {
+            code: -32000,
+            message: "Inspected target navigated or closed".into(),
+        };
+        let late = Duration::from_secs(9);
+        assert_eq!(evaluation_failure(&navigated, late), evaluation::NAVIGATED);
     }
 
     /// AUD-EV-06: Chrome stops a script that runs too long (an endless loop

@@ -3566,28 +3566,52 @@ mod e2e {
                 click("//button"),
                 "!XPath is not CSS",
             ),
+        ];
+        steps.extend(unreachable_steps(instance));
+        steps.extend(first_match_steps(instance));
+        steps.extend(evaluation_error_steps(instance, base));
+        steps
+    }
+
+    /// AUD-EV-25, AUD-EV-26: code declaring a `const` runs twice, a
+    /// top-level `return` runs, and code that reloads the page while it
+    /// awaits says so (then back on the test page).
+    fn evaluation_error_steps(instance: &str, base: &str) -> Vec<Step> {
+        let i = json!(instance);
+        let run = |expression: &str| json!({"instance_id": i, "expression": expression});
+        let reload = "location.reload(); await new Promise(r => setTimeout(r, 2000)); 1";
+        vec![
             (
                 "AUD-EV-25 code declaring a const runs",
                 "evaluate_js",
-                json!({"instance_id": i, "expression": "const m25 = 1; m25 + 1"}),
+                run("const m25 = 1; m25 + 1"),
                 "\"value\": 2",
             ),
             (
                 "AUD-EV-25 the same code runs again",
                 "evaluate_js",
-                json!({"instance_id": i, "expression": "const m25 = 1; m25 + 1"}),
+                run("const m25 = 1; m25 + 1"),
                 "\"value\": 2",
             ),
             (
                 "AUD-EV-25 a top-level return",
                 "evaluate_js",
-                json!({"instance_id": i, "expression": "{ const a = 5; return a * 2 }"}),
+                run("{ const a = 5; return a * 2 }"),
                 "\"value\": 10",
             ),
-        ];
-        steps.extend(unreachable_steps(instance));
-        steps.extend(first_match_steps(instance));
-        steps
+            (
+                "AUD-EV-26 code that reloads the page while it awaits says so",
+                "evaluate_js",
+                run(reload),
+                "!the page navigated (or its tab closed) while the code ran",
+            ),
+            (
+                "AUD-EV-26 back to the test page",
+                "navigate",
+                json!({"instance_id": i, "url": format!("{base}/")}),
+                "Navigated to",
+            ),
+        ]
     }
 
     /// AUD-IN-31, AUD-IN-32: a wait_for timeout on a selector whose first

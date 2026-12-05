@@ -69,6 +69,13 @@ pub(crate) fn unfinished(waited: Duration) -> String {
     )
 }
 
+/// Why an evaluation has no value when the page navigated (or its tab
+/// closed) while the code ran: Chrome answers "Inspected target navigated
+/// or closed", Firefox "no such frame", or "no such handle" for a promise
+/// awaited past one command (measured on both with code that navigates,
+/// then awaits). The agent got those words as they were.
+pub(crate) const NAVIGATED: &str = "the page navigated (or its tab closed) while the code ran, so it has no value; what the code did before still happened, and a navigation it started goes on. Call evaluate_js again once the new page loaded (wait_for); to navigate, navigate and reload wait for the load themselves.";
+
 /// Waits for an evaluation's promise past one command's wait: `once` (one
 /// command awaiting it) again and again, each wait at most [`WAIT_STEP`],
 /// until one answers, or `limit` from `started` passed (`None`). A wait
