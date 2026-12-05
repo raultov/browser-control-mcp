@@ -8,6 +8,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 `browser-control-mcp` is the successor of `chrome-debug-mcp` 1.5.6 and starts
 from a copy of its code: entries describe the differences from that release.
 
+## [Unreleased]
+
+### Fixed
+
+- `snapshot`, and every tool that gives refs: once 64 other tabs had refs
+  and closed, a tab's numbering restarted at `e1`, and a ref of its
+  earlier page clicked an element of the next one. A tab's numbering, and
+  its frames, now go with the tab, on every way it closes (#273).
+
 ## [1.0.5] - 2026-12-04
 
 Fixes for the issues filed against 1.0.4 (#261 to #268). A ref of an

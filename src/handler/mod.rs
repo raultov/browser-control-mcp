@@ -1204,8 +1204,9 @@ pub(crate) struct BrowserSession {
     /// Set while the session-level connection feeds the fallback states;
     /// turned off once a tab is registered (see `retire_fallback_page`).
     fallback_page: std::sync::atomic::AtomicBool,
-    /// The frames of another origin `snapshot` read, per tab (`frames`).
-    pub(crate) frames: frames::FrameTables,
+    /// The frames of another origin `snapshot` read, and the ref numbering,
+    /// per tab (`frames`); the tab registry drops a closed tab's (#273).
+    pub(crate) frames: Arc<frames::FrameTables>,
     /// The files the instance's pages downloaded, and where (#77).
     pub(crate) downloads: Arc<Mutex<downloads::DownloadState>>,
     /// The browser connection the tabs' `Fetch` sessions run over, made on
@@ -1259,6 +1260,8 @@ impl BrowserSession {
             availability: webmcp,
             ..Default::default()
         };
+        let tabs = chrome_instance::tab_registry::TabRegistry::new(MAX_TABS);
+        let frames = tabs.frames.clone();
         Self {
             client: Arc::new(Mutex::new(None)),
             debugger_state: Default::default(),
@@ -1271,9 +1274,7 @@ impl BrowserSession {
             route_state: Default::default(),
             emulation_state: Default::default(),
             chrome_manager,
-            tabs: Arc::new(std::sync::RwLock::new(
-                chrome_instance::tab_registry::TabRegistry::new(MAX_TABS),
-            )),
+            tabs: Arc::new(std::sync::RwLock::new(tabs)),
             session_listeners: Default::default(),
             fallback_listeners: Default::default(),
             browser_version: Default::default(),
@@ -1281,7 +1282,7 @@ impl BrowserSession {
             enable_webmcp,
             first_tab_pending: Default::default(),
             fallback_page: Default::default(),
-            frames: Default::default(),
+            frames,
             downloads: Default::default(),
             fetch_connection: Default::default(),
             input: Default::default(),

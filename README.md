@@ -586,7 +586,8 @@ To debug JavaScript, add `--tool-groups debug` (see [Tool groups](#tool-groups))
   navigates (a stale ref fails saying so). A tab numbers refs across its
   pages (a frame of another origin, across its documents): the next
   page's refs continue after the last page's, so a ref of an earlier page
-  is never found on a later one. Roles and names are computed in
+  is never found on a later one, however many other tabs opened and
+  closed meanwhile. Roles and names are computed in
   the page, an approximation of the browser's accessibility tree that is
   the same on both browsers; password values never appear.
 - **Per-tab state.** Console logs, network traffic, breakpoints and custom

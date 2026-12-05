@@ -106,6 +106,9 @@ pub(crate) struct TabRegistry {
     /// Tabs in the order they were last made active (most recent last), so
     /// closing the active tab falls back to the previous one.
     recent: Vec<TabId>,
+    /// The tabs' frames and ref numbering (`BrowserSession::frames`), by
+    /// target id: a tab's goes with it (#273).
+    pub(crate) frames: Arc<crate::handler::frames::FrameTables>,
 }
 
 /// Most page ids [`TabRegistry`] keeps in each of its sets of pages.
@@ -183,6 +186,7 @@ impl TabRegistry {
             replay_pending: HashSet::new(),
             listing: false,
             recent: Vec::new(),
+            frames: Arc::default(),
         }
     }
 
@@ -269,6 +273,9 @@ impl TabRegistry {
 
     pub(crate) fn remove_tab(&mut self, tab_id: &str) -> Option<TabEntry> {
         let removed = self.tabs.remove(tab_id);
+        if let Some(entry) = &removed {
+            self.frames.forget(entry.tab.target_id());
+        }
         self.recent.retain(|id| id != tab_id);
         if removed.is_some() && self.active_tab_id.as_deref() == Some(tab_id) {
             self.active_tab_id = next_active(&self.recent, self.tabs.keys());
@@ -292,6 +299,7 @@ impl TabRegistry {
 
     pub(crate) fn clear(&mut self) {
         self.tabs.clear();
+        self.frames.clear();
         self.recent.clear();
         self.active_tab_id = None;
         // The listener that kept these is gone (ISSUE-97): a new one
@@ -391,6 +399,53 @@ mod tests {
         registry.remove_tab("tab-1");
         // Then tab-4 becomes active
         assert_eq!(registry.active_tab_id.as_deref(), Some("tab-4"));
+    }
+
+    /// #273: a tab's ref numbering lives as long as the tab. The tables of
+    /// closed tabs stayed, and once 64 of them filled the cap, the oldest
+    /// table, an open tab's, was forgotten: its next page gave `e1` again.
+    #[tokio::test]
+    async fn a_closed_tab_takes_its_ref_table_with_it() {
+        // Given tab-1, whose page gave refs up to e2
+        let port = crate::handler::cdp_domains::tests::spawn_mock_chrome_server().await;
+        let address = format!("127.0.0.1:{port}");
+        let timeout = std::time::Duration::from_secs(5);
+        let browser = cdp_browser_lite::BrowserClient::connect(&address, timeout)
+            .await
+            .unwrap();
+        let mut registry = TabRegistry::new(16);
+        let refs = |registry: &TabRegistry, key: &str, given: Option<u64>| {
+            let tab_refs = crate::handler::frames::TabRefs::page(&registry.frames, Some(key));
+            if let Some(given) = given {
+                tab_refs.saw(&serde_json::json!({"refs": given}));
+            }
+            tab_refs.floor()
+        };
+        let first = browser.new_tab("about:blank").await.unwrap();
+        let kept = first.target_id().to_string();
+        registry
+            .register_tab(first, NewTab::new(None, "about:blank"), false)
+            .unwrap();
+        refs(&registry, &kept, Some(2));
+        // When 70 other tabs are opened, give refs and are closed
+        let mut closed = Vec::new();
+        for _ in 0..70 {
+            let tab = browser.new_tab("about:blank").await.unwrap();
+            let key = tab.target_id().to_string();
+            let id = registry
+                .register_tab(tab, NewTab::new(None, "about:blank"), false)
+                .unwrap();
+            refs(&registry, &key, Some(5));
+            registry.remove_tab(&id);
+            closed.push(key);
+        }
+        // Then tab-1 still numbers its refs above e2, and the closed tabs'
+        // tables are gone
+        assert_eq!(refs(&registry, &kept, None), 2);
+        assert!(closed.iter().all(|key| refs(&registry, key, None) == 0));
+        // And a registry cleared for a new browser keeps none
+        registry.clear();
+        assert_eq!(refs(&registry, &kept, None), 0);
     }
 
     /// FIX-08: Closing the active tab activates the most recently used one.

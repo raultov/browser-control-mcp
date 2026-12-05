@@ -19,8 +19,11 @@ use std::sync::RwLock;
 /// ask for a new snapshot).
 pub(crate) const MAX_FRAMES: usize = 100;
 
-/// Most tabs with remembered frames.
+/// Most tabs with remembered frames and refs: a cap that never forgets an
+/// open tab's, as a tab's table goes when its registry forgets the tab
+/// ([`FrameTables::forget`]), and an instance tracks fewer tabs (#273).
 const MAX_TABS: usize = 64;
+const _: () = assert!(MAX_TABS > crate::handler::MAX_TABS);
 
 /// Most frames of another origin a snapshot reads (ads pages embed dozens).
 pub(crate) const MAX_READ: usize = 20;
@@ -191,9 +194,8 @@ impl<'a> TabRefs<'a> {
 
     /// The number the next new ref is numbered above.
     pub(crate) fn floor(&self) -> u64 {
-        self.tab.map_or(0, |tab| {
-            self.tables.with(tab, |table| table.refs(self.frame))
-        })
+        let refs = |tab| self.tables.read(tab, |table| table.refs(self.frame));
+        self.tab.and_then(refs).unwrap_or(0)
     }
 
     /// Keeps the highest ref number `outcome` (a snippet's value) gave.
@@ -213,13 +215,34 @@ pub(crate) fn unknown_frame(number: usize) -> CallToolError {
     ))
 }
 
-/// The frame tables of every tab, by tab key (browser and tab).
+/// The frame tables of every tab, by tab key (Chrome: the target id;
+/// Firefox: the tab id). The instance's tab registry holds them too, and
+/// drops a tab's table when it forgets the tab, however it closed (#273:
+/// the tables of closed tabs filled the cap and pushed out an open tab's,
+/// whose next page numbered its refs from `e1` again).
 #[derive(Debug, Default)]
 pub(crate) struct FrameTables(
     RwLock<crate::util::bounded::BoundedMap<String, FrameTable, MAX_TABS>>,
 );
 
 impl FrameTables {
+    /// Drops the table of tab `tab`, which closed.
+    pub(crate) fn forget(&self, tab: &str) {
+        crate::util::sync::write(&self.0).remove(&tab.to_string());
+    }
+
+    /// Drops every table: the instance's tabs are gone (a new browser).
+    pub(crate) fn clear(&self) {
+        crate::util::sync::write(&self.0).clear();
+    }
+
+    /// `f` of the table of tab `tab`, `None` when it has none: a read
+    /// makes no table, so one for a tab that closed meanwhile is not made
+    /// again.
+    pub(crate) fn read<T>(&self, tab: &str, f: impl FnOnce(&FrameTable) -> T) -> Option<T> {
+        crate::util::sync::read(&self.0).get(tab).map(f)
+    }
+
     /// Runs `f` on the table of tab `tab` (created empty).
     pub(crate) fn with<T>(&self, tab: &str, f: impl FnOnce(&mut FrameTable) -> T) -> T {
         let mut tables = crate::util::sync::write(&self.0);
@@ -419,7 +442,8 @@ impl<R: FrameReader> TabFrames<'_, R> {
     /// through each `<iframe>` on the way (scrolled into view), checking it
     /// still shows the frame the snapshot read.
     pub(crate) async fn enter(&self, number: usize) -> Result<Route<R::Frame>, CallToolError> {
-        let chain = self.tables.with(self.tab, |table| table.chain(number))?;
+        let chain = self.tables.read(self.tab, |table| table.chain(number));
+        let chain = chain.unwrap_or_else(|| Err(unknown_frame(number)))?;
         let mut parent: Option<R::Frame> = None;
         let mut levels = Vec::new();
         for entry in chain.into_iter().rev() {

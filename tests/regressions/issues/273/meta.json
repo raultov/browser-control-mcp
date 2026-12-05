@@ -1,0 +1,10 @@
+{
+ "number": 273,
+ "title": "snapshot: after 64 other tabs, a tab's ref numbering restarts at e1 and an old ref clicks an element of the new page",
+ "family": "other",
+ "command": [
+  "repro_ref_floor_64_tabs.py"
+ ],
+ "bug_regex": "BUG: a ref of an earlier page clicked",
+ "exit_on_bug": true
+}

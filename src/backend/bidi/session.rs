@@ -174,6 +174,9 @@ pub(crate) struct FirefoxTabs {
     /// The tabs open when the session started (no action opened them):
     /// `open_tab` takes one still blank instead of opening a tab (#180).
     pub(crate) initial: std::collections::HashSet<String>,
+    /// The tabs' frames and ref numbering (`FirefoxSession::frames`), by
+    /// tab id: a tab's goes with it (#273).
+    pub(crate) frames: Arc<crate::handler::frames::FrameTables>,
 }
 
 impl FirefoxTabs {
@@ -307,6 +310,7 @@ impl FirefoxTabs {
     /// restart never names a different tab.
     pub(crate) fn clear(&mut self) {
         self.tabs.clear();
+        self.frames.clear();
         self.initial.clear();
         self.parents.clear();
         self.recent.clear();
@@ -329,6 +333,7 @@ impl FirefoxTabs {
     /// Forgets a tab; the active tab falls back to another one.
     pub(crate) fn remove(&mut self, id: &str) -> Option<FirefoxTab> {
         let removed = self.tabs.remove(id);
+        self.frames.forget(id);
         self.initial.remove(id);
         self.recent.retain(|seen| seen != id);
         if self.active.as_deref() == Some(id) {
@@ -419,8 +424,9 @@ pub(crate) struct FirefoxSession {
     /// launching a new one, until `stop` (restart_browser, stop_browser).
     pub(crate) crashed: std::sync::atomic::AtomicBool,
     /// The frames of another origin `snapshot` read, per tab (see
-    /// `handler::frames`).
-    pub(crate) frames: crate::handler::frames::FrameTables,
+    /// `handler::frames`), shared with `tabs`, which drops a closed tab's
+    /// (#273).
+    pub(crate) frames: Arc<crate::handler::frames::FrameTables>,
     /// The files the instance's pages downloaded, and where (#77).
     pub(crate) downloads: Arc<tokio::sync::Mutex<crate::handler::downloads::DownloadState>>,
     /// The instance's mouse and keyboard, held by one input action at a
@@ -433,11 +439,13 @@ impl FirefoxSession {
     pub(crate) fn new(spec: FirefoxSpec) -> Self {
         let downloads =
             crate::handler::downloads::DownloadState::with_root(spec.downloads_dir.clone());
+        let tabs = FirefoxTabs::default();
+        let frames = tabs.frames.clone();
         Self {
             downloads: Arc::new(tokio::sync::Mutex::new(downloads)),
             spec: Mutex::new(spec),
             browser: Mutex::new(None),
-            tabs: Default::default(),
+            tabs: Arc::new(RwLock::new(tabs)),
             pump: Mutex::new(ListenerHandles::default()),
             lagged: Default::default(),
             debuggers: Default::default(),
@@ -449,7 +457,7 @@ impl FirefoxSession {
             proxy_intercept: Mutex::new(None),
             pump_client: RwLock::new(None),
             crashed: Default::default(),
-            frames: Default::default(),
+            frames,
             input: Default::default(),
         }
     }
@@ -941,6 +949,41 @@ pub(crate) mod tests {
         assert!(taken.is_err());
         assert!(tabs.check_new(Some("x")).is_err());
         assert!(tabs.check_new(Some("y")).is_ok());
+    }
+
+    /// #273: a tab's ref numbering lives as long as the tab: the tables of
+    /// closed tabs no longer fill the cap and push out an open tab's.
+    #[tokio::test]
+    async fn a_closed_tab_takes_its_ref_table_with_it() {
+        // Given tab-1, whose page gave refs up to e2
+        let mock = MockBidi::start(MockBidiBehavior::Ready).await.unwrap();
+        let (client, mut tabs) = two_tabs(&mock).await;
+        let refs = |tabs: &FirefoxTabs, key: &str, given: Option<u64>| {
+            let tab_refs = crate::handler::frames::TabRefs::page(&tabs.frames, Some(key));
+            if let Some(given) = given {
+                tab_refs.saw(&json!({"refs": given}));
+            }
+            tab_refs.floor()
+        };
+        refs(&tabs, "tab-1", Some(2));
+        // When 70 other tabs are opened, give refs and are closed, by
+        // close_tab and by the page
+        for n in 0..70 {
+            let context = format!("ctx-other-{n}");
+            let tab = client.attach(&context).await.unwrap();
+            let id = tabs.register(tab, None, "about:blank").unwrap();
+            refs(&tabs, &id, Some(5));
+            match n % 2 {
+                0 => drop(tabs.remove(&id)),
+                _ => tabs.remove_context(&context),
+            }
+            assert_eq!(refs(&tabs, &id, None), 0, "{id} kept its table");
+        }
+        // Then tab-1 still numbers its refs above e2
+        assert_eq!(refs(&tabs, "tab-1", None), 2);
+        // And tabs cleared for a new browser keep none
+        tabs.clear();
+        assert_eq!(refs(&tabs, "tab-1", None), 0);
     }
 
     /// ISSUE-95: a tab the browser announces once the instance holds
