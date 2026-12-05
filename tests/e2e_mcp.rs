@@ -3586,7 +3586,36 @@ mod e2e {
             ),
         ];
         steps.extend(unreachable_steps(instance));
+        steps.extend(first_match_steps(instance));
         steps
+    }
+
+    /// AUD-IN-31, AUD-IN-32: a wait_for timeout on a selector whose first
+    /// match is hidden says only the first counts; 'state' with a text
+    /// points to text_gone.
+    fn first_match_steps(instance: &str) -> Vec<Step> {
+        let i = json!(instance);
+        let fixtures = r#"document.body.insertAdjacentHTML('beforeend', '<ul id="list31"><li style="display:none">ad</li><li>p1</li><li>p2</li></ul>'); 1"#;
+        vec![
+            (
+                "AUD-IN-31 fixtures",
+                "evaluate_js",
+                json!({"instance_id": i, "expression": fixtures}),
+                "\"value\": 1",
+            ),
+            (
+                "AUD-IN-31 a timeout on several matches says only the first counts",
+                "wait_for",
+                json!({"instance_id": i, "selector": "#list31 li", "timeout_ms": 300}),
+                "!The selector matches 3 elements and only the first counts",
+            ),
+            (
+                "AUD-IN-32 'state' with a text points to text_gone",
+                "wait_for",
+                json!({"instance_id": i, "text": "p1", "state": "hidden"}),
+                "!give it as 'text_gone'",
+            ),
+        ]
     }
 
     /// AUD-IN-29, AUD-IN-30: a click whose point reaches an ancestor says

@@ -118,7 +118,13 @@ impl WaitForTool {
             return fail("wait_for needs at least one of 'text', 'text_gone', 'selector' or 'url'");
         }
         if self.state.is_some() && self.selector.is_none() {
-            return fail("'state' applies to 'selector', which is missing");
+            return fail(match self.text.is_some() {
+                // An agent waiting for a text to go wrote it so.
+                true => {
+                    "'state' applies to 'selector', which is missing: to wait for a text to disappear, give it as 'text_gone'"
+                }
+                false => "'state' applies to 'selector', which is missing",
+            });
         }
         Ok(wanted)
     }
@@ -236,6 +242,19 @@ fn waited(wanted: &[Condition], outcome: &Value, elapsed: Duration) -> CallToolR
     CallToolResult::text_content(vec![format!("{first}\n{body}").into()])
 }
 
+/// What a timeout adds when the selector matched several elements and
+/// the first was not visible (the check's `matches`): only the first
+/// counts, as for the input tools. An agent waited 15 s for a list's
+/// `li` while its products showed: the first `li` was an empty ad slot.
+fn first_match_note(outcome: &Value) -> String {
+    match outcome["matches"].as_u64() {
+        Some(count @ 2..) if outcome["selector"] != json!(true) => format!(
+            " The selector matches {count} elements and only the first counts, as for the input tools: it has no visible box. Make the selector name the one you want, or use its ref from snapshot."
+        ),
+        _ => String::new(),
+    }
+}
+
 /// The error once the timeout passed: what the last check still missed,
 /// or why no check answered.
 fn timed_out(
@@ -248,7 +267,8 @@ fn timed_out(
         Ok(outcome) => {
             let missing = named(wanted.iter().filter(|(key, _)| outcome[key] != json!(true)));
             let url = outcome["href"].as_str().unwrap_or("an unknown URL");
-            format!("Timed out after {ms} ms waiting for {missing}; the page is at {url}.")
+            let note = first_match_note(outcome);
+            format!("Timed out after {ms} ms waiting for {missing}; the page is at {url}.{note}")
         }
         Err(error) => format!(
             "Timed out after {ms} ms waiting for {}: no check of the page finished ({error}).",
@@ -309,6 +329,41 @@ mod tests {
                 .check_arguments()
                 .is_ok()
         );
+    }
+
+    /// AUD-IN-31: a timeout on a selector matching several elements, the
+    /// first of them not visible, says only the first counts; one
+    /// matching a single element, or none, says nothing more.
+    #[tokio::test]
+    async fn a_timeout_on_several_matches_says_only_the_first_counts() {
+        // Given a list whose first item has no visible box, of three
+        let wait = tool(json!({"selector": "#list li", "timeout_ms": 1}));
+        let each_check = |outcome: Value| (0..50).map(|_| Ok(outcome.clone())).collect();
+        let three = json!({"href": "http://a/", "selector": false, "matches": 3});
+        // When the wait times out
+        let (result, _) = run(&wait, each_check(three)).await;
+        // Then the error says how many matched and that the first counts
+        let error = result.unwrap_err().to_string();
+        assert!(
+            error.contains("The selector matches 3 elements and only the first counts"),
+            "{error}"
+        );
+        // And a single match says nothing more
+        let one = json!({"href": "http://a/", "selector": false, "matches": 1});
+        let (result, _) = run(&wait, each_check(one)).await;
+        let error = result.unwrap_err().to_string();
+        assert!(!error.contains("only the first counts"), "{error}");
+    }
+
+    /// AUD-IN-32: 'state' with a text and no selector points to text_gone,
+    /// how a text is waited for to disappear.
+    #[test]
+    fn a_state_given_to_a_text_points_to_text_gone() {
+        let error = tool(json!({"text": "Sync in Progress", "state": "hidden"}))
+            .check_arguments()
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("give it as 'text_gone'"), "{error}");
     }
 
     /// ISSUE-2: the conditions appear after a few checks: the reply says

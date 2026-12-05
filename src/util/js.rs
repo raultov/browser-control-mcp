@@ -824,7 +824,9 @@ pub struct WaitConditions<'a> {
 
 /// One check of `wait_for`'s conditions, so only booleans cross the
 /// connection: `{href, text?, text_gone?, selector?, url?}`, each key
-/// present when checked and `true` when its condition holds. The text is
+/// present when checked and `true` when its condition holds; `matches`,
+/// how many elements a CSS selector matches, when the first of them is
+/// not visible yet (the timeout then says only the first counts). The text is
 /// the visible text (`innerText`) of the top document, its open shadow
 /// roots and its same-origin iframes, as `inspect_dom` reads them; the
 /// selector is matched in the top document, as the input tools do.
@@ -864,6 +866,8 @@ const WAIT_CHECK: &str = "const texts = []; \
         const shown = !!el && Array.from(el.getClientRects()).some(r => r.width > 0 && r.height > 0) \
             && el.ownerDocument.defaultView.getComputedStyle(el).visibility === 'visible'; \
         out.selector = { attached: !!el, detached: !el, visible: shown, hidden: !shown }[state]; \
+        if (state === 'visible' && el && !shown && !selector.includes('>>>')) \
+            try { out.matches = document.querySelectorAll(selector).length; } catch (e) {} \
     } \
     if (url !== null) out.url = location.href.includes(url); \
     return out;";

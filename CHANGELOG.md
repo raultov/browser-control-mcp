@@ -47,6 +47,12 @@ from a copy of its code: entries describe the differences from that release.
   radio button styled off-screen behind its text) with a visible
   `<label>` names the label to click instead (`label[for="id"]`, or the
   label's `#id`).
+- `wait_for`: a selector is checked by its first match, as the input
+  tools act on it, which an agent waiting for a list's items did not
+  expect (the first `li` was an empty ad slot, the products showed, and
+  the wait timed out after 15 s). A timeout on a selector that matches
+  several elements, the first without a visible box, now says so. And
+  `state` given with a `text` and no `selector` points to `text_gone`.
 - `evaluate_js`: a promise that took longer than 10 s failed with "the
   expression waits for a promise that never settles", and agents read it
   as a hang. The error now says how long it waited, that what the code
