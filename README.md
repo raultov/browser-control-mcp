@@ -15,9 +15,9 @@ It is the successor of
 from a copy of its code) and complements Playwright MCP or
 chrome-devtools-mcp with runtime JavaScript debugging on both browsers.
 
-> **Status: stable (1.0.5).** Tools, their arguments and their replies
-> follow semantic versioning: a change that breaks them waits for a new
-> major version. Differences between Chrome and Firefox are
+> **Status: stable (1.0.5).** Tools, their arguments and the fields of
+> their replies follow semantic versioning: a change that breaks them
+> waits for a new major version. Differences between Chrome and Firefox are
 > in [Limitations and TODO](#limitations-and-todo); what has not been
 > verified, in [Untested](#untested). Please report problems in the
 > [issues](https://github.com/raultov/browser-control-mcp/issues), as
@@ -226,7 +226,7 @@ see the note.
 | `fill_form` | ✓ | ✓ | several fields in one call: text and `<select>` as `fill_input`, a checkbox or radio takes `true`/`false` and is clicked only when its state differs, then read again: the outcome is the state the box has, and the field fails when it is not the one asked for (a checked radio asked for `false` is not clicked: check another radio of its group; a click handler that cancels the change), while a click that opens a dialog reports `clicked, state not read`; stops at the first failing field naming what was done; never echoes values |
 | `upload_file` | ✓ | ✓ | `files` group; sets the files of an `<input type=file>` (Chrome `DOM.setFileInputFiles`, Firefox `input.setFiles`); files must be under the upload roots (`--upload-root`, default the working and temp directories) |
 | `handle_dialog` | ✓ | ✓ | accepts or dismisses the open `alert` / `confirm` / `prompt` / `beforeunload` dialog; accepting a `beforeunload` waits (at most 5 s) for the navigation it allowed and names the URL reached; accepting a `prompt` without `prompt_text` answers its default, as a user pressing OK does |
-| `evaluate_js` | ✓ | ✓ | `await` at the top level (`const r = await fetch(u); r.json()`, also inside a template's `${...}`), as in a console, returning the last expression statement's value (trailing comments ignored; the expression is parsed with a JavaScript parser, so statements end where the browser ends them; an expression over 64 KB, or one that is not JavaScript, is not parsed: it runs once as written, as a plain script, and the browser's error is the answer, for long code with a note on the limit); an error the code raises (syntax, runtime, a rejected promise) fails the call with what the browser reports: the code and its errors are the agent's (see [Scope](#scope-of-the-convenience-features)); `value` at most 100 000 characters (`truncated: true`); a value without a JSON form gets a bounded preview, the same on both browsers (`preview: true`: a Map as `[key, value]` pairs, a Set or a typed array as its items, an Error as `{name, message, stack}`, an object or array inside them as its JSON form (a `Date` as its ISO string), `"[Circular]"` for a cycle, `"[Thrown: message]"` for a getter or an item that throws when read (a revoked `Proxy`, an Error's own `stack` getter; a Map, a Set or a typed array is read through the built-in accessors, not a subclass's own `size` or iterator); a lone surrogate (half of a UTF-16 pair, `'\ud800'`) in a string is U+FFFD, returned alone or inside an object, array, Map or Set (Chrome hands no such object over), and in an error; `description` names it: `Map(2)`, `Uint8Array(3)`, `TypeError: bad`); symbols and functions are described (a function by its source); a line and column after an error's message are a hint, not promised; `user_gesture: true` runs the expression as if the user had just interacted, so it can call APIs that need it (`requestFullscreen()`, `navigator.clipboard.writeText()`, `window.open()` past the popup blocker; the first two need the page focused too: on the active tab Chrome's page is brought to the front first, a tab in the background is refused them (Firefox still lets it write the clipboard); off by default: the page gets that power, and `--local` does not check the pages it opens); Firefox before 160 also clears the activation an earlier `click_element` gave whenever the server evaluates script; Chrome stops a script after 8 s, Firefox cannot (a looping tab is closed with `close_tab`) |
+| `evaluate_js` | ✓ | ✓ | `await` at the top level (`const r = await fetch(u); r.json()`, also inside a template's `${...}`), as in a console, returning the last expression statement's value (trailing comments ignored; the expression is parsed with a JavaScript parser, so statements end where the browser ends them; an expression over 64 KB, or one that is not JavaScript, is not parsed: it runs once as written, as a plain script, and the browser's error is the answer, for long code with a note on the limit); an error the code raises (syntax, runtime, a rejected promise) fails the call with what the browser reports, without a line or column: the code and its errors are the agent's (see [Scope](#scope-of-the-convenience-features)); `value` is the page's `JSON.stringify` text, handed on as it is (compact, at any depth: an array nested 500 levels deep comes back whole) and at most 100 000 characters (`truncated: true`); a value without a JSON form has `value: null` and a `description`, the same on both browsers: a Map, a Set, a typed array and an Error as Chrome names them (`Map(2)`, `Uint8Array(3)`, `TypeError: bad`, read through the built-in accessors, not a subclass's own `size`), and an object `JSON.stringify` throws on (a cycle, a BigInt inside, a getter that throws, a revoked `Proxy` inside) by its class and what it threw (`Object (JSON.stringify threw: TypeError: ...)`, in each browser's words): return `[...map]`, `Object.fromEntries(map)` or `e.message` for their contents; a lone surrogate (half of a UTF-16 pair, `'\ud800'`) in a string is U+FFFD, returned alone or inside an object or array (Chrome hands no such object over), and in an error; symbols and functions are described (a function by its source); `user_gesture: true` runs the expression as if the user had just interacted, so it can call APIs that need it (`requestFullscreen()`, `navigator.clipboard.writeText()`, `window.open()` past the popup blocker; the first two need the page focused too: on the active tab Chrome's page is brought to the front first, a tab in the background is refused them (Firefox still lets it write the clipboard); off by default: the page gets that power, and `--local` does not check the pages it opens); Firefox before 160 also clears the activation an earlier `click_element` gave whenever the server evaluates script; Chrome stops a script after 8 s, Firefox cannot (a looping tab is closed with `close_tab`) |
 | `cookies` | ✓ | ✓ | `storage` group; `get` / `set` / `delete`: the cookies sent to the page (or `url`; a cookie's path matches whole segments, `/app` is not sent to `/application`; a `Secure` cookie goes over https, and over http to a loopback host: `127.0.0.1`, `[::1]`, `localhost` and its subdomains) or of a `domain`; values hidden unless `show_values: true`; a cookie without `SameSite` has `same_site: null` (Chrome `Network.*Cookie*`, Firefox BiDi `storage.*` in the tab's partition) |
 | `web_storage` | ✓ | ✓ | `storage` group; `get` / `set` / `delete` / `clear` on the page's `localStorage` or `sessionStorage`; values hidden unless `show_values: true` |
 | `get_console_logs` | ✓ | ✓ | one line per message, oldest first (by the browser's timestamps, whichever target logged it): `[level] text @ url:line` (lines from 1), objects and arrays previewed as the console shows them (`{n: 1}`, `[1, 2, 3]`), repeats in a row folded (`[x3]`), uncaught errors marked with up to 5 stack lines indented (an unhandled rejection `Uncaught (in promise) …`; Firefox: with its debugger port), a thrown value that is not an error printed as the console prints it (`Uncaught str`, `Uncaught 42`, `Uncaught {a: 1}`; Firefox words it `uncaught exception: str`); on Chrome, an uncaught error's `cause` chain follows it, one `Caused by: …` line per link (an error's stack, up to 5 lines, or a short preview of another value; at most 10 links, a loop ends with `[Circular]`; `cause` is read without running a getter, which shows `(...)`), read from the page as the error comes and waited for up to 1 s by `get_console_logs` (Firefox, and `console.error(error)`, show the error without its causes), `console.count` and the timers with their count and time, and Firefox's own messages (a rejected cookie, a CSP report) not marked uncaught; the tab's frames', workers' (those a worker starts too, each listing its own errors: on Chrome a worker that started workers does not list its own `throw null`, which Chrome reports as it reports their errors passing through it) and its service worker's messages (marked `(service worker)` after the location, `target_type: "service_worker"` in the details, its install-time messages included, and those after the browser stopped it and started it again; a service worker serves every tab of its scope, each of which lists them; Firefox: its console calls, not its uncaught errors, which Firefox reports to no protocol); Firefox reads the workers' console from their own targets with its debugger port, and a Firefox the server launches has the preference that keeps it there (`dom.worker.console.dispatch_events_to_main_thread` set to `false`): attached to a Firefox without it, the dedicated workers' console comes from WebDriver BiDi and the service worker's is not listed; a Firefox worker's object argument lists its properties by name; `include_details: true` gives the JSON with every field; a message keeps at most 10 000 characters; Firefox: page errors, CSS warnings and platform messages need the debugger port |
@@ -249,7 +249,7 @@ see the note.
 | `step_out` | ✓ | ✓ | `debug` group; runs to the caller (Chrome `Debugger.stepOut`, Firefox `resumeLimit: finish`); `paused: false` when no caller stops |
 | `call_stack` | ✓ | ✓ | `debug` group; the paused stack, innermost first (at most 50 frames): `index`, `function_name`, `url`, 0-based `line_number` and `column_number`, `reason` (`breakpoint`, `step`, `exception`...) and the `exception` thrown; Chrome also lists each paused frame's `scopes` (`index`, `type`: `local`, `closure`, `block`, `script`, `global`...; `name`) and `async_callers` (`setTimeout`, promises; recorded only while the tab is debugged); Firefox gives no scopes and no async callers |
 | `pause_on_exceptions` | ✓ | ✓ | `debug` group; `state`: `none`, `uncaught` (and unhandled rejections) or `all`, per tab (Chrome `Debugger.setPauseOnExceptions`, Firefox thread configuration `pauseOnExceptions`) |
-| `evaluate_on_call_frame` | ✓ | ✓ | `debug` group; a value is returned as `evaluate_js` returns one (an object's JSON form, or its preview or description), but a promise, which is not awaited; `frame_index` (from `call_stack`) evaluates in a caller's frame; past the stack it fails naming its size; on Chrome 156 or later `scope` evaluates in an enclosing scope of the frame (as `call_stack` numbers them) to read a variable an inner one hides, and past the chain it fails naming its scopes (an older Chrome, or one whose version could not be read, refuses it); Firefox refuses `scope` (its debugger evaluates in the innermost scope only) |
+| `evaluate_on_call_frame` | ✓ | ✓ | `debug` group; a value is returned as `evaluate_js` returns one (an object's JSON form, or its description), but a promise, which is not awaited; `frame_index` (from `call_stack`) evaluates in a caller's frame; past the stack it fails naming its size; on Chrome 156 or later `scope` evaluates in an enclosing scope of the frame (as `call_stack` numbers them) to read a variable an inner one hides, and past the chain it fails naming its scopes (an older Chrome, or one whose version could not be read, refuses it); Firefox refuses `scope` (its debugger evaluates in the innermost scope only) |
 | `search_scripts` | ✓ | ✓ | `debug` group; a long line's preview is 100 characters on each side of the match; inline scripts and modules included, the server's own evaluations left out (an inline script the debugger no longer holds is found in the page's `<script>` elements, with `scriptId: null`, `lineInScript` and a note to reload before setting a breakpoint in it: Chrome releases one while its page sits in the back-forward cache, and on Firefox one that ran can be gone from the debugger too; on Firefox not while the tab is paused); `debug` answers `{scripts, errors}` as JSON; frames of another origin too (Chrome ids such as `2.17`); Firefox: the tab's workers' scripts too |
 | `pause_on_load` | ✓ | ✗ | `debug` group; TODO on Firefox, see [Limitations and TODO](#limitations-and-todo) |
 | `enable_proxy_auth` | ✓ | partial | needs `--proxy-server`; a request the proxy rejects twice is cancelled; enabled again without `tab_id` once another tab is active, it moves to that tab and stops pausing the first one's requests; untested on Firefox against a real proxy |
@@ -554,14 +554,15 @@ To debug JavaScript, add `--tool-groups debug` (see [Tool groups](#tool-groups))
   any use, cannot be returned on either browser: Chrome reads its `then`
   as `await` does, and Firefox's serialiser fails on it, so the call fails
   with that `TypeError` (Firefox's says the value could not be handed
-  over); inside a returned object, array, Map or Set it is
-  `"[Thrown: ...]"`.
+  over); inside a returned object or array, `JSON.stringify` throws on it,
+  and the value is described with what it threw. A Map, a Set, a typed
+  array and an Error have no JSON form either (theirs is `{}` whatever
+  they hold): they are described (`"description": "Map(2)"`), and the
+  agent's code returns their contents (`[...map]`, `e.message`).
   A thrown exception or a
   rejected promise fails the call with what was thrown, as the browser
-  words it, e.g. `ReferenceError: x is not defined (line 1, column 1)`:
-  the code is the agent's, and so are its errors. The 1-based line and
-  column are a hint the server adds when it can place the error in the
-  expression; they are not promised (see
+  words it, e.g. `ReferenceError: x is not defined`: the code is the
+  agent's, and so are its errors (see
   [Scope](#scope-of-the-convenience-features)).
   A `value` over 100 000 characters is not returned whole: a string keeps
   its first 100 000, an object or array is measured in the page and only
@@ -800,7 +801,7 @@ incompatible:
 | --- | --- | --- |
 | `navigate`, `reload` | Chrome: raw `Page.navigate` reply (`frameId`, `loaderId`, `errorText`) without waiting, `{}` on reload; Firefox: `{navigation, url}` | `{url, tab_id, browser, status?, notes?}` after `load`; `url` is the final URL; protocol ids under `browser`; `status` is the document's HTTP status |
 | `navigate`, `open_tab` to an unreachable host | Chrome: success (`errorText` inside, or a `chrome-error://` tab) | error `Navigation failed: <code> (<url>)`; `open_tab` names the tab, which stays open |
-| `evaluate_js` | Chrome: `{"result": {type, value, ...}}`; Firefox: the bare value | `{value, type, subtype?, description?, preview?, truncated?}` |
+| `evaluate_js` | Chrome: `{"result": {type, value, ...}}`; Firefox: the bare value | `{value, type, subtype?, description?, truncated?}` |
 | `set_breakpoint` | Chrome: CDP id (`1:3:0:http://…`) and `locations`; Firefox: `{breakpointId, url, lineNumber, columnNumber}` | `{breakpoint_id: "bp-N", url, line_number, column_number, resolved}` |
 | `remove_breakpoint` | Chrome: CDP id, reply `{}` | `bp-N` id, reply `{removed}` |
 | `step_over`, `resume` | Chrome: text only; Firefox `step_over`: `{paused, location: {line (1-based), column}}` | `{paused, location: {url, line_number, column_number} \| null}`, 0-based |
@@ -818,10 +819,9 @@ outside it, it is not.
 - **`evaluate_js` runs the agent's code, and its errors are the agent's.**
   A syntax error, a runtime error or a rejected promise in the code fails
   the call with what the browser reports, and that is all that is
-  promised: the message's wording, a line and column (a hint, which can
-  be missing or off, as while the page is paused) and the stack differ
-  between browsers and between ways of running the code, and are not
-  bugs. The same holds for `evaluate_on_call_frame`. Top-level `await`
+  promised: the message's wording and the stack differ between browsers
+  and between ways of running the code, and are not bugs; no line or
+  column is added. The same holds for `evaluate_on_call_frame`. Top-level `await`
   works for code of up to 64 KB that parses as JavaScript: it runs inside
   an async function (so its `var` and function declarations are not
   globals) and the last expression statement's value is returned. Longer
@@ -1149,15 +1149,15 @@ shared worker, an `EventSource`, a beacon) with its answer and the type
 Chrome names it by, and
 `value_matrix.py`: each kind of value `evaluate_js` can return (plain
 objects, arrays, a `Date`, a `Proxy`, class instances, objects with a
-`toJSON`, boxed primitives, DOM objects, lists of nodes, a `Map`, a cycle
-and the values without a JSON form) must have the `value` the page's own
-`JSON.stringify` gives, or be described or previewed, with the same reply
-on both browsers, from `evaluate_js` and, with `--paused`, from
-`evaluate_on_call_frame` in a frame of a paused page (each kind with a
-JSON form also as the item of a Map and of a Set, whose preview holds
-that form, a revoked `Proxy` inside an object, an array, a Map or a
-Set, an Error, a Map, a Set or a typed array whose own getter throws, and
-a lone surrogate, returned alone or inside an object or a Map), and `navigation_matrix.py`: each way a tab gets its document
+`toJSON`, boxed primitives, DOM objects, lists of nodes, arrays and
+objects nested 150 and 500 levels deep, a `Map`, a cycle and the values
+without a JSON form) must have the `value` the page's own
+`JSON.stringify` gives, or be described, with the same reply on both
+browsers, from `evaluate_js` and, with `--paused`, from
+`evaluate_on_call_frame` in a frame of a paused page (a revoked `Proxy`
+inside an object, an array, a Map or a Set, an Error, a Map, a Set or a
+typed array whose own getter throws, and a lone surrogate, returned
+alone or inside an object or a Map), and `navigation_matrix.py`: each way a tab gets its document
 (a URL, a redirect, a reload, a move back or forward, to another document
 or within the same one, a page holding an `<object>`) must answer the
 status the server gave it, with the note from 400 up, and

@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 
 #[macros::mcp_tool(
     name = "evaluate_js",
-    description = "Evaluates JavaScript in the page and returns {value, type, ...}. Promises are awaited, and await works at the top level as in a console (const r = await fetch(u); r.status: the last statement is the value). A value with no JSON form (Map, Set, Error, cycle, function) is previewed; over 100000 characters it is cut. An exception fails with its message. Chrome stops a script after 8 s; Firefox cannot: close a frozen tab with close_tab."
+    description = "Runs JavaScript in the page; value is what JSON.stringify gives. Promises are awaited, and await works at the top level as in a console (const r = await fetch(u); r.status: the last statement is the value). A Map, Set, Error or cycle is null with a description (return [...map]); over 100000 characters it is cut. An exception fails with its message. Chrome stops a script after 8 s; Firefox cannot: close a frozen tab with close_tab."
 )]
 #[derive(Debug, ::serde::Deserialize, ::serde::Serialize, macros::JsonSchema)]
 pub struct EvaluateJsTool {
@@ -53,19 +53,13 @@ impl EvaluateJsTool {
                 .send_raw_command("Page.bringToFront", json!({}))
                 .await;
         }
-        // A paused page's stack comes under the evaluation's own frames.
-        let below = match paused {
-            true => frames_below(&target).await,
-            false => 0,
-        };
         let evaluate = |expression: &str| {
             let mut params = json!({"expression": expression, "awaitPromise": !paused});
             // Opt-in only: it lets the page open popups or write the clipboard.
             if gesture {
                 params["userGesture"] = json!(true);
             }
-            let thrown = move |details: &Value| evaluation::cdp_exception(details, below);
-            evaluate_remote(&target, "Runtime.evaluate", params, thrown)
+            evaluate_remote(&target, "Runtime.evaluate", params, evaluation::cdp_thrown)
         };
         // `await` at the top level is refused by a script, or read as a
         // call (#135): it runs as an async function, as on Firefox (not
@@ -74,25 +68,15 @@ impl EvaluateJsTool {
         // While paused too (#245: as a script it was a SyntaxError): the
         // function's promise is then read from its state, like any other.
         let form = crate::util::js::async_form(&args.expression);
-        let wrapped = form.awaits.then_some(&form);
-        let code = wrapped.map_or(args.expression.as_str(), |form| form.wrapped.as_str());
+        let code = match form.awaits {
+            true => form.wrapped.as_str(),
+            false => args.expression.as_str(),
+        };
         let evaluated = evaluate(code).await;
-        evaluated.map(|evaluation| evaluation.reply()).map_err(|e| {
-            CallToolError::from_message(evaluation::error_text(&e, &args.expression, wrapped))
-        })
+        evaluated
+            .map(|evaluation| evaluation.reply())
+            .map_err(|e| CallToolError::from_message(evaluation::error_text(&e, &args.expression)))
     }
-}
-
-/// How many frames Chrome lists under an evaluation's own on the paused
-/// page of `target` ([`evaluation::cdp_frames_below`]): what a `throw` at
-/// the top level has under its one frame. `silent`, so it is neither
-/// reported to the console nor a pause on exceptions.
-async fn frames_below(target: &CdpTarget) -> usize {
-    let probe = json!({"expression": "throw 0", "silent": true, "returnByValue": true});
-    let reply = target.send_raw_command("Runtime.evaluate", probe).await;
-    let result = reply.ok().and_then(|reply| reply.result);
-    let details = result.as_ref().and_then(|r| r.get("exceptionDetails"));
-    details.map_or(0, evaluation::cdp_frames_below)
 }
 
 /// Runs an evaluation command (`Runtime.evaluate`,
@@ -166,24 +150,18 @@ async fn read_outcome(
     }
     let remote = &remote;
     let text = |key: &str| remote.get(key).and_then(Value::as_str);
-    let declaration = match evaluation::cdp_reading(remote) {
-        Reading::Json => Some(evaluation::MEASURE),
-        // A Map, a Set, a typed array, an Error: previewed (ISSUE-88).
-        Reading::Preview => Some(evaluation::PREVIEW),
-        Reading::Described => None,
-    };
-    let read = match (text("objectId"), declaration) {
-        (Some(id), Some(declaration)) => by_value(target, id, declaration).await,
+    let (kind, subtype) = (text("type").unwrap_or("object"), text("subtype"));
+    let read = match (text("objectId"), evaluation::cdp_reading(remote)) {
+        (Some(id), Reading::Page) => read_in_page(target, id, subtype).await,
         _ => None,
     };
-    let Some(read) = read else {
+    let read = read.and_then(|read| evaluation::from_read(kind, subtype, &read));
+    let Some(mut evaluation) = read else {
         return Ok(evaluation::from_cdp(remote));
     };
-    let kind = text("type").unwrap_or("object");
-    let mut evaluation = evaluation::from_measured(kind, text("subtype"), read);
     // Chrome calls every array-like an `array`: one whose JSON form is an
     // object (a `DOMTokenList`: `{"0": "a"}`) is none, as on Firefox.
-    if evaluation.value.is_object() && evaluation.subtype.as_deref() == Some("array") {
+    if evaluation.json.starts_with('{') && evaluation.subtype.as_deref() == Some("array") {
         evaluation.subtype = None;
     }
     Ok(evaluation)
@@ -218,15 +196,18 @@ async fn settled(target: &CdpTarget, promise: &Value) -> Result<Value, String> {
     }
 }
 
-/// The by-value form of a remote object, or `None` when Chrome cannot
-/// serialise it (e.g. `window`: "Object reference chain is too long"). The
-/// object is measured or previewed in the page first (`declaration`:
-/// [`evaluation::MEASURE`] or [`evaluation::PREVIEW`]).
-async fn by_value(target: &CdpTarget, object_id: &str, declaration: &str) -> Option<Value> {
+/// What [`evaluation::READ`] answers for the remote object `object_id` of
+/// Chrome's `subtype` (one string, however deep the value), or `None` when
+/// it could not run.
+async fn read_in_page(
+    target: &CdpTarget,
+    object_id: &str,
+    subtype: Option<&str>,
+) -> Option<String> {
     let params = json!({
         "objectId": object_id,
-        "functionDeclaration": declaration,
-        "arguments": [{"value": evaluation::EVAL_MAX_CHARS}],
+        "functionDeclaration": evaluation::READ,
+        "arguments": [{"value": evaluation::EVAL_MAX_CHARS}, {"value": subtype}],
         "returnByValue": true,
     });
     let reply = target
@@ -237,7 +218,8 @@ async fn by_value(target: &CdpTarget, object_id: &str, declaration: &str) -> Opt
     if reply.get("exceptionDetails").is_some() {
         return None;
     }
-    reply.get("result")?.get("value").cloned()
+    let value = reply.get("result")?.get("value")?.as_str()?;
+    Some(value.to_string())
 }
 
 #[cfg(test)]
@@ -466,19 +448,29 @@ mod tests {
         );
     }
 
-    /// EVL-02: an object is evaluated by reference, read by value, and the
-    /// remote objects are released.
+    /// What Chrome answers for `READ` when the page gave `answer`: one
+    /// string.
+    fn read_reply(answer: &Value) -> Value {
+        json!({"result": {"result": {"type": "string", "value": answer.to_string()}}})
+    }
+
+    /// `READ`'s answer for an object whose JSON form is `value`.
+    fn json_answer(value: &Value) -> Value {
+        json!({"json": value.to_string()})
+    }
+
+    /// EVL-02: an object is evaluated by reference, read in the page, and
+    /// the remote objects are released.
     #[tokio::test]
-    async fn object_result_is_read_by_value_and_released() {
+    async fn object_result_is_read_in_the_page_and_released() {
         // Given a page where the expression is a plain object
         let mock = spawn_recording_mock().await;
         mock.respond_with("Runtime.evaluate", |_| {
             json!({"result": {"result": {"type": "object", "className": "Object", "description": "Object", "objectId": "o1"}}})
         });
-        mock.respond_with(
-            "Runtime.callFunctionOn",
-            |_| json!({"result": {"result": {"type": "object", "value": {"a": 1}}}}),
-        );
+        mock.respond_with("Runtime.callFunctionOn", |_| {
+            read_reply(&json_answer(&json!({"a": 1})))
+        });
         let handler = mock_handler(mock.http_port);
         // When evaluate_js runs
         let reply = EvaluateJsTool::handle(
@@ -521,10 +513,9 @@ mod tests {
         mock.respond_with("Runtime.evaluate", move |_| evaluated.clone());
         let properties = json!({"result": case["getProperties"].clone()});
         mock.respond_with("Runtime.getProperties", move |_| properties.clone());
-        mock.respond_with(
-            "Runtime.callFunctionOn",
-            |_| json!({"result": {"result": {"type": "object", "value": {"a": 5}}}}),
-        );
+        mock.respond_with("Runtime.callFunctionOn", |_| {
+            read_reply(&json_answer(&json!({"a": 5})))
+        });
         let handler = mock_handler(mock.http_port);
         let session = handler.session(None).await.unwrap();
         let debugger = session.debugger_state(None).unwrap();
@@ -589,7 +580,7 @@ mod tests {
     /// is `null`, is described as the page says it reads.
     #[tokio::test]
     async fn a_date_is_its_json_form() {
-        let valid = json!({"__bcm_class__": "Date", "__bcm_value__": "1970-01-01T00:00:00.000Z"});
+        let valid = json!({"json": "\"1970-01-01T00:00:00.000Z\"", "class": "Date"});
         for (described, measured, form, expected) in [
             (
                 "Thu Jan 01 1970 01:00:00 GMT+0100 (Central European Standard Time)",
@@ -599,7 +590,7 @@ mod tests {
             ),
             (
                 "Invalid Date",
-                json!({"__bcm_class__": "Invalid Date"}),
+                json!({"label": "Invalid Date"}),
                 Value::Null,
                 "Invalid Date",
             ),
@@ -611,10 +602,7 @@ mod tests {
                 "Runtime.evaluate",
                 move |_| json!({"result": {"result": date.clone()}}),
             );
-            mock.respond_with(
-                "Runtime.callFunctionOn",
-                move |_| json!({"result": {"result": {"type": "object", "value": measured.clone()}}}),
-            );
+            mock.respond_with("Runtime.callFunctionOn", move |_| read_reply(&measured));
             let handler = mock_handler(mock.http_port);
             // When evaluate_js returns it
             let args = json!({"expression": "new Date(0)"});
@@ -624,20 +612,19 @@ mod tests {
             // Then the page was asked for its JSON form, which is the value
             let asked = &mock.commands_named("Runtime.callFunctionOn")[0].params;
             assert_eq!(asked["objectId"], "d1");
-            assert_eq!(asked["functionDeclaration"], evaluation::MEASURE);
+            assert_eq!(asked["functionDeclaration"], evaluation::READ);
+            assert_eq!(asked["arguments"][1]["value"], "date");
             let body: Value = serde_json::from_str(&reply_text(&reply)).unwrap();
             let wanted = json!({"value": form, "type": "object", "subtype": "date", "description": expected});
             assert_eq!(body, wanted);
         }
     }
 
-    /// Chrome 158, paused in the debugger: the stack the page is paused in
-    /// comes under the evaluation's own frames, and is left out (it was
-    /// taken for the evaluated code, and `0;\nnull.x` got `line 1, column
-    /// 16`, a place of the script that set the timer). A silent `throw` at
-    /// the top level says how many frames it is.
+    /// 1.1.0 (Chrome 158, paused in the debugger): an error is what Chrome
+    /// reported, without a line and column (the stack the page is paused
+    /// in placed it in another script: #251), and nothing is probed first.
     #[tokio::test]
-    async fn errors_of_a_paused_page_are_placed_in_the_code() {
+    async fn errors_of_a_paused_page_are_what_chrome_reported() {
         // Given what Chrome answered while paused in a function a timer called
         let chrome: Value = serde_json::from_str(include_str!(
             "../../../../tests/fixtures/cdp/runtime-evaluate-paused.json"
@@ -652,29 +639,57 @@ mod tests {
         let session = handler.session(None).await.unwrap();
         let debugger = session.debugger_state(None).unwrap();
         debugger.lock().await.paused_call_frame_id = Some("f1".into());
-        let null =
-            |key: &str| format!("TypeError: Cannot read properties of null (reading '{key}')");
         // When evaluate_js runs code that throws
-        for (code, wanted) in [
-            ("0;\nnull.x", format!("{} (line 2, column 6)", null("x"))),
+        let args = json!({"expression": "0;\nnull.x"});
+        let error = EvaluateJsTool::handle(call("evaluate_js", args), &handler)
+            .await
+            .unwrap_err();
+        // Then the error is what was thrown
+        assert_eq!(
+            error.to_string(),
+            "TypeError: Cannot read properties of null (reading 'x')"
+        );
+        // And the code was the one evaluation
+        let evaluated = mock.commands_named("Runtime.evaluate");
+        assert_eq!(evaluated.len(), 1);
+        assert_eq!(evaluated[0].params["expression"], "0;\nnull.x");
+    }
+
+    /// #270 (Chrome): a value nested deeper than the protocol client's
+    /// parser takes (125 levels: Chrome's reply then held 128) crosses as
+    /// the page's text, and the reply holds it whole; a Map is described
+    /// by the page with its subtype.
+    #[tokio::test]
+    async fn deep_values_and_maps_are_read_in_the_page() {
+        let deep = format!("{}7{}", "[".repeat(300), "]".repeat(300));
+        for (subtype, answer, wanted) in [
+            ("array", json!({"json": deep}), format!("\"value\": {deep}")),
             (
-                "const f = () => null.y;\n\nf()",
-                format!("{} (line 1, column 22)", null("y")),
+                "map",
+                json!({"label": "Map(2)"}),
+                "\"description\": \"Map(2)\"".into(),
             ),
         ] {
-            let args = json!({"expression": code});
-            let error = EvaluateJsTool::handle(call("evaluate_js", args), &handler)
+            // Given a page where the expression gives such an object
+            let mock = spawn_recording_mock().await;
+            let object = json!({"type": "object", "subtype": subtype, "objectId": "o1"});
+            mock.respond_with(
+                "Runtime.evaluate",
+                move |_| json!({"result": {"result": object.clone()}}),
+            );
+            mock.respond_with("Runtime.callFunctionOn", move |_| read_reply(&answer));
+            let handler = mock_handler(mock.http_port);
+            // When evaluate_js returns it
+            let args = json!({"expression": "x"});
+            let reply = EvaluateJsTool::handle(call("evaluate_js", args), &handler)
                 .await
-                .unwrap_err();
-            // Then the error is placed in the code
-            assert_eq!(error.to_string(), wanted);
+                .unwrap();
+            // Then the page was asked with its subtype, and its answer is the reply
+            let asked = &mock.commands_named("Runtime.callFunctionOn")[0].params;
+            assert_eq!(asked["arguments"][1]["value"], subtype);
+            let text = reply_text(&reply);
+            assert!(text.contains(&wanted), "{}", &text[..text.len().min(200)]);
         }
-        // And the frames under an evaluation were asked with a silent throw
-        let probe = &mock.commands_named("Runtime.evaluate")[0].params;
-        assert_eq!(
-            (&probe["expression"], &probe["silent"]),
-            (&json!("throw 0"), &json!(true))
-        );
     }
 
     /// #245: code with a top-level `await` runs as an async function while
@@ -764,7 +779,7 @@ mod tests {
             json!({"result": {"result": {"type": "object", "className": "Navigator", "description": "Navigator", "objectId": "o1"}}})
         });
         mock.respond_with("Runtime.callFunctionOn", |_| {
-            json!({"result": {"result": {"type": "object", "value": {"__bcm_class__": "Navigator", "__bcm_value__": {}}}}})
+            read_reply(&json!({"json": "{}", "class": "Navigator"}))
         });
         let handler = mock_handler(mock.http_port);
         let reply = EvaluateJsTool::handle(
@@ -789,7 +804,7 @@ mod tests {
             json!({"result": {"result": {"type": "object", "className": "Object", "description": "Object", "objectId": "o1"}}})
         });
         mock.respond_with("Runtime.callFunctionOn", |_| {
-            json!({"result": {"result": {"type": "object", "value": {"__bcm_too_large__": 25_000_000}}}})
+            read_reply(&json!({"chars": 25_000_000}))
         });
         let handler = mock_handler(mock.http_port);
         let args = json!({"expression": "big"});
@@ -854,7 +869,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(
             error.to_string(),
-            "ReferenceError: x_not_defined is not defined (line 1, column 1)"
+            "ReferenceError: x_not_defined is not defined"
         );
         assert_eq!(mock.commands_named("Runtime.releaseObjectGroup").len(), 2);
     }

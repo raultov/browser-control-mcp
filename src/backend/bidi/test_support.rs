@@ -59,6 +59,12 @@ pub(crate) fn evaluate_success(remote: Value) -> Value {
     json!({"type": "success", "result": {"type": "success", "result": remote, "realm": "r1"}})
 }
 
+/// The `script.callFunction` success message of `evaluation::READ` when
+/// the page gave `answer` (one string).
+pub(crate) fn read_answer(answer: &Value) -> Value {
+    evaluate_success(json!({"type": "string", "value": answer.to_string()}))
+}
+
 /// `value` as a BiDi remote value, so a mock can answer a `util::js`
 /// snippet with the plain JSON the page would return.
 pub(crate) fn remote(value: &Value) -> Value {

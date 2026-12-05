@@ -337,7 +337,6 @@ pub(crate) async fn evaluate_js(params: CallToolRequestParams, handler: &McpHand
     let (session, id, tab) = target(handler, &ids).await?;
     let run = page::Run {
         user_gesture: args.user_gesture == Some(true),
-        paused: super::debugger::is_paused(&session, &id).await,
     };
     let call = async {
         Ok(page::evaluate_js(&tab.tab, &args.expression, run)
@@ -2848,7 +2847,7 @@ mod tests {
     }
 
     /// AUD-EV-12 (Firefox): an object result is held by reference and
-    /// measured in the page; one over the limit is described, never sent
+    /// read in the page; one over the limit is described, never sent
     /// whole, and the reference is released.
     #[tokio::test]
     async fn large_objects_are_measured_in_the_page() {
@@ -2858,7 +2857,7 @@ mod tests {
             evaluate_success(json!({"type": "array", "handle": "h1"}))
         });
         mock.bidi().respond_with("script.callFunction", |_| {
-            evaluate_success(ts::remote(&json!({"__bcm_too_large__": 25_000_000})))
+            ts::read_answer(&json!({"chars": 25_000_000}))
         });
         let handler = ts::handler(&mock);
         // When evaluate_js runs
@@ -2881,11 +2880,13 @@ mod tests {
         assert_eq!(sent["serializationOptions"]["maxObjectDepth"], 0);
         let read = &mock.bidi().commands_named("script.callFunction")[0].params;
         assert_eq!(read["this"], json!({"handle": "h1"}));
-        assert!(
-            read["functionDeclaration"]
-                .as_str()
-                .unwrap()
-                .contains("JSON.stringify")
+        assert_eq!(
+            read["functionDeclaration"],
+            crate::handler::evaluation::READ
+        );
+        assert_eq!(
+            read["arguments"][1],
+            json!({"type": "string", "value": "array"})
         );
         let released = &mock.bidi().commands_named("script.disown")[0].params;
         assert_eq!(released["handles"], json!(["h1"]));
@@ -2965,10 +2966,10 @@ mod tests {
         ts::stop(&handler).await;
     }
 
-    /// AUD-EV-02 (Firefox): an object is read through MEASURE (its JSON
-    /// form, named by its class when not a plain one); ISSUE-88: one
-    /// without a JSON form (a Map) is previewed in the page, and a function
-    /// is described by its source, as on Chrome.
+    /// AUD-EV-02 (Firefox): an object is read through READ (its JSON form,
+    /// named by its class when not a plain one); one without a JSON form
+    /// (a Map) is described by the page, and a function by its source, as
+    /// on Chrome.
     #[tokio::test]
     async fn objects_are_read_as_json_and_named() {
         let mock = MockFirefox::start(false).await.unwrap();
@@ -2982,19 +2983,13 @@ mod tests {
             evaluate_success(json!({"type": kind, "handle": "h1"}))
         });
         mock.bidi().respond_with("script.callFunction", |params| {
-            let declaration = params["functionDeclaration"].as_str().unwrap_or_default();
-            if declaration.contains("JSON.parse(bcmWellFormed(json))") {
-                evaluate_success(ts::remote(
-                    &json!({"__bcm_class__": "URL", "__bcm_value__": "http://a/"}),
-                ))
-            } else if declaration.contains("__bcm_preview__") {
-                evaluate_success(ts::remote(
-                    &json!({"__bcm_preview__": [[1, 2]], "__bcm_class__": "Map(1)"}),
-                ))
-            } else {
-                evaluate_success(
+            let read = params["functionDeclaration"] == crate::handler::evaluation::READ;
+            match (read, params["arguments"][1]["value"].as_str()) {
+                (true, Some("map")) => ts::read_answer(&json!({"label": "Map(1)"})),
+                (true, _) => ts::read_answer(&json!({"json": "\"http://a/\"", "class": "URL"})),
+                (false, _) => evaluate_success(
                     json!({"type": "string", "value": "function foo(a) { return a; }"}),
-                )
+                ),
             }
         });
         let handler = ts::handler(&mock);
@@ -3007,7 +3002,8 @@ mod tests {
         };
         let url = json!({"value": "http://a/", "type": "object", "description": "URL"});
         assert_eq!(body("u").await, url);
-        let map = json!({"value": [[1, 2]], "type": "object", "subtype": "map", "description": "Map(1)", "preview": true});
+        let map =
+            json!({"value": null, "type": "object", "subtype": "map", "description": "Map(1)"});
         assert_eq!(body("m").await, map);
         let function = body("f").await;
         assert_eq!(function["description"], "function foo(a) { return a; }");
@@ -3033,21 +3029,17 @@ mod tests {
             evaluate_success(remote)
         });
         mock.bidi().respond_with("script.callFunction", |params| {
-            let asked = params["functionDeclaration"]
-                .as_str()
-                .is_some_and(|declaration| declaration.contains("JSON.parse(bcmWellFormed(json))"));
-            let answer = match (params["this"]["handle"].as_str(), asked) {
-                (Some("date"), true) => ts::remote(
-                    &json!({"__bcm_class__": "Date", "__bcm_value__": "1970-01-01T00:00:00.000Z"}),
+            let asked = params["functionDeclaration"] == crate::handler::evaluation::READ;
+            let date = json!({"json": "\"1970-01-01T00:00:00.000Z\"", "class": "Date"});
+            match (params["this"]["handle"].as_str(), asked) {
+                (Some("date"), true) => ts::read_answer(&date),
+                (Some("proxy"), true) => ts::read_answer(&json!({"json": "{\"a\":1}"})),
+                (Some("nodes"), true) => ts::read_answer(&json!({"label": "NodeList(2)"})),
+                (Some("regexp"), false) => evaluate_success(
+                    json!({"type": "regexp", "value": {"pattern": "x", "flags": "g"}}),
                 ),
-                (Some("proxy"), true) => ts::remote(&json!({"a": 1})),
-                (Some("nodes"), true) => ts::remote(&json!({"__bcm_class__": "NodeList(2)"})),
-                (Some("regexp"), false) => {
-                    json!({"type": "regexp", "value": {"pattern": "x", "flags": "g"}})
-                }
-                _ => json!({"type": "string", "value": "read the wrong way"}),
-            };
-            evaluate_success(answer)
+                _ => evaluate_success(json!({"type": "string", "value": "read the wrong way"})),
+            }
         });
         let handler = ts::handler(&mock);
         let body = async |expression: &str| -> Value {

@@ -131,12 +131,17 @@ implements the semantic operations with its own protocol.
   or `outcome_matrix.py` for a way a request ends or a kind of request) in
   the same commit: a bug of this family is a missing cell.
 - **A value's JSON form is the page's.** `evaluate_js` asks the page
-  (`handler::evaluation::MEASURE`) for an object's JSON form whatever its
+  (`handler::evaluation::READ`) for an object's JSON form whatever its
   kind, and `evaluation::reading` is the one rule both browsers follow for
-  the kinds previewed or described instead: a list of kinds kept per
+  the kinds the browser describes instead: a list of kinds kept per
   browser left a `Date` and a `Proxy` without the value `JSON.stringify`
-  gives (#88, #246). `evaluate_on_call_frame` reads a value the same way:
-  on Firefox its debugger's grip only previews one (`backend/bidi/frame_value.rs`).
+  gives (#88, #246). The form crosses the connection as one string and
+  the reply holds it as it is, never parsed into a tree (#270: the
+  protocol clients' parsers stop at 128 levels). A value without a form
+  is described, not previewed (1.1.0: the previews were the family of
+  #252, #258, #264, and the agent's code converts a Map with `[...map]`).
+  `evaluate_on_call_frame` reads a value the same way: on Firefox its
+  debugger's grip only previews one (`backend/bidi/frame_value.rs`).
   A kind of value adds its cell to `tests/differential/value_matrix.py`
   (also run with `--paused`) in the same commit.
 

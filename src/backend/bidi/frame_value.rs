@@ -1,8 +1,7 @@
 //! The value of an evaluation in a paused frame on Firefox
-//! (`evaluate_on_call_frame`), read as `evaluate_js` reads one: the JSON
-//! form or the preview of an object is asked of the page, by the rule both
-//! browsers follow ([`evaluation::reading`]), and a long string is fetched
-//! whole.
+//! (`evaluate_on_call_frame`), read as `evaluate_js` reads one: an object
+//! is asked of the page ([`evaluation::READ`]), by the rule both browsers
+//! follow ([`evaluation::reading`]), and a long string is fetched whole.
 //!
 //! The debugger answers an evaluation with a grip, which only previews an
 //! object: its first ten properties or items, a nested object as its
@@ -37,27 +36,30 @@ impl Console<'_> {
         text.map_err(|e| super::rdp_protocol_error("substring", &e))
     }
 
-    /// What the page function `declaration` answers for the object `actor`
-    /// holds, as JSON: `None` when it threw, or answered what has no JSON
-    /// form (a window, which the caller then describes).
-    async fn call(&self, actor: &str, declaration: &str) -> Result<Option<Value>, BackendError> {
-        let text = read_text(declaration);
-        let evaluated = self.thread.evaluate_on_object(actor, &text).await;
+    /// The text the page function `declaration` answers for the object
+    /// `actor` holds: `None` when it threw or answered no text.
+    async fn call(&self, actor: &str, declaration: &str) -> Result<Option<String>, BackendError> {
+        let evaluated = self.thread.evaluate_on_object(actor, declaration).await;
         let evaluated = evaluated.map_err(|e| super::rdp_protocol_error("evaluateJSAsync", &e))?;
         if evaluated.exception.is_some() {
             return Ok(None);
         }
-        let json = self.text(&evaluated.result).await?;
-        Ok(json.and_then(|json| serde_json::from_str(&json).ok()))
+        self.text(&evaluated.result).await
     }
 }
 
-/// The expression that runs the page function `declaration` on the object
-/// bound as `_self`: its answer crosses as its JSON text, which a grip
-/// cuts nothing of but its length (fetched, see `Console::text`).
-fn read_text(declaration: &str) -> String {
+/// The expression that runs [`evaluation::READ`] on the object bound as
+/// `_self`, of Chrome's `subtype`: its answer is text, which a grip cuts
+/// nothing of but its length (fetched, see `Console::text`).
+fn read_text(subtype: Option<&str>) -> String {
     let limit = evaluation::EVAL_MAX_CHARS;
-    format!("JSON.stringify(({declaration}).call(_self, {limit}))")
+    let subtype = serde_json::to_string(&subtype).unwrap_or_else(|_| "null".into());
+    format!("({}).call(_self, {limit}, {subtype})", evaluation::READ)
+}
+
+/// The expression that gives the source of the function bound as `_self`.
+fn source_text() -> String {
+    format!("({}).call(_self)", super::page::DESCRIBE_FUNCTION)
 }
 
 /// The shared result for the grip an evaluation in a frame gave: what its
@@ -69,17 +71,12 @@ pub(crate) async fn read(console: &Console<'_>, grip: &Value) -> Result<Evaluati
             text.map(|text| Evaluation::json("string", None, json!(text)))
         }
         Held::Function(actor) => {
-            let source = console.call(actor, super::page::DESCRIBE_FUNCTION).await?;
-            let source = source.as_ref().and_then(Value::as_str);
-            source.map(|source| Evaluation::described("function", None, source))
+            let source = console.call(actor, &source_text()).await?;
+            source.map(|source| Evaluation::described("function", None, &source))
         }
-        Held::Object {
-            actor,
-            subtype,
-            declaration,
-        } => {
-            let json = console.call(actor, declaration).await?;
-            json.map(|json| evaluation::from_measured("object", subtype, json))
+        Held::Object { actor, subtype } => {
+            let read = console.call(actor, &read_text(subtype)).await?;
+            read.and_then(|read| evaluation::from_read("object", subtype, &read))
         }
         Held::Described => None,
     };
@@ -90,18 +87,17 @@ pub(crate) async fn read(console: &Console<'_>, grip: &Value) -> Result<Evaluati
 mod tests {
     use super::*;
 
-    /// A read runs the page function on the object bound as `_self`, and
-    /// asks for its JSON text within the reply's limit.
+    /// A read runs the page function on the object bound as `_self`, with
+    /// the reply's limit and the object's subtype; its answer is text.
     #[test]
-    fn a_read_runs_the_function_on_self_and_asks_for_its_json() {
-        // Given the page function that measures an object
-        // When the expression that reads an object with it is built
-        let text = read_text(evaluation::MEASURE);
-        // Then the function runs on `_self`, and its answer is JSON text
-        assert!(
-            text.starts_with("JSON.stringify((function (limit) {"),
-            "{text}"
-        );
-        assert!(text.ends_with(").call(_self, 100000))"), "{text}");
+    fn a_read_runs_the_function_on_self() {
+        // When the expressions that read a Map and a plain object are built
+        let map = read_text(Some("map"));
+        let plain = read_text(None);
+        // Then READ runs on `_self` with the limit and the subtype
+        assert!(map.starts_with("(function (limit, subtype) {"), "{map}");
+        assert!(map.ends_with(").call(_self, 100000, \"map\")"), "{map}");
+        assert!(plain.ends_with(").call(_self, 100000, null)"), "{plain}");
+        assert!(source_text().ends_with(").call(_self)"));
     }
 }

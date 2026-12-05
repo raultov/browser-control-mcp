@@ -41,6 +41,12 @@ CHANGED_BY_DESIGN = {
          "(documented); the popup of a popup is recorded like any popup once attached",
     188: "code over 64 KB runs once as written: the browser's error is the answer, with a note on the limit "
          "(a second run after a runtime error would run the code before it twice)",
+    221: "1.1.0: an evaluate_js error is what the browser reported, without a line and column (they pointed into "
+         "the server's wrapper as often as into the code); the script checks the position",
+    252: "1.1.0: a Map or a Set is described (`Map(1)`, value null), no longer previewed; the script checks "
+         "the Date inside the preview",
+    264: "1.1.0: an Error or a Map is described (`Error: m`, `Map(1)`, value null), no longer previewed; "
+         "the script wants a preview",
     105: "the redirected request is still sent under --local; the tab is checked where it ended and "
          "sent back to about:blank, which the script's 0-requests criterion does not see",
     108: "Firefox's offline emulation fails mocked routes; documented, and set_offline and mock_route say so",

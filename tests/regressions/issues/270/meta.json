@@ -1,0 +1,12 @@
+{
+ "number": 270,
+ "title": "evaluate_js: an array nested 125 deep (Chrome) or 63 deep (Firefox) returns value null or times out",
+ "family": "other",
+ "command": [
+  "repro_eval_deep_array.py",
+  "124",
+  "125"
+ ],
+ "bug_regex": "BUG: evaluate_js of a 125-deep array does not return what JSON.stringify gives",
+ "exit_on_bug": true
+}

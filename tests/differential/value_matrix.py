@@ -5,17 +5,18 @@ JSON form of the result, what `JSON.stringify` gives, and `null` with a
 description when there is none. Each browser hands a result over in its
 own protocol's kinds (CDP subtypes, WebDriver BiDi types), and the issues
 about them were found one kind at a time: a Map, a Set and an Error (#88),
-then a Date (#246), with a Proxy and an array-like behind it, then a Date
-inside a Map's preview (#252), then a revoked Proxy inside one, which
-throws when read (#258), then an Error or a Map whose own getter throws
-at the root of the preview (#264), and a lone surrogate (half of a pair),
-which Chrome refuses to hand over inside an object and the protocol
-clients could not read at all (#262). Here the page is the oracle: for each kind
-with a JSON form, `value` must be what `JSON.stringify` gives in that page,
-held alone and as the item of a Map and of a Set (previewed, each item its
-JSON form), and the rest of the reply the same on both browsers; a kind
-without one must be described, or previewed. A cell a browser cannot
-answer is skipped, saying why (each in the README).
+then a Date (#246), with a Proxy and an array-like behind it, then the
+previews of 1.0 (#252, #258, #264: a Map, a Set, a typed array, an Error
+or a cycle was previewed until 1.1.0, and is described since), a lone
+surrogate (half of a pair), which Chrome refuses to hand over inside an
+object and the protocol clients could not read at all (#262), and a value
+nested deeper than their parsers took (#270). Here the page is the oracle:
+for each kind with a JSON form, `value` must be what `JSON.stringify`
+gives in that page, and the rest of the reply the same on both browsers;
+a kind without one must be described, with the same words on both but
+for what `JSON.stringify` threw (each browser words its own errors). A
+cell a browser cannot answer is skipped, saying why (each in the
+README).
 
 With --paused the same kinds are returned by evaluate_on_call_frame, in a
 frame of a page paused on a breakpoint: Firefox answers it on another
@@ -74,6 +75,12 @@ JSON_FORM = {
     "many-items": ("Array.from({length: 40}, (_, i) => i)", {"type": "object", "subtype": "array"}),
     "nested": ("({a: {b: {c: [1, {d: 2}]}}})", {"type": "object"}),
     "long-string-inside": ("({s: 'x'.repeat(30000)})", {"type": "object"}),
+    # Deeper than the protocol clients' parsers took (#270: 125 levels on
+    # Chrome, 63 on Firefox); this client's own parser takes about 1000.
+    "deep-array": ("(() => { let a = [7]; for (let i = 1; i < 150; i++) a = [a]; return a; })()",
+                   {"type": "object", "subtype": "array"}),
+    "deep-object": ("(() => { let o = {v: 7}; for (let i = 1; i < 500; i++) o = {c: o}; return o; })()",
+                    {"type": "object"}),
 }
 
 # Each kind without a JSON form: the expression and the whole reply.
@@ -99,58 +106,52 @@ OTHER = {
                         {"value": None, "type": "object", "subtype": "array", "description": "HTMLCollection(1)"}),
     "window": ("window", {"value": None, "type": "object", "description": "Window"}),
     "weak-map": ("new WeakMap()", {"value": None, "type": "object", "subtype": "weakmap", "description": "WeakMap"}),
-    "map": ("new Map([[1, {a: 2}]])", {"value": [[1, {"a": 2}]], "type": "object", "subtype": "map",
-                                       "description": "Map(1)", "preview": True}),
-    "set": ("new Set([1, 'a'])", {"value": [1, "a"], "type": "object", "subtype": "set",
-                                  "description": "Set(2)", "preview": True}),
-    "typed-array": ("new Uint8Array([1, 2])", {"value": [1, 2], "type": "object", "subtype": "typedarray",
-                                               "description": "Uint8Array(2)", "preview": True}),
+    "map": ("new Map([[1, {a: 2}]])", {"value": None, "type": "object", "subtype": "map", "description": "Map(1)"}),
+    "set": ("new Set([1, 'a'])", {"value": None, "type": "object", "subtype": "set", "description": "Set(2)"}),
+    "typed-array": ("new Uint8Array([1, 2])", {"value": None, "type": "object", "subtype": "typedarray",
+                                               "description": "Uint8Array(2)"}),
+    "error": ("new TypeError('bad')", {"value": None, "type": "object", "subtype": "error",
+                                       "description": "TypeError: bad"}),
+    # What JSON.stringify throws on is described with what it threw
+    # (compared as "(JSON.stringify threw)": each browser words its own).
     "cycle": ("(() => { const o = {n: 1}; o.self = o; return o; })()",
-              {"value": {"n": 1, "self": "[Circular]"}, "type": "object", "description": "Object", "preview": True}),
-    "bigint-inside": ("({n: 1n})", {"value": {"n": "1n"}, "type": "object", "description": "Object", "preview": True}),
-    # A part that throws when read is "[Thrown: <the browser's message>]"
-    # (compared as "[Thrown]": each browser words its own errors).
+              {"value": None, "type": "object", "description": "Object (JSON.stringify threw)"}),
+    "bigint-inside": ("({n: 1n})", {"value": None, "type": "object", "description": "Object (JSON.stringify threw)"}),
     "getter-throws": ("({get g() { throw new Error('no'); }})",
-                      {"value": {"g": "[Thrown]"}, "type": "object", "description": "Object", "preview": True}),
-    "revoked-proxy": (REVOKED, {"value": None, "type": "object", "subtype": "proxy", "description": "Proxy"}),
+                      {"value": None, "type": "object", "description": "Object (JSON.stringify threw)"}),
+    "revoked-proxy": (REVOKED, {"value": None, "type": "object", "subtype": "proxy",
+                                "description": "Proxy (JSON.stringify threw)"}),
     "revoked-in-object": ("({p: %s})" % REVOKED,
-                          {"value": {"p": "[Thrown]"}, "type": "object", "description": "Object", "preview": True}),
-    "revoked-in-array": ("[%s]" % REVOKED, {"value": ["[Thrown]"], "type": "object", "subtype": "array",
-                                            "description": "Array(1)", "preview": True}),
-    "revoked-in-map": ("new Map([['p', %s]])" % REVOKED, {"value": [["p", "[Thrown]"]], "type": "object",
-                                                          "subtype": "map", "description": "Map(1)", "preview": True}),
-    "revoked-in-set": ("new Set([%s])" % REVOKED, {"value": ["[Thrown]"], "type": "object", "subtype": "set",
-                                                   "description": "Set(1)", "preview": True}),
-    # A getter of the value itself that throws (#264): the rest is read,
-    # and a Map, a Set or a typed array through the built-in accessors.
+                          {"value": None, "type": "object", "description": "Object (JSON.stringify threw)"}),
+    "revoked-in-array": ("[%s]" % REVOKED, {"value": None, "type": "object", "subtype": "array",
+                                            "description": "Array(1) (JSON.stringify threw)"}),
+    "revoked-in-map": ("new Map([['p', %s]])" % REVOKED,
+                       {"value": None, "type": "object", "subtype": "map", "description": "Map(1)"}),
+    "revoked-in-set": ("new Set([%s])" % REVOKED,
+                       {"value": None, "type": "object", "subtype": "set", "description": "Set(1)"}),
+    # A getter of the value itself that throws (#264): the description is
+    # read through the built-in accessors, and a read that throws gives
+    # the class alone.
     "error-stack-throws": ("(() => { const e = new Error('m'); Object.defineProperty(e, 'stack', "
                            "{get() { throw new Error('st'); }}); return e; })()",
-                           {"value": {"name": "Error", "message": "m", "stack": "[Thrown]"}, "type": "object",
-                            "subtype": "error", "description": "Error: m", "preview": True}),
+                           {"value": None, "type": "object", "subtype": "error", "description": "Error: m"}),
     "error-message-throws": ("(() => { const e = new Error('m'); Object.defineProperty(e, 'message', "
-                             "{get() { throw new Error('mm'); }}); Object.defineProperty(e, 'stack', {value: 'S'}); "
-                             "return e; })()",
-                             {"value": {"name": "Error", "message": "[Thrown]", "stack": "S"}, "type": "object",
-                              "subtype": "error", "description": "Error: [Thrown: mm]", "preview": True}),
+                             "{get() { throw new Error('mm'); }}); return e; })()",
+                             {"value": None, "type": "object", "subtype": "error", "description": "Error"}),
     "map-size-throws": ("(() => { class M extends Map { get size() { throw new Error('sz'); } } "
                         "return new M([[1, 2]]); })()",
-                        {"value": [[1, 2]], "type": "object", "subtype": "map", "description": "Map(1)", "preview": True}),
+                        {"value": None, "type": "object", "subtype": "map", "description": "Map(1)"}),
     "set-iterator-throws": ("(() => { class S extends Set { [Symbol.iterator]() { throw new Error('it'); } } "
                             "return new S([1]); })()",
-                            {"value": [1], "type": "object", "subtype": "set", "description": "Set(1)", "preview": True}),
+                            {"value": None, "type": "object", "subtype": "set", "description": "Set(1)"}),
     "typed-length-throws": ("(() => { class U extends Uint8Array { get length() { throw new Error('ln'); } } "
                             "return new U([1, 2]); })()",
-                            {"value": [1, 2], "type": "object", "subtype": "typedarray", "description": "U(2)",
-                             "preview": True}),
+                            {"value": None, "type": "object", "subtype": "typedarray", "description": "U(2)"}),
     "constructor-throws": ("({a: 1n, get constructor() { throw new Error('c'); }})",
-                           {"value": {"a": "1n", "constructor": "[Thrown]"}, "type": "object", "description": "Object",
-                            "preview": True}),
+                           {"value": None, "type": "object", "description": "Object (JSON.stringify threw)"}),
     # A lone surrogate is U+FFFD, inside an object and alone (#262).
     "lone-surrogate-inside": ("['x\\ud83dy', {k: 'p\\udfffq'}]",
                               {"value": ["x\ufffdy", {"k": "p\ufffdq"}], "type": "object", "subtype": "array"}),
-    "lone-surrogate-in-map": ("new Map([['a\\ud800', 1]])",
-                              {"value": [["a\ufffd", 1]], "type": "object", "subtype": "map", "description": "Map(1)",
-                               "preview": True}),
     "lone-surrogate": ("'a\\ud800b'", {"value": "a\ufffdb", "type": "string"}),
 }
 
@@ -172,15 +173,12 @@ PAUSED_GAPS = {
 BREAK_LINE = 5
 
 
-def thrown(value):
-    """`value` with each "[Thrown: ...]" as "[Thrown]"."""
-    if isinstance(value, str) and value.startswith("[Thrown: "):
-        return "[Thrown]"
-    if isinstance(value, list):
-        return [thrown(item) for item in value]
-    if isinstance(value, dict):
-        return {key: thrown(item) for key, item in value.items()}
-    return value
+def thrown(reply):
+    """`reply` with what JSON.stringify threw left out of its description."""
+    description = reply.get("description")
+    if isinstance(description, str) and " (JSON.stringify threw: " in description:
+        return dict(reply, description=description.split(" (JSON.stringify threw: ")[0] + " (JSON.stringify threw)")
+    return reply
 
 
 def evaluate(server, expression, tool="evaluate_js"):
@@ -214,15 +212,6 @@ def cells(server, tool):
         yield kind, expression, wanted
     for kind, (expression, reply) in OTHER.items():
         yield kind, expression, lambda reply=reply: reply
-    # The same kinds as the item of a preview, which holds its JSON form.
-    for holder, wrap in (("Map", "new Map([['k', %s]])"), ("Set", "new Set([%s])")):
-        for kind, (expression, _) in JSON_FORM.items():
-            held = wrap % expression
-            def wanted(held=held, holder=holder):
-                said = evaluate(server, "JSON.stringify(Array.from(%s))" % held, tool)
-                return {"value": json.loads(said["value"]), "type": "object", "subtype": holder.lower(),
-                        "description": holder + "(1)", "preview": True}
-            yield "in-%s-%s" % (holder.lower(), kind), held, wanted
 
 
 def main():

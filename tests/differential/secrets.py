@@ -55,7 +55,7 @@ EVALUATIONS = {
     "attribute of JSON": "(d => { d.setAttribute('t', JSON.stringify({p: %s})); return d.outerHTML })(document.createElement('div'))" % V,
     "attribute of JSON x2": "(d => { d.setAttribute('t', JSON.stringify(JSON.stringify({p: %s}))); return d.outerHTML })(document.createElement('div'))" % V,
     "object": "({p: %s, list: [%s]})" % (V, V),
-    "Map preview": "new Map([['p', %s]])" % V,
+    "Map entries": "[...new Map([['p', %s]])]" % V,
     "Error object": "new Error(%s)" % V,
     "function source": "new Function('return ' + JSON.stringify(%s))" % V,
 }

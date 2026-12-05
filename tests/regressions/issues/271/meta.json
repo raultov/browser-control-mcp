@@ -1,0 +1,11 @@
+{
+ "number": 271,
+ "title": "evaluate_js: an array nested 150 deep returns value null after 10 s; DevTools MCP returns it",
+ "family": "other",
+ "command": [
+  "repro_eval_deep_array.py",
+  "150"
+ ],
+ "bug_regex": "BUG: evaluate_js of a 150-deep array does not return what JSON.stringify gives",
+ "exit_on_bug": true
+}

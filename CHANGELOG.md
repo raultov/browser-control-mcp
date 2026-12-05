@@ -10,8 +10,32 @@ from a copy of its code: entries describe the differences from that release.
 
 ## [Unreleased]
 
+### Changed
+
+- `evaluate_js` and `evaluate_on_call_frame`: a value without a JSON form
+  is described, no longer previewed. A Map, a Set, a typed array and an
+  Error have `value: null` and a `description` as Chrome names them
+  (`Map(2)`, `Uint8Array(3)`, `TypeError: bad`), and an object
+  `JSON.stringify` throws on (a cycle, a BigInt inside, a getter that
+  throws, a revoked `Proxy` inside) its class and what it threw
+  (`Object (JSON.stringify threw: TypeError: ...)`). The reply no longer
+  has `preview`. Return `[...map]`, `Object.fromEntries(map)` or
+  `e.message` for their contents.
+- `evaluate_js`: an error is what the browser reported, without the line
+  and column the server added: they pointed into its own wrapper as often
+  as into the code (#221, #229, #251).
+- `evaluate_js` and `evaluate_on_call_frame`: `value` is the page's
+  `JSON.stringify` text as it is, compact, inside the pretty reply.
+- README: semantic versioning covers the fields of the replies.
+
 ### Fixed
 
+- `evaluate_js` and `evaluate_on_call_frame`: a value nested more than
+  124 levels deep on Chrome, or 62 on Firefox, gave `value: null` after
+  10 s, or failed after 10 s: the protocol clients' JSON parser takes 128
+  levels in a message, and Firefox's protocol spends two a level. The
+  page's JSON form now crosses as one string, and the reply holds it as
+  it is, at any depth (#270, #271).
 - `snapshot`, and every tool that gives refs: once 64 other tabs had refs
   and closed, a tab's numbering restarted at `e1`, and a ref of its
   earlier page clicked an element of the next one. A tab's numbering, and
@@ -21,6 +45,11 @@ from a copy of its code: entries describe the differences from that release.
   page, as `snapshot` gives it (`iframe >>> label`, a ref of the page's
   numbering); one in a frame of another origin is named by its opening
   tag alone (#272).
+
+### Added
+
+- `tests/differential/value_matrix.py` adds an array nested 150 levels
+  deep and an object nested 500 levels deep, and an Error.
 
 ## [1.0.5] - 2026-12-04
 

@@ -9,7 +9,7 @@ use crate::handler::cdp_domains::input::fill_input::inserted_as_text;
 use crate::handler::cdp_domains::input::keys;
 use crate::handler::cdp_domains::page::navigate::HistoryStep;
 use crate::handler::cdp_domains::page::wait_for::CheckError;
-use crate::handler::evaluation::{self, Evaluation, Reading, exception_message};
+use crate::handler::evaluation::{self, Evaluation, Reading};
 use crate::handler::interruption::Interruption;
 use crate::handler::navigation::{LOAD_TIMEOUT, NOT_LOADED_NOTE, NavigationOutcome, load_before};
 use bidi_browser_lite::bidi_lite::error::codes;
@@ -384,7 +384,7 @@ async fn evaluate_raw(tab: &Tab, expression: &str, ownership: &str) -> Result<Va
 }
 
 /// Evaluates `expression`, returning its value as plain JSON; a thrown
-/// exception is an error with its text and 1-based position (spike H4).
+/// exception is an error with its text (spike H4).
 pub(crate) async fn evaluate(tab: &Tab, expression: &str) -> Result<Value, BackendError> {
     let reply = evaluate_raw(tab, expression, "none").await?;
     outcome(&reply)
@@ -395,9 +395,6 @@ pub(crate) async fn evaluate(tab: &Tab, expression: &str) -> Result<Value, Backe
 pub(crate) struct Run {
     /// With user activation, as after a click (#121).
     pub(crate) user_gesture: bool,
-    /// The page is paused in the debugger: Firefox lists the stack it is
-    /// paused in under the evaluation's own ([`frames_below`]).
-    pub(crate) paused: bool,
 }
 
 /// `evaluate_js`: [`evaluate_once`], as an async function
@@ -411,14 +408,14 @@ pub(crate) async fn evaluate_js(
     run: Run,
 ) -> Result<Evaluation, BackendError> {
     let form = crate::util::js::async_form(expression);
-    let wrapped = form.awaits.then_some(&form);
-    let code = wrapped.map_or(expression, |form| form.wrapped.as_str());
-    let outcome = evaluate_once(tab, code, run, &form).await;
-    // A position in the server's wrapper (#221), or past the expression
-    // (Firefox's own, ISSUE-88), is not the agent's code's.
+    let code = match form.awaits {
+        true => form.wrapped.as_str(),
+        false => expression,
+    };
+    let outcome = evaluate_once(tab, code, run).await;
     outcome.map_err(|error| match error {
         BackendError::InvalidArgument(text) => {
-            BackendError::InvalidArgument(evaluation::error_text(&text, expression, wrapped))
+            BackendError::InvalidArgument(evaluation::error_text(&text, expression))
         }
         other => other,
     })
@@ -426,19 +423,13 @@ pub(crate) async fn evaluate_js(
 
 /// One `script.evaluate`: the result in the shared shape, or the exception
 /// as an error worded as on Chrome. An object is held by reference (a
-/// handle, without its contents) and read by value only when its JSON form
-/// fits ([`evaluation::MEASURE`]): a large one would cross the connection
-/// whole. With `run.user_gesture` the page gets user activation, as after a
-/// click (`userActivation`; Firefox 160+ no longer clears an earlier one
-/// when it is false); the server's own evaluations never ask for it. An
-/// exception is placed in `form`'s code ([`exception_place`]), above the
-/// stack a paused page stopped in.
-async fn evaluate_once(
-    tab: &Tab,
-    expression: &str,
-    run: Run,
-    form: &crate::util::top_level_await::AsyncForm,
-) -> Result<Evaluation, BackendError> {
+/// handle, without its contents) and read in the page
+/// ([`evaluation::READ`]): its JSON form crosses the connection as one
+/// string, and only when it fits. With `run.user_gesture` the page gets
+/// user activation, as after a click (`userActivation`; Firefox 160+ no
+/// longer clears an earlier one when it is false); the server's own
+/// evaluations never ask for it.
+async fn evaluate_once(tab: &Tab, expression: &str, run: Run) -> Result<Evaluation, BackendError> {
     let mut params = json!({
         "expression": expression,
         "target": tab.script_target(),
@@ -454,11 +445,7 @@ async fn evaluate_once(
         .await?
         .map(|reply| reply.result.unwrap_or(Value::Null))
         .map_err(|e| evaluation_error(&e))?;
-    let below = match run.paused && is_exception(&reply) {
-        true => frames_below(tab).await,
-        false => 0,
-    };
-    let outcome = match thrown_in(&reply, Some(form), below) {
+    let outcome = match thrown(&reply) {
         Ok(()) => measured(tab, &reply["result"]).await,
         Err(error) => Err(error),
     };
@@ -563,27 +550,31 @@ fn reading_of(kind: &str) -> Reading {
     }
 }
 
-/// The shared result for `remote`, read by value when it is held by a
-/// handle: an object through [`evaluation::MEASURE`] (its JSON form, as
-/// on Chrome) or [`evaluation::PREVIEW`], anything else as it is.
+/// The shared result for `remote`, read in the page when it is held by a
+/// handle: an object through [`evaluation::READ`] (its JSON form or what
+/// it is, as on Chrome), anything else as it is.
 async fn measured(tab: &Tab, remote: &Value) -> Result<Evaluation, BackendError> {
     let Some(handle) = remote.get("handle") else {
         return Ok(remote_value::evaluation(remote));
     };
     let kind = remote.get("type").and_then(Value::as_str);
     let reading = kind.map_or(Reading::Described, reading_of);
+    let subtype = kind.and_then(subtype_of);
     // `this` boxes a symbol into an object: its text describes it instead.
     let declaration = match (reading, kind) {
-        (Reading::Json, _) => evaluation::MEASURE,
-        (Reading::Preview, _) => evaluation::PREVIEW,
+        (Reading::Page, _) => evaluation::READ,
         (Reading::Described, Some("symbol")) => DESCRIBE_SYMBOL,
         (Reading::Described, Some("function")) => DESCRIBE_FUNCTION,
         (Reading::Described, _) => RETURN_THIS,
     };
+    let subtype_argument = match subtype {
+        Some(subtype) => json!({"type": "string", "value": subtype}),
+        None => json!({"type": "null"}),
+    };
     let params = json!({
         "functionDeclaration": declaration,
         "this": {"handle": handle},
-        "arguments": [{"type": "number", "value": evaluation::EVAL_MAX_CHARS}],
+        "arguments": [{"type": "number", "value": evaluation::EVAL_MAX_CHARS}, subtype_argument],
         "target": tab.script_target(),
         "awaitPromise": false,
         "resultOwnership": "none",
@@ -597,12 +588,9 @@ async fn measured(tab: &Tab, remote: &Value) -> Result<Evaluation, BackendError>
         let text = read["value"].as_str().unwrap_or(described);
         return Ok(Evaluation::described(described, None, text));
     }
-    let json = remote_value::json_form(read).filter(|_| reading != Reading::Described);
-    let Some(json) = json else {
-        return Ok(remote_value::evaluation(read));
-    };
-    let subtype = kind.and_then(subtype_of);
-    Ok(evaluation::from_measured("object", subtype, json))
+    let answer = read["value"].as_str().filter(|_| reading == Reading::Page);
+    let evaluation = answer.and_then(|answer| evaluation::from_read("object", subtype, answer));
+    Ok(evaluation.unwrap_or_else(|| remote_value::evaluation(read)))
 }
 
 /// What stands for an object of BiDi type `kind` whose read in the page
@@ -639,106 +627,20 @@ pub(crate) fn outcome(reply: &Value) -> Result<Value, BackendError> {
     Ok(remote_value::to_json(&reply["result"]))
 }
 
-/// The exception of a `script.evaluate` reply as an error (Firefox puts
-/// what was thrown in `text`).
+/// The exception of a `script.evaluate` reply as an error: what was
+/// thrown, as Firefox puts it in `text`.
 fn thrown(reply: &Value) -> Result<(), BackendError> {
-    thrown_in(reply, None, 0)
+    if !is_exception(reply) {
+        return Ok(());
+    }
+    let details = &reply["exceptionDetails"];
+    let text = details["text"].as_str().unwrap_or("exception");
+    Err(BackendError::InvalidArgument(text.to_string()))
 }
 
 /// Whether a `script.evaluate` reply is an exception the code threw.
 fn is_exception(reply: &Value) -> bool {
     reply.get("type").and_then(Value::as_str) == Some("exception")
-}
-
-/// The frames of an exception's stack, innermost first, Firefox's own
-/// left out.
-fn stack_frames(details: &Value) -> Vec<&Value> {
-    let frames = details
-        .pointer("/stackTrace/callFrames")
-        .and_then(Value::as_array);
-    let page =
-        |frame: &&Value| !super::watch::is_firefox_own(frame["url"].as_str().unwrap_or_default());
-    frames.into_iter().flatten().filter(page).collect()
-}
-
-/// How many frames Firefox lists under an evaluation's own while the page
-/// is paused in the debugger: those of the stack it is paused in, with
-/// their asynchronous callers, which a `throw` at the top level has under
-/// its one frame. Asked only for an exception of a paused page: the frames
-/// were taken for the evaluated code's (the outermost one is, on a running
-/// page), and an error got the line and column of another script.
-async fn frames_below(tab: &Tab) -> usize {
-    let probe = evaluate_raw(tab, "throw 0", "none").await;
-    let details = probe.as_ref().map(|reply| &reply["exceptionDetails"]);
-    details.map_or(0, |details| stack_frames(details).len().saturating_sub(1))
-}
-
-/// [`thrown`] for the agent's code `form` ran ([`exception_place`]), with
-/// `below` frames of a paused page's stack under it ([`frames_below`]).
-fn thrown_in(
-    reply: &Value,
-    form: Option<&crate::util::top_level_await::AsyncForm>,
-    below: usize,
-) -> Result<(), BackendError> {
-    if !is_exception(reply) {
-        return Ok(());
-    }
-    let details = &reply["exceptionDetails"];
-    let text = details
-        .get("text")
-        .and_then(Value::as_str)
-        .unwrap_or("exception");
-    let (line, column) = exception_place(details, form, below);
-    Err(BackendError::InvalidArgument(exception_message(
-        text, line, column,
-    )))
-}
-
-/// Where in the evaluated code an exception happened (0-based): the
-/// innermost frame of that code, the script of the outermost frame (Firefox
-/// lists the async callers too) once the `below` frames of the stack a
-/// paused page stopped in are left out, for a function of another script
-/// the code called is not in it (#221); Firefox's own frames left out. Of the
-/// agent's code (`form`), the frame [`AsyncForm::frame_in_code`] picks: a
-/// function another evaluation or an inline script of the page defined
-/// has the page's URL too (#229). The details' place without a stack.
-///
-/// [`AsyncForm::frame_in_code`]: crate::util::top_level_await::AsyncForm::frame_in_code
-fn exception_place(
-    details: &Value,
-    form: Option<&crate::util::top_level_await::AsyncForm>,
-    below: usize,
-) -> (i64, i64) {
-    fn url<'a>(frame: &&'a Value) -> &'a str {
-        frame["url"].as_str().unwrap_or_default()
-    }
-    let number = |value: &Value, key: &str| value[key].as_i64().unwrap_or(0);
-    let mut frames = stack_frames(details);
-    frames.truncate(frames.len().saturating_sub(below));
-    let code = frames.last().map(url);
-    let of_code: Vec<&Value> = frames
-        .into_iter()
-        .filter(|frame| Some(url(frame)) == code)
-        .collect();
-    let place = |frame: &Value| (number(frame, "lineNumber"), number(frame, "columnNumber"));
-    let index = |frame: &Value, key: &str| usize::try_from(number(frame, key)).unwrap_or(0);
-    let positions: Vec<(usize, usize)> = of_code
-        .iter()
-        .map(|frame| (index(frame, "lineNumber"), index(frame, "columnNumber")))
-        .collect();
-    let chosen = match form {
-        Some(form) => form
-            .frame_in_code(&positions)
-            .or(positions.len().checked_sub(1)),
-        None => (!positions.is_empty()).then_some(0),
-    };
-    match chosen.and_then(|i| of_code.get(i)) {
-        Some(frame) => place(frame),
-        None => (
-            number(details, "lineNumber"),
-            number(details, "columnNumber"),
-        ),
-    }
 }
 
 /// `input.setFiles` on the element `selector` names (BiDi takes the
@@ -1179,8 +1081,8 @@ mod tests {
         assert_eq!(key_value('a'), "a");
     }
 
-    /// BID-15 / EVL-04: A script exception is a tool error with its text and
-    /// position, worded as on Chrome.
+    /// BID-15 / EVL-04: A script exception is a tool error with what
+    /// Firefox reported (1.1.0: without a line and column).
     #[test]
     fn script_exception_is_tool_error() {
         let reply: Value = serde_json::from_str(include_str!(
@@ -1188,122 +1090,13 @@ mod tests {
         ))
         .unwrap();
         let err = outcome(&reply["result"]).unwrap_err().to_string();
-        assert_eq!(
-            err,
-            "ReferenceError: x_not_defined is not defined (line 1, column 1)"
-        );
+        assert_eq!(err, "ReferenceError: x_not_defined is not defined");
         let string: Value = serde_json::from_str(include_str!(
             "../../../tests/fixtures/bidi/script-evaluate-throw-string.json"
         ))
         .unwrap();
         let err = outcome(&string["result"]).unwrap_err().to_string();
-        assert_eq!(err, "boom (line 1, column 7)");
-    }
-
-    /// #221 (Firefox): an exception of code that ran wrapped (top-level
-    /// `await`) is placed in the agent's code: at the innermost frame of
-    /// the evaluated code (a page script's line is not in the code), past
-    /// the wrapper's opening and its `return (`.
-    #[test]
-    fn exceptions_of_wrapped_code_are_placed_in_the_code() {
-        // Given what Firefox 160 answered for wrapped code
-        let firefox: Value = serde_json::from_str(include_str!(
-            "../../../tests/fixtures/bidi/script-evaluate-top-level-await.json"
-        ))
-        .unwrap();
-        let error = |code: &str| match outcome(&firefox[code]) {
-            Err(BackendError::InvalidArgument(text)) => {
-                let form = crate::util::js::async_form(code);
-                evaluation::error_text(&text, code, Some(&form))
-            }
-            other => format!("{other:?}"),
-        };
-        // Then the position is the one in the code
-        assert_eq!(
-            error("await 0;\n  nope_c;\n1"),
-            "ReferenceError: nope_c is not defined (line 2, column 3)"
-        );
-        assert_eq!(
-            error("await 0; nope_a"),
-            "ReferenceError: nope_a is not defined (line 1, column 10)"
-        );
-        // And an error a page script threw is placed at the call
-        assert_eq!(
-            error("await 0; libThrow()"),
-            "Error: in lib (line 1, column 10)"
-        );
-    }
-
-    /// Firefox 161, paused in the debugger: the stack the page is paused
-    /// in comes under the evaluation's own frames, and is left out (it was
-    /// taken for the evaluated code, and `0;\nnull.x` got `line 1, column
-    /// 11`, a place of another script). A `throw` at the top level says
-    /// how many frames it is.
-    #[test]
-    fn errors_of_a_paused_page_are_placed_in_the_code() {
-        // Given what Firefox answered while paused in a function a timer called
-        let firefox: Value = serde_json::from_str(include_str!(
-            "../../../tests/fixtures/bidi/script-evaluate-paused.json"
-        ))
-        .unwrap();
-        let below = stack_frames(&firefox["throw 0"]["exceptionDetails"]).len() - 1;
-        assert_eq!(below, 3);
-        let error = |code: &str, below: usize| {
-            let form = crate::util::js::async_form(code);
-            match thrown_in(&firefox[code], Some(&form), below) {
-                Err(BackendError::InvalidArgument(text)) => {
-                    evaluation::error_text(&text, code, form.awaits.then_some(&form))
-                }
-                other => format!("{other:?}"),
-            }
-        };
-        let null = "TypeError: can't access property \"x\" of null";
-        // When the exception is placed above the paused stack
-        // Then it is in the code, with or without a top-level await
-        for code in ["0;\nnull.x", "await 0;\nnull.x"] {
-            assert_eq!(error(code, below), format!("{null} (line 2, column 1)"));
-        }
-        // And with that stack taken for the code's, it was not
-        assert_ne!(error("0;\nnull.x", 0), format!("{null} (line 2, column 1)"));
-    }
-
-    /// #229 (Firefox): an error thrown in a function another evaluation or
-    /// an inline script of the page defined (Firefox gives their frames
-    /// the page's URL, as the code's) is placed at the call in the code; a
-    /// function the code defines keeps its own place.
-    #[test]
-    fn errors_of_functions_from_other_code_are_placed_at_the_call() {
-        // Given what Firefox 160 answered after an evaluation defined evalBoom
-        let firefox: Value = serde_json::from_str(include_str!(
-            "../../../tests/fixtures/bidi/script-evaluate-foreign-function.json"
-        ))
-        .unwrap();
-        let error = |code: &str| {
-            let form = crate::util::js::async_form(code);
-            match thrown_in(&firefox[code], Some(&form), 0) {
-                Err(BackendError::InvalidArgument(text)) => {
-                    evaluation::error_text(&text, code, form.awaits.then_some(&form))
-                }
-                other => format!("{other:?}"),
-            }
-        };
-        let undefined = "TypeError: can't access property \"c\", a.b is undefined";
-        let null = |key: &str| format!("TypeError: can't access property \"{key}\" of null");
-        let at =
-            |text: &str, line: u32, column: u32| format!("{text} (line {line}, column {column})");
-        // Then an error of another code's function is placed at the call
-        assert_eq!(error("0;\n\nevalBoom()"), at(undefined, 3, 1));
-        assert_eq!(error("await 0;\n\nevalBoom()"), at(undefined, 3, 1));
-        let built = "0;\n\nnew Function('return null.q')()";
-        assert_eq!(error(built), at(&null("q"), 3, 30));
-        assert_eq!(error("0;\n\npageBoom()"), at(&null("z"), 3, 1));
-        assert_eq!(error("await 0;\n\npageBoom()"), at(&null("z"), 3, 1));
-        // And one in a function of the code is placed in it
-        assert_eq!(error("0;\n\npageBoom(() => null.w)"), at(&null("w"), 3, 16));
-        let own = "const f = () => {\n  return null.k;\n};\nf()";
-        assert_eq!(error(own), at(&null("k"), 2, 3));
-        let own = "await 0;\nconst f = () => null.k;\nf()";
-        assert_eq!(error(own), at(&null("k"), 2, 17));
+        assert_eq!(err, "boom");
     }
 
     /// ISSUE-43 (Firefox): a symbol is described (`this` of a function

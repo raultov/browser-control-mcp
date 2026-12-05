@@ -858,30 +858,39 @@ mod e2e {
         ]
     }
 
-    /// ISSUE-88: values without a JSON form come back as a preview, the
-    /// same on both browsers (they were `value: null`, and Firefox lost an
-    /// Error's message).
+    /// ISSUE-88, 1.1.0: values without a JSON form are described, the same
+    /// on both browsers (they were `value: null` without a word, and
+    /// Firefox lost an Error's message); #270: a value deeper than the
+    /// protocol clients' parsers took comes back whole.
     fn preview_steps(instance: &str) -> Vec<Step> {
         let i = json!(instance);
         let eval = |expression: &str| json!({"instance_id": i, "expression": expression});
         vec![
             (
-                "ISSUE-88 a Map is previewed",
+                "ISSUE-88 a Map is described",
                 "evaluate_js",
                 eval("new Map([['a', 1]])"),
-                "\"preview\": true",
+                "\"description\": \"Map(1)\"",
             ),
             (
-                "ISSUE-88 a cycle is marked",
+                "ISSUE-88 a cycle says what JSON.stringify threw",
                 "evaluate_js",
                 eval("(() => { const o = {n: 1}; o.self = o; return o; })()"),
-                "[Circular]",
+                "Object (JSON.stringify threw: ",
             ),
             (
-                "ISSUE-88 a getter that throws is marked",
+                "ISSUE-88 a getter that throws is named",
                 "evaluate_js",
                 eval("({get x() { throw new Error('g88'); }, y: 2})"),
-                "[Thrown: g88]",
+                "g88",
+            ),
+            (
+                "#270 a value nested 150 levels deep comes back whole",
+                "evaluate_js",
+                eval(
+                    "(() => { let a = ['deep270']; for (let i = 1; i < 150; i++) a = [a]; return a; })()",
+                ),
+                "[[[[[[[[\"deep270\"]]]]]]]]",
             ),
             (
                 "ISSUE-88 an Error keeps its message",
@@ -908,7 +917,7 @@ mod e2e {
                 "evaluate_js",
                 "evaluate_js",
                 json!({"instance_id": i, "expression": "({sum: 1+2})"}),
-                "\"sum\": 3",
+                "\"sum\":3",
             ),
             (
                 "fill_input",
@@ -2756,7 +2765,7 @@ mod e2e {
                 "ISSUE-43 top-level await",
                 "evaluate_js",
                 json!({"instance_id": i, "expression": "const r = await fetch('/api'); r.json()"}),
-                "\"ok\": true",
+                "\"ok\":true",
             ),
             (
                 "ISSUE-43 a symbol is described",
@@ -4076,10 +4085,10 @@ mod e2e {
                 "\"i11\"",
             ),
             (
-                "an error while paused is placed in the code, above the paused stack",
+                "an error while paused is what the browser reported",
                 "evaluate_js",
                 json!({"instance_id": i, "expression": "0;\nnull.e2e"}),
-                "!(line 2, column",
+                "!e2e",
             ),
             (
                 "ISSUE-64 snapshot while paused answers at once",

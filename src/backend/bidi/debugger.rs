@@ -554,16 +554,6 @@ pub(crate) async fn paused(session: &FirefoxSession, tab_id: Option<&str>) -> Op
     Some(Paused(pause_location(&entry.debugger, &pause).await))
 }
 
-/// Whether tab `id` of `session` is stopped in the debugger ([`paused`]
-/// without where, which asks the debugger for its sources).
-pub(crate) async fn is_paused(session: &FirefoxSession, id: &str) -> bool {
-    let shared = session.debuggers.lock().await.get(id).cloned();
-    match shared {
-        Some(shared) => current_pause(&*shared.lock().await).is_some(),
-        None => false,
-    }
-}
-
 /// Waits up to `limit` for a pause other than `before`.
 async fn next_pause(
     entry: &TabDebugger,
@@ -2007,25 +1997,27 @@ mod tests {
     }
 
     /// ISSUE-249: an object is read whole by its actor, bound as `_self`
-    /// in the page (no frame), and the reply is the JSON form the page
-    /// answered: a `Date` as its ISO string, an object of 12 keys whole
-    /// where the grip previews ten.
+    /// in the page (no frame), with its subtype, and the reply is the JSON
+    /// form the page answered: a `Date` as its ISO string, an object of 12
+    /// keys whole where the grip previews ten.
     #[tokio::test]
     async fn a_frame_object_is_read_whole_by_its_actor() {
         // Given a paused tab
         let (mock, handler) = paused_tab().await;
         let keys: serde_json::Map<String, Value> =
             (0..12).map(|i| (format!("k{i}"), json!(i))).collect();
-        let date = r#"{"__bcm_class__":"Date","__bcm_value__":"1970-01-01T00:00:00.000Z"}"#;
+        let date = json!({"json": "\"1970-01-01T00:00:00.000Z\"", "class": "Date"});
+        let object = json!({"json": Value::Object(keys.clone()).to_string()});
         let cases = [
-            ("Date", date.to_string(), json!("1970-01-01T00:00:00.000Z")),
             (
-                "Object",
-                Value::Object(keys.clone()).to_string(),
-                Value::Object(keys),
+                "Date",
+                date.to_string(),
+                json!("1970-01-01T00:00:00.000Z"),
+                "\"date\"",
             ),
+            ("Object", object.to_string(), Value::Object(keys), "null"),
         ];
-        for (class, page, value) in cases {
+        for (class, page, value, subtype) in cases {
             // When the frame's value is a grip of that object
             evaluations_answer(
                 &mock,
@@ -2040,7 +2032,10 @@ mod tests {
             assert_eq!(sent[1]["selectedObjectActor"], "server1.conn1.child2/obj30");
             assert!(sent[1].get("frameActor").is_none(), "{sent:?}");
             let text = sent[1]["text"].as_str().unwrap();
-            assert!(text.ends_with(").call(_self, 100000))"), "{text}");
+            assert!(
+                text.ends_with(&format!(").call(_self, 100000, {subtype})")),
+                "{text}"
+            );
         }
         ts::stop(&handler).await;
     }
@@ -2055,7 +2050,7 @@ mod tests {
         let (mock, handler) = paused_tab().await;
         let rdp = mock.rdp().unwrap();
         let long = "x".repeat(20_000);
-        let page = json!({"s": long}).to_string();
+        let page = json!({"json": json!({"s": long}).to_string()}).to_string();
         // When an object's JSON text, then a string the frame gives, are long
         let cases = [
             (

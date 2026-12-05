@@ -1,33 +1,25 @@
 //! The result of `evaluate_js` (and `evaluate_on_call_frame`), the same on
-//! both browsers: `{value, type, subtype?, description?}`.
+//! both browsers: `{value, type, subtype?, description?, truncated?}`.
 //!
 //! `type` is JavaScript's `typeof`; `subtype` refines objects with Chrome's
 //! names (`array`, `null`, `node`, `date`, `regexp`, `map`, `set`, `error`,
-//! `promise`...). `value` is the JSON form of the result, `null` when it has
-//! none (functions, DOM nodes, symbols, `NaN`, bigints, maps...), and then
-//! `description` says what it was. An object or array's `value` is its
-//! `JSON.stringify` form, and an object that is not a plain one has its
-//! class in `description` ([`MEASURE`]). Which objects are read so is one
-//! rule for both browsers ([`reading`]), and what their JSON form is, is
-//! asked of the page, never guessed from the kind of object: the browsers'
-//! own lists of kinds differed, and left a `Date` or a `Proxy` without the
-//! value `JSON.stringify` gives (#246;
-//! `tests/differential/value_matrix.py` holds the kinds, with
-//! `JSON.stringify` in the page as the oracle). A thrown exception is a tool error with
-//! [`exception_message`]'s wording. A result over [`EVAL_MAX_CHARS`] is cut
-//! (strings) or described (objects) and marked `truncated: true`.
+//! `promise`...). `value` is the JSON form of the result: an object's is
+//! what `JSON.stringify` gives in the page ([`READ`]), asked whatever its
+//! kind (#246; `tests/differential/value_matrix.py` holds the kinds, with
+//! `JSON.stringify` in the page as the oracle), and handed on as the text
+//! the page gave: one string crosses the connection, and the reply holds
+//! it as it is, so no parser's depth limit applies (a value nested 125
+//! levels deep passed none of the protocol clients', #270). A value
+//! without a JSON form (a function, a node, a Map, a Set, an Error, a
+//! cycle...) has `value: null`, and `description` says what it was; the
+//! agent's code turns it into data (`[...map]`). A thrown exception is a
+//! tool error with what the browser reports of it. A result over
+//! [`EVAL_MAX_CHARS`] is cut (strings) or described (objects) and marked
+//! `truncated: true`.
 
-use crate::util::top_level_await::AsyncForm;
 use rust_mcp_sdk::schema::CallToolResult;
-use serde_json::{Value, json};
-
-/// A page function declaring `bcmPreview` (`previewer!`) first: `concat_preview!(head,
-/// body)` is `head`, the declaration, then `body`.
-macro_rules! concat_preview {
-    ($head:literal, $body:literal) => {
-        concat!($head, previewer!(), " ", $body)
-    };
-}
+use serde_json::Value;
+use serde_json::value::RawValue;
 
 /// Most characters a result's `value` may take in a reply: larger results
 /// flood the agent (and over 256 MB drop the browser connection).
@@ -46,182 +38,110 @@ pub(crate) const STOPPED: &str =
 /// runs any more (Chrome stops those), so it waits for something.
 pub(crate) const NO_RESULT: &str = "no result after 10 s: the expression waits for a promise that never settles; the page keeps working";
 
-/// The marker [`MEASURE`] answers for an object over the limit.
-const TOO_LARGE: &str = "__bcm_too_large__";
-
-/// The keys of [`MEASURE`]'s answer for an object that is not a plain one.
-const CLASS: &str = "__bcm_class__";
-const VALUE: &str = "__bcm_value__";
-
-/// The key of a preview's value in [`PREVIEW`]'s answer (with [`CLASS`]).
-const PREVIEW_KEY: &str = "__bcm_preview__";
-
-/// Declares `bcmPreview(value, limit)`: a bounded, JSON-safe preview of a
-/// value without a JSON form, `{PREVIEW_KEY: preview, CLASS: label}`, or
-/// `{TOO_LARGE: length}` when its JSON is over `limit` (ISSUE-88). A Map
-/// is its `[key, value]` pairs, a Set or a typed array its items, an Error
-/// `{name, message, stack}`, a node `[its class]`; an object or array
-/// inside it is its JSON form, as a value returned alone (`toJSON` counts:
-/// a `Date` inside a Map was `{}`, #252), and without one (a cycle, a
-/// BigInt inside) or with one over `limit`, its own enumerable properties.
-/// A cycle is `"[Circular]"`, a getter,
-/// or an item that throws when read (a revoked `Proxy`, #258),
-/// `"[Thrown: message]"`, a BigInt `"10n"`, a function
-/// `"[function name]"`; at most 100 items a level, 6 levels and 500 values.
-/// Every read is guarded, the root's too (an Error's `stack` getter that
-/// throws is its `stack`, #264), and a Map, a Set or a typed array is
-/// read through the built-in accessors, not a subclass's own `size` or
-/// iterator. `label` is how Chrome names the value: `Map(2)`,
-/// `Uint8Array(3)`, `TypeError: bad`, its class. Also declares
-/// `bcmWellFormed(json)`: a lone surrogate (`\ud800`, half of a pair)
-/// in `JSON.stringify`'s text as U+FFFD: Chrome refuses to hand such an
-/// object over by value (`value: null`).
-macro_rules! previewer {
-    () => {
-        "const bcmWellFormed = json => json.replace(/\\\\(?:\\\\|u(d[89a-f][0-9a-f]{2}))/g, (m, half) => half ? '\\\\ufffd' : m); \
-     const bcmPreview = (root, limit) => { const path = new WeakSet(); let room = 500; \
-     const thrown = e => { let m; try { m = (e && e.message) || String(e); } catch (x) { m = 'unreadable'; } return '[Thrown: ' + m + ']'; }; \
-     const read = (v, key) => { try { return v[key]; } catch (e) { return thrown(e); } }; \
-     const own = (proto, key, v) => Object.getOwnPropertyDescriptor(proto, key).get.call(v); \
-     const typed = v => ArrayBuffer.isView(v) && !(v instanceof DataView); \
-     const length = v => own(Object.getPrototypeOf(Int8Array.prototype), 'length', v); \
-     const first = (items, n) => { const out = []; for (const x of items) { if (out.length >= n) break; out.push(x); } return out; }; \
-     const named = v => { try { return (v.constructor && v.constructor.name) || Object.prototype.toString.call(v).slice(8, -1); } catch (e) { return 'Object'; } }; \
-     const label = v => { try { if (v instanceof Error) { const name = read(v, 'name'), message = read(v, 'message'); return (name || 'Error') + (message ? ': ' + message : ''); } \
-       if (v instanceof Map) return 'Map(' + own(Map.prototype, 'size', v) + ')'; if (v instanceof Set) return 'Set(' + own(Set.prototype, 'size', v) + ')'; \
-       if (typed(v)) return named(v) + '(' + length(v) + ')'; \
-       if (Array.isArray(v)) return 'Array(' + v.length + ')'; } catch (e) {} \
-       return named(v); }; \
-     const leaf = v => { const t = typeof v; if (t === 'bigint') return v + 'n'; if (t === 'symbol') return v.toString(); \
-       if (t === 'number' && !isFinite(v)) return String(v); if (t === 'function') return '[function ' + (v.name || 'anonymous') + ']'; \
-       return v === undefined ? null : v; }; \
-     const walk = (v, depth) => { if (v === null || typeof v !== 'object') return leaf(v); \
-       if (path.has(v)) return '[Circular]'; if (--room < 0) return '[…]'; if (depth > 5) return '[' + label(v) + ']'; \
-       if (typeof Node !== 'undefined' && v instanceof Node) return '[' + label(v) + ']'; \
-       path.add(v); try { \
-         if (v instanceof Error) { const stack = read(v, 'stack'); \
-           return { name: item(read(v, 'name'), depth + 1), message: item(read(v, 'message'), depth + 1), \
-             stack: typeof stack === 'string' ? stack.split('\\n').slice(0, 10).join('\\n') : String(stack || '') }; } \
-         if (v instanceof Map) return first(Map.prototype.entries.call(v), 100).map(([k, x]) => [item(k, depth + 1), item(x, depth + 1)]); \
-         if (v instanceof Set) return first(Set.prototype.values.call(v), 100).map(x => item(x, depth + 1)); \
-         if (typed(v)) { const out = []; for (let i = 0; i < Math.min(100, length(v)); i++) out.push(leaf(v[i])); return out; } \
-         if (depth > 0) { let form; try { form = JSON.stringify(v); } catch (e) {} if (form !== undefined && form.length <= limit) return JSON.parse(form); } \
-         if (Array.isArray(v)) return Array.prototype.slice.call(v, 0, 100).map(x => item(x, depth + 1)); \
-         const out = {}; for (const key of Object.keys(v).slice(0, 100)) out[key] = item(read(v, key), depth + 1); \
-         return out; } finally { path.delete(v); } }; \
-     const item = (x, depth) => { try { return walk(x, depth); } catch (e) { return thrown(e); } }; \
-     const preview = item(root, 0), json = JSON.stringify(preview); \
-     if (json.length > limit) return { __bcm_too_large__: json.length }; \
-     return JSON.parse(bcmWellFormed(JSON.stringify({ __bcm_preview__: preview, __bcm_class__: label(root) }))); };"
-    };
-}
-
-/// Called on a value without a JSON form (a Map, a Set, a typed array,
-/// an Error) with [`EVAL_MAX_CHARS`] as argument: its preview (see
-/// `previewer!`), read with [`from_measured`].
-pub(crate) const PREVIEW: &str =
-    concat_preview!("function (limit) { ", "return bcmPreview(this, limit); }");
-
-/// Called on an object result with [`EVAL_MAX_CHARS`] as argument: its
-/// JSON form (`JSON.stringify`, so `toJSON` counts and functions drop out,
-/// the same on every browser), `{TOO_LARGE: length}` when that is longer
-/// (a large object never crosses the connection), its preview when it has
-/// none (a cycle, a getter that throws, a BigInt inside: ISSUE-88), or a
-/// window itself (described). An object that is not plain (`navigator`,
-/// a `URL`, a `Date`, a class instance) answers `{CLASS: name, VALUE:
-/// json}`: its JSON form alone was `{}` without a word. One without a
-/// JSON form answers `{CLASS: name}` alone, and is described: a list of
-/// nodes (a `NodeList` or an `HTMLCollection` of any realm, told by its
-/// own `length` getter: its JSON form is a `{}` per node), named with its
-/// length as Chrome names it, an object whose `toJSON` gives nothing
-/// (it was returned as it was, which each browser serialises its own
-/// way), and a `Date` whose JSON form is `null`, an invalid one, named as
-/// it reads (`Invalid Date`). A lone surrogate inside is U+FFFD
-/// (`bcmWellFormed`). Read with [`from_measured`].
-pub(crate) const MEASURE: &str = concat_preview!(
-    "function (limit) { ",
-    "const name = () => { try { return (this.constructor && this.constructor.name) || Object.prototype.toString.call(this).slice(8, -1); } catch (e) { return 'Object'; } }; \
+/// The page function that reads an object result (`this`), called with
+/// [`EVAL_MAX_CHARS`] and the object's Chrome `subtype`. It answers the
+/// JSON text of one of ([`from_read`]):
+/// - `{json}`, its JSON form (`JSON.stringify`, so `toJSON` counts and
+///   functions drop out, the same on every browser), with `class` for an
+///   object that is not a plain one (`navigator` is `{}`, and `Navigator`
+///   says why);
+/// - `{chars}`, that form's length, when over the limit (a large object
+///   never crosses the connection);
+/// - `{label}` for one without a JSON form: a Map, a Set, a typed array or
+///   an Error (by subtype: their form is `{}` whatever they hold, so they
+///   are described as Chrome names them, `Map(2)`, `TypeError: bad`), a
+///   window, a list of nodes (a `{}` per node), an object whose `toJSON`
+///   gives nothing, an invalid `Date`, and one `JSON.stringify` throws on (a
+///   cycle, a BigInt inside, a getter that throws), with the browser's words.
+///
+/// The answer is one string on both protocols, however deep the value
+/// (#270), and a lone surrogate (`\ud800`, half of a pair) in it is U+FFFD
+/// (#262: Chrome refused to hand over an object holding one). Every read
+/// of the value is guarded, and a Map, a Set or a typed array is read
+/// through the built-in accessors, not a subclass's own (#264).
+pub(crate) const READ: &str = "function (limit, subtype) { \
+     const wellFormed = json => json.replace(/\\\\(?:\\\\|u(d[89a-f][0-9a-f]{2}))/g, (m, half) => half ? '\\\\ufffd' : m); \
+     const answer = read => wellFormed(JSON.stringify(read)); \
+     const named = () => { try { return (this.constructor && this.constructor.name) || Object.prototype.toString.call(this).slice(8, -1); } catch (e) { return 'Object'; } }; \
+     const own = (proto, key) => Object.getOwnPropertyDescriptor(proto, key).get.call(this); \
+     const label = () => { try { \
+         if (subtype === 'map') return 'Map(' + own(Map.prototype, 'size') + ')'; \
+         if (subtype === 'set') return 'Set(' + own(Set.prototype, 'size') + ')'; \
+         if (subtype === 'typedarray') return named() + '(' + own(Object.getPrototypeOf(Int8Array.prototype), 'length') + ')'; \
+         if (subtype === 'error') { const name = this.name, message = this.message; return (name || 'Error') + (message ? ': ' + message : ''); } \
+         if (subtype === 'proxy') return 'Proxy'; \
+         if (Array.isArray(this)) return 'Array(' + this.length + ')'; } catch (e) {} \
+       return named(); }; \
      const nodes = list => { try { return typeof list === 'function' && Object.getOwnPropertyDescriptor(list.prototype, 'length').get.call(this) >= 0; } catch (e) { return false; } }; \
-     if (nodes(globalThis.NodeList) || nodes(globalThis.HTMLCollection)) return { __bcm_class__: name() + '(' + this.length + ')' }; \
-     let json; try { json = JSON.stringify(this); } catch (e) { return this === this.window ? this : bcmPreview(this, limit); } \
-     if (json === undefined) return { __bcm_class__: name() }; \
-     if (json === 'null' && Object.prototype.toString.call(this) === '[object Date]') return { __bcm_class__: String(this) }; \
-     if (json.length > limit) return { __bcm_too_large__: json.length }; \
-     const value = JSON.parse(bcmWellFormed(json)), proto = Object.getPrototypeOf(this); \
-     if (proto === Object.prototype || proto === null || Array.isArray(this)) return value; \
-     return { __bcm_class__: name(), __bcm_value__: value }; }"
-);
+     const tag = (() => { try { return Object.prototype.toString.call(this); } catch (e) { return ''; } })(); \
+     if (['map', 'set', 'typedarray', 'error'].includes(subtype) || tag === '[object Window]') return answer({ label: label() }); \
+     if (nodes(globalThis.NodeList) || nodes(globalThis.HTMLCollection)) return answer({ label: named() + '(' + this.length + ')' }); \
+     let json; try { json = JSON.stringify(this); } catch (e) { let why; try { why = String(e); } catch (x) { why = 'unreadable'; } \
+       return answer({ label: label() + ' (JSON.stringify threw: ' + why + ')' }); } \
+     if (json === undefined) return answer({ label: named() }); \
+     if (json === 'null' && tag === '[object Date]') return answer({ label: String(this) }); \
+     if (json.length > limit) return answer({ chars: json.length }); \
+     const proto = Object.getPrototypeOf(this), plain = proto === Object.prototype || proto === null || Array.isArray(this); \
+     return answer(plain ? { json: wellFormed(json) } : { json: wellFormed(json), class: named() }); }";
 
 /// How `evaluate_js` reads an object result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Reading {
-    /// Its JSON form, asked of the page ([`MEASURE`]).
-    Json,
-    /// A preview of what it holds ([`PREVIEW`]).
-    Preview,
+    /// Asked of the page ([`READ`]).
+    Page,
     /// The browser's description: `value` is `null`.
     Described,
 }
 
 /// How an object of `subtype` (Chrome's names; `None` for a plain object
-/// or a class instance) is read, on both browsers. Only the kinds whose
-/// JSON form is `{}` whatever they hold are described instead: a kind not
-/// named here is asked of the page, as a `Date` (its `toJSON`), a `Proxy`
-/// (its target's form) and an array-like are; [`MEASURE`] tells the lists
-/// of nodes among them.
+/// or a class instance) is read, on both browsers. Only the kinds the
+/// browser describes well and whose JSON form is `{}` whatever they hold
+/// are left to it: a kind not named here is asked of the page, as a
+/// `Date` (its `toJSON`), a `Proxy` (its target's form) and an array-like
+/// are; [`READ`] tells the lists of nodes among them.
 pub(crate) fn reading(subtype: Option<&str>) -> Reading {
     match subtype {
-        Some("map" | "set" | "typedarray" | "error") => Reading::Preview,
         Some(
             "null" | "node" | "regexp" | "promise" | "weakmap" | "weakset" | "iterator"
             | "generator" | "arraybuffer" | "dataview" | "webassemblymemory" | "wasmvalue",
         ) => Reading::Described,
-        _ => Reading::Json,
+        _ => Reading::Page,
     }
 }
 
-/// The shared result of an object of `kind`/`subtype` from what
-/// [`MEASURE`] answered (`read`, as plain JSON).
-pub(crate) fn from_measured(kind: &str, subtype: Option<&str>, read: Value) -> Evaluation {
-    if let Some(chars) = measured_length(&read) {
-        return Evaluation::too_large(kind, subtype, chars);
-    }
-    match read {
-        Value::Object(mut named) if named.contains_key(PREVIEW_KEY) => {
-            let class = named.remove(CLASS);
-            let value = named.remove(PREVIEW_KEY).unwrap_or_default();
-            Evaluation {
-                description: class.as_ref().and_then(Value::as_str).map(str::to_string),
-                preview: true,
-                ..Evaluation::json(kind, subtype, value)
-            }
-        }
-        Value::Object(mut named) if named.contains_key(CLASS) && named.contains_key(VALUE) => {
-            let class = named.remove(CLASS);
-            let value = named.remove(VALUE).unwrap_or_default();
-            Evaluation {
-                description: class.as_ref().and_then(Value::as_str).map(str::to_string),
-                ..Evaluation::json(kind, subtype, value)
-            }
-        }
-        Value::Object(named) if named.len() == 1 && named.contains_key(CLASS) => {
-            let class = named[CLASS].as_str().unwrap_or("Object");
-            Evaluation::described(kind, subtype, class)
-        }
-        other => Evaluation::json(kind, subtype, other),
-    }
+/// What [`READ`] answers.
+#[derive(Debug, Default, serde::Deserialize)]
+struct Read {
+    json: Option<String>,
+    class: Option<String>,
+    label: Option<String>,
+    chars: Option<u64>,
 }
 
-/// The JSON length [`MEASURE`] reported, when the object was over the limit.
-pub(crate) fn measured_length(by_value: &Value) -> Option<u64> {
-    by_value.get(TOO_LARGE).and_then(Value::as_u64)
+/// The shared result of an object of `kind`/`subtype` from what [`READ`]
+/// answered (`text`), `None` when that is not one of its answers.
+pub(crate) fn from_read(kind: &str, subtype: Option<&str>, text: &str) -> Option<Evaluation> {
+    let read: Read = serde_json::from_str(text).ok()?;
+    if let Some(chars) = read.chars {
+        return Some(Evaluation::too_large(kind, subtype, chars));
+    }
+    if let Some(json) = read.json {
+        let evaluation = Evaluation::text(kind, subtype, json)?;
+        return Some(Evaluation {
+            description: read.class,
+            ..evaluation
+        });
+    }
+    let label = read.label?;
+    Some(Evaluation::described(kind, subtype, &label))
 }
 
 /// An evaluation result in the shared shape.
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Evaluation {
-    /// The JSON form, or `null` when the value has none.
-    pub(crate) value: Value,
+    /// The JSON form as compact text, `null` when the value has none. An
+    /// object's is the page's own text, kept as it is ([`READ`]).
+    pub(crate) json: String,
     /// `typeof` the value.
     pub(crate) kind: String,
     /// What kind of object, for objects.
@@ -230,32 +150,50 @@ pub(crate) struct Evaluation {
     pub(crate) description: Option<String>,
     /// `value` was cut or dropped for size (see [`EVAL_MAX_CHARS`]).
     pub(crate) truncated: bool,
-    /// `value` is a preview of a value without a JSON form ([`PREVIEW`]).
-    pub(crate) preview: bool,
+}
+
+/// The reply object, its keys in the order they were always printed.
+#[derive(serde::Serialize)]
+struct Body<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    description: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    subtype: Option<&'a str>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    truncated: bool,
+    #[serde(rename = "type")]
+    kind: &'a str,
+    value: &'a RawValue,
 }
 
 impl Evaluation {
-    /// A value with a JSON form.
+    /// A value with a JSON form the protocol gave (a primitive, a grip's).
     pub(crate) fn json(kind: &str, subtype: Option<&str>, value: Value) -> Self {
         Self {
-            value,
+            json: value.to_string(),
             kind: kind.to_string(),
             subtype: subtype.map(str::to_string),
             description: None,
             truncated: false,
-            preview: false,
         }
+    }
+
+    /// A value whose JSON form is the page's text `json`, `None` when that
+    /// is not JSON. The text is checked, not parsed into a tree: its
+    /// depth is the page's (#270).
+    pub(crate) fn text(kind: &str, subtype: Option<&str>, json: String) -> Option<Self> {
+        serde_json::from_str::<&RawValue>(&json).ok()?;
+        Some(Self {
+            json,
+            ..Self::json(kind, subtype, Value::Null)
+        })
     }
 
     /// A value without a JSON form, shown by `description`.
     pub(crate) fn described(kind: &str, subtype: Option<&str>, description: &str) -> Self {
         Self {
-            value: Value::Null,
-            kind: kind.to_string(),
-            subtype: subtype.map(str::to_string),
             description: Some(description.to_string()),
-            truncated: false,
-            preview: false,
+            ..Self::json(kind, subtype, Value::Null)
         }
     }
 
@@ -273,16 +211,25 @@ impl Evaluation {
         }
     }
 
+    /// The value as text: a string's own, anything else's JSON form (what
+    /// an exception threw).
+    pub(crate) fn as_text(&self) -> String {
+        serde_json::from_str::<String>(&self.json).unwrap_or_else(|_| self.json.clone())
+    }
+
     /// The result within [`EVAL_MAX_CHARS`]: a long string keeps its start,
     /// a larger JSON form is dropped for a description.
     pub(crate) fn bounded(&self) -> Self {
-        if let Value::String(text) = &self.value {
+        if self.json.starts_with('"')
+            && let Ok(text) = serde_json::from_str::<String>(&self.json)
+        {
             let length = text.chars().count();
             if length <= EVAL_MAX_CHARS {
                 return self.clone();
             }
+            let start: String = text.chars().take(EVAL_MAX_CHARS).collect();
             return Self {
-                value: Value::String(text.chars().take(EVAL_MAX_CHARS).collect()),
+                json: Value::String(start).to_string(),
                 description: Some(format!(
                     "string of {length} characters; value holds the first {EVAL_MAX_CHARS}"
                 )),
@@ -290,7 +237,7 @@ impl Evaluation {
                 ..self.clone()
             };
         }
-        let chars = self.value.to_string().chars().count();
+        let chars = self.json.chars().count();
         if chars <= EVAL_MAX_CHARS {
             return self.clone();
         }
@@ -298,99 +245,46 @@ impl Evaluation {
         Self::too_large(&self.kind, self.subtype.as_deref(), chars)
     }
 
-    /// The reply object.
+    /// The reply object as pretty JSON, `value` as compact as the page gave
+    /// it.
+    fn body_text(&self) -> String {
+        let fallback = serde_json::from_str::<&RawValue>("null");
+        let value = serde_json::from_str::<&RawValue>(&self.json).or(fallback);
+        let Ok(value) = value else {
+            return String::new();
+        };
+        let body = Body {
+            description: self.description.as_deref(),
+            subtype: self.subtype.as_deref(),
+            truncated: self.truncated,
+            kind: &self.kind,
+            value,
+        };
+        serde_json::to_string_pretty(&body).unwrap_or_default()
+    }
+
+    /// The reply object, parsed (tests compare it).
+    #[cfg(test)]
     pub(crate) fn to_json(&self) -> Value {
-        let mut reply = json!({"value": self.value, "type": self.kind});
-        if let Some(subtype) = &self.subtype {
-            reply["subtype"] = json!(subtype);
-        }
-        if let Some(description) = &self.description {
-            reply["description"] = json!(description);
-        }
-        if self.truncated {
-            reply["truncated"] = json!(true);
-        }
-        if self.preview {
-            reply["preview"] = json!(true);
-        }
-        reply
+        serde_json::from_str(&self.body_text()).unwrap_or_default()
     }
 
-    /// The tool reply: the bounded reply object as pretty JSON.
+    /// The tool reply: the bounded reply object.
     pub(crate) fn reply(&self) -> CallToolResult {
-        let body = serde_json::to_string_pretty(&self.bounded().to_json()).unwrap_or_default();
-        CallToolResult::text_content(vec![body.into()])
-    }
-}
-
-/// The error text of a thrown exception: what was thrown (first line of an
-/// error's description, or the thrown value) and its 1-based position.
-pub(crate) fn exception_message(thrown: &str, line: i64, column: i64) -> String {
-    let line = line.saturating_add(1);
-    let column = column.saturating_add(1);
-    format!("{thrown} (line {line}, column {column})")
-}
-
-/// The `(line L, column C)` that ends `message`, an exception's text
-/// ([`exception_message`]): where the text before it ends, and the line
-/// and column.
-fn message_position(message: &str) -> Option<(usize, usize, usize)> {
-    const OPEN: &str = " (line ";
-    let at = message.rfind(OPEN)?;
-    let (line, column) = message[at + OPEN.len()..]
-        .strip_suffix(')')?
-        .split_once(", column ")?;
-    Some((at, line.trim().parse().ok()?, column.trim().parse().ok()?))
-}
-
-/// `message`, an exception's text, without its `(line L, column C)` when
-/// that line is past the lines of `expression`: the position is then in
-/// the evaluation's own wrapper (Firefox) or where a promise settled
-/// (Chrome), not in the agent's code (ISSUE-88).
-pub(crate) fn within_expression(message: &str, expression: &str) -> String {
-    let lines = expression.lines().count().max(1);
-    match message_position(message) {
-        Some((at, line, _)) if line > lines => message[..at].to_string(),
-        _ => message.to_string(),
-    }
-}
-
-/// `message`, an exception's text with its position in the code that ran
-/// (`form`'s wrapped code), with the position in the agent's code instead,
-/// or none when it is in the wrapper (#221).
-fn in_code(message: &str, form: &AsyncForm) -> String {
-    let Some((at, line, column)) = message_position(message) else {
-        return message.to_string();
-    };
-    let position = line
-        .checked_sub(1)
-        .zip(column.checked_sub(1))
-        .and_then(|(line, column)| form.position_in_code(line, column));
-    let text = &message[..at];
-    match position {
-        Some((line, column)) => exception_message(
-            text,
-            i64::try_from(line).unwrap_or(i64::MAX),
-            i64::try_from(column).unwrap_or(i64::MAX),
-        ),
-        None => text.to_string(),
+        CallToolResult::text_content(vec![self.bounded().body_text().into()])
     }
 }
 
 /// The error `evaluate_js` answers with for the exception text `message`
-/// of `expression`, run as `wrapped` when it was ([`in_code`]):
-/// [`within_expression`], and for code too long to look for a top-level
-/// `await` in, why and what to do
-/// ([`crate::util::top_level_await::over_limit_note`]).
-pub(crate) fn error_text(message: &str, expression: &str, wrapped: Option<&AsyncForm>) -> String {
-    let message = match wrapped {
-        Some(form) => in_code(message, form),
-        None => message.to_string(),
-    };
-    let message = within_expression(&message, expression);
+/// of `expression`: what the browser reported, and for code too long to
+/// look for a top-level `await` in, why and what to do
+/// ([`crate::util::top_level_await::over_limit_note`]). No line or column
+/// is added: they pointed into the server's wrapper as often as into the
+/// agent's code (#221, #229, #251).
+pub(crate) fn error_text(message: &str, expression: &str) -> String {
     match crate::util::top_level_await::over_limit_note(expression) {
         Some(note) => format!("{}. {note}", message.trim_end_matches('.')),
-        None => message,
+        None => message.to_string(),
     }
 }
 
@@ -425,62 +319,6 @@ pub(crate) fn from_cdp(remote: &Value) -> Evaluation {
     }
 }
 
-/// The error text of CDP `exceptionDetails` (`evaluate_js`), of code that
-/// ran with `below` frames under its own ([`cdp_frames_below`]).
-pub(crate) fn cdp_exception(details: &Value, below: usize) -> String {
-    let thrown = cdp_thrown(details);
-    match cdp_place(details, below) {
-        Some((line, column)) => exception_message(&thrown, line, column),
-        None => thrown,
-    }
-}
-
-/// How many frames Chrome lists under an evaluation's own, from the
-/// `exceptionDetails` of a `throw` evaluated at the top level: none on a
-/// running page, and on one paused in the debugger those of the stack it
-/// is paused in, which were taken for the evaluated code's (the outermost
-/// frame is, on a running page): `0;\nnull.x` got `line 1, column 16`, a
-/// place of the script the page was paused in.
-pub(crate) fn cdp_frames_below(details: &Value) -> usize {
-    let frames = details
-        .pointer("/stackTrace/callFrames")
-        .and_then(Value::as_array);
-    frames.map_or(0, |frames| frames.len().saturating_sub(1))
-}
-
-/// Where in the evaluated code an exception happened (0-based): the
-/// innermost frame of that code, the script of the outermost frame once
-/// the `below` frames under the evaluation are left out, which
-/// has no URL (a function of a page script, of another evaluation or of
-/// `new Function` the code called is not in the code, #229), not the
-/// details' place, 1-based for a rejection (read from the error's stack,
-/// #221). Without a stack, the details' place when they name a script (a
-/// thrown value that is not an error); a rejected one has none.
-fn cdp_place(details: &Value, below: usize) -> Option<(i64, i64)> {
-    let number = |value: &Value, key: &str| value[key].as_i64().unwrap_or(0);
-    let frames = details
-        .pointer("/stackTrace/callFrames")
-        .and_then(Value::as_array)
-        .map(|frames| &frames[..frames.len().saturating_sub(below)])
-        .filter(|frames| !frames.is_empty());
-    match frames {
-        Some(frames) => {
-            let code = frames.last().map(|frame| &frame["scriptId"]);
-            frames
-                .iter()
-                .filter(|frame| Some(&frame["scriptId"]) == code)
-                .find(|frame| frame["url"].as_str().is_none_or(str::is_empty))
-                .map(|frame| (number(frame, "lineNumber"), number(frame, "columnNumber")))
-        }
-        None => details.get("scriptId").map(|_| {
-            (
-                number(details, "lineNumber"),
-                number(details, "columnNumber"),
-            )
-        }),
-    }
-}
-
 /// What CDP `exceptionDetails` says was thrown: the first line of an
 /// error's description, else the thrown value, else the summary text.
 pub(crate) fn cdp_thrown(details: &Value) -> String {
@@ -505,12 +343,18 @@ fn thrown_value(value: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
-    /// ISSUE-43: only objects are read by value; a symbol or a function
+    /// What [`READ`] answers for a JSON form `value`, as its text.
+    fn read_json(value: &Value) -> String {
+        json!({"json": value.to_string()}).to_string()
+    }
+
+    /// ISSUE-43: only objects are read in the page; a symbol or a function
     /// keeps its description (it was read as `{}`).
     #[test]
-    fn only_objects_are_read_by_value() {
-        assert_eq!(cdp_reading(&json!({"type": "object"})), Reading::Json);
+    fn only_objects_are_read_in_the_page() {
+        assert_eq!(cdp_reading(&json!({"type": "object"})), Reading::Page);
         let symbol = json!({"type": "symbol", "description": "Symbol(x)"});
         assert_eq!(cdp_reading(&symbol), Reading::Described);
         let function = json!({"type": "function"});
@@ -519,147 +363,143 @@ mod tests {
         assert_eq!(described["description"], "Symbol(x)");
     }
 
-    /// #246: an object's JSON form is asked of the page whatever its kind
-    /// (a `Date` has one through `toJSON`, a `Proxy` its target's), but for
-    /// the kinds whose form is `{}` whatever they hold; and an object the
-    /// page says has none is described by its class.
+    /// #246: an object is asked of the page whatever its kind (a `Date`
+    /// has a JSON form through `toJSON`, a `Proxy` its target's), but for
+    /// the kinds the browser describes; and an object the page says has
+    /// none is described.
     #[test]
     fn the_page_says_what_an_objects_json_form_is() {
         // Given the kinds of object Chrome names
-        for subtype in [None, Some("array"), Some("date"), Some("proxy")] {
-            // Then their JSON form is asked of the page
-            assert_eq!(reading(subtype), Reading::Json, "{subtype:?}");
-        }
-        for subtype in ["map", "set", "typedarray", "error"] {
-            assert_eq!(reading(Some(subtype)), Reading::Preview, "{subtype}");
+        for subtype in [
+            None,
+            Some("array"),
+            Some("date"),
+            Some("proxy"),
+            Some("map"),
+            Some("error"),
+        ] {
+            // Then they are asked of the page
+            assert_eq!(reading(subtype), Reading::Page, "{subtype:?}");
         }
         for subtype in ["node", "regexp", "promise", "weakmap", "arraybuffer"] {
             assert_eq!(reading(Some(subtype)), Reading::Described, "{subtype}");
         }
         // And a kind no list names is asked too
-        assert_eq!(reading(Some("a-new-kind")), Reading::Json);
+        assert_eq!(reading(Some("a-new-kind")), Reading::Page);
         // When the page answers a Date's form, with its class
-        let date = json!({CLASS: "Date", VALUE: "1970-01-01T00:00:00.000Z"});
+        let date = json!({"json": "\"1970-01-01T00:00:00.000Z\"", "class": "Date"}).to_string();
         // Then it is the value
         assert_eq!(
-            from_measured("object", Some("date"), date).to_json(),
+            from_read("object", Some("date"), &date).unwrap().to_json(),
             json!({"value": "1970-01-01T00:00:00.000Z", "type": "object", "subtype": "date", "description": "Date"})
         );
-        // When it answers a class alone (a list of nodes, a `toJSON` that gives nothing)
-        let nodes = from_measured("object", Some("array"), json!({CLASS: "NodeList(6)"}));
+        // When it answers a label (a list of nodes, a `toJSON` that gives nothing)
+        let nodes = json!({"label": "NodeList(6)"}).to_string();
         // Then the object is described
         assert_eq!(
-            nodes.to_json(),
+            from_read("object", Some("array"), &nodes)
+                .unwrap()
+                .to_json(),
             json!({"value": null, "type": "object", "subtype": "array", "description": "NodeList(6)"})
         );
-        assert!(MEASURE.contains("if (json === undefined) return { __bcm_class__: name() };"));
-        assert!(MEASURE.contains("globalThis.NodeList") && MEASURE.contains("HTMLCollection"));
+        assert!(READ.contains("if (json === undefined) return answer({ label: named() });"));
+        assert!(READ.contains("globalThis.NodeList") && READ.contains("HTMLCollection"));
+        // And what is no answer of READ's is none
+        assert_eq!(from_read("object", None, "{\"other\": 1}"), None);
+        assert_eq!(from_read("object", None, "not json"), None);
     }
 
-    /// AUD-EV-02 / AUD-EV-12: MEASURE answers the JSON form, named or
-    /// too large, with the markers the readers look for.
-    #[test]
-    fn measure_uses_the_markers() {
-        assert!(MEASURE.contains("JSON.parse(bcmWellFormed(json))"));
-        assert!(MEASURE.contains(CLASS) && MEASURE.contains(VALUE));
-        assert!(MEASURE.contains(TOO_LARGE));
-        assert_eq!(measured_length(&json!({TOO_LARGE: 7})), Some(7));
-        assert_eq!(measured_length(&json!({"a": 7})), None);
-    }
-
-    /// AUD-EV-02: what MEASURE answered becomes the shared result: the
-    /// JSON form, with the class of an object that is not a plain one
+    /// AUD-EV-02 / AUD-EV-12: READ answers the JSON form, named or too
+    /// large, and the class of an object that is not a plain one
     /// (`navigator` and `new URL()` were `{}` without a word).
     #[test]
-    fn measured_reads_name_the_class() {
-        let navigator = json!({CLASS: "Navigator", VALUE: {}});
+    fn read_answers_name_the_class() {
+        assert!(READ.contains("json = JSON.stringify(this)"));
+        assert!(READ.contains("if (json.length > limit) return answer({ chars: json.length });"));
+        let navigator = json!({"json": "{}", "class": "Navigator"}).to_string();
         assert_eq!(
-            from_measured("object", None, navigator).to_json(),
+            from_read("object", None, &navigator).unwrap().to_json(),
             json!({"value": {}, "type": "object", "description": "Navigator"})
         );
-        let url = json!({CLASS: "URL", VALUE: "http://a/b"});
         assert_eq!(
-            from_measured("object", None, url).to_json(),
-            json!({"value": "http://a/b", "type": "object", "description": "URL"})
-        );
-        assert_eq!(
-            from_measured("object", Some("array"), json!([1])).to_json(),
+            from_read("object", Some("array"), &read_json(&json!([1])))
+                .unwrap()
+                .to_json(),
             json!({"value": [1], "type": "object", "subtype": "array"})
         );
-        let large = from_measured("object", None, json!({TOO_LARGE: 9}));
-        assert!(large.truncated);
+        let large = from_read("object", None, "{\"chars\": 9}").unwrap();
+        assert!(large.truncated && large.json == "null");
     }
 
-    /// ISSUE-88: a value without a JSON form (a Map, a Set, a typed array,
-    /// an Error, a cycle, a getter that throws) is previewed in the page:
-    /// the preview is the value, its class the description, marked
-    /// `preview: true` (it was `value: null`).
+    /// 1.1.0: a Map, a Set, a typed array or an Error is described as
+    /// Chrome names it, `value: null` (it was previewed: ISSUE-88, #252,
+    /// #258, #264); so is an object `JSON.stringify` throws on (a cycle, a
+    /// BigInt inside, a getter that throws), with the browser's words.
+    /// Every read is guarded, and the built-in accessors are used.
     #[test]
-    fn previews_become_values() {
-        let map = json!({PREVIEW_KEY: [["a", 1], ["b", {"c": 2}]], CLASS: "Map(2)"});
-        assert_eq!(
-            from_measured("object", Some("map"), map).to_json(),
-            json!({"value": [["a", 1], ["b", {"c": 2}]], "type": "object", "subtype": "map", "description": "Map(2)", "preview": true})
-        );
-        // The page functions preview on failure, and for those types
-        assert!(PREVIEW.contains(PREVIEW_KEY) && PREVIEW.contains("[Circular]"));
-        assert!(PREVIEW.contains("[Thrown: "));
-        assert!(MEASURE.contains("bcmPreview(this, limit)"));
-        assert!(!PREVIEW.contains("JSON.parse(bcmWellFormed(json))"));
-        // An object inside a preview is its JSON form (#252), when it has one
-        assert!(PREVIEW.contains("form = JSON.stringify(v)"));
-        assert!(PREVIEW.contains("form.length <= limit) return JSON.parse(form)"));
-        // And over the limit it is described as before
-        let large = from_measured("object", Some("map"), json!({TOO_LARGE: 9}));
-        assert!(large.truncated && !large.preview);
-    }
-
-    /// #264: every read of a preview is guarded, the root's too (an
-    /// Error's own `stack` getter that throws dropped the whole preview),
-    /// and a Map, a Set or a typed array is read through the built-in
-    /// accessors, not a subclass's own. #262: a lone surrogate inside the
-    /// answer is U+FFFD, which both browsers hand over.
-    #[test]
-    fn previews_guard_every_read() {
-        assert!(PREVIEW.contains("const preview = item(root, 0)"));
-        assert!(PREVIEW.contains("const stack = read(v, 'stack')"));
-        assert!(PREVIEW.contains("message: item(read(v, 'message'), depth + 1)"));
-        assert!(PREVIEW.contains("own(Map.prototype, 'size', v)"));
-        assert!(PREVIEW.contains("first(Map.prototype.entries.call(v), 100)"));
-        assert!(PREVIEW.contains("first(Set.prototype.values.call(v), 100)"));
-        assert!(PREVIEW.contains("own(Object.getPrototypeOf(Int8Array.prototype), 'length', v)"));
-        assert!(PREVIEW.contains("out[key] = item(read(v, key), depth + 1)"));
-        assert!(PREVIEW.contains(
-            "JSON.parse(bcmWellFormed(JSON.stringify({ __bcm_preview__: preview, __bcm_class__: label(root) })))"
+    fn values_without_a_json_form_are_described() {
+        assert!(READ.contains(
+            "if (['map', 'set', 'typedarray', 'error'].includes(subtype) || tag === '[object Window]') return answer({ label: label() });"
         ));
-        assert!(MEASURE.contains(
+        assert!(
+            READ.contains("own(Map.prototype, 'size')")
+                && READ.contains("own(Set.prototype, 'size')")
+        );
+        assert!(READ.contains("own(Object.getPrototypeOf(Int8Array.prototype), 'length')"));
+        assert!(READ.contains("label() + ' (JSON.stringify threw: ' + why + ')'"));
+        assert!(!READ.contains("preview"));
+        let map = json!({"label": "Map(2)"}).to_string();
+        assert_eq!(
+            from_read("object", Some("map"), &map).unwrap().to_json(),
+            json!({"value": null, "type": "object", "subtype": "map", "description": "Map(2)"})
+        );
+        // #262: a lone surrogate in the answer is U+FFFD, which both
+        // browsers hand over
+        assert!(READ.contains(
             r"json.replace(/\\(?:\\|u(d[89a-f][0-9a-f]{2}))/g, (m, half) => half ? '\\ufffd' : m)"
         ));
+        assert!(READ.contains("const answer = read => wellFormed(JSON.stringify(read));"));
     }
 
-    /// ISSUE-88: an exception's position outside the expression's lines is
-    /// the evaluation's wrapper's (Firefox), or of a promise's settling
-    /// (Chrome): it is left out; one inside is kept.
+    /// #270: a value nested deeper than any parser's limit (serde_json's
+    /// is 128) is handed on as the page's text: it is checked, never
+    /// parsed into a tree, and the reply holds it whole.
     #[test]
-    fn positions_outside_the_expression_are_dropped() {
-        let one_line = "Promise.reject(new Error('x'))";
-        assert_eq!(
-            within_expression("Error: x (line 2, column 17)", one_line),
-            "Error: x"
+    fn deep_values_are_handed_on_as_text() {
+        // Given an array nested 10 000 levels deep, as the page gives it
+        let depth = 10_000;
+        let json = format!("{}7{}", "[".repeat(depth), "]".repeat(depth));
+        let read = json!({"json": json}).to_string();
+        // When it is read
+        let evaluation = from_read("object", Some("array"), &read).unwrap();
+        // Then the reply holds it as it is
+        let reply = evaluation.reply();
+        let text = match &reply.content[0] {
+            rust_mcp_sdk::schema::ContentBlock::TextContent(block) => block.text.clone(),
+            other => panic!("{other:?}"),
+        };
+        assert!(
+            text.contains(&format!("\"value\": {json}")),
+            "{}",
+            &text[..80]
         );
-        assert_eq!(
-            within_expression("SyntaxError: bad (line 306, column 40)", "1 +"),
-            "SyntaxError: bad"
+        // And text that is not JSON is no value
+        assert_eq!(Evaluation::text("object", None, "[[1]".into()), None);
+    }
+
+    /// 1.1.0: an exception is what the browser reported, without a line
+    /// and column (#221, #229, #251: they pointed into the server's own
+    /// wrapper as often as into the code); long code adds why no `await`
+    /// was looked for.
+    #[test]
+    fn errors_are_what_the_browser_reported() {
+        let message = "ReferenceError: x is not defined";
+        assert_eq!(error_text(message, "x"), message);
+        let long = format!(
+            "{}x",
+            " ".repeat(crate::util::top_level_await::MAX_PARSED_LEN)
         );
-        assert_eq!(
-            within_expression("RangeError: r (line 1, column 10)", one_line),
-            "RangeError: r (line 1, column 10)"
-        );
-        assert_eq!(
-            within_expression("TypeError: t (line 2, column 3)", "a;\nb.c"),
-            "TypeError: t (line 2, column 3)"
-        );
-        assert_eq!(within_expression("no position", "x"), "no position");
+        assert!(error_text(message, &long).starts_with("ReferenceError: x is not defined. Note: "));
     }
 
     /// AUD-EV-12: a reply never carries more than `EVAL_MAX_CHARS`: a long
@@ -712,7 +552,7 @@ mod tests {
                 json!({"value": "hi", "type": "string"}),
             ),
             (
-                from_measured("object", None, by_value.clone()),
+                from_read("object", None, &read_json(&by_value)).unwrap(),
                 json!({"value": by_value, "type": "object"}),
             ),
             (
@@ -758,17 +598,17 @@ mod tests {
     #[test]
     fn cdp_array_likes_are_asked_of_the_page() {
         let node_list = json!({"type": "object", "subtype": "array", "className": "NodeList", "description": "NodeList(6)", "objectId": "o"});
-        assert_eq!(cdp_reading(&node_list), Reading::Json);
+        assert_eq!(cdp_reading(&node_list), Reading::Page);
         assert_eq!(
             from_cdp(&node_list).to_json(),
             json!({"value": null, "type": "object", "subtype": "array", "description": "NodeList(6)"})
         );
-        assert_eq!(cdp_reading(&chrome("array")), Reading::Json);
+        assert_eq!(cdp_reading(&chrome("array")), Reading::Page);
         assert_eq!(cdp_reading(&chrome("node")), Reading::Described);
     }
 
     /// EVL-04 (Chrome): a thrown error or value is reported with what was
-    /// thrown and its 1-based position.
+    /// thrown.
     #[test]
     fn cdp_exceptions_name_what_was_thrown() {
         let error: Value = serde_json::from_str(include_str!(
@@ -776,95 +616,13 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(
-            cdp_exception(&error["result"]["exceptionDetails"], 0),
-            "ReferenceError: x_not_defined is not defined (line 1, column 1)"
+            cdp_thrown(&error["result"]["exceptionDetails"]),
+            "ReferenceError: x_not_defined is not defined"
         );
         let string: Value = serde_json::from_str(include_str!(
             "../../tests/fixtures/cdp/runtime-evaluate-throw-string.json"
         ))
         .unwrap();
-        assert_eq!(
-            cdp_exception(&string["result"]["exceptionDetails"], 0),
-            "boom (line 1, column 7)"
-        );
-    }
-
-    /// #229 (Chrome): an error thrown in a function another evaluation (or
-    /// `new Function`) defined is placed at the call in the code, as one a
-    /// page script's function threw: its frame has no URL either, but
-    /// another script; a function the code defines keeps its own place.
-    #[test]
-    fn errors_of_functions_from_other_code_are_placed_at_the_call() {
-        // Given what Chrome 158 answered after an evaluation defined evalBoom
-        let chrome: Value = serde_json::from_str(include_str!(
-            "../../tests/fixtures/cdp/runtime-evaluate-foreign-function.json"
-        ))
-        .unwrap();
-        let error = |code: &str| {
-            let thrown = cdp_exception(&chrome[code]["exceptionDetails"], 0);
-            let form = crate::util::js::async_form(code);
-            error_text(&thrown, code, form.awaits.then_some(&form))
-        };
-        let undefined = "TypeError: Cannot read properties of undefined (reading 'c')";
-        let null =
-            |key: &str| format!("TypeError: Cannot read properties of null (reading '{key}')");
-        // Then an error of another script's function is placed at the call
-        let at =
-            |text: &str, line: u32, column: u32| format!("{text} (line {line}, column {column})");
-        assert_eq!(error("0;\n\nevalBoom()"), at(undefined, 3, 1));
-        assert_eq!(error("await 0;\n\nevalBoom()"), at(undefined, 3, 1));
-        let built = "0;\n\nnew Function('return null.q')()";
-        assert_eq!(error(built), at(&null("q"), 3, 30));
-        assert_eq!(error("0;\n\npageBoom()"), at(&null("z"), 3, 1));
-        assert_eq!(error("await 0;\n\npageBoom()"), at(&null("z"), 3, 1));
-        // And one in a function of the code is placed in it
-        assert_eq!(error("0;\n\npageBoom(() => null.w)"), at(&null("w"), 3, 21));
-        let own = "const f = () => {\n  return null.k;\n};\nf()";
-        assert_eq!(error(own), at(&null("k"), 2, 15));
-        let own = "await 0;\nconst f = () => null.k;\nf()";
-        assert_eq!(error(own), at(&null("k"), 2, 22));
-    }
-
-    /// #221 (Chrome): an exception of code that ran wrapped (top-level
-    /// `await`) is placed in the agent's code: at the innermost frame of
-    /// the evaluated code (the details of a rejection are 1-based, and a
-    /// page script's line is not in the code), past the wrapper's
-    /// additions; a position in the wrapper is left out.
-    #[test]
-    fn exceptions_of_wrapped_code_are_placed_in_the_code() {
-        // Given what Chrome 158 answered for wrapped code
-        let chrome: Value = serde_json::from_str(include_str!(
-            "../../tests/fixtures/cdp/runtime-evaluate-top-level-await.json"
-        ))
-        .unwrap();
-        let form = crate::util::js::async_form;
-        let error = |code: &str| {
-            let thrown = cdp_exception(&chrome[code]["exceptionDetails"], 0);
-            error_text(&thrown, code, Some(&form(code)))
-        };
-        // Then the position is the one in the code
-        assert_eq!(
-            error("await 0;\n  nope_c;\n1"),
-            "ReferenceError: nope_c is not defined (line 2, column 3)"
-        );
-        assert_eq!(
-            error("await 0; nope_a"),
-            "ReferenceError: nope_a is not defined (line 1, column 10)"
-        );
-        // And an error a page script threw is placed at the call
-        assert_eq!(
-            error("await 0; libThrow()"),
-            "Error: in lib (line 1, column 10)"
-        );
-        // And a position in the wrapper is left out
-        let code = "await 0; x";
-        assert_eq!(
-            error_text("Error: e (line 1, column 3)", code, Some(&form(code))),
-            "Error: e"
-        );
-        assert_eq!(
-            error_text("Error: e (line 1, column 3)", code, None),
-            "Error: e (line 1, column 3)"
-        );
+        assert_eq!(cdp_thrown(&string["result"]["exceptionDetails"]), "boom");
     }
 }

@@ -10,15 +10,13 @@ pub(crate) enum Held<'a> {
     Text,
     /// A function, held by this actor: described by its source.
     Function(&'a str),
-    /// An object, held by `actor`, read in the page with `declaration`
-    /// ([`evaluation::MEASURE`] or [`evaluation::PREVIEW`]).
+    /// An object, held by `actor`, read in the page with
+    /// [`evaluation::READ`].
     Object {
         /// The grip's actor.
         actor: &'a str,
         /// Chrome's name for the kind of object ([`subtype`]).
         subtype: Option<&'static str>,
-        /// The page function that reads it.
-        declaration: &'static str,
     },
     /// The grip says it all ([`evaluation()`]): a primitive, or a kind of
     /// object that is described.
@@ -38,16 +36,10 @@ pub(crate) fn held(grip: &Value) -> Held<'_> {
         _ => return Held::Described,
     };
     let subtype = subtype(object);
-    let declaration = match (text("class"), evaluation::reading(subtype)) {
-        (Some("Function"), _) => return Held::Function(actor),
-        (Some("Window"), _) | (_, Reading::Described) => return Held::Described,
-        (_, Reading::Json) => evaluation::MEASURE,
-        (_, Reading::Preview) => evaluation::PREVIEW,
-    };
-    Held::Object {
-        actor,
-        subtype,
-        declaration,
+    match (text("class"), evaluation::reading(subtype)) {
+        (Some("Function"), _) => Held::Function(actor),
+        (Some("Window"), _) | (_, Reading::Described) => Held::Described,
+        (_, Reading::Page) => Held::Object { actor, subtype },
     }
 }
 
@@ -197,15 +189,10 @@ pub(crate) fn thrown(raw: &Value, exception: &Value) -> String {
             .unwrap_or(message)
             .to_string();
     }
-    match evaluation(exception) {
-        Evaluation {
-            description: Some(description),
-            ..
-        } => description,
-        evaluation => match evaluation.value {
-            Value::String(s) => s,
-            other => other.to_string(),
-        },
+    let evaluation = evaluation(exception);
+    match evaluation.description {
+        Some(description) => description,
+        None => evaluation.as_text(),
     }
 }
 
@@ -269,11 +256,10 @@ mod tests {
         json!({"type": "object", "actor": "obj1", "class": class, "isError": error, "preview": {"kind": kind}})
     }
 
-    /// A grip's object is read as `evaluate_js` reads one of its kind: its
-    /// JSON form or its preview asked of the page, by the grip's actor (a
-    /// grip's own preview was the value: ten properties of an object, and
-    /// `null` for a Date, a URL or a Proxy). Classes as Firefox 161 gives
-    /// them.
+    /// A grip's object is read as `evaluate_js` reads one of its kind:
+    /// asked of the page, by the grip's actor, with its subtype (a grip's
+    /// own preview was the value: ten properties of an object, and `null`
+    /// for a Date, a URL or a Proxy). Classes as Firefox 161 gives them.
     #[test]
     fn grips_are_read_by_the_kind_of_their_object() {
         // Given object grips of each kind, held by an actor
@@ -281,30 +267,24 @@ mod tests {
             Held::Object {
                 actor: "obj1",
                 subtype,
-                declaration,
-            } => (subtype, declaration == evaluation::MEASURE),
+            } => subtype,
             other => panic!("{class}: {other:?}"),
         };
-        // Then what has a JSON form is asked for it, whatever its class
-        for (class, subtype) in [
-            ("Object", None),
-            ("URL", None),
-            ("DOMTokenList", None),
-            ("Array", Some("array")),
-            ("NodeList", Some("array")),
-            ("Date", Some("date")),
-            ("Proxy", Some("proxy")),
-        ] {
-            assert_eq!(read(class, false), (subtype, true), "{class}");
-        }
-        // And what has none is previewed
+        // Then each is asked of the page with its subtype, whatever its class
         for (class, error, subtype) in [
-            ("Map", false, "map"),
-            ("Set", false, "set"),
-            ("Uint8Array", false, "typedarray"),
-            ("TypeError", true, "error"),
+            ("Object", false, None),
+            ("URL", false, None),
+            ("DOMTokenList", false, None),
+            ("Array", false, Some("array")),
+            ("NodeList", false, Some("array")),
+            ("Date", false, Some("date")),
+            ("Proxy", false, Some("proxy")),
+            ("Map", false, Some("map")),
+            ("Set", false, Some("set")),
+            ("Uint8Array", false, Some("typedarray")),
+            ("TypeError", true, Some("error")),
         ] {
-            assert_eq!(read(class, error), (Some(subtype), false), "{class}");
+            assert_eq!(read(class, error), subtype, "{class}");
         }
         // And a function is described by its source, read by its actor
         let function = held_grip("Function", "", false);
