@@ -179,6 +179,18 @@ pub struct NetworkRequest {
     /// asked for (an open stream never finishes).
     #[serde(skip)]
     pub finished: bool,
+    /// The size of the response body as received, once it finished
+    /// (Chrome: what `Network.loadingFinished` counts past the headers;
+    /// Firefox: `bodySize`). A body without `Content-Length` (sent in
+    /// chunks) is judged by it against `get_network_logs::BODY_LIMIT`
+    /// (#278: Chrome fetched a 2.5 MB one, and Firefox, which keeps none
+    /// that large, gave no reason for its missing body).
+    #[serde(skip)]
+    pub body_size: Option<u64>,
+    /// On Chrome, the bytes received with the response's headers, which
+    /// [`Self::body_size`] leaves out.
+    #[serde(skip)]
+    pub header_bytes: u64,
     /// On Chrome, the session of the frame of another origin that made the
     /// request: its body is only known there.
     #[serde(skip)]

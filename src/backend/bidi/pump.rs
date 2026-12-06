@@ -730,6 +730,7 @@ pub(crate) fn on_network(method: &str, params: &Value, network: &mut crate::hand
     }
     if method == "network.responseCompleted" {
         entry.finished = true;
+        entry.body_size = params["response"].get("bodySize").and_then(Value::as_u64);
     }
     if let Some(response) = params.get("response") {
         entry.response_status = response.get("status").and_then(Value::as_i64);
@@ -1158,6 +1159,33 @@ mod tests {
         assert!(!network.find_request_mut("R1").unwrap().finished);
         on_network("network.responseCompleted", &answer, &mut network);
         assert!(network.find_request_mut("R1").unwrap().finished);
+    }
+
+    /// #278 (Firefox): a completed response has the size of its body
+    /// (`bodySize`, as received: Firefox 161 gave 2 500 000 for a body sent
+    /// in chunks without `Content-Length`); a started one has none yet.
+    #[test]
+    fn a_completed_response_has_the_size_of_its_body() {
+        let mut network = crate::handler::NetworkState::default();
+        let request =
+            json!({"request": "R1", "url": "http://a/big", "method": "GET", "headers": []});
+        on_network(
+            "network.beforeRequestSent",
+            &json!({"request": request.clone()}),
+            &mut network,
+        );
+        let response = |size: u64| json!({"request": request.clone(), "response": {"status": 200, "headers": [], "bodySize": size}});
+        on_network("network.responseStarted", &response(0), &mut network);
+        assert_eq!(network.find_request_mut("R1").unwrap().body_size, None);
+        on_network(
+            "network.responseCompleted",
+            &response(2500000),
+            &mut network,
+        );
+        assert_eq!(
+            network.find_request_mut("R1").unwrap().body_size,
+            Some(2500000)
+        );
     }
 
     /// #247 (Firefox 161): the request of an `<object>` or `<embed>`

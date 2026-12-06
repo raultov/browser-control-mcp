@@ -21,11 +21,7 @@ pub(crate) async fn process_network_event(event: &WsResponse, state: &Arc<Mutex<
         "Network.requestWillBeSent" => on_request(&mut st, request_id, params),
         "Network.responseReceived" => on_response(&mut st, request_id, params),
         "Network.loadingFailed" => on_failure(&mut st, request_id, params),
-        "Network.loadingFinished" => {
-            if let Some(req) = st.find_request_mut(request_id) {
-                req.finished = true;
-            }
-        }
+        "Network.loadingFinished" => on_finished(&mut st, request_id, params),
         "Network.requestWillBeSentExtraInfo" | "Network.responseReceivedExtraInfo" => {
             let response = method == "Network.responseReceivedExtraInfo";
             let headers = params.get("headers").cloned().unwrap_or_default();
@@ -100,6 +96,10 @@ fn on_response(st: &mut NetworkState, request_id: &str, params: &serde_json::Val
         return;
     };
     answer(req, res);
+    let headers = res
+        .get("encodedDataLength")
+        .and_then(serde_json::Value::as_f64);
+    req.header_bytes = headers.map_or(0, |bytes| bytes as u64);
     if let Some(kind) = str_field(params, "type") {
         req.resource_type = Some(kind.to_string());
     }
@@ -111,6 +111,19 @@ fn answer(req: &mut NetworkRequest, response: &serde_json::Value) {
     req.response_status = response.get("status").and_then(serde_json::Value::as_i64);
     req.response_status_text = str_field(response, "statusText").map(str::to_string);
     req.response_headers = response.get("headers").cloned();
+}
+
+/// Records that a request finished loading, with the size of its body as
+/// received (`encodedDataLength` counts the headers too).
+fn on_finished(st: &mut NetworkState, request_id: &str, params: &serde_json::Value) {
+    let Some(req) = st.find_request_mut(request_id) else {
+        return;
+    };
+    req.finished = true;
+    let received = params
+        .get("encodedDataLength")
+        .and_then(serde_json::Value::as_f64);
+    req.body_size = received.map(|bytes| (bytes as u64).saturating_sub(req.header_bytes));
 }
 
 /// Records why a request failed (`errorText`, plus why it was blocked or
@@ -587,6 +600,30 @@ mod tests {
         let done = json!({"requestId": "r1", "encodedDataLength": 10});
         process_network_event(&make_event("Network.loadingFinished", done), &state).await;
         assert!(state.lock().await.find_request_mut("r1").unwrap().finished);
+    }
+
+    /// #278: a response without `Content-Length` (sent in chunks) has the
+    /// size of its body as received once it finished: what Chrome counts
+    /// at `loadingFinished`, past the bytes of the response's headers
+    /// (measured with 2 500 000 bytes in 65 536-byte chunks: 2 500 501 in
+    /// all, 146 for the headers).
+    #[tokio::test]
+    async fn a_finished_response_has_the_size_of_its_body() {
+        let state = Arc::new(Mutex::new(NetworkState::default()));
+        let sent = json!({"requestId": "r1", "request": {"url": "http://a/big", "method": "GET", "headers": {}}});
+        process_network_event(&make_event("Network.requestWillBeSent", sent), &state).await;
+        let answered = json!({"requestId": "r1", "response": {"status": 200, "headers": {"Transfer-Encoding": "chunked"}, "encodedDataLength": 146}});
+        process_network_event(&make_event("Network.responseReceived", answered), &state).await;
+        assert_eq!(
+            state.lock().await.find_request_mut("r1").unwrap().body_size,
+            None
+        );
+        let done = json!({"requestId": "r1", "encodedDataLength": 2500501});
+        process_network_event(&make_event("Network.loadingFinished", done), &state).await;
+        assert_eq!(
+            state.lock().await.find_request_mut("r1").unwrap().body_size,
+            Some(2500355)
+        );
     }
 
     /// AUD-OB-07: a failed request says why (it looked like one still

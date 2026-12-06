@@ -478,7 +478,7 @@ pub(crate) fn wants_body(id: &str, request: &NetworkRequest, current: &HashSet<S
         && request.response_status.is_some()
         && request.finished
         && request.response_body.is_none()
-        && content_length(request).is_none_or(|length| length <= BODY_LIMIT)
+        && body_size(request).is_none_or(|length| length <= BODY_LIMIT)
 }
 
 /// How many answered requests of the current navigation are still loading
@@ -545,13 +545,14 @@ async fn fetch_bodies(
     loading
 }
 
-/// The response's `Content-Length` header, when it has one.
-fn content_length(request: &NetworkRequest) -> Option<u64> {
-    request
-        .response_header("content-length")?
-        .trim()
-        .parse()
-        .ok()
+/// The size of the response body: its `Content-Length` header, else the
+/// size the browser reported once it finished
+/// ([`NetworkRequest::body_size`]: a body sent in chunks has no header).
+fn body_size(request: &NetworkRequest) -> Option<u64> {
+    let header = request.response_header("content-length");
+    header
+        .and_then(|length| length.trim().parse().ok())
+        .or(request.body_size)
 }
 
 /// The requests with their details, bodies cut at [`BODY_MAX_CHARS`]; a
@@ -565,7 +566,7 @@ fn requests_json(mut requests: Requests) -> serde_json::Value {
     for request in requests.values_mut() {
         cap(&mut request.response_body);
         cap(&mut request.request_post_data);
-        let length = content_length(request).filter(|length| *length > BODY_LIMIT);
+        let length = body_size(request).filter(|length| *length > BODY_LIMIT);
         if let (None, Some(length)) = (&request.response_body, length) {
             request.response_body_omitted = Some(format!(
                 "{length} bytes, over the {BODY_LIMIT}-byte limit of get_network_logs"
@@ -1069,6 +1070,28 @@ mod tests {
         assert_eq!(
             output["requests"]["r1"]["response_body_omitted"],
             "3000000 bytes, over the 2000000-byte limit of get_network_logs"
+        );
+    }
+
+    /// #278: a body without `Content-Length` (sent in chunks) is judged by
+    /// the size the browser reported once it finished: over the limit it
+    /// is not asked for, and says its size; within it, it is.
+    #[test]
+    fn a_body_without_content_length_is_judged_by_its_size() {
+        // Given chunked responses of 2 500 000 and 12 bytes
+        let chunked = |size: u64| NetworkRequest {
+            body_size: Some(size),
+            ..answered(json!({"Transfer-Encoding": "chunked"}), None)
+        };
+        let current = HashSet::from(["big".to_string(), "small".to_string()]);
+        // Then only the small one is asked for
+        assert!(!wants_body("big", &chunked(2_500_000), &current));
+        assert!(wants_body("small", &chunked(12), &current));
+        // And the big one says its size
+        let output = requests_json(HashMap::from([("big".to_string(), chunked(2_500_000))]));
+        assert_eq!(
+            output["big"]["response_body_omitted"],
+            "2500000 bytes, over the 2000000-byte limit of get_network_logs"
         );
     }
 

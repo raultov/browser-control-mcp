@@ -48,6 +48,12 @@ from a copy of its code: entries describe the differences from that release.
   while the code awaited gave "no result after 10 s" (Firefox left the
   command unanswered): the call now fails as the tab's new document
   commits, saying the page navigated, as on Chrome (#276).
+- `get_network_logs`: a response body over 2 MB sent in chunks, without
+  `Content-Length`, was fetched on Chrome (and cut to 64 000 characters),
+  and on Firefox, which keeps none that large, missing without a reason.
+  Its size is now the one the browser reports once the response finished
+  (Chrome's bytes past the headers, Firefox's `bodySize`): over 2 MB it is
+  not fetched, and `response_body_omitted` gives that size (#278).
 
 ### Development
 
