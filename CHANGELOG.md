@@ -36,12 +36,27 @@ from a copy of its code: entries describe the differences from that release.
   closing it (Chrome answers every close of a page it is closing with
   success). One call now closes it; the others fail saying another call
   is closing it, or that the tab is gone, as on Firefox (#274).
+- `evaluate_js` on Firefox: code that navigated the page while it awaited
+  ran again in the next document, up to 10 times: Firefox retries a
+  command a navigation interrupts (`remote.retry-on-abort`, on by default
+  since Firefox 132), and the code was sent to the tab, not to its
+  document (measured on Firefox 161: code assigning `location.href` ran
+  11 times, the first run and the 10 retries, and code submitting a form
+  3 times, the last in the page a later `navigate` loaded, which it took
+  away when that page had the form too). The code now runs in the realm of the document the tab shows,
+  so a retry fails instead of running it again. And a form's `submit()`
+  while the code awaited gave "no result after 10 s" (Firefox left the
+  command unanswered): the call now fails as the tab's new document
+  commits, saying the page navigated, as on Chrome (#276).
 
 ### Development
 
 - `tests/differential/pipelined_matrix.py`: an `evaluate_js` awaiting
   past 10 s, sent at once with quick ones, must get its value (#275);
   `close_tab` calls sent at once for one tab must close it once (#274).
+- `tests/differential/eval_navigation_matrix.py` (in `make e2e`): each
+  way the code of `evaluate_js` navigates the page while it awaits must
+  fail saying so and run once, on both browsers (#276).
 
 ## [1.1.1] - 2026-12-05
 

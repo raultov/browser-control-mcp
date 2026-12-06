@@ -460,14 +460,63 @@ async fn disown(tab: &Tab, reply: &Value) {
     }
 }
 
+/// [`evaluated_in_document`], unless the tab commits a new document first
+/// ([`unless_committed`]). Only the tab's own context counts
+/// (`Tab::on_module`): a frame's document is not the code's.
+async fn evaluated(tab: &Tab, expression: &str, run: Run) -> Result<Value, BackendError> {
+    // Subscribed first: the code may navigate at once.
+    let events = tab.on_module("browsingContext");
+    unless_committed(events, evaluated_in_document(tab, expression, run)).await
+}
+
+/// `running` (an evaluation), unless `events` (a tab's `browsingContext`
+/// events) tell that the tab committed a new document first: the code's
+/// realm is then gone, and Firefox does not always fail the command (#276:
+/// after a form's `submit()` it left `script.evaluate` awaiting the promise
+/// unanswered until the timeout). A reply that came first wins.
+async fn unless_committed<T>(
+    mut events: impl tokio_stream::Stream<
+        Item = bidi_browser_lite::BidiResult<bidi_browser_lite::WsResponse>,
+    > + Unpin,
+    running: impl std::future::Future<Output = Result<T, BackendError>>,
+) -> Result<T, BackendError> {
+    use tokio_stream::StreamExt;
+    let committed = async {
+        while let Some(event) = events.next().await {
+            let method = event.ok().and_then(|event| event.method);
+            if method.as_deref() == Some("browsingContext.navigationCommitted") {
+                return;
+            }
+        }
+        std::future::pending::<()>().await;
+    };
+    tokio::select! {
+        biased;
+        outcome = running => outcome,
+        () = committed => Err(BackendError::InvalidArgument(evaluation::NAVIGATED.into())),
+    }
+}
+
 /// The `script.evaluate` reply of the agent's code, its promise awaited
 /// for up to `run.wait`: by the command when one command's wait covers it
-/// (the wait bounds the command), else after it ([`awaited_after`]).
-async fn evaluated(tab: &Tab, expression: &str, run: Run) -> Result<Value, BackendError> {
+/// (the wait bounds the command), else after it ([`awaited_after`]). The
+/// code runs in the realm of the document the tab shows ([`window_realm`]).
+async fn evaluated_in_document(
+    tab: &Tab,
+    expression: &str,
+    run: Run,
+) -> Result<Value, BackendError> {
     let in_command = run.wait <= evaluation::EVAL_WAIT;
+    let started = Instant::now();
+    // A page a script keeps busy answers neither command.
+    let target = match tokio::time::timeout(run.wait, window_realm(tab)).await {
+        Ok(Some(realm)) => json!({"realm": realm}),
+        Ok(None) => tab.script_target(),
+        Err(_) => return Err(not_finished(run.wait)),
+    };
     let mut params = json!({
         "expression": expression,
-        "target": tab.script_target(),
+        "target": target,
         "awaitPromise": in_command,
         "resultOwnership": "root",
         "serializationOptions": {"maxObjectDepth": 0},
@@ -475,10 +524,9 @@ async fn evaluated(tab: &Tab, expression: &str, run: Run) -> Result<Value, Backe
     if run.user_gesture {
         params["userActivation"] = json!(true);
     }
-    let started = Instant::now();
     let send = evaluation_command(tab, "script.evaluate", params);
     let reply = match in_command {
-        true => tokio::time::timeout(run.wait, send)
+        true => tokio::time::timeout(run.wait.saturating_sub(started.elapsed()), send)
             .await
             .map_err(|_| not_finished(run.wait))??,
         false => send.await?,
@@ -487,6 +535,22 @@ async fn evaluated(tab: &Tab, expression: &str, run: Run) -> Result<Value, Backe
         true => Ok(reply),
         false => awaited_after(tab, reply, (started, run.wait)).await,
     }
+}
+
+/// The id of the realm of the document `tab` shows (its window's, not a
+/// sandbox's), or `None` when Firefox names none. Code sent to that realm
+/// runs in that document only: Firefox retries a command a navigation
+/// interrupted (`remote.retry-on-abort`, Firefox 132+), and code sent to
+/// the tab ran again in the next document, up to 10 times (#276: a form
+/// submitted again, a navigation hijacked); sent to a realm, the retry
+/// fails instead ("no such frame").
+async fn window_realm(tab: &Tab) -> Option<String> {
+    let params = json!({"context": tab.context_id(), "type": "window"});
+    let reply = command(tab, "script.getRealms", params).await.ok()?;
+    let page =
+        |realm: &&Value| realm.get("sandbox").is_none() && realm["context"] == tab.context_id();
+    let realm = reply["realms"].as_array()?.iter().find(page)?;
+    realm["realm"].as_str().map(str::to_string)
 }
 
 /// One evaluation command (`script.evaluate`, `script.callFunction`) of the
@@ -1354,6 +1418,107 @@ mod tests {
         let error = error.unwrap_err().to_string();
         assert!(error.starts_with("no result after 100 ms: "), "{error}");
         assert!(error.contains("close_tab"), "{error}");
+        ts::stop(&handler).await;
+    }
+
+    /// #276 (Firefox): code that navigates the page while the command
+    /// awaits its promise fails saying so as the tab's new document
+    /// commits: after a form's submit() Firefox left `script.evaluate`
+    /// unanswered, and the call said after the timeout that the code had
+    /// not finished. A move within the document does not count (a frame's
+    /// events are not the tab's: `Tab::on_module`).
+    #[tokio::test]
+    async fn a_document_committed_while_awaiting_is_said() {
+        use tokio_stream::StreamExt;
+        let event = |method: &str| {
+            Ok(bidi_browser_lite::WsResponse {
+                method: Some(method.into()),
+                ..Default::default()
+            })
+        };
+        let events = |methods: &[&str]| {
+            let listed: Vec<_> = methods.iter().map(|m| event(m)).collect();
+            tokio_stream::iter(listed).chain(tokio_stream::pending())
+        };
+        let stuck = std::future::pending::<Result<i32, BackendError>>;
+        // Given code that never answers, When the tab's document commits
+        let committed = [
+            "browsingContext.navigationStarted",
+            "browsingContext.navigationCommitted",
+        ];
+        let outcome = unless_committed(events(&committed), stuck()).await;
+        // Then it fails saying the page navigated
+        assert_eq!(outcome.unwrap_err().to_string(), evaluation::NAVIGATED);
+        // And a move within the document, or a load, does not end it
+        let same = [
+            "browsingContext.historyUpdated",
+            "browsingContext.fragmentNavigated",
+            "browsingContext.load",
+        ];
+        let waiting = unless_committed(events(&same), stuck());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), waiting)
+                .await
+                .is_err()
+        );
+        // And a reply that came first wins
+        let answered = unless_committed(events(&committed), async { Ok(1) }).await;
+        assert_eq!(answered.unwrap(), 1);
+    }
+
+    /// #276 (Firefox): the agent's code runs in the realm of the document
+    /// the tab shows, named by its id, not in whatever document the tab
+    /// shows when Firefox runs it: Firefox retries a command a navigation
+    /// interrupted (`remote.retry-on-abort`), and code sent to the tab ran
+    /// again in the next document, up to 10 times. Without a realm to name,
+    /// it goes to the tab as before.
+    #[tokio::test]
+    async fn the_code_runs_in_the_realm_of_the_document_shown() {
+        use super::super::test_support::{self as ts, evaluate_success};
+        // Given a tab whose window realm is r-page, beside a sandbox's
+        let mock = bidi_browser_lite::test_support::MockFirefox::start(false)
+            .await
+            .unwrap();
+        mock.bidi().respond_with("script.getRealms", |params| {
+            let realms = match params["context"] == "ctx-0" {
+                true => json!([{"realm": "r-sandbox", "origin": "null", "type": "window", "context": "ctx-0", "sandbox": "s"},
+                    {"realm": "r-page", "origin": "http://a", "type": "window", "context": "ctx-0"}]),
+                false => json!([]),
+            };
+            json!({"realms": realms})
+        });
+        mock.bidi().respond_with("script.evaluate", |_| {
+            evaluate_success(json!({"type": "number", "value": 1}))
+        });
+        let handler = ts::handler(&mock);
+        // When evaluate_js runs code
+        let call = ts::call("evaluate_js", json!({"expression": "1"}));
+        crate::backend::bidi::tools::evaluate_js(call, &handler)
+            .await
+            .unwrap();
+        // Then it asked for the tab's window realms, and ran in the page's
+        let asked = mock.bidi().commands_named("script.getRealms");
+        assert_eq!(
+            asked.last().unwrap().params,
+            json!({"context": "ctx-0", "type": "window"})
+        );
+        let evaluated = mock.bidi().commands_named("script.evaluate");
+        assert_eq!(
+            evaluated.last().unwrap().params["target"],
+            json!({"realm": "r-page"})
+        );
+        // And without a realm to name, it runs in the tab
+        mock.bidi()
+            .respond_with("script.getRealms", |_| json!({"realms": []}));
+        let call = ts::call("evaluate_js", json!({"expression": "1"}));
+        crate::backend::bidi::tools::evaluate_js(call, &handler)
+            .await
+            .unwrap();
+        let evaluated = mock.bidi().commands_named("script.evaluate");
+        assert_eq!(
+            evaluated.last().unwrap().params["target"],
+            json!({"context": "ctx-0"})
+        );
         ts::stop(&handler).await;
     }
 
