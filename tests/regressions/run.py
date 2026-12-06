@@ -72,6 +72,10 @@ CHANGED_BY_DESIGN = {
          "status navigate lost with it)",
     251: "an error the agent's code raises is the agent's: evaluate_js fails with what the browser reports, and the "
          "line and column the server adds are a hint, not promised (documented), which the script wants",
+    277: "code run as a function body returns its last expression statement's value (documented: the description "
+         "now says so, as the README did), and the script wants a terminal if/else's",
+    279: "a var in code run as a function body ends with the call (documented: the README said it stayed global), "
+         "and the script wants it kept",
     257: "a revoked Proxy cannot be returned: Chrome reads its `then` as `await` does and Firefox's serialiser "
          "fails on it, so the call fails with that TypeError (documented; tests/differential/value_matrix.py "
          "skips that cell, saying why, and checks one inside an object, an array, a Map and a Set)",
