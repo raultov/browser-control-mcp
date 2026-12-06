@@ -8,7 +8,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 `browser-control-mcp` is the successor of `chrome-debug-mcp` 1.5.6 and starts
 from a copy of its code: entries describe the differences from that release.
 
-## [Unreleased]
+## [1.2.0] - 2026-12-06
+
+Fixes for the issues filed against 1.1.1 (#274 to #279). On Firefox,
+`evaluate_js` code that navigates the page while it awaits runs once:
+Firefox retried the interrupted command and ran the code again in the
+next document, up to 10 times; and a form it submits is reported as a
+navigation as the new document commits, as on Chrome. On Chrome, a long
+`evaluate_js` keeps its promise while other calls end, and `close_tab`
+calls sent at once for one tab close it once. `get_network_logs` judges a
+body sent in chunks by the size the browser reports. The `evaluate_js`
+description and the README now say what code run as a function body
+returns and keeps. Some replies change: the extra `close_tab` calls for a
+tab another call is closing now fail.
 
 ### Changed
 
@@ -46,10 +58,10 @@ from a copy of its code: entries describe the differences from that release.
   away when that page had the form too). The code now only runs in the
   document it was sent to (a guard compares that document's
   `performance.timeOrigin`, read just before), so a retry throws instead
-  of running it again. And a form's `submit()`
-  while the code awaited gave "no result after 10 s" (Firefox left the
-  command unanswered): the call now fails as the tab's new document
-  commits, saying the page navigated, as on Chrome (#276).
+  of running it again. And a form's `submit()` while the code awaited
+  gave "no result after 10 s" (Firefox left the command unanswered): the
+  call now fails as the tab's new document commits, saying the page
+  navigated, as on Chrome (#276).
 - `get_network_logs`: a response body over 2 MB sent in chunks, without
   `Content-Length`, was fetched on Chrome (and cut to 64 000 characters),
   and on Firefox, which keeps none that large, missing without a reason.
