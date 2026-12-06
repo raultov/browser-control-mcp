@@ -417,8 +417,14 @@ pub(crate) async fn evaluate_js(
 ) -> Result<Evaluation, BackendError> {
     let form = crate::util::js::async_form(expression);
     let code = match form.runs_wrapped() {
-        true => form.wrapped.as_str(),
-        false => expression,
+        true => Code {
+            text: form.wrapped.as_str(),
+            prologue: 0,
+        },
+        false => Code {
+            text: expression,
+            prologue: form.prologue,
+        },
     };
     let outcome = evaluate_once(tab, code, run).await;
     outcome.map_err(|error| match error {
@@ -437,10 +443,14 @@ pub(crate) async fn evaluate_js(
 /// user activation, as after a click (`userActivation`; Firefox 160+ no
 /// longer clears an earlier one when it is false); the server's own
 /// evaluations never ask for it.
-async fn evaluate_once(tab: &Tab, expression: &str, run: Run) -> Result<Evaluation, BackendError> {
-    let reply = evaluated(tab, expression, run).await?;
+async fn evaluate_once(tab: &Tab, code: Code<'_>, run: Run) -> Result<Evaluation, BackendError> {
+    let reply = evaluated(tab, code, run).await?;
     let outcome = match thrown(&reply) {
         Ok(()) => measured(tab, &reply["result"]).await,
+        // The code reached another document than the one it was sent to.
+        Err(BackendError::InvalidArgument(text)) if text.contains(OTHER_DOCUMENT) => {
+            Err(BackendError::InvalidArgument(evaluation::NAVIGATED.into()))
+        }
         Err(error) => Err(error),
     };
     disown(tab, &reply).await;
@@ -463,10 +473,10 @@ async fn disown(tab: &Tab, reply: &Value) {
 /// [`evaluated_in_document`], unless the tab commits a new document first
 /// ([`unless_committed`]). Only the tab's own context counts
 /// (`Tab::on_module`): a frame's document is not the code's.
-async fn evaluated(tab: &Tab, expression: &str, run: Run) -> Result<Value, BackendError> {
+async fn evaluated(tab: &Tab, code: Code<'_>, run: Run) -> Result<Value, BackendError> {
     // Subscribed first: the code may navigate at once.
     let events = tab.on_module("browsingContext");
-    unless_committed(events, evaluated_in_document(tab, expression, run)).await
+    unless_committed(events, evaluated_in_document(tab, code, run)).await
 }
 
 /// `running` (an evaluation), unless `events` (a tab's `browsingContext`
@@ -500,23 +510,19 @@ async fn unless_committed<T>(
 /// The `script.evaluate` reply of the agent's code, its promise awaited
 /// for up to `run.wait`: by the command when one command's wait covers it
 /// (the wait bounds the command), else after it ([`awaited_after`]). The
-/// code runs in the realm of the document the tab shows ([`window_realm`]).
-async fn evaluated_in_document(
-    tab: &Tab,
-    expression: &str,
-    run: Run,
-) -> Result<Value, BackendError> {
+/// code only runs in the document the tab shows ([`guarded`]).
+async fn evaluated_in_document(tab: &Tab, code: Code<'_>, run: Run) -> Result<Value, BackendError> {
     let in_command = run.wait <= evaluation::EVAL_WAIT;
     let started = Instant::now();
     // A page a script keeps busy answers neither command.
-    let target = match tokio::time::timeout(run.wait, window_realm(tab)).await {
-        Ok(Some(realm)) => json!({"realm": realm}),
-        Ok(None) => tab.script_target(),
+    let expression = match tokio::time::timeout(run.wait, document_stamp(tab)).await {
+        Ok(Some(stamp)) => guarded(code, &stamp),
+        Ok(None) => code.text.to_string(),
         Err(_) => return Err(not_finished(run.wait)),
     };
     let mut params = json!({
         "expression": expression,
-        "target": target,
+        "target": tab.script_target(),
         "awaitPromise": in_command,
         "resultOwnership": "root",
         "serializationOptions": {"maxObjectDepth": 0},
@@ -537,20 +543,51 @@ async fn evaluated_in_document(
     }
 }
 
-/// The id of the realm of the document `tab` shows (its window's, not a
-/// sandbox's), or `None` when Firefox names none. Code sent to that realm
-/// runs in that document only: Firefox retries a command a navigation
-/// interrupted (`remote.retry-on-abort`, Firefox 132+), and code sent to
-/// the tab ran again in the next document, up to 10 times (#276: a form
-/// submitted again, a navigation hijacked); sent to a realm, the retry
-/// fails instead ("no such frame").
-async fn window_realm(tab: &Tab) -> Option<String> {
-    let params = json!({"context": tab.context_id(), "type": "window"});
-    let reply = command(tab, "script.getRealms", params).await.ok()?;
-    let page =
-        |realm: &&Value| realm.get("sandbox").is_none() && realm["context"] == tab.context_id();
-    let realm = reply["realms"].as_array()?.iter().find(page)?;
-    realm["realm"].as_str().map(str::to_string)
+/// The agent's code as `evaluate_js` sends it: its text, and the length of
+/// its directive prologue
+/// ([`AsyncForm::prologue`](crate::util::top_level_await::AsyncForm::prologue)).
+#[derive(Debug, Clone, Copy)]
+struct Code<'a> {
+    text: &'a str,
+    prologue: usize,
+}
+
+/// What [`guarded`] code throws in a document it was not sent to.
+const OTHER_DOCUMENT: &str = "browser-control-mcp: not the document the code was sent to";
+
+/// What tells one document from the next: its `performance.timeOrigin`,
+/// as text (the same double reads back as the same text in the page; a
+/// number crossing JSON might not).
+pub(crate) const STAMP: &str = "String(performance.timeOrigin)";
+
+/// The [`STAMP`] of the document `tab` shows, or `None` when the page
+/// gives none (a privileged page refuses the evaluation).
+async fn document_stamp(tab: &Tab) -> Option<String> {
+    let stamp = evaluate(tab, STAMP).await.ok()?;
+    let stamp = stamp.as_str()?;
+    let number = |c: char| c.is_ascii_digit() || matches!(c, '.' | 'e' | '+' | '-');
+    (!stamp.is_empty() && stamp.chars().all(number)).then(|| stamp.to_string())
+}
+
+/// `code` that only runs in the document whose [`STAMP`] is `stamp`: a
+/// guard after its directive prologue (which only counts first) throws
+/// [`OTHER_DOCUMENT`] in any other. Firefox retries a command a navigation
+/// interrupted (`remote.retry-on-abort`, on by default since Firefox 132,
+/// up to 10 times), and the code ran again in each next document (#276: a
+/// form submitted again, a later navigation taken away). Sent to the
+/// document's realm instead, the retry failed, but Firefox finds a realm
+/// by asking every tab, and a privileged one (`about:home`) failed every
+/// evaluation ("realm is null").
+fn guarded(code: Code<'_>, stamp: &str) -> String {
+    let (head, tail) = code
+        .text
+        .split_at_checked(code.prologue)
+        .unwrap_or(("", code.text));
+    let guard = format!("if ({STAMP} !== '{stamp}') throw new Error('{OTHER_DOCUMENT}');");
+    match head.is_empty() {
+        true => format!("{guard}\n{tail}"),
+        false => format!("{head}\n{guard}\n{tail}"),
+    }
 }
 
 /// One evaluation command (`script.evaluate`, `script.callFunction`) of the
@@ -1281,7 +1318,10 @@ mod tests {
         let counted = calls.clone();
         mock.bidi().respond_with("script.evaluate", move |params| {
             let wrapped = params["expression"].as_str().unwrap_or_default().starts_with("(async () =>");
-            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            // The agent's code, not the document's stamp read before it
+            if params["expression"] != STAMP {
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
             if params["expression"] == "Symbol('x')" {
                 return evaluate_success(json!({"type": "symbol", "handle": "h1"}));
             }
@@ -1466,59 +1506,75 @@ mod tests {
         assert_eq!(answered.unwrap(), 1);
     }
 
-    /// #276 (Firefox): the agent's code runs in the realm of the document
-    /// the tab shows, named by its id, not in whatever document the tab
-    /// shows when Firefox runs it: Firefox retries a command a navigation
-    /// interrupted (`remote.retry-on-abort`), and code sent to the tab ran
-    /// again in the next document, up to 10 times. Without a realm to name,
-    /// it goes to the tab as before.
+    /// A `script.evaluate` responder for a document stamped 1765.5, whose
+    /// other evaluations get `answer`.
+    fn stamped(answer: Value) -> impl Fn(&Value) -> Value + Send + Sync + 'static {
+        use super::super::test_support::evaluate_success;
+        move |params| match params["expression"].as_str() {
+            Some(STAMP) => evaluate_success(json!({"type": "string", "value": "1765.5"})),
+            _ => answer.clone(),
+        }
+    }
+
+    /// #276 (Firefox): the agent's code only runs in the document the tab
+    /// showed when it was sent: a guard after its directive prologue
+    /// compares the document's `performance.timeOrigin` (as text) with the
+    /// one read just before, so Firefox's retry of a command a navigation
+    /// interrupted (`remote.retry-on-abort`) throws instead of running the
+    /// code again in the next document; the guard's error is a navigation.
+    /// Without a stamp (a privileged page) the code runs as written.
     #[tokio::test]
-    async fn the_code_runs_in_the_realm_of_the_document_shown() {
+    async fn the_code_only_runs_in_the_document_it_was_sent_to() {
         use super::super::test_support::{self as ts, evaluate_success};
-        // Given a tab whose window realm is r-page, beside a sandbox's
+        // Given a page whose document is stamped 1765.5
         let mock = bidi_browser_lite::test_support::MockFirefox::start(false)
             .await
             .unwrap();
-        mock.bidi().respond_with("script.getRealms", |params| {
-            let realms = match params["context"] == "ctx-0" {
-                true => json!([{"realm": "r-sandbox", "origin": "null", "type": "window", "context": "ctx-0", "sandbox": "s"},
-                    {"realm": "r-page", "origin": "http://a", "type": "window", "context": "ctx-0"}]),
-                false => json!([]),
-            };
-            json!({"realms": realms})
-        });
+        let code_answers = evaluate_success(json!({"type": "number", "value": 1}));
+        mock.bidi()
+            .respond_with("script.evaluate", stamped(code_answers));
+        let handler = ts::handler(&mock);
+        let sent = |code: &str| {
+            let call = ts::call("evaluate_js", json!({"expression": code}));
+            let mock = &mock;
+            let handler = &handler;
+            async move {
+                let outcome = crate::backend::bidi::tools::evaluate_js(call, handler).await;
+                let last = mock
+                    .bidi()
+                    .commands_named("script.evaluate")
+                    .last()
+                    .unwrap()
+                    .params
+                    .clone();
+                (outcome.map(|_| ()).map_err(|e| e.to_string()), last)
+            }
+        };
+        let guard = format!("if ({STAMP} !== '1765.5') throw new Error('{OTHER_DOCUMENT}');");
+        // When evaluate_js runs code, with and without a directive prologue
+        let (outcome, plain) = sent("1").await;
+        assert!(outcome.is_ok(), "{outcome:?}");
+        let (_, strict) = sent("'use strict'; x = 1").await;
+        // Then the guard comes first, or after the prologue, in the tab
+        assert_eq!(plain["expression"], format!("{guard}\n1"));
+        assert_eq!(plain["target"], json!({"context": "ctx-0"}));
+        assert_eq!(
+            strict["expression"],
+            format!("'use strict';\n{guard}\n x = 1")
+        );
+        // And the guard's error, in another document, is a navigation
+        let thrown = json!({"type": "success", "result": {"type": "exception", "realm": "r2",
+            "exceptionDetails": {"text": format!("Error: {OTHER_DOCUMENT}"), "lineNumber": 0, "columnNumber": 0,
+            "exception": {"type": "error"}, "stackTrace": {"callFrames": []}}}});
+        mock.bidi().respond_with("script.evaluate", stamped(thrown));
+        let (outcome, _) = sent("1").await;
+        assert_eq!(outcome.unwrap_err(), evaluation::NAVIGATED);
+        // And without a stamp the code runs as written
         mock.bidi().respond_with("script.evaluate", |_| {
             evaluate_success(json!({"type": "number", "value": 1}))
         });
-        let handler = ts::handler(&mock);
-        // When evaluate_js runs code
-        let call = ts::call("evaluate_js", json!({"expression": "1"}));
-        crate::backend::bidi::tools::evaluate_js(call, &handler)
-            .await
-            .unwrap();
-        // Then it asked for the tab's window realms, and ran in the page's
-        let asked = mock.bidi().commands_named("script.getRealms");
-        assert_eq!(
-            asked.last().unwrap().params,
-            json!({"context": "ctx-0", "type": "window"})
-        );
-        let evaluated = mock.bidi().commands_named("script.evaluate");
-        assert_eq!(
-            evaluated.last().unwrap().params["target"],
-            json!({"realm": "r-page"})
-        );
-        // And without a realm to name, it runs in the tab
-        mock.bidi()
-            .respond_with("script.getRealms", |_| json!({"realms": []}));
-        let call = ts::call("evaluate_js", json!({"expression": "1"}));
-        crate::backend::bidi::tools::evaluate_js(call, &handler)
-            .await
-            .unwrap();
-        let evaluated = mock.bidi().commands_named("script.evaluate");
-        assert_eq!(
-            evaluated.last().unwrap().params["target"],
-            json!({"context": "ctx-0"})
-        );
+        let (_, unstamped) = sent("1").await;
+        assert_eq!(unstamped["expression"], "1");
         ts::stop(&handler).await;
     }
 

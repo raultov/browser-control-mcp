@@ -2877,7 +2877,11 @@ mod tests {
             "{body}"
         );
         // And the evaluation was by reference, the read measured, the handle released
-        let sent = &mock.bidi().commands_named("script.evaluate")[0].params;
+        let evaluated = mock.bidi().commands_named("script.evaluate");
+        let code = |c: &&bidi_browser_lite::test_support::RecordedCommand| {
+            c.params["expression"] != page::STAMP
+        };
+        let sent = &evaluated.iter().find(code).unwrap().params;
         assert_eq!(sent["resultOwnership"], "root");
         assert_eq!(sent["serializationOptions"]["maxObjectDepth"], 0);
         let read = &mock.bidi().commands_named("script.callFunction")[0].params;
@@ -2955,16 +2959,22 @@ mod tests {
                 .unwrap();
         }
         // Then only the first call's evaluations carried user activation
-        let sent = |method: &str| -> Vec<Value> {
+        let sent = |method: &str, own: bool| -> Vec<Value> {
             let commands = mock.bidi().commands_named(method);
             commands
                 .iter()
+                .filter(|c| (c.params["expression"] == page::STAMP) == own)
                 .map(|c| c.params["userActivation"].clone())
                 .collect()
         };
-        assert_eq!(sent("script.evaluate"), [json!(true), Value::Null]);
-        // And the server's own reads of the result never did
-        assert!(sent("script.callFunction").iter().all(Value::is_null));
+        assert_eq!(sent("script.evaluate", false), [json!(true), Value::Null]);
+        // And the server's own reads (the document's stamp, the result) never did
+        assert!(sent("script.evaluate", true).iter().all(Value::is_null));
+        assert!(
+            sent("script.callFunction", false)
+                .iter()
+                .all(Value::is_null)
+        );
         ts::stop(&handler).await;
     }
 

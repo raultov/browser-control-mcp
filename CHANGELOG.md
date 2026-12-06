@@ -39,12 +39,14 @@ from a copy of its code: entries describe the differences from that release.
 - `evaluate_js` on Firefox: code that navigated the page while it awaited
   ran again in the next document, up to 10 times: Firefox retries a
   command a navigation interrupts (`remote.retry-on-abort`, on by default
-  since Firefox 132), and the code was sent to the tab, not to its
-  document (measured on Firefox 161: code assigning `location.href` ran
+  since Firefox 132), which runs the code again in whatever document the
+  tab shows (measured on Firefox 161: code assigning `location.href` ran
   11 times, the first run and the 10 retries, and code submitting a form
   3 times, the last in the page a later `navigate` loaded, which it took
-  away when that page had the form too). The code now runs in the realm of the document the tab shows,
-  so a retry fails instead of running it again. And a form's `submit()`
+  away when that page had the form too). The code now only runs in the
+  document it was sent to (a guard compares that document's
+  `performance.timeOrigin`, read just before), so a retry throws instead
+  of running it again. And a form's `submit()`
   while the code awaited gave "no result after 10 s" (Firefox left the
   command unanswered): the call now fails as the tab's new document
   commits, saying the page navigated, as on Chrome (#276).

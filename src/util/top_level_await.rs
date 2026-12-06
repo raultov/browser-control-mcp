@@ -86,6 +86,10 @@ pub struct AsyncForm {
     /// [`Self::runs_wrapped`] (also on a page paused in Chrome's debugger,
     /// where its promise is read from its state).
     pub wrapped: String,
+    /// The length (bytes) of the code's directive prologue (`'use strict'`
+    /// and the like), which only counts first: what runs before the code
+    /// as written goes after it. 0 without one, or for code not parsed.
+    pub prologue: usize,
 }
 
 impl AsyncForm {
@@ -118,8 +122,9 @@ pub fn async_form(code: &str) -> AsyncForm {
     };
     AsyncForm {
         awaits: parsed.as_ref().is_some_and(|p| p.awaits),
-        body_only: parsed.is_some_and(|p| p.body_only),
+        body_only: parsed.as_ref().is_some_and(|p| p.body_only),
         wrapped,
+        prologue: parsed.map_or(0, |p| p.prologue),
     }
 }
 
@@ -156,6 +161,8 @@ struct Parsed {
     /// The span of the last expression statement's expression, in the
     /// parsed source (after [`OPEN`]), when the last statement is one.
     last: Option<Span>,
+    /// [`AsyncForm::prologue`].
+    prologue: usize,
 }
 
 /// The parse of `code`, in a thread whose stack fits its length; `None`
@@ -196,6 +203,9 @@ fn parse(code: &str) -> Option<Parsed> {
         awaits: finder.found,
         body_only: finder.returns || body.statements.iter().any(declares_lexically),
         last: last_expression(body),
+        prologue: body.directives.last().map_or(0, |directive| {
+            usize::try_from(directive.span.end).map_or(0, |end| end.saturating_sub(OPEN.len()))
+        }),
     })
 }
 
@@ -337,6 +347,23 @@ mod tests {
             let wrapped = with_top_level_await(code);
             // Then it runs as is in the async function
             assert_eq!(wrapped, format!("(async () => {{ {code}\n}})()"));
+        }
+    }
+
+    /// #276: the length of the code's directive prologue (`'use strict'`
+    /// and the like), which must stay first to count, so what runs before
+    /// the code goes after it; 0 without one, or for code not parsed.
+    #[test]
+    fn the_directive_prologue_is_measured() {
+        for (code, prologue) in [
+            ("'use strict'; x = 1", "'use strict';"),
+            ("\"use strict\"\n'other'\nx", "\"use strict\"\n'other'"),
+            ("  'use strict'", "  'use strict'"),
+            ("x = 'use strict'", ""),
+            ("1 + 1", ""),
+            ("if (", ""),
+        ] {
+            assert_eq!(&code[..async_form(code).prologue], prologue, "{code}");
         }
     }
 
