@@ -11,7 +11,7 @@ use tokio::time::Instant;
 
 #[macros::mcp_tool(
     name = "evaluate_js",
-    description = "Runs JavaScript in the page; value is what JSON.stringify gives. Promises are awaited, and await works at the top level as in a console (const r = await fetch(u); r.status: the last statement is the value). A Map, Set, Error or cycle is null with a description (return [...map]); over 100000 characters it is cut. An exception fails with its message."
+    description = "Runs JavaScript in the page; value is what JSON.stringify gives. Promises are awaited, and await works at the top level (const r = await fetch(u); r.status: the last expression statement is the value). A Map, Set, Error or cycle is null with a description (return [...map]); over 100000 characters it is cut. An exception fails with its message."
 )]
 #[derive(Debug, ::serde::Deserialize, ::serde::Serialize, macros::JsonSchema)]
 pub struct EvaluateJsTool {

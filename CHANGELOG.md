@@ -8,6 +8,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 `browser-control-mcp` is the successor of `chrome-debug-mcp` 1.5.6 and starts
 from a copy of its code: entries describe the differences from that release.
 
+## [Unreleased]
+
+### Changed
+
+- `evaluate_js`: the description says the value is the last expression
+  statement's, as the README does. It said "the last statement", and
+  code that runs as a function body (a top-level `await`, `let`, `const`,
+  `class` or `return`) ending in an `if`/`else` gave `undefined`, not the
+  value of the branch that ran; `return` gives it (#277). "As in a
+  console" is gone from it for the same reason.
+
 ## [1.1.1] - 2026-12-05
 
 Fixes for the errors agents met in real sessions on both browsers.
