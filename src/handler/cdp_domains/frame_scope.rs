@@ -92,7 +92,8 @@ impl FrameScope {
     }
 }
 
-/// The object group of the closed shadow roots handed to an outline.
+/// What the object group of the closed shadow roots handed to one outline
+/// is named after: each outline has its own, released after it (#275).
 const CLOSED_ROOTS: &str = "browser-control-closed-roots";
 
 /// Most elements a page may have for its closed shadow roots to be looked
@@ -101,16 +102,16 @@ const CLOSED_ROOTS: &str = "browser-control-closed-roots";
 /// left the rest out, #242; 10 000 take about a second).
 const CLOSED_ROOT_SCAN_MAX: u32 = 20_000;
 
-/// Handles (in [`CLOSED_ROOTS`]) on the closed shadow roots of `page`'s
+/// Handles (in `group`) on the closed shadow roots of `page`'s
 /// document, not its iframes': its script cannot reach them, Chrome can
 /// (`DOM.describeNode` with `pierce`, which does not make the DOM domain
 /// track nodes). Empty when there are none, the page is too large
 /// ([`CLOSED_ROOT_SCAN_MAX`]), or anything fails.
-async fn closed_roots(page: &FrameScope) -> Vec<String> {
+async fn closed_roots(page: &FrameScope, group: &str) -> Vec<String> {
     let small = format!(
         "document.getElementsByTagName('*').length <= {CLOSED_ROOT_SCAN_MAX} ? document : null"
     );
-    let document = json!({"expression": small, "objectGroup": CLOSED_ROOTS});
+    let document = json!({"expression": small, "objectGroup": group});
     let Ok(reply) = page.evaluate(document).await else {
         return Vec::new();
     };
@@ -128,7 +129,7 @@ async fn closed_roots(page: &FrameScope) -> Vec<String> {
     closed_root_nodes(&tree.result.unwrap_or_default()["node"], &mut found);
     let mut handles = Vec::new();
     for backend in found {
-        let resolve = json!({"backendNodeId": backend, "objectGroup": CLOSED_ROOTS});
+        let resolve = json!({"backendNodeId": backend, "objectGroup": group});
         let handle = page
             .send("DOM.resolveNode", resolve)
             .await
@@ -197,7 +198,8 @@ impl FrameReader for ChromeFrames {
         if frame.is_some() {
             return self.evaluate(frame, expression).await;
         }
-        let roots = closed_roots(&self.page).await;
+        let group = super::object_group::unique(CLOSED_ROOTS);
+        let roots = closed_roots(&self.page, &group).await;
         let outcome = match roots.first() {
             None => self.page.value(expression).await,
             Some(first) => {
@@ -217,7 +219,7 @@ impl FrameReader for ChromeFrames {
         };
         // As text across the release: the tool error type is not `Send`.
         let outcome = outcome.map_err(|e| e.to_string());
-        let release = json!({"objectGroup": CLOSED_ROOTS});
+        let release = json!({"objectGroup": group});
         let _ = self.page.send("Runtime.releaseObjectGroup", release).await;
         outcome.map_err(CallToolError::from_message)
     }

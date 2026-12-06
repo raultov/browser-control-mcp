@@ -461,7 +461,8 @@ impl GetIssuesTool {
 /// Most elements `get_issues` resolves in one call (two commands each).
 const MAX_RESOLVED: usize = 50;
 
-/// The object group of the elements `get_issues` resolves, released after.
+/// What the object group of the elements one `get_issues` call resolves is
+/// named after: each call has its own, released after it (#275).
 const LOCATE_GROUP: &str = "browser-control-mcp-issues";
 
 /// Fills the elements of the issues the tab's session (`tab`: `None` for a
@@ -482,6 +483,7 @@ async fn resolve_elements(
         return;
     }
     let locate = locate_function(refs.floor());
+    let group = crate::handler::cdp_domains::object_group::unique(LOCATE_GROUP);
     let mut budget = MAX_RESOLVED;
     for issue in issues.iter_mut() {
         if !ours(issue) {
@@ -490,7 +492,7 @@ async fn resolve_elements(
         let nodes: Vec<u64> = issue.nodes.iter().copied().take(budget).collect();
         budget -= nodes.len();
         for node in nodes {
-            let Some(mut element) = locate_node(target, node, &locate).await else {
+            let Some(mut element) = locate_node(target, node, &locate, &group).await else {
                 continue;
             };
             refs.saw(&element);
@@ -500,7 +502,7 @@ async fn resolve_elements(
             issue.elements.push(element);
         }
     }
-    let release = json!({ "objectGroup": LOCATE_GROUP });
+    let release = json!({ "objectGroup": group });
     let _ = target
         .send_raw_command("Runtime.releaseObjectGroup", release)
         .await;
@@ -528,9 +530,9 @@ fn locate_function(floor: u64) -> String {
 }
 
 /// Backend node `node` located by `locate` (`{ref, selector, snippet}`),
-/// if it still is an element of the page.
-async fn locate_node(target: &CdpTarget, node: u64, locate: &str) -> Option<Value> {
-    let resolve = json!({"backendNodeId": node, "objectGroup": LOCATE_GROUP});
+/// if it still is an element of the page; its handle is held in `group`.
+async fn locate_node(target: &CdpTarget, node: u64, locate: &str, group: &str) -> Option<Value> {
+    let resolve = json!({"backendNodeId": node, "objectGroup": group});
     let resolved = target.send_raw_command("DOM.resolveNode", resolve).await;
     let object = resolved.ok()?.result?["object"]["objectId"].clone();
     let call =

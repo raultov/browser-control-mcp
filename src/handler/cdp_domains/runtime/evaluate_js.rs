@@ -1,5 +1,6 @@
 use crate::handler::McpHandler;
 use crate::handler::cdp_domains::cdp_target::CdpTarget;
+use crate::handler::cdp_domains::object_group;
 use crate::handler::evaluation::{self, Evaluation, Reading};
 use rust_mcp_sdk::{
     macros,
@@ -28,7 +29,8 @@ pub struct EvaluateJsTool {
     pub timeout_ms: Option<u64>,
 }
 
-/// The object group of `evaluate_js`'s remote objects, released after each call.
+/// What the object group of an evaluation's remote objects is named after:
+/// each evaluation has its own ([`object_group::unique`]), released after it.
 const GROUP: &str = "browser-control-evaluate";
 
 /// Why a promise evaluated while the page is paused has no value. The
@@ -167,20 +169,23 @@ fn failure(error: &cdp_browser_lite::CdpError, said: impl FnOnce() -> String) ->
 /// form by value; the remote objects are released afterwards. A thrown
 /// exception is an error worded by `thrown`. A promise is waited for as
 /// `request.awaiting` says; one read from its state (the page being
-/// paused) stands for its value. Errors are text: the tool error type is
-/// not `Send` across the release.
+/// paused) stands for its value. The objects are held in a group of this
+/// evaluation's own, so its release frees nothing another evaluation
+/// still holds (#275). Errors are text: the tool error type is not `Send`
+/// across the release.
 pub(crate) async fn evaluate_remote(
     target: &CdpTarget,
     request: Request<'_>,
     thrown: impl Fn(&Value) -> String,
 ) -> Result<Evaluation, String> {
     let unawaited = request.awaiting == Await::State;
-    let outcome = match sent(target, request).await {
+    let group = object_group::unique(GROUP);
+    let outcome = match sent(target, request, &group).await {
         Ok(result) => read_outcome(target, result, &thrown, unawaited).await,
         Err(Failure::Blocked(text)) => return Err(text),
         Err(Failure::Said(text)) => Err(text),
     };
-    let release = json!({"objectGroup": GROUP});
+    let release = json!({"objectGroup": group});
     let _ = target
         .send_raw_command("Runtime.releaseObjectGroup", release)
         .await;
@@ -188,16 +193,17 @@ pub(crate) async fn evaluate_remote(
 }
 
 /// Sends `request` and gives its result (`{result, exceptionDetails?}`),
-/// its promise waited for as `request.awaiting` says. A wait that one
-/// command covers bounds the command; a longer one follows it.
-async fn sent(target: &CdpTarget, request: Request<'_>) -> Result<Value, Failure> {
+/// its promise waited for as `request.awaiting` says, its objects held in
+/// `group`. A wait that one command covers bounds the command; a longer
+/// one follows it.
+async fn sent(target: &CdpTarget, request: Request<'_>, group: &str) -> Result<Value, Failure> {
     let Request {
         method,
         mut params,
         awaiting,
     } = request;
     params["returnByValue"] = json!(false);
-    params["objectGroup"] = json!(GROUP);
+    params["objectGroup"] = json!(group);
     params["timeout"] = json!(evaluation::EVAL_TIMEOUT_MS);
     if let Some(awaited) = awaiting.in_command() {
         params["awaitPromise"] = json!(awaited);
@@ -216,7 +222,7 @@ async fn sent(target: &CdpTarget, request: Request<'_>) -> Result<Value, Failure
     };
     match awaiting {
         Await::For(limit) if limit > evaluation::EVAL_WAIT => {
-            awaited_after(target, result, (started, limit)).await
+            awaited_after(target, result, (started, limit), group).await
         }
         _ => Ok(result),
     }
@@ -230,11 +236,13 @@ const ITSELF: &str = "function () { return this; }";
 /// `result`, whose promise the command did not await, with the promise
 /// awaited until `limit` from `started` passed: the object is called on
 /// to hand itself back, awaited, in waits of at most
-/// [`evaluation::WAIT_STEP`]. Any other value, or an exception, is as it is.
+/// [`evaluation::WAIT_STEP`], its value held in `group`. Any other value,
+/// or an exception, is as it is.
 async fn awaited_after(
     target: &CdpTarget,
     result: Value,
     (started, limit): (Instant, Duration),
+    group: &str,
 ) -> Result<Value, Failure> {
     let remote = &result["result"];
     let object = remote["objectId"]
@@ -243,7 +251,7 @@ async fn awaited_after(
     let Some(id) = object.filter(|_| result.get("exceptionDetails").is_none()) else {
         return Ok(result);
     };
-    let params = json!({"objectId": id, "functionDeclaration": ITSELF, "awaitPromise": true, "returnByValue": false, "objectGroup": GROUP});
+    let params = json!({"objectId": id, "functionDeclaration": ITSELF, "awaitPromise": true, "returnByValue": false, "objectGroup": group});
     let once = || target.send_raw_command("Runtime.callFunctionOn", params.clone());
     match evaluation::until_settled(started, limit, once).await {
         Some(Ok(reply)) => Ok(reply.result.unwrap_or_default()),
@@ -628,14 +636,63 @@ mod tests {
         let evaluate = &mock.commands_named("Runtime.evaluate")[0].params;
         assert_eq!(evaluate["returnByValue"], false);
         assert_eq!(evaluate["awaitPromise"], true);
-        assert_eq!(evaluate["objectGroup"], GROUP);
+        let group = evaluate["objectGroup"].as_str().unwrap();
+        assert!(group.starts_with(GROUP), "{group}");
         let read = &mock.commands_named("Runtime.callFunctionOn")[0].params;
         assert_eq!(
             (read["objectId"].as_str(), read["returnByValue"].as_bool()),
             (Some("o1"), Some(true))
         );
         let released = &mock.commands_named("Runtime.releaseObjectGroup")[0].params;
-        assert_eq!(released["objectGroup"], GROUP);
+        assert_eq!(released["objectGroup"], group);
+    }
+
+    /// #275: each evaluation holds its objects in a group of its own and
+    /// releases only that one, so a call ending while another still awaits
+    /// its promise (past one command's wait) leaves that promise alone.
+    #[tokio::test]
+    async fn each_evaluation_releases_only_its_own_group() {
+        // Given a page where slow() gives a promise awaited after the
+        // command, and quick() a number
+        let mock = spawn_recording_mock().await;
+        mock.respond_with("Runtime.evaluate", |params| match params["expression"] == "slow()" {
+            true => json!({"result": {"result": {"type": "object", "subtype": "promise", "className": "Promise", "objectId": "p1"}}}),
+            false => json!({"result": {"result": {"type": "number", "value": 1, "description": "1"}}}),
+        });
+        mock.respond_with(
+            "Runtime.callFunctionOn",
+            |_| json!({"result": {"result": {"type": "string", "value": "done"}}}),
+        );
+        let handler = mock_handler(mock.http_port);
+        // When evaluate_js runs both
+        for args in [
+            json!({"expression": "slow()", "timeout_ms": 20000}),
+            json!({"expression": "quick()"}),
+        ] {
+            EvaluateJsTool::handle(call("evaluate_js", args), &handler)
+                .await
+                .unwrap();
+        }
+        // Then each used a group of its own, the awaited promise's included
+        let group = |params: &Value| params["objectGroup"].as_str().unwrap().to_string();
+        let evaluated: Vec<String> = mock
+            .commands_named("Runtime.evaluate")
+            .iter()
+            .map(|c| group(&c.params))
+            .collect();
+        assert_ne!(evaluated[0], evaluated[1]);
+        let awaited = &mock.commands_named("Runtime.callFunctionOn")[0].params;
+        assert_eq!(
+            (awaited["objectId"].as_str(), group(awaited)),
+            (Some("p1"), evaluated[0].clone())
+        );
+        // And each released only its own
+        let released: Vec<String> = mock
+            .commands_named("Runtime.releaseObjectGroup")
+            .iter()
+            .map(|c| group(&c.params))
+            .collect();
+        assert_eq!(released, evaluated);
     }
 
     /// The promise states Chrome 156 reported while paused (fixture).

@@ -1172,7 +1172,8 @@ at all when it prints nothing, and
 `pipelined_matrix.py`: calls sent at once to `emulate`, `set_offline`,
 `mock_route`, `remove_route`, `open_tab`, `close_tab` and `cookies` must
 each answer and each hold, and clicks and keys sent at once must each
-reach the page, and `inert_matrix.py`: `snapshot` must list a button
+reach the page, and an `evaluate_js` awaiting past 10 s must get its
+value while quick ones sent with it end, and `inert_matrix.py`: `snapshot` must list a button
 exactly when the browser lets it (and each `<iframe>` it is in) take the
 focus, wherever a modal `<dialog>` or `inert` makes it inert (the
 document, an open shadow root, a nested one, a slot, a same-origin

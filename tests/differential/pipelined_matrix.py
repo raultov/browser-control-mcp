@@ -4,9 +4,9 @@ An MCP client may pipeline its requests, and the server runs them as they
 come, side by side. Each tool that keeps state for a tab (its emulation,
 its offline switch, its routes, its tabs, its cookies) must then keep what
 every call answered it did, and the input tools, which share the mouse and
-keyboard, must each act: the issues of this family were found one at a
-time (#195, #226, #231, #237, #254; and state composed wrongly in #187,
-#190).
+keyboard, must each act, and an evaluation must keep what it holds while
+others end: the issues of this family were found one at a time (#195,
+#226, #231, #237, #254, #275; and state composed wrongly in #187, #190).
 Each case sends a batch at once, then checks that every call answered,
 that calls setting different things all hold, and, for calls setting the
 same thing, that one of them holds (README, `emulate`: calls sent at once
@@ -192,6 +192,21 @@ def input_actions(server, browser, site):
         len(clicks), counted, len(keys), typed)
 
 
+def evaluate_overlap(server, browser, site):
+    """An evaluate_js awaiting its promise past one command's wait (10 s)
+    gets its value while quick ones sent with it end (#275: on Chrome
+    their release freed its promise, and it failed "Could not find object
+    with given id" at its next wait step, 5 s later)."""
+    slow = ("evaluate_js", {"expression": "await new Promise(r => setTimeout(() => r('slow'), 6000))",
+                            "timeout_ms": 12000})
+    quick = [("evaluate_js", {"expression": "({q: %d})" % k}) for k in range(BATCH - 1)]
+    replies = at_once(server, [slow] + quick)
+    if failed(replies):
+        return False, "; ".join(failed(replies))
+    values = [json.loads(r.text[r.text.index("{"):]).get("value") for r in replies]
+    return values == ["slow"] + [{"q": k} for k in range(BATCH - 1)], "values %s" % values
+
+
 CASES = {
     "emulate-keys": emulate_keys,
     "emulate-same": emulate_same,
@@ -200,6 +215,7 @@ CASES = {
     "tabs": tabs,
     "cookies": cookies,
     "input-actions": input_actions,
+    "evaluate-overlap": evaluate_overlap,
 }
 
 # The cases a browser cannot run, and why: skipped, not failed.

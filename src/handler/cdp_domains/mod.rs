@@ -261,6 +261,7 @@ pub(crate) mod event_pump;
 pub(crate) mod frame_scope;
 pub(crate) mod frame_watch;
 pub mod log;
+pub(crate) mod object_group;
 pub mod performance;
 pub mod tracing;
 

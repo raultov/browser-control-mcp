@@ -24,6 +24,20 @@ from a copy of its code: entries describe the differences from that release.
   and the 1.1.1 entry said it stayed global. `window.name = value` keeps
   a value between calls (measured on both browsers, #279).
 
+### Fixed
+
+- `evaluate_js` on Chrome: a call awaiting its promise past 10 s
+  (`timeout_ms`) failed with "CDP Error: ... Could not find object with
+  given id" when another `evaluate_js` ended meanwhile: every call held
+  its objects in one group, and the call that ended released it. Each
+  call now has a group of its own, as have `get_issues` and the closed
+  shadow roots `snapshot` reads (#275).
+
+### Development
+
+- `tests/differential/pipelined_matrix.py`: an `evaluate_js` awaiting
+  past 10 s, sent at once with quick ones, must get its value (#275).
+
 ## [1.1.1] - 2026-12-05
 
 Fixes for the errors agents met in real sessions on both browsers.
