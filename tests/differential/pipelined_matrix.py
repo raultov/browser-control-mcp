@@ -6,7 +6,8 @@ its offline switch, its routes, its tabs, its cookies) must then keep what
 every call answered it did, and the input tools, which share the mouse and
 keyboard, must each act, and an evaluation must keep what it holds while
 others end: the issues of this family were found one at a time (#195,
-#226, #231, #237, #254, #275; and state composed wrongly in #187, #190).
+#226, #231, #237, #254, #275; and state composed wrongly in #187, #190,
+#274).
 Each case sends a batch at once, then checks that every call answered,
 that calls setting different things all hold, and, for calls setting the
 same thing, that one of them holds (README, `emulate`: calls sent at once
@@ -161,6 +162,21 @@ def tabs(server, browser, site):
     return gone and back, "left %s, active %s" % (left, after["active_tab_id"])
 
 
+def close_same_tab(server, browser, site):
+    """close_tab calls sent at once for one tab close it once: one says
+    so, the others fail (#274: on Chrome two or three reported closing it,
+    within a few rounds, hence several)."""
+    for _ in range(BATCH):
+        opened = server.call("open_tab", {"url": site.url("/basic.html")})
+        tab = json.loads(opened.text[opened.text.index("{"):])["tab_id"]
+        closed = at_once(server, [("close_tab", {"tab_id": tab}) for _ in range(BATCH - 2)])
+        successes = [r.short(120) for r in closed if not r.is_error]
+        left = [t["tab_id"] for t in json.loads(server.call("list_tabs", {}).text)["tabs"]]
+        if len(successes) != 1 or tab in left:
+            return False, "successes %s, left %s" % (successes, left)
+    return True, ""
+
+
 def cookies(server, browser, site):
     """Cookies set at once are all kept."""
     names = ["pipe%d" % k for k in range(BATCH)]
@@ -213,6 +229,7 @@ CASES = {
     "offline-throttling": offline_and_throttling,
     "routes": routes,
     "tabs": tabs,
+    "close-same-tab": close_same_tab,
     "cookies": cookies,
     "input-actions": input_actions,
     "evaluate-overlap": evaluate_overlap,

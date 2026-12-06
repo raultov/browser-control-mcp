@@ -32,11 +32,16 @@ from a copy of its code: entries describe the differences from that release.
   its objects in one group, and the call that ended released it. Each
   call now has a group of its own, as have `get_issues` and the closed
   shadow roots `snapshot` reads (#275).
+- `close_tab` on Chrome: calls sent at once for one tab each reported
+  closing it (Chrome answers every close of a page it is closing with
+  success). One call now closes it; the others fail saying another call
+  is closing it, or that the tab is gone, as on Firefox (#274).
 
 ### Development
 
 - `tests/differential/pipelined_matrix.py`: an `evaluate_js` awaiting
-  past 10 s, sent at once with quick ones, must get its value (#275).
+  past 10 s, sent at once with quick ones, must get its value (#275);
+  `close_tab` calls sent at once for one tab must close it once (#274).
 
 ## [1.1.1] - 2026-12-05
 

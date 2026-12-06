@@ -53,6 +53,20 @@ where
     }
 }
 
+/// A tab one `close_tab` call claimed
+/// ([`TabRegistry::claim_close`](super::tab_registry::TabRegistry::claim_close)):
+/// the claim ends with the call, whichever way it ends.
+struct Claim<'a> {
+    tabs: &'a std::sync::RwLock<super::tab_registry::TabRegistry>,
+    tab_id: &'a str,
+}
+
+impl Drop for Claim<'_> {
+    fn drop(&mut self) {
+        crate::util::sync::write(self.tabs).end_close(self.tab_id);
+    }
+}
+
 /// Why `close_tab` without `tab_id` closed nothing.
 pub(crate) const NO_TAB: &str = "There is no tab to close (no tab_id given and no active tab).";
 
@@ -81,8 +95,8 @@ impl CloseTabTool {
         let session = handler.session(args.instance_id.clone()).await?;
         session.check_browser().await?;
 
-        let (tab_id, target_id) = {
-            let registry = crate::util::sync::read(&session.tabs);
+        let (tab_id, target_id, claimed) = {
+            let mut registry = crate::util::sync::write(&session.tabs);
             let tab_id = args
                 .tab_to_close(&registry)
                 .map_err(CallToolError::from_message)?;
@@ -90,10 +104,20 @@ impl CloseTabTool {
                 .tabs
                 .get(&tab_id)
                 .map(|e| e.tab.target_id().to_string());
-            (tab_id, target)
+            let claimed = target.is_some() && registry.claim_close(&tab_id);
+            (tab_id, target, claimed)
         };
         let Some(target_id) = target_id else {
             return Err(unknown_tab(&session, &tab_id));
+        };
+        if !claimed {
+            return Err(CallToolError::from_message(format!(
+                "Tab '{tab_id}' is already being closed by another close_tab call."
+            )));
+        }
+        let _claim = Claim {
+            tabs: &session.tabs,
+            tab_id: &tab_id,
         };
 
         // Forgotten only once the browser closed it: a tab whose close
@@ -150,6 +174,55 @@ mod tests {
         let started = tokio::time::Instant::now();
         until_gone(std::future::pending::<Option<bool>>).await;
         assert!(started.elapsed() < GONE_TIMEOUT * 2);
+    }
+
+    /// #274 (Chrome): close_tab calls sent at once for one tab close it
+    /// once: one says so, the others fail saying another call is closing
+    /// it (Chrome answers every `Target.closeTarget` for it with success,
+    /// and each call reported closing it).
+    #[tokio::test]
+    async fn calls_at_once_for_one_tab_close_it_once() {
+        use crate::handler::cdp_domains::tests::{call, mock_handler, spawn_recording_mock};
+        // Given a tab registered on a mock Chrome
+        let mock = spawn_recording_mock().await;
+        let mut handler = mock_handler(mock.http_port);
+        let manager = super::super::MockChromeManager::new(mock.http_port).with_browser_client();
+        std::sync::Arc::get_mut(&mut handler.default_session)
+            .unwrap()
+            .chrome_manager = std::sync::Arc::new(tokio::sync::Mutex::new(manager));
+        let session = handler.session(None).await.unwrap();
+        let address = format!("127.0.0.1:{}", mock.http_port);
+        let timeout = std::time::Duration::from_secs(5);
+        let browser = cdp_browser_lite::BrowserClient::connect(&address, timeout)
+            .await
+            .unwrap();
+        let tab = browser.attach("T-page-1").await.unwrap();
+        let info = super::super::tab_registry::NewTab::new(None, "about:blank");
+        let tab_id = crate::util::sync::write(&session.tabs)
+            .register_tab(tab, info, false)
+            .unwrap();
+        // When three close_tab calls for it run at once
+        let close = || {
+            CloseTabTool::handle(
+                call("close_tab", serde_json::json!({"tab_id": tab_id})),
+                &handler,
+            )
+        };
+        let (a, b, c) = tokio::join!(close(), close(), close());
+        // Then one closed it, and the others say another call is closing
+        // it, or, once it closed, that it is gone
+        let errors: Vec<String> = [a, b, c]
+            .into_iter()
+            .filter_map(|r| r.err().map(|e| e.to_string()))
+            .collect();
+        assert_eq!(errors.len(), 2, "{errors:?}");
+        for error in &errors {
+            let closing = error.contains(&format!("'{tab_id}' is already being closed"));
+            let gone = error.contains(&format!("'{tab_id}' not found"));
+            assert!(closing || gone, "{error}");
+        }
+        // And no claim outlives the calls
+        assert!(crate::util::sync::write(&session.tabs).claim_close(&tab_id));
     }
 
     /// ISSUE-69 (Chrome): close_tab without tab_id closes the active tab,

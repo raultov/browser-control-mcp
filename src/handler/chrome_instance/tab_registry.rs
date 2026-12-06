@@ -109,6 +109,8 @@ pub(crate) struct TabRegistry {
     /// The tabs' frames and ref numbering (`BrowserSession::frames`), by
     /// target id: a tab's goes with it (#273).
     pub(crate) frames: Arc<crate::handler::frames::FrameTables>,
+    /// The tabs a `close_tab` call is closing ([`Self::claim_close`]).
+    closing: HashSet<TabId>,
 }
 
 /// Most page ids [`TabRegistry`] keeps in each of its sets of pages.
@@ -187,7 +189,21 @@ impl TabRegistry {
             listing: false,
             recent: Vec::new(),
             frames: Arc::default(),
+            closing: HashSet::new(),
         }
+    }
+
+    /// Claims tab `tab_id` for the `close_tab` call about to close it:
+    /// `false` when another call claimed it first. Chrome answers every
+    /// close of a page it is closing with success, so calls sent at once
+    /// for one tab each reported closing it (#274).
+    pub(crate) fn claim_close(&mut self, tab_id: &str) -> bool {
+        self.closing.insert(tab_id.to_string())
+    }
+
+    /// The `close_tab` call that claimed tab `tab_id` ended.
+    pub(crate) fn end_close(&mut self, tab_id: &str) {
+        self.closing.remove(tab_id);
     }
 
     pub(crate) fn register_tab(
@@ -310,6 +326,7 @@ impl TabRegistry {
         self.preexisting.clear();
         self.start_tab_taken = false;
         self.untracked_pages.clear();
+        self.closing.clear();
     }
 }
 
