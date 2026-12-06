@@ -18,6 +18,11 @@ from a copy of its code: entries describe the differences from that release.
   `class` or `return`) ending in an `if`/`else` gave `undefined`, not the
   value of the branch that ran; `return` gives it (#277). "As in a
   console" is gone from it for the same reason.
+- README: a `var` (or a function declaration) in code that runs as a
+  function body, with a top-level `await`, `let`, `const`, `class` or
+  `return`, ends with the call, as its other declarations do; the README
+  and the 1.1.1 entry said it stayed global. `window.name = value` keeps
+  a value between calls (measured on both browsers, #279).
 
 ## [1.1.1] - 2026-12-05
 
