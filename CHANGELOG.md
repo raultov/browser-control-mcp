@@ -8,7 +8,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 `browser-control-mcp` is the successor of `chrome-debug-mcp` 1.5.6 and starts
 from a copy of its code: entries describe the differences from that release.
 
-## [Unreleased]
+## [1.3.0] - 2026-12-08
+
+The issues filed against 1.2.0 (#280 to #285). `click_element` and
+`hover` take a viewport point (`x`, `y`) instead of a selector, for a
+spot in a canvas, and `upload_file` takes the `<label>` of a file input.
+On Firefox, `evaluate_js` code that declares a function named
+`performance` or `String`, or opens with a hashbang, runs (1.2.0 said
+the page navigated, or failed), and `history.back()` while the code
+awaits is said as a navigation; a debugger step that leaves the
+outermost frame no longer pauses the next script. On Chrome, a step
+after the last breakpoint was removed keeps its pause.
+`pause_on_exceptions` says that Firefox pauses only on thrown values,
+and on Firefox 162 the performance insights leave `render_blocking`
+null. Some replies change: tools/list no longer repeats the shared
+`selector` description.
 
 ### Added
 
