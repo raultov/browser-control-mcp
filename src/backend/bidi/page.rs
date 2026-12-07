@@ -470,56 +470,101 @@ async fn disown(tab: &Tab, reply: &Value) {
     }
 }
 
-/// [`evaluated_in_document`], unless the tab commits a new document first
-/// ([`unless_committed`]). Only the tab's own context counts
+/// [`evaluated_in_document`], the code only running in the document the
+/// tab shows ([`guarded`]), unless the tab leaves that document first
+/// ([`unless_left`]). Only the tab's own context counts
 /// (`Tab::on_module`): a frame's document is not the code's.
 async fn evaluated(tab: &Tab, code: Code<'_>, run: Run) -> Result<Value, BackendError> {
     // Subscribed first: the code may navigate at once.
     let events = tab.on_module("browsingContext");
-    unless_committed(events, evaluated_in_document(tab, code, run)).await
+    let started = Instant::now();
+    // A page a script keeps busy answers neither command.
+    let stamp = tokio::time::timeout(run.wait, document_stamp(tab))
+        .await
+        .map_err(|_| not_finished(run.wait))?;
+    let expression = match &stamp {
+        Some(stamp) => guarded(code, stamp),
+        None => code.text.to_string(),
+    };
+    let running = evaluated_in_document(tab, expression, (started, run));
+    unless_left(events, replaced(tab, stamp.as_deref()), running).await
 }
 
-/// `running` (an evaluation), unless `events` (a tab's `browsingContext`
-/// events) tell that the tab committed a new document first: the code's
-/// realm is then gone, and Firefox does not always fail the command (#276:
-/// after a form's `submit()` it left `script.evaluate` awaiting the promise
-/// unanswered until the timeout). A reply that came first wins.
-async fn unless_committed<T>(
+/// `running` (an evaluation), unless the tab leaves the code's document
+/// first: `events` (the tab's `browsingContext` events) tell that it
+/// committed a new one, or, once they tell a navigation started,
+/// `replaced` ends. The code's realm is then gone or frozen, and Firefox
+/// does not always fail the command (#276: after a form's `submit()` it
+/// left `script.evaluate` awaiting the promise unanswered until the
+/// timeout; #281: `history.back()` to a page kept in its back-forward
+/// cache starts a navigation that commits nothing). A reply that came
+/// first wins.
+async fn unless_left<T>(
     mut events: impl tokio_stream::Stream<
         Item = bidi_browser_lite::BidiResult<bidi_browser_lite::WsResponse>,
     > + Unpin,
+    replaced: impl std::future::Future<Output = ()>,
     running: impl std::future::Future<Output = Result<T, BackendError>>,
 ) -> Result<T, BackendError> {
     use tokio_stream::StreamExt;
+    let started = tokio::sync::Notify::new();
     let committed = async {
         while let Some(event) = events.next().await {
             let method = event.ok().and_then(|event| event.method);
-            if method.as_deref() == Some("browsingContext.navigationCommitted") {
-                return;
+            match method.as_deref() {
+                Some("browsingContext.navigationCommitted") => return,
+                Some("browsingContext.navigationStarted") => started.notify_one(),
+                _ => {}
             }
         }
         std::future::pending::<()>().await;
+    };
+    let replaced = async {
+        started.notified().await;
+        replaced.await;
     };
     tokio::select! {
         biased;
         outcome = running => outcome,
         () = committed => Err(BackendError::InvalidArgument(evaluation::NAVIGATED.into())),
+        () = replaced => Err(BackendError::InvalidArgument(evaluation::NAVIGATED.into())),
     }
 }
 
-/// The `script.evaluate` reply of the agent's code, its promise awaited
-/// for up to `run.wait`: by the command when one command's wait covers it
-/// (the wait bounds the command), else after it ([`awaited_after`]). The
-/// code only runs in the document the tab shows ([`guarded`]).
-async fn evaluated_in_document(tab: &Tab, code: Code<'_>, run: Run) -> Result<Value, BackendError> {
-    let in_command = run.wait <= evaluation::EVAL_WAIT;
-    let started = Instant::now();
-    // A page a script keeps busy answers neither command.
-    let expression = match tokio::time::timeout(run.wait, document_stamp(tab)).await {
-        Ok(Some(stamp)) => guarded(code, &stamp),
-        Ok(None) => code.text.to_string(),
-        Err(_) => return Err(not_finished(run.wait)),
+/// How long [`replaced`] waits between reads at most.
+const REPLACED_POLL_MAX: Duration = Duration::from_millis(500);
+
+/// Ends once the document `tab` shows is not the one stamped `stamp`
+/// ([`READ_STAMP`]), read after 50 ms, then at doubling intervals up to
+/// [`REPLACED_POLL_MAX`]; a read that fails is tried again. Never ends
+/// without a stamp. Started once a navigation starts: until the next
+/// document commits, the old one answers.
+async fn replaced(tab: &Tab, stamp: Option<&str>) {
+    let Some(stamp) = stamp else {
+        return std::future::pending().await;
     };
+    let mut wait = Duration::from_millis(50);
+    loop {
+        tokio::time::sleep(wait).await;
+        if let Ok(now) = evaluate(tab, READ_STAMP).await
+            && now.as_str() != Some(stamp)
+        {
+            return;
+        }
+        wait = (wait * 2).min(REPLACED_POLL_MAX);
+    }
+}
+
+/// The `script.evaluate` reply of `expression` (the agent's code), its
+/// promise awaited for up to `run.wait` from `started`: by the command
+/// when one command's wait covers it (the wait bounds the command), else
+/// after it ([`awaited_after`]).
+async fn evaluated_in_document(
+    tab: &Tab,
+    expression: String,
+    (started, run): (Instant, Run),
+) -> Result<Value, BackendError> {
+    let in_command = run.wait <= evaluation::EVAL_WAIT;
     let mut params = json!({
         "expression": expression,
         "target": tab.script_target(),
@@ -555,10 +600,26 @@ struct Code<'a> {
 /// What [`guarded`] code throws in a document it was not sent to.
 const OTHER_DOCUMENT: &str = "browser-control-mcp: not the document the code was sent to";
 
-/// What tells one document from the next: its `performance.timeOrigin`,
-/// as text (the same double reads back as the same text in the page; a
-/// number crossing JSON might not).
-pub(crate) const STAMP: &str = "String(performance.timeOrigin)";
+/// The property of `document` that keeps the document's stamp
+/// ([`STAMP`]). The guard reads it through `document`, which a script
+/// cannot redeclare, by a name no declaration can take: read through
+/// globals (`String(performance.timeOrigin)`), it read the agent's own
+/// function declarations of those names, which a script sets up before
+/// its first statement runs (#280).
+const STAMP_KEY: &str = "browser-control-mcp document";
+
+/// Stamps the document the tab shows, once, with its
+/// `performance.timeOrigin` as text (the same double reads back as the
+/// same text in the page; a number crossing JSON might not), in a property
+/// of `document` that is not enumerable ([`STAMP_KEY`]), and gives the
+/// stamp. Each document has its own: a page restored from the
+/// back-forward cache keeps the one it had.
+pub(crate) const STAMP: &str = "(() => { const d = document, k = 'browser-control-mcp document'; \
+    if (!Object.prototype.hasOwnProperty.call(d, k)) \
+    Object.defineProperty(d, k, { value: String(performance.timeOrigin) }); return d[k]; })()";
+
+/// Reads the stamp of the document the tab shows, without stamping it.
+const READ_STAMP: &str = "document['browser-control-mcp document']";
 
 /// The [`STAMP`] of the document `tab` shows, or `None` when the page
 /// gives none (a privileged page refuses the evaluation).
@@ -570,20 +631,21 @@ async fn document_stamp(tab: &Tab) -> Option<String> {
 }
 
 /// `code` that only runs in the document whose [`STAMP`] is `stamp`: a
-/// guard after its directive prologue (which only counts first) throws
-/// [`OTHER_DOCUMENT`] in any other. Firefox retries a command a navigation
-/// interrupted (`remote.retry-on-abort`, on by default since Firefox 132,
-/// up to 10 times), and the code ran again in each next document (#276: a
-/// form submitted again, a later navigation taken away). Sent to the
-/// document's realm instead, the retry failed, but Firefox finds a realm
-/// by asking every tab, and a privileged one (`about:home`) failed every
-/// evaluation ("realm is null").
+/// guard after its head (a hashbang line and the directive prologue,
+/// which only count first) throws [`OTHER_DOCUMENT`] in any other. It
+/// names no global the code could declare. Firefox retries a command a
+/// navigation interrupted (`remote.retry-on-abort`, on by default since
+/// Firefox 132, up to 10 times), and the code ran again in each next
+/// document (#276: a form submitted again, a later navigation taken away).
+/// Sent to the document's realm instead, the retry failed, but Firefox
+/// finds a realm by asking every tab, and a privileged one (`about:home`)
+/// failed every evaluation ("realm is null").
 fn guarded(code: Code<'_>, stamp: &str) -> String {
     let (head, tail) = code
         .text
         .split_at_checked(code.prologue)
         .unwrap_or(("", code.text));
-    let guard = format!("if ({STAMP} !== '{stamp}') throw new Error('{OTHER_DOCUMENT}');");
+    let guard = format!("if (document['{STAMP_KEY}'] !== '{stamp}') throw '{OTHER_DOCUMENT}';");
     match head.is_empty() {
         true => format!("{guard}\n{tail}"),
         false => format!("{head}\n{guard}\n{tail}"),
@@ -1481,12 +1543,13 @@ mod tests {
             tokio_stream::iter(listed).chain(tokio_stream::pending())
         };
         let stuck = std::future::pending::<Result<i32, BackendError>>;
+        let kept = std::future::pending::<()>;
         // Given code that never answers, When the tab's document commits
         let committed = [
             "browsingContext.navigationStarted",
             "browsingContext.navigationCommitted",
         ];
-        let outcome = unless_committed(events(&committed), stuck()).await;
+        let outcome = unless_left(events(&committed), kept(), stuck()).await;
         // Then it fails saying the page navigated
         assert_eq!(outcome.unwrap_err().to_string(), evaluation::NAVIGATED);
         // And a move within the document, or a load, does not end it
@@ -1495,15 +1558,73 @@ mod tests {
             "browsingContext.fragmentNavigated",
             "browsingContext.load",
         ];
-        let waiting = unless_committed(events(&same), stuck());
+        let waiting = unless_left(events(&same), kept(), stuck());
         assert!(
             tokio::time::timeout(Duration::from_millis(50), waiting)
                 .await
                 .is_err()
         );
         // And a reply that came first wins
-        let answered = unless_committed(events(&committed), async { Ok(1) }).await;
+        let answered = unless_left(events(&committed), kept(), async { Ok(1) }).await;
         assert_eq!(answered.unwrap(), 1);
+    }
+
+    /// #281 (Firefox): `history.back()` to a page kept in the back-forward
+    /// cache starts a navigation that commits nothing: once a navigation
+    /// started, the call also ends when the tab's document is no longer
+    /// the code's, and only then.
+    #[tokio::test]
+    async fn a_document_replaced_without_a_commit_is_said() {
+        use tokio_stream::StreamExt;
+        let started = || {
+            let event = bidi_browser_lite::WsResponse {
+                method: Some("browsingContext.navigationStarted".into()),
+                ..Default::default()
+            };
+            tokio_stream::iter([Ok(event)]).chain(tokio_stream::pending())
+        };
+        let stuck = std::future::pending::<Result<i32, BackendError>>;
+        // Given code that never answers, When a navigation starts and the
+        // document is replaced
+        let outcome = unless_left(started(), std::future::ready(()), stuck()).await;
+        // Then it fails saying the page navigated
+        assert_eq!(outcome.unwrap_err().to_string(), evaluation::NAVIGATED);
+        // And while the document stays, the call waits
+        let kept = unless_left(started(), std::future::pending(), stuck());
+        let waited = tokio::time::timeout(Duration::from_millis(50), kept).await;
+        assert!(waited.is_err());
+        // And without a navigation, the document is not looked at
+        let quiet = tokio_stream::pending();
+        let unasked = unless_left(quiet, std::future::ready(()), stuck());
+        let waited = tokio::time::timeout(Duration::from_millis(50), unasked).await;
+        assert!(waited.is_err());
+    }
+
+    /// #281 (Firefox): a document is replaced once the tab's document has
+    /// another stamp (or none); never without a stamp to compare.
+    #[tokio::test]
+    async fn a_replaced_document_has_another_stamp() {
+        use super::super::test_support::evaluate_success;
+        // Given a tab whose document reads stamp 2
+        let mock = bidi_browser_lite::test_support::MockFirefox::start(false)
+            .await
+            .unwrap();
+        mock.bidi().respond_with("script.evaluate", |params| {
+            match params["expression"].as_str() {
+                Some(READ_STAMP) => evaluate_success(json!({"type": "string", "value": "2"})),
+                _ => evaluate_success(json!({"type": "undefined"})),
+            }
+        });
+        let handler = super::super::test_support::handler(&mock);
+        let session = handler.firefox(None).await.unwrap();
+        let tab = session.tab(None).await.unwrap().1.tab;
+        let bounded = |future| tokio::time::timeout(Duration::from_millis(300), future);
+        // When the code's document was stamped 1, Then it was replaced
+        assert!(bounded(replaced(&tab, Some("1"))).await.is_ok());
+        // And when it was stamped 2, or not at all, it was not
+        assert!(bounded(replaced(&tab, Some("2"))).await.is_err());
+        assert!(bounded(replaced(&tab, None)).await.is_err());
+        super::super::test_support::stop(&handler).await;
     }
 
     /// A `script.evaluate` responder for a document stamped 1765.5, whose
@@ -1517,12 +1638,13 @@ mod tests {
     }
 
     /// #276 (Firefox): the agent's code only runs in the document the tab
-    /// showed when it was sent: a guard after its directive prologue
-    /// compares the document's `performance.timeOrigin` (as text) with the
-    /// one read just before, so Firefox's retry of a command a navigation
-    /// interrupted (`remote.retry-on-abort`) throws instead of running the
-    /// code again in the next document; the guard's error is a navigation.
-    /// Without a stamp (a privileged page) the code runs as written.
+    /// showed when it was sent: a guard after its head (a hashbang line,
+    /// the directive prologue: #280) compares the document's stamp with
+    /// the one read just before, so Firefox's retry of a command a
+    /// navigation interrupted (`remote.retry-on-abort`) throws instead of
+    /// running the code again in the next document; the guard's error is a
+    /// navigation. Without a stamp (a privileged page) the code runs as
+    /// written.
     #[tokio::test]
     async fn the_code_only_runs_in_the_document_it_was_sent_to() {
         use super::super::test_support::{self as ts, evaluate_success};
@@ -1550,12 +1672,12 @@ mod tests {
                 (outcome.map(|_| ()).map_err(|e| e.to_string()), last)
             }
         };
-        let guard = format!("if ({STAMP} !== '1765.5') throw new Error('{OTHER_DOCUMENT}');");
-        // When evaluate_js runs code, with and without a directive prologue
+        let guard = format!("if (document['{STAMP_KEY}'] !== '1765.5') throw '{OTHER_DOCUMENT}';");
+        // When evaluate_js runs code, with and without a head
         let (outcome, plain) = sent("1").await;
         assert!(outcome.is_ok(), "{outcome:?}");
         let (_, strict) = sent("'use strict'; x = 1").await;
-        // Then the guard comes first, or after the prologue, in the tab
+        // Then the guard comes first, or after the head, in the tab
         assert_eq!(plain["expression"], format!("{guard}\n1"));
         assert_eq!(plain["target"], json!({"context": "ctx-0"}));
         assert_eq!(
@@ -1564,8 +1686,9 @@ mod tests {
         );
         // And the guard's error, in another document, is a navigation
         let thrown = json!({"type": "success", "result": {"type": "exception", "realm": "r2",
-            "exceptionDetails": {"text": format!("Error: {OTHER_DOCUMENT}"), "lineNumber": 0, "columnNumber": 0,
-            "exception": {"type": "error"}, "stackTrace": {"callFrames": []}}}});
+            "exceptionDetails": {"text": OTHER_DOCUMENT, "lineNumber": 0,
+            "columnNumber": 0, "exception": {"type": "string", "value": OTHER_DOCUMENT},
+            "stackTrace": {"callFrames": []}}}});
         mock.bidi().respond_with("script.evaluate", stamped(thrown));
         let (outcome, _) = sent("1").await;
         assert_eq!(outcome.unwrap_err(), evaluation::NAVIGATED);
@@ -1576,6 +1699,32 @@ mod tests {
         let (_, unstamped) = sent("1").await;
         assert_eq!(unstamped["expression"], "1");
         ts::stop(&handler).await;
+    }
+
+    /// #280 (Firefox): the guard reads the stamp through `document`, which
+    /// a script cannot redeclare, by a name no declaration can take, and
+    /// throws a string: code declaring a function named `performance`,
+    /// `String` or `Error` replaced what the guard used before its first
+    /// statement ran. It goes after a hashbang line, which only counts
+    /// first.
+    #[test]
+    fn the_guard_reads_nothing_the_code_can_declare() {
+        // Given code opening with a hashbang line
+        let text = "#!/usr/bin/env node\n40 + 2";
+        let prologue = crate::util::js::async_form(text).prologue;
+        // When it is guarded
+        let guarded = guarded(Code { text, prologue }, "1765.5");
+        // Then the hashbang line stays first, the guard after it
+        let guard = format!("if (document['{STAMP_KEY}'] !== '1765.5') throw '{OTHER_DOCUMENT}';");
+        assert_eq!(guarded, format!("#!/usr/bin/env node\n{guard}\n\n40 + 2"));
+        // And the guard and the stamp keep the stamp under the same key
+        for read in [guard.as_str(), STAMP, READ_STAMP] {
+            assert!(read.contains(&format!("'{STAMP_KEY}'")), "{read}");
+        }
+        // And the guard names no other global
+        for global in ["performance", "String", "Error"] {
+            assert!(!guard.contains(global), "{guard}");
+        }
     }
 
     /// AUD-EV-06 (Firefox): an evaluation without a result in time says

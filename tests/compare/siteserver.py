@@ -57,8 +57,10 @@ class Handler(SimpleHTTPRequestHandler):
             pass  # the same, at the last flush
 
     def end_headers(self):
-        # Every answer fresh: a cached page would hide a request.
-        self.send_header("Cache-Control", "no-store")
+        # Every answer fresh: a cached page would hide a request. Except
+        # /kept.html, which a browser may keep in its back-forward cache.
+        if urllib.parse.urlsplit(self.path).path != "/kept.html":
+            self.send_header("Cache-Control", "no-store")
         super().end_headers()
 
     def send_body(self, status, body, content_type="text/html; charset=utf-8", headers=()):
@@ -84,6 +86,8 @@ class Handler(SimpleHTTPRequestHandler):
         path = url.path
         if path == "/redirect":
             return self.redirect(302, query.get("to", "/basic.html"))
+        if path == "/kept.html":
+            return self.send_body(200, "<!doctype html><title>Kept</title><h1>Kept page</h1>")
         if path == "/chain":
             return self.redirect(301, "/chain2")
         if path == "/chain2":

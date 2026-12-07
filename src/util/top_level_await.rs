@@ -86,9 +86,11 @@ pub struct AsyncForm {
     /// [`Self::runs_wrapped`] (also on a page paused in Chrome's debugger,
     /// where its promise is read from its state).
     pub wrapped: String,
-    /// The length (bytes) of the code's directive prologue (`'use strict'`
-    /// and the like), which only counts first: what runs before the code
-    /// as written goes after it. 0 without one, or for code not parsed.
+    /// The length (bytes) of the code's head, which only counts first: a
+    /// hashbang line (`#!...`, #280) and the directive prologue
+    /// (`'use strict'` and the like). What runs before the code as written
+    /// goes after it. 0 without either; for code not parsed, the hashbang
+    /// line's.
     pub prologue: usize,
 }
 
@@ -108,7 +110,8 @@ const WRAP_RETURN: &str = "return (";
 
 /// [`AsyncForm`] of `code`, from one parse.
 pub fn async_form(code: &str) -> AsyncForm {
-    let code = &*closing_comment_at_start(code);
+    let hashbang = hashbang_len(code);
+    let code = &*comment_at_start(code);
     let parsed = parsed(code);
     let last = parsed.as_ref().and_then(|p| p.last).and_then(|span| {
         let start = usize::try_from(span.start).ok()?.checked_sub(OPEN.len())?;
@@ -124,7 +127,30 @@ pub fn async_form(code: &str) -> AsyncForm {
         awaits: parsed.as_ref().is_some_and(|p| p.awaits),
         body_only: parsed.as_ref().is_some_and(|p| p.body_only),
         wrapped,
-        prologue: parsed.map_or(0, |p| p.prologue),
+        prologue: parsed.map_or(0, |p| p.prologue).max(hashbang),
+    }
+}
+
+/// The length of the hashbang line `code` starts with (`#!` first, up to
+/// the line's end), 0 without one: a script may open with one, and only
+/// there (#280).
+fn hashbang_len(code: &str) -> usize {
+    match code.starts_with("#!") {
+        true => code
+            .find(['\n', '\r', '\u{2028}', '\u{2029}'])
+            .unwrap_or(code.len()),
+        false => 0,
+    }
+}
+
+/// `code` with what only counts at its start written as a comment as
+/// long, so lines and columns stay: a hashbang line (`#!` written `//`),
+/// which a function body refuses, or an HTML-like closing comment
+/// ([`closing_comment_at_start`]).
+fn comment_at_start(code: &str) -> std::borrow::Cow<'_, str> {
+    match code.strip_prefix("#!") {
+        Some(rest) => std::borrow::Cow::Owned(format!("//{rest}")),
+        None => closing_comment_at_start(code),
     }
 }
 
@@ -365,6 +391,31 @@ mod tests {
         ] {
             assert_eq!(&code[..async_form(code).prologue], prologue, "{code}");
         }
+    }
+
+    /// #280: a hashbang line only counts at the very start, so it is part
+    /// of the code's head, with the directive prologue after it; code
+    /// opening with one parses (it is a comment there), and awaits as
+    /// other code does.
+    #[test]
+    fn a_hashbang_line_is_part_of_the_head() {
+        // Given code opening with a hashbang line
+        for (code, head) in [
+            ("#!/usr/bin/env node\n40 + 2", "#!/usr/bin/env node"),
+            ("#!x\n'use strict'; y = 1", "#!x\n'use strict';"),
+            ("#!x", "#!x"),
+            ("#!x\nif (", "#!x"),
+            (" #!x\n1", ""),
+        ] {
+            // When its form is taken
+            let form = async_form(code);
+            // Then its head is the hashbang line and the prologue after it
+            assert_eq!(&code[..form.prologue], head, "{code}");
+        }
+        // And code awaiting after one runs wrapped, the line a comment
+        let form = async_form("#!x\nawait 1");
+        assert!(form.awaits);
+        assert_eq!(form.wrapped, "(async () => { //x\nreturn (await 1\n); })()");
     }
 
     /// #151: a `catch`, `finally` or `else` on its own line after the `}`

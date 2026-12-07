@@ -8,6 +8,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 `browser-control-mcp` is the successor of `chrome-debug-mcp` 1.5.6 and starts
 from a copy of its code: entries describe the differences from that release.
 
+## [Unreleased]
+
+### Fixed
+
+- `evaluate_js` on Firefox: code declaring a top-level function named
+  `performance` or `String` (as `function performance() {}`) failed saying
+  the page navigated, and code opening with a hashbang line (`#!...`)
+  failed with a `SyntaxError`. The 1.2.0 check that the code runs in the
+  document it was sent to read those globals, which the code's own
+  declarations replace before its first statement runs, and came before
+  the hashbang, which only counts first. The check now reads the
+  document's stamp from a property of `document` that is not enumerable
+  (`browser-control-mcp document`), and comes after the hashbang line and
+  the directive prologue. Code opening with a hashbang line also awaits
+  at its top level now, on both browsers (#280).
+- `evaluate_js` on Firefox: code calling `history.back()` while it awaited
+  failed after 10 s saying it had not finished (with `timeout_ms`, after
+  5 s saying the page navigated): Firefox restores a page from its
+  back-forward cache without committing a document. Once a navigation
+  starts, the call now also fails saying the page navigated as soon as
+  the tab shows another document, as on Chrome (#281).
+
 ## [1.2.0] - 2026-12-06
 
 Fixes for the issues filed against 1.1.1 (#274 to #279). On Firefox,
