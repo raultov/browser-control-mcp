@@ -1468,14 +1468,18 @@ mod tests {
             let interrupt = rdp.wait_for_request("interrupt", WAIT).await.unwrap();
             assert_eq!(interrupt.params["when"], Value::Null);
             assert!(interrupt.params.as_object().unwrap().contains_key("when"));
-            // And resumed without a limit only when that paused it
-            let resumed = rdp.requests_to(thread.thread_actor());
-            let resumes: Vec<_> = resumed
-                .iter()
-                .filter(|r| r.request_type == "resume")
-                .collect();
-            assert_eq!(resumes.len(), usize::from(paused_it), "{paused_it}");
-            if let Some(resume) = resumes.first() {
+            // And resumed without a limit only when that paused it (waited
+            // for: the mock also answers the interrupt itself, which
+            // Firefox does not, and that extra answer is taken as the
+            // resume's, so the resume can return before the mock has it)
+            let wait = if paused_it {
+                WAIT
+            } else {
+                Duration::from_millis(200)
+            };
+            let resume = rdp.wait_for_request("resume", wait).await;
+            assert_eq!(resume.is_some(), paused_it, "{paused_it}");
+            if let Some(resume) = resume {
                 assert_eq!(resume.params["resumeLimit"], Value::Null);
             }
             drop(entry);
