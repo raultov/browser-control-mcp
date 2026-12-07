@@ -365,6 +365,13 @@ def _(a, c):
     expect(a.value("window.__avatar") == ["a.txt:5"], f"window.__avatar is {a.value('window.__avatar')!r}")
 
 
+@scenario("canvas.click", 3, "Click a spot in a canvas by its viewport point")
+def _(a, c):
+    a.goto(c.url("/canvas.html"))
+    a.click_point(40, 30)
+    expect(a.value("window.__hits") == ["40,30:true"], f"window.__hits is {a.value('window.__hits')!r}")
+
+
 @scenario("console.exception", 2, "See an uncaught exception")
 def _(a, c):
     a.goto(c.url("/observe.html"))

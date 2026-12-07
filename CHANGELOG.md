@@ -19,9 +19,25 @@ from a copy of its code: entries describe the differences from that release.
   The input's own checks apply, the errors name the label, and the reply
   names the input. A label of another kind of field keeps the error
   (#285).
+- `click_element` and `hover` take `x` and `y` instead of `selector`: a
+  point of the top-level viewport in CSS pixels, for a spot in a
+  `<canvas>`, a map or a large SVG, or one seen in a screenshot. The mouse
+  moves there and presses with the same trusted events, `button`,
+  `click_count` and `modifiers` as for an element, and dialogs and pauses
+  are noted as for an element. Nothing is checked at the point, and the
+  reply names the point, not what got the input. A point outside the
+  viewport, `x` without `y`, or a point with a selector is refused before
+  any input (#284).
 
 ### Changed
 
+- tools/list: an argument `selector` whose description only said "A
+  snapshot ref (e12) or a CSS selector." (`click_element`, `fill_input`,
+  `hover`, `wait_for`) no longer repeats it: the instructions' Selectors
+  rule says it, and more, as for `instance_id` and `tab_id`.
+  `open_instance`'s `browser` no longer names the protocols nor repeats
+  the instructions' advice to prefer Chrome. The default tool list,
+  with `x` and `y` added, is 19 627 bytes (was 19 649).
 - `pause_on_exceptions` on Firefox: the README, the description and the
   reply now say what Firefox pauses on. Its debugger pauses only where a
   value is thrown: `uncaught` on a throw nothing catches (not one inside

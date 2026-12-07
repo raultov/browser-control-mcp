@@ -1,9 +1,10 @@
+use super::click_element::{checked_point, move_mouse};
+use super::point::{Aim, VIEWPORT_SIZE, in_viewport};
 use crate::handler::McpHandler;
 use rust_mcp_sdk::{
     macros,
     schema::{CallToolError, CallToolRequestParams, CallToolResult},
 };
-use serde_json::json;
 
 #[macros::mcp_tool(
     name = "hover",
@@ -17,24 +18,41 @@ pub struct HoverTool {
     /// Default: the active tab.
     pub tab_id: Option<String>,
     /// A snapshot ref (e12) or a CSS selector.
-    pub selector: String,
+    pub selector: Option<String>,
+    /// With y instead of selector: a viewport point in CSS pixels.
+    pub x: Option<i32>,
+    /// With x.
+    pub y: Option<i32>,
 }
 
 impl HoverTool {
+    /// What the mouse goes to: an element, or a viewport point (#284).
+    pub(crate) fn aim(&self) -> Result<Aim<'_>, CallToolError> {
+        Aim::of(self.selector.as_deref(), (self.x, self.y), "hovered")
+    }
+
     pub async fn handle(
         params: CallToolRequestParams,
         handler: &McpHandler,
     ) -> Result<CallToolResult, CallToolError> {
-        let ids = |a: &Self| (a.instance_id.clone(), a.tab_id.clone());
-        let (args, target) = crate::handler::args_and_target(params, handler, ids, |a: &Self| {
-            Some(a.selector.clone())
-        })
-        .await?;
-        let point = super::click_element::checked_point(&target, &args.selector, "hovered");
-        let (x, y) = point.await?;
-        let moved = json!({"type": "mouseMoved", "x": x, "y": y, "button": "none"});
-        crate::handler::send_or(&target, "Input.dispatchMouseEvent", moved, "CDP Error").await?;
-        Ok(hovered_reply(&args.selector, (x, y)))
+        let args: Self = crate::handler::parse_args(params)?;
+        let aim = args.aim()?;
+        let (instance_id, tab_id) = (args.instance_id.clone(), args.tab_id.clone());
+        let target =
+            crate::handler::resolve_target_at(handler, instance_id, tab_id, aim.selector()).await?;
+        match aim {
+            Aim::Element(selector) => {
+                let point = checked_point(&target, selector, "hovered").await?;
+                move_mouse(&target, point).await?;
+                Ok(hovered_reply(selector, point))
+            }
+            Aim::Point(point) => {
+                let size = crate::handler::snippet_value(&target, VIEWPORT_SIZE).await?;
+                let point = in_viewport(point, &size, "hovered")?;
+                move_mouse(&target, point).await?;
+                Ok(super::point::hovered_reply(point))
+            }
+        }
     }
 }
 
@@ -69,6 +87,43 @@ mod tests {
     }
 
     use super::*;
+    use serde_json::{Value, json};
+
+    /// #284 (Chrome): with x and y the mouse moves to that viewport point,
+    /// without the element's checks; one outside the viewport is refused
+    /// without a move.
+    #[tokio::test]
+    async fn a_viewport_point_is_hovered() {
+        use crate::handler::cdp_domains::tests::{
+            call, mock_handler, reply_text, spawn_recording_mock,
+        };
+        // Given an 800 x 600 viewport
+        let mock = spawn_recording_mock().await;
+        let size = json!({"result": {"result": {"type": "object", "value": {"width": 800, "height": 600}}}});
+        mock.respond_with("Runtime.evaluate", move |_| size.clone());
+        let handler = mock_handler(mock.http_port);
+        let hovered = |args: Value| HoverTool::handle(call("hover", args), &handler);
+        // When a point in it is hovered
+        let reply = hovered(json!({"x": 7, "y": 9})).await.unwrap();
+        // Then the mouse moved there, and only there
+        let text = reply_text(&reply);
+        assert!(
+            text.starts_with("Moved the mouse to the viewport point (7, 9)."),
+            "{text}"
+        );
+        let moves = mock.commands_named("Input.dispatchMouseEvent");
+        assert_eq!(moves.len(), 1);
+        assert_eq!(
+            (
+                moves[0].params["type"].clone(),
+                moves[0].params["x"].clone()
+            ),
+            (json!("mouseMoved"), json!(7.0))
+        );
+        // And a point outside the viewport moves nothing
+        assert!(hovered(json!({"x": 7, "y": 600})).await.is_err());
+        assert_eq!(mock.commands_named("Input.dispatchMouseEvent").len(), 1);
+    }
 
     /// ISSUE-7 (Chrome): the mouse moves to the point the click snippet
     /// checked; a covered element gets no move.

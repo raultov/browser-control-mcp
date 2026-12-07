@@ -21,6 +21,7 @@ use crate::handler::cdp_domains::input::fill_input::{
 };
 use crate::handler::cdp_domains::input::hover::{HoverTool, hovered_reply};
 use crate::handler::cdp_domains::input::keys::{Key, Modifier};
+use crate::handler::cdp_domains::input::point::{self, Aim};
 use crate::handler::cdp_domains::input::press_key::{PressKeyTool, focused, pressed_reply};
 use crate::handler::cdp_domains::input::upload_file::UploadFileTool;
 use crate::handler::cdp_domains::log::get_console_logs::GetConsoleLogsTool;
@@ -542,9 +543,11 @@ pub(crate) async fn click_element(
 ) -> ToolResult {
     let args: ClickElementTool = parse_args(params)?;
     let options = args.options()?;
+    let aim = args.aim()?;
     let ids = ids(&args.instance_id, &args.tab_id);
-    on_input(handler, ids, Some(&args.selector), async |on| {
-        on.click(&args.selector, &options).await
+    on_input(handler, ids, aim.selector(), async |on| match aim {
+        Aim::Element(selector) => on.click(selector, &options).await,
+        Aim::Point(point) => on.click_at(point, &options).await,
     })
     .await
 }
@@ -564,9 +567,11 @@ async fn on_input(
 /// `hover`: the mouse moves to the point the shared snippet checked.
 pub(crate) async fn hover(params: CallToolRequestParams, handler: &McpHandler) -> ToolResult {
     let args: HoverTool = parse_args(params)?;
+    let aim = args.aim()?;
     let ids = ids(&args.instance_id, &args.tab_id);
-    on_input(handler, ids, Some(&args.selector), async |on| {
-        on.hover(&args.selector).await
+    on_input(handler, ids, aim.selector(), async |on| match aim {
+        Aim::Element(selector) => on.hover(selector).await,
+        Aim::Point(point) => on.hover_at(point).await,
     })
     .await
 }
@@ -797,6 +802,44 @@ impl OnTab<'_> {
             .await?
             .map(replayed_note);
         Ok(dragged_reply(args, start, end, note.as_deref()))
+    }
+
+    /// `point` once it is checked to be in the viewport, else why nothing
+    /// was `action` (#284).
+    async fn in_viewport(
+        &self,
+        point: (f64, f64),
+        action: &str,
+    ) -> Result<(f64, f64), CallToolError> {
+        use crate::handler::cdp_domains::input::point::{VIEWPORT_SIZE, in_viewport};
+        let reading = page::run_snippet(self.tab, VIEWPORT_SIZE);
+        in_viewport(
+            point,
+            &unless_paused(self.session, self.id, action, reading).await?,
+            action,
+        )
+    }
+
+    /// Clicks the viewport point `point` as `options` say (`click_element`
+    /// with x and y, #284): the same pointer actions and pause race as an
+    /// element's click, without the element's checks.
+    pub(crate) async fn click_at(&self, point: (f64, f64), options: &ClickOptions) -> ToolResult {
+        let point = self.in_viewport(point, "clicked").await?;
+        let clicking = page::click_at(self.tab, point, options);
+        let interrupted = match race_pause(self.session, self.id, clicking).await {
+            Ok(clicked) => clicked?,
+            Err(paused) => Some(paused),
+        };
+        Ok(point::clicked_reply(point, options, interrupted.as_ref()))
+    }
+
+    /// Moves the mouse to the viewport point `point` (`hover` with x and
+    /// y, #284).
+    pub(crate) async fn hover_at(&self, point: (f64, f64)) -> ToolResult {
+        let point = self.in_viewport(point, "hovered").await?;
+        let moving = page::hover_at(self.tab, point);
+        unless_paused(self.session, self.id, "hover", moving).await?;
+        Ok(point::hovered_reply(point))
     }
 
     /// Moves the mouse over the element `selector` names (`hover`).
@@ -2219,6 +2262,65 @@ mod tests {
         assert_eq!(
             (&first["origin"], &first["x"], &first["y"]),
             (&json!("viewport"), &json!(5), &json!(7))
+        );
+        ts::stop(&handler).await;
+    }
+
+    /// #284 (Firefox): with x and y, click_element and hover act at that
+    /// viewport point through the same pointer actions, without the
+    /// element's checks; a point outside the viewport sends no input.
+    #[tokio::test]
+    async fn a_viewport_point_is_clicked_and_hovered() {
+        // Given an 800 x 600 viewport
+        let mock = MockFirefox::start(false).await.unwrap();
+        mock.bidi().respond_with("script.evaluate", |_| {
+            evaluate_success(ts::remote(&json!({"width": 800, "height": 600})))
+        });
+        let handler = ts::handler(&mock);
+        // When a point is clicked, then hovered
+        let args = json!({"x": 12, "y": 34, "click_count": 2});
+        let clicked = click_element(call("click_element", args), &handler)
+            .await
+            .unwrap();
+        let hovered = hover(call("hover", json!({"x": 56, "y": 78})), &handler)
+            .await
+            .unwrap();
+        // Then the mouse went to each point, pressing twice at the first
+        assert!(
+            ts::text(&clicked).starts_with("Clicked (2 clicks) at the viewport point (12, 34).")
+        );
+        assert!(ts::text(&hovered).starts_with("Moved the mouse to the viewport point (56, 78)."));
+        let kinds: Vec<_> = pointer_actions(&mock)
+            .iter()
+            .map(|a| a["type"].clone())
+            .collect();
+        let moved = json!("pointerMove");
+        let (down, up) = (json!("pointerDown"), json!("pointerUp"));
+        assert_eq!(
+            kinds,
+            [moved.clone(), down.clone(), up.clone(), down, up, moved]
+        );
+        let points: Vec<_> = pointer_actions(&mock)
+            .iter()
+            .filter(|a| a["type"] == "pointerMove")
+            .map(|a| (a["x"].clone(), a["y"].clone(), a["origin"].clone()))
+            .collect();
+        let at = |x: i32, y: i32| (json!(x), json!(y), json!("viewport"));
+        assert_eq!(points, [at(12, 34), at(56, 78)]);
+        // And only the viewport was read: the element's checks did not run
+        assert_eq!(mock.bidi().commands_named("script.evaluate").len(), 2);
+        // And points outside the viewport send no input
+        let before = mock.bidi().commands_named("input.performActions").len();
+        let outside = json!({"x": -1, "y": 10});
+        assert!(
+            click_element(call("click_element", outside.clone()), &handler)
+                .await
+                .is_err()
+        );
+        assert!(hover(call("hover", outside), &handler).await.is_err());
+        assert_eq!(
+            mock.bidi().commands_named("input.performActions").len(),
+            before
         );
         ts::stop(&handler).await;
     }

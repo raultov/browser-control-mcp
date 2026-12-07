@@ -144,6 +144,13 @@ mod e2e {
 
     /// ISSUE-85: two fields with neither an id nor a name (Chrome reports
     /// each twice) and a synchronous XHR (a deprecation on both browsers).
+    /// #284: a canvas at the viewport's corner that records its mouse
+    /// events: type, point, whether trusted, Shift held.
+    const CANVAS284: &str = "<!doctype html><title>canvas284</title><style>body { margin: 0 }</style>\
+        <canvas id=\"c\" width=\"300\" height=\"200\" style=\"display: block\"></canvas><script>window.__ev = [];\
+        for (const t of ['mousemove', 'mousedown', 'mouseup', 'click']) document.getElementById('c').addEventListener(t, \
+        e => __ev.push(t + ':' + e.offsetX + ',' + e.offsetY + ':' + e.isTrusted + (e.shiftKey ? ':shift' : '')));</script>";
+
     /// #285: file inputs reached through their `<label>`: by `for` (the
     /// input hidden), by wrapping it, a disabled one, and a label of a
     /// text field.
@@ -179,7 +186,7 @@ mod e2e {
     ];
 
     /// The pages served as they are (by path prefix): content type, body.
-    const PAGES: [(&str, &str, &str); 13] = [
+    const PAGES: [(&str, &str, &str); 14] = [
         ("/data.csv", "text/csv", "a,b\n1,2\n"),
         (
             "/object247.html",
@@ -197,6 +204,7 @@ mod e2e {
         ("/e2e86.css", "text/css", CSS86),
         ("/forms85.html", "text/html", FORMS85),
         ("/upload285.html", "text/html", UPLOAD285),
+        ("/canvas284.html", "text/html", CANVAS284),
         (
             "/close90.html",
             "text/html",
@@ -2395,6 +2403,91 @@ mod e2e {
         [vec![open], label_upload_steps(instance), vec![close]].concat()
     }
 
+    /// One call of [`POINT_CALLS`]: (step, tool, its arguments as JSON,
+    /// expected).
+    type PointCall = (&'static str, &'static str, &'static str, &'static str);
+
+    /// [`viewport_point_steps`] on its tab.
+    const POINT_CALLS: [PointCall; 8] = [
+        (
+            "#284 click a point with Shift",
+            "click_element",
+            r#"{"x": 40, "y": 30, "modifiers": ["Shift"]}"#,
+            "Clicked (with Shift) at the viewport point (40, 30).",
+        ),
+        (
+            "#284 trusted events at that point",
+            "evaluate_js",
+            r#"{"expression": "__ev.filter(e => !e.startsWith('mousemove')).join(' ')"}"#,
+            "mousedown:40,30:true:shift mouseup:40,30:true:shift click:40,30:true:shift",
+        ),
+        (
+            "#284 hover a point",
+            "hover",
+            r#"{"x": 100, "y": 50}"#,
+            "Moved the mouse to the viewport point (100, 50).",
+        ),
+        (
+            "#284 the mouse is there",
+            "evaluate_js",
+            r#"{"expression": "__ev[__ev.length - 1] + '; ' + (window.__n = __ev.length, 'counted')"}"#,
+            "mousemove:100,50:true; counted",
+        ),
+        (
+            "#284 x without y is refused",
+            "click_element",
+            r#"{"x": 40}"#,
+            "!x and y go together",
+        ),
+        (
+            "#284 a point and a selector are refused",
+            "hover",
+            r##"{"selector": "#c", "x": 1, "y": 1}"##,
+            "!not both",
+        ),
+        (
+            "#284 a point outside the viewport is refused",
+            "click_element",
+            r#"{"x": 40, "y": 100000}"#,
+            "!outside the viewport",
+        ),
+        (
+            "#284 the refused calls sent nothing",
+            "evaluate_js",
+            r#"{"expression": "(__ev.length === window.__n) + '-same'"}"#,
+            "true-same",
+        ),
+    ];
+
+    /// #284: click_element and hover at a viewport point send trusted
+    /// events there, on both browsers; a partial point, a point with a
+    /// selector and one outside the viewport send nothing.
+    fn viewport_point_steps(instance: &str, base: &str) -> Vec<Step> {
+        let i = json!(instance);
+        let open = (
+            "#284 a canvas page",
+            "open_tab",
+            json!({"instance_id": i, "url": format!("{base}/canvas284.html")}),
+            "tab_id",
+        );
+        let close = (
+            "#284 close its tab",
+            "close_tab",
+            json!({"instance_id": i, "tab_id": "$TAB"}),
+            "closed_tab_id",
+        );
+        let calls = POINT_CALLS.iter().map(|&(label, tool, args, expected)| {
+            let mut args: Value = serde_json::from_str(args).unwrap();
+            args["instance_id"] = i.clone();
+            args["tab_id"] = json!("$TAB");
+            (label, tool, args, expected)
+        });
+        std::iter::once(open)
+            .chain(calls)
+            .chain(std::iter::once(close))
+            .collect()
+    }
+
     /// One call of [`LABEL_UPLOADS`]: (step, selector, files, expected) for
     /// `upload_file`, or (step, expression, 0, expected) for `evaluate_js`.
     type LabelUpload = (&'static str, &'static str, usize, &'static str);
@@ -3650,6 +3743,7 @@ mod e2e {
             other_page_steps(instance, base),
             form_issue_steps(instance, base, chrome),
             upload_label_steps(instance, base),
+            viewport_point_steps(instance, base),
             agent_error_steps(instance, base),
         ]
         .concat()
@@ -5105,6 +5199,7 @@ mod e2e {
             other_page_steps("default", base),
             form_issue_steps("default", base, chrome),
             upload_label_steps("default", base),
+            viewport_point_steps("default", base),
             debugger_steps("default", base, chrome),
         ]
         .concat()

@@ -20,9 +20,12 @@ pub(crate) fn normalize_tool_with_options(mut tool: Tool, allow_cookie_import: b
 /// instructions say once. A tool's description of one that only repeats
 /// that meaning is left out of tools/list, which is in the model's context
 /// on every turn (CTX-01); one that says more (switch_tab's tab_id) is kept.
-const SHARED_ARGUMENTS: [(&str, &str); 2] = [
+const SHARED_ARGUMENTS: [(&str, &str); 3] = [
     ("instance_id", "Default: 'default'."),
     ("tab_id", "Default: the active tab."),
+    // The instructions' "Selectors" rule says it, and more (#284 spent
+    // what this saved on click_element's and hover's x and y).
+    ("selector", "A snapshot ref (e12) or a CSS selector."),
 ];
 
 fn drop_shared_descriptions(tool: &mut Tool) {
@@ -197,7 +200,7 @@ mod tests {
     }
 
     /// CTX-03: an argument the instructions explain once (instance_id,
-    /// tab_id) is not described again on every tool, unless its
+    /// tab_id, selector) is not described again on every tool, unless its
     /// description says more than the shared meaning.
     #[test]
     fn shared_arguments_are_described_once() {
@@ -213,6 +216,15 @@ mod tests {
         // Then that description is kept
         let described = listed_description(switch, "tab_id").unwrap_or_default();
         assert!(described.contains("tab-1"), "{described}");
+        // Given hover, whose selector is a ref or CSS, as the instructions say
+        let hover = crate::handler::cdp_domains::input::hover::HoverTool::tool;
+        // Then it has no description of its own either, unlike its x
+        assert_eq!(listed_description(hover(), "selector"), None);
+        assert!(listed_description(hover(), "x").is_some());
+        // And a selector that says more (capture_screenshot's) keeps it
+        let shot =
+            crate::handler::cdp_domains::page::capture_screenshot::CaptureScreenshotTool::tool();
+        assert!(listed_description(shot, "selector").is_some());
     }
 
     #[test]

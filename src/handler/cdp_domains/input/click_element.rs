@@ -1,4 +1,5 @@
 use super::keys::{Modifier, MouseButton};
+use super::point::Aim;
 use crate::handler::McpHandler;
 use crate::handler::cdp_domains::cdp_target::CdpTarget;
 use crate::handler::interruption::Interruption;
@@ -19,7 +20,11 @@ pub struct ClickElementTool {
     /// Default: the active tab.
     pub tab_id: Option<String>,
     /// A snapshot ref (e12) or a CSS selector.
-    pub selector: String,
+    pub selector: Option<String>,
+    /// With y instead of selector: a viewport point in CSS pixels (a canvas spot), unchecked.
+    pub x: Option<i32>,
+    /// With x.
+    pub y: Option<i32>,
     /// Mouse button ('right' opens context menus). Default: 'left'.
     pub button: Option<MouseButton>,
     /// 1, 2 (double click) or 3. Default: 1.
@@ -50,7 +55,7 @@ impl Default for ClickOptions {
 impl ClickOptions {
     /// ` (right button, 2 clicks, Control+)`-like words for a reply; empty
     /// for one plain left click.
-    fn described(&self) -> String {
+    pub(crate) fn described(&self) -> String {
         let mut parts = Vec::new();
         if self.button != MouseButton::Left {
             parts.push(format!("{} button", self.button.cdp()));
@@ -85,18 +90,56 @@ impl ClickElementTool {
         })
     }
 
+    /// What the click is aimed at: an element, or a viewport point (#284).
+    pub(crate) fn aim(&self) -> Result<Aim<'_>, CallToolError> {
+        Aim::of(self.selector.as_deref(), (self.x, self.y), "clicked")
+    }
+
     pub async fn handle(
         params: CallToolRequestParams,
         handler: &McpHandler,
     ) -> Result<CallToolResult, CallToolError> {
-        let ids = |a: &Self| (a.instance_id.clone(), a.tab_id.clone());
-        let (args, target) = crate::handler::args_and_target(params, handler, ids, |a: &Self| {
-            Some(a.selector.clone())
-        })
-        .await?;
+        let args: Self = crate::handler::parse_args(params)?;
         let options = args.options()?;
-        click(&target, &args.selector, &options).await
+        let aim = args.aim()?;
+        let (instance_id, tab_id) = (args.instance_id.clone(), args.tab_id.clone());
+        let target =
+            crate::handler::resolve_target_at(handler, instance_id, tab_id, aim.selector()).await?;
+        match aim {
+            Aim::Element(selector) => click(&target, selector, &options).await,
+            Aim::Point(point) => click_at(&target, point, &options).await,
+        }
     }
+}
+
+/// Clicks the viewport point `point` on Chrome (#284): once it is checked
+/// to be in the viewport, the mouse moves there, then presses and releases
+/// with the modifiers held, as for an element.
+async fn click_at(
+    target: &CdpTarget,
+    point: (f64, f64),
+    options: &ClickOptions,
+) -> Result<CallToolResult, CallToolError> {
+    let size = crate::handler::snippet_value(target, super::point::VIEWPORT_SIZE).await?;
+    let point = super::point::in_viewport(point, &size, "clicked")?;
+    move_mouse(target, point).await?;
+    let clicking = press_and_release(target, point, options);
+    let interrupted = super::keys::holding(target, &options.modifiers, clicking).await?;
+    Ok(super::point::clicked_reply(
+        point,
+        options,
+        interrupted.as_ref(),
+    ))
+}
+
+/// Moves the mouse to the viewport point `(x, y)` on Chrome.
+pub(crate) async fn move_mouse(
+    target: &CdpTarget,
+    (x, y): (f64, f64),
+) -> Result<(), CallToolError> {
+    let moved = json!({"type": "mouseMoved", "x": x, "y": y, "button": "none"});
+    crate::handler::send_or(target, "Input.dispatchMouseEvent", moved, "CDP Error").await?;
+    Ok(())
 }
 
 /// Clicks the element `selector` names on Chrome (`click_element`, and the
@@ -331,10 +374,8 @@ impl PointCheck for (&CdpTarget, String) {
         crate::handler::snippet_value(self.0, &self.1).await
     }
 
-    async fn reveal(&self, (x, y): (f64, f64)) -> Result<(), CallToolError> {
-        let moved = json!({"type": "mouseMoved", "x": x, "y": y, "button": "none"});
-        crate::handler::send_or(self.0, "Input.dispatchMouseEvent", moved, "CDP Error").await?;
-        Ok(())
+    async fn reveal(&self, at: (f64, f64)) -> Result<(), CallToolError> {
+        move_mouse(self.0, at).await
     }
 }
 
@@ -434,7 +475,7 @@ mod tests {
             "selector": "#login-button"
         }));
         assert!(tool.is_ok());
-        assert_eq!(tool.unwrap().selector, "#login-button");
+        assert_eq!(tool.unwrap().selector.as_deref(), Some("#login-button"));
     }
 
     /// A Chrome mock whose click snippet answers `point` (by value).
@@ -456,6 +497,58 @@ mod tests {
         let params =
             crate::handler::cdp_domains::tests::call("click_element", json!({"selector": "#b"}));
         ClickElementTool::handle(params, &handler).await
+    }
+
+    /// #284 (Chrome): with x and y the mouse moves to that viewport point,
+    /// then presses and releases there with the modifiers held, without
+    /// the element's checks; a point outside the viewport, or a mix of
+    /// arguments, sends no input.
+    #[tokio::test]
+    async fn a_viewport_point_is_clicked() {
+        use crate::handler::cdp_domains::tests::{call, mock_handler, reply_text};
+        // Given an 800 x 600 viewport
+        let mock = page_answering(json!({"width": 800, "height": 600})).await;
+        let handler = mock_handler(mock.http_port);
+        let clicked = |args: Value| ClickElementTool::handle(call("click_element", args), &handler);
+        // When a point in it is clicked with Shift held
+        let reply = clicked(json!({"x": 120, "y": 45, "modifiers": ["Shift"]})).await;
+        // Then the mouse moved there, then pressed and released there
+        let text = reply_text(&reply.unwrap());
+        assert!(
+            text.starts_with("Clicked (with Shift) at the viewport point (120, 45)."),
+            "{text}"
+        );
+        let mouse = mock.commands_named("Input.dispatchMouseEvent");
+        let kinds: Vec<_> = mouse.iter().map(|c| c.params["type"].clone()).collect();
+        assert_eq!(kinds, ["mouseMoved", "mousePressed", "mouseReleased"]);
+        assert!(
+            mouse
+                .iter()
+                .all(|c| (c.params["x"].clone(), c.params["y"].clone())
+                    == (json!(120.0), json!(45.0)))
+        );
+        assert_eq!(mouse[1].params["modifiers"], 8);
+        // And the element's checks did not run: only the viewport was read
+        let read = mock.commands_named("Runtime.evaluate");
+        assert_eq!(read.len(), 1);
+        assert_eq!(
+            read[0].params["expression"],
+            super::super::point::VIEWPORT_SIZE
+        );
+        // And a point outside the viewport, or a mix, sends no input
+        for args in [
+            json!({"x": 800, "y": 10}),
+            json!({"x": 5}),
+            json!({"selector": "#b", "x": 1, "y": 1}),
+        ] {
+            let before = mock.commands_named("Input.dispatchMouseEvent").len();
+            assert!(clicked(args.clone()).await.is_err(), "{args}");
+            assert_eq!(
+                mock.commands_named("Input.dispatchMouseEvent").len(),
+                before,
+                "{args}"
+            );
+        }
     }
 
     /// The click check's reply: the point is free, or covered by the row.

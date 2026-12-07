@@ -124,6 +124,7 @@ class Adapter:
     def fill(self, handle, text): self._unsupported("fill")
     def select(self, handle, label, value): self._unsupported("select")
     def hover(self, handle): self._unsupported("hover")
+    def click_point(self, x, y): self._unsupported("click a viewport point")
     def press(self, key, handle=None): self._unsupported("press a key")
     def drag(self, source, destination): self._unsupported("drag")
     def upload(self, handle, paths): self._unsupported("upload")
@@ -185,6 +186,7 @@ class BrowserControl(Adapter):
     def select(self, handle, label, value): return self.fill(handle, label)
     def select_many(self, handle, labels): return self.fill(handle, "\n".join(labels))
     def hover(self, handle): return self.ok(self.bc("hover", {"selector": handle}), "hover")
+    def click_point(self, x, y): return self.ok(self.bc("click_element", {"x": x, "y": y}), "click_element")
 
     def press(self, key, handle=None):
         args = {"key": key}

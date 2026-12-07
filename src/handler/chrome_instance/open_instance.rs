@@ -18,7 +18,7 @@ use tokio::sync::Mutex;
 )]
 #[derive(Debug, ::serde::Deserialize, ::serde::Serialize, macros::JsonSchema)]
 pub struct OpenInstanceTool {
-    /// 'chrome' (CDP) or 'firefox' (BiDi and RDP). Default: the server's --browser. Prefer Chrome unless the user asks for Firefox.
+    /// 'chrome' or 'firefox'. Default: the server's --browser.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub browser: Option<BrowserArg>,
     /// Becomes the instance_id. Default: generated.
