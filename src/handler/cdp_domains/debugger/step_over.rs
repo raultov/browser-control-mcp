@@ -79,8 +79,12 @@ async fn step(
     let ids: crate::handler::TargetArgs = crate::handler::parse_args(params)?;
     let session = handler.session(ids.instance_id.clone()).await?;
     let state = session.debugger_state(ids.tab_id.clone())?;
-    if state.lock().await.paused_call_frame_id.is_none() {
-        return Err(CallToolError::from_message(debugging::NOT_PAUSED));
+    {
+        let mut state = state.lock().await;
+        if state.paused_call_frame_id.is_none() {
+            return Err(CallToolError::from_message(debugging::NOT_PAUSED));
+        }
+        state.stepping = true;
     }
     let target = session.target(ids.tab_id.clone()).await?;
     let (paused, recorded, mut events) = super::frames::paused_with_events(&target, &state).await;
@@ -99,6 +103,12 @@ async fn step(
     }
     let watch = (debugging::STEP_WAIT, recorded);
     let location = super::wait_for_pause(&mut events, watch, &state).await;
+    // The step ended running: as after `resume`, the page's pauses are
+    // skipped again when the tab has nothing to pause on.
+    if location.is_none() {
+        state.lock().await.stepping = false;
+        super::sync_pauses(&target, &state).await;
+    }
     Ok(debugging::stepped(step, location.as_ref()))
 }
 

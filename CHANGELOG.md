@@ -29,6 +29,19 @@ from a copy of its code: entries describe the differences from that release.
   back-forward cache without committing a document. Once a navigation
   starts, the call now also fails saying the page navigated as soon as
   the tab shows another document, as on Chrome (#281).
+- Debugger steps on Firefox: a step leaving the outermost frame (`step_out`
+  from a function a timer called, `step_over` or `step_into` past its end)
+  answered `paused: false`, but Firefox's debugger then paused in the next
+  script to run, so the next `evaluate_js` failed saying the page paused
+  at line 0. A step that does not stop within its 2 s is now ended: the
+  thread is interrupted and resumed, which drops what the step armed
+  (#283).
+- Debugger steps on Chrome: after the tab's last breakpoint was removed
+  while paused, a step's pause was resumed at once (as the page's own
+  `debugger;` statements are without breakpoints): `step_over` answered
+  `paused: true` with a location while the page ran on, and the next step
+  said the debugger was not paused. A step's pause is now kept until
+  `resume`.
 
 ## [1.2.0] - 2026-12-06
 

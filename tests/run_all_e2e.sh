@@ -63,7 +63,9 @@ status=$?
 # every way a tab gets its document must answer the status the server
 # gave it (navigation_matrix.py), each way evaluate_js's code navigates
 # the page while it awaits must say so and run once
-# (eval_navigation_matrix.py),
+# (eval_navigation_matrix.py), a debugger step that leaves the outermost
+# frame must leave nothing armed, and one with somewhere to stop must stop
+# there (step_matrix.py),
 # every console method, with and without arguments, must be listed with
 # Chrome's text or not at all (console_matrix.py),
 # calls sent at once against a tab's state must each hold, and input
@@ -81,6 +83,7 @@ for check in "fuzz_tla.py:top-level await" "ws_matrix.py:WebSocket closes" "targ
     "value_matrix.py --paused:values in a paused frame" \
     "navigation_matrix.py:navigation status" \
     "eval_navigation_matrix.py:navigation while evaluating" \
+    "step_matrix.py:debugger steps" \
     "console_matrix.py:console calls" \
     "pipelined_matrix.py:calls sent at once" \
     "inert_matrix.py:inert content" \

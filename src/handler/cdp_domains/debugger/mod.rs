@@ -38,6 +38,7 @@ pub(crate) async fn forget_refused_pause(error: &str, state: &Arc<Mutex<Debugger
         let mut state = state.lock().await;
         state.clear_pause();
         state.paused_frame = None;
+        state.stepping = false;
     }
     refused
 }
@@ -58,7 +59,7 @@ pub(crate) async fn process_debugger_event(
 /// their tab's script ids (`frames::frame_script_id`), and its pauses and
 /// resumes announced (`frames::FrameEvents`); events of a frame no longer
 /// debugged are ignored. Returns `true` for a pause the tab must not keep
-/// (`DebuggerState::skips_pauses`): it is not recorded, and the listener
+/// (`DebuggerState::drops_pauses`): it is not recorded, and the listener
 /// resumes it.
 pub(crate) async fn process_debugger_event_in(
     event: &WsResponse,
@@ -67,7 +68,7 @@ pub(crate) async fn process_debugger_event_in(
 ) -> bool {
     let method = event.method.as_deref();
     let mut st = state.lock().await;
-    if method == Some("Debugger.paused") && st.skips_pauses() {
+    if method == Some("Debugger.paused") && st.drops_pauses() {
         return true;
     }
     let number = match frame.map(|session| st.frame_number(session)) {
@@ -109,6 +110,7 @@ fn on_contexts_cleared(st: &mut DebuggerState, number: Option<u32>, frame: Optio
     if frame.is_none() || st.paused_frame.as_deref() == frame {
         st.clear_pause();
         st.paused_frame = None;
+        st.stepping = false;
     }
 }
 
@@ -382,7 +384,7 @@ async fn pause_recorded(state: &Arc<Mutex<DebuggerState>>, recorded: u64) -> boo
     loop {
         {
             let st = state.lock().await;
-            if st.pauses_recorded > recorded || st.skips_pauses() {
+            if st.pauses_recorded > recorded || st.drops_pauses() {
                 return true;
             }
         }
@@ -1020,6 +1022,28 @@ pub(crate) mod tests {
         let debugging = with_breakpoint();
         assert!(!process_debugger_event(&paused(), &debugging).await);
         assert!(debugging.lock().await.paused_call_frame_id.is_some());
+    }
+
+    /// Found with #283: a step's pause is the agent's, kept though the tab
+    /// has no breakpoint left (removed while paused), until `resume`.
+    #[tokio::test]
+    async fn a_step_keeps_its_pause_without_breakpoints() {
+        // Given a tab without breakpoints whose agent is stepping
+        let stepping = Arc::new(Mutex::new(DebuggerState {
+            stepping: true,
+            ..DebuggerState::default()
+        }));
+        let paused = json!({"callFrames": [{"callFrameId": "F1"}]});
+        // When the step pauses
+        let event = make_event("Debugger.paused", paused);
+        let skipped = process_debugger_event(&event, &stepping).await;
+        // Then the pause is kept, not resumed
+        assert!(!skipped);
+        assert!(stepping.lock().await.paused_call_frame_id.is_some());
+        // And once the tab's document is replaced, the step is over
+        let cleared = make_event("Runtime.executionContextsCleared", json!({}));
+        process_debugger_event(&cleared, &stepping).await;
+        assert!(stepping.lock().await.drops_pauses());
     }
 
     /// ISSUE-10: Chrome leaves a pause's `callFrames[].url` empty (it is

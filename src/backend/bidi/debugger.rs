@@ -92,6 +92,7 @@ pub(crate) fn apply_states(
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     for state in states {
         match state {
+            ThreadState::Paused { why, .. } if interrupted_at_once(&why) => {}
             ThreadState::Paused { why, frame } => {
                 let mut next = PauseInfo {
                     target: target.map(str::to_string),
@@ -1012,7 +1013,8 @@ pub(crate) async fn step_out(params: CallToolRequestParams, handler: &McpHandler
 }
 
 /// Steps the paused thread (`resumeLimit` `next`, `step` or `finish`), then
-/// reports where it stopped (0-based).
+/// reports where it stopped (0-based). A step that did not stop leaves
+/// nothing armed ([`disarmed`]).
 async fn step(params: CallToolRequestParams, handler: &McpHandler, step: Step) -> ToolResult {
     let ids: TargetArgs = parse_args(params)?;
     let session = handler.firefox(ids.instance_id.as_deref()).await?;
@@ -1025,10 +1027,50 @@ async fn step(params: CallToolRequestParams, handler: &McpHandler, step: Step) -
             Step::Out => (thread.step_out().await, "finish"),
         };
         stepping.map_err(|e| rdp_error(&format!("resume {limit}"), &e))?;
-        Ok(next_pause(entry, Some(&before), debugging::STEP_WAIT).await)
+        match next_pause(entry, Some(&before), debugging::STEP_WAIT).await {
+            Some(location) => Ok(Some(location)),
+            None => Ok(disarmed(entry, &thread, &before).await),
+        }
     })
     .await?;
     Ok(debugging::stepped(step, location.as_ref()))
+}
+
+/// Ends a step that did not stop within its wait, so the thread runs with
+/// nothing armed: a step leaving the outermost frame has no caller to stop
+/// in, and Firefox's debugger then pauses in the next script to run (its
+/// `onEnterFrame` hook), which caught the next `evaluate_js` after the
+/// step answered `paused: false` (#283). An `interrupt` pauses the idle
+/// thread, dropping its stepping hooks, and a `resume` without a limit
+/// lets it run again. When a pause came meanwhile (Firefox answers the
+/// `interrupt` without its type), that pause is reported instead.
+async fn disarmed(
+    entry: &TabDebugger,
+    thread: &TargetThread,
+    before: &PauseInfo,
+) -> Option<PauseLocation> {
+    let interrupt = serde_json::json!({ "when": null });
+    let client = entry.debugger.client();
+    let reply = client
+        .request(thread.thread_actor(), "interrupt", interrupt)
+        .await;
+    match reply {
+        Ok(packet) if packet.r#type.as_deref() == Some("interrupt") => {
+            let _ = thread.resume().await;
+            None
+        }
+        _ => match current_pause(entry).filter(|now| now != before) {
+            Some(now) => pause_location(&entry.debugger, &now).await,
+            None => None,
+        },
+    }
+}
+
+/// Whether a pause's `why` is that of an `interrupt` sent to pause the
+/// thread at once: the server's own ([`disarmed`]), resumed at once, so
+/// not a pause the tab keeps ([`apply_states`]).
+fn interrupted_at_once(why: &Value) -> bool {
+    why["type"] == "interrupted" && why["onNext"] != true
 }
 
 /// `call_stack`: the paused thread's frames (RDP `frames`), at most
@@ -1349,6 +1391,96 @@ mod tests {
         let second = pause.lock().unwrap().clone();
         assert!(first.is_some() && second.is_some());
         assert_ne!(first, second);
+    }
+
+    /// #283 (Firefox): the pause of the server's own `interrupt` (sent to
+    /// pause the thread at once, and resumed at once) is not kept; one
+    /// asked for on the next script (`onNext`) would be.
+    #[test]
+    fn the_servers_own_interrupt_is_not_a_pause() {
+        let fixture =
+            include_str!("../../../tests/fixtures/rdp/resources-thread-state-paused.json");
+        let with_why = |why: Value| {
+            let mut paused: Value = serde_json::from_str(fixture).unwrap();
+            paused["array"][0][1][0]["why"] = why;
+            packet(&paused.to_string())
+        };
+        for (why, kept) in [
+            (
+                serde_json::json!({"type": "interrupted", "onNext": false}),
+                false,
+            ),
+            (
+                serde_json::json!({"type": "interrupted", "onNext": true}),
+                true,
+            ),
+            (serde_json::json!({"type": "breakpoint"}), true),
+        ] {
+            // Given a thread running, When it pauses for `why`
+            let pause = StdMutex::new(None);
+            let paused = with_why(why.clone());
+            apply_states(&pause, paused.from.as_deref(), parse_thread_states(&paused));
+            // Then the pause is kept, or not
+            assert_eq!(pause.lock().unwrap().is_some(), kept, "{why}");
+        }
+    }
+
+    /// #283 (Firefox): a step that did not stop is ended: an `interrupt`
+    /// that pauses the thread at once (Firefox answers it with its type),
+    /// then a `resume` without a limit, which drops the step's hooks. An
+    /// `interrupt` Firefox answers without its type found the thread
+    /// paused already: nothing is resumed.
+    #[tokio::test]
+    async fn a_step_that_did_not_stop_is_ended() {
+        for paused_it in [true, false] {
+            // Given a tab whose debugger is attached, its thread running
+            let mock = ts::firefox_with_debugger().await;
+            let rdp = mock.rdp().unwrap();
+            let handler = ts::handler(&mock);
+            set_breakpoint(breakpoint(0, None), &handler).await.unwrap();
+            let session = handler.firefox(None).await.unwrap();
+            let shared = session
+                .debuggers
+                .lock()
+                .await
+                .get("tab-1")
+                .cloned()
+                .unwrap();
+            let entry = shared.lock().await;
+            let thread = entry.debugger.thread();
+            if paused_it {
+                let answer =
+                    serde_json::json!({"from": thread.thread_actor(), "type": "interrupt"});
+                rdp.emit_before_reply("interrupt", answer);
+            }
+            let before = PauseInfo {
+                target: None,
+                frame: None,
+                why: "breakpoint".into(),
+                exception: None,
+                location: None,
+                seq: 0,
+            };
+            // When the step's wait ended without a pause
+            let stopped = disarmed(&entry, &thread, &before).await;
+            // Then the thread was interrupted at once
+            assert_eq!(stopped, None);
+            let interrupt = rdp.wait_for_request("interrupt", WAIT).await.unwrap();
+            assert_eq!(interrupt.params["when"], Value::Null);
+            assert!(interrupt.params.as_object().unwrap().contains_key("when"));
+            // And resumed without a limit only when that paused it
+            let resumed = rdp.requests_to(thread.thread_actor());
+            let resumes: Vec<_> = resumed
+                .iter()
+                .filter(|r| r.request_type == "resume")
+                .collect();
+            assert_eq!(resumes.len(), usize::from(paused_it), "{paused_it}");
+            if let Some(resume) = resumes.first() {
+                assert_eq!(resume.params["resumeLimit"], Value::Null);
+            }
+            drop(entry);
+            ts::stop(&handler).await;
+        }
     }
 
     use super::super::test_support::{self as ts, WAIT};

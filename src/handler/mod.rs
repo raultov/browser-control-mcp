@@ -110,6 +110,12 @@ pub(crate) struct DebuggerState {
     pub paused_frame_ids: Vec<String>,
     /// When the tab pauses on exceptions (`pause_on_exceptions`).
     pub pause_on_exceptions: debugging::PauseOnExceptions,
+    /// The agent stepped since the last `resume`: the pause a step brings
+    /// is the agent's, kept though the tab skips the page's pauses
+    /// ([`Self::drops_pauses`]). Removing the last breakpoint while paused
+    /// made the next step's pause resumed at once, the step answering it
+    /// as a pause (found with #283).
+    pub stepping: bool,
 }
 
 impl DebuggerState {
@@ -121,6 +127,13 @@ impl DebuggerState {
         self.breakpoints.is_empty()
             && self.pause_on_load_script.is_none()
             && self.pause_on_exceptions == debugging::PauseOnExceptions::None
+    }
+
+    /// Whether a pause that comes now is resumed at once, unrecorded: the
+    /// tab skips the page's pauses ([`Self::skips_pauses`]) and the agent
+    /// is not stepping ([`Self::stepping`]).
+    pub(crate) fn drops_pauses(&self) -> bool {
+        self.skips_pauses() && !self.stepping
     }
 
     /// Forgets the kept pause (the thread resumed, or its frame is gone).

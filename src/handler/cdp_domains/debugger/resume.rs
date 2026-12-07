@@ -26,7 +26,11 @@ impl ResumeTool {
         let ids: crate::handler::TargetArgs = crate::handler::parse_args(params)?;
         let session = handler.session(ids.instance_id.clone()).await?;
         let debugger_state = session.debugger_state(ids.tab_id.clone())?;
-        let pause_script = debugger_state.lock().await.pause_on_load_script.take();
+        let pause_script = {
+            let mut state = debugger_state.lock().await;
+            state.stepping = false;
+            state.pause_on_load_script.take()
+        };
         let target = session.target(ids.tab_id.clone()).await?;
         let (paused, recorded, mut events) =
             super::frames::paused_with_events(&target, &debugger_state).await;
