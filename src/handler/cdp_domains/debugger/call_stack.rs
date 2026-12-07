@@ -51,7 +51,7 @@ impl CallStackTool {
 
 #[macros::mcp_tool(
     name = "pause_on_exceptions",
-    description = "Sets when the tab's debugger pauses on exceptions: uncaught (and unhandled promise rejections), all (caught ones too) or none. Inspect the pause with call_stack (it names what was thrown) and evaluate_on_call_frame; continue with resume or a step. Per tab, kept across navigations.",
+    description = "Sets when the tab's debugger pauses on exceptions: uncaught (on Chrome, unhandled promise rejections too), all (caught ones too) or none. Inspect the pause with call_stack (it names what was thrown) and evaluate_on_call_frame; continue with resume or a step. Per tab, kept across navigations.",
     destructive_hint = false
 )]
 #[derive(Debug, ::serde::Deserialize, ::serde::Serialize, macros::JsonSchema)]

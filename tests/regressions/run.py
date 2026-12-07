@@ -76,6 +76,8 @@ CHANGED_BY_DESIGN = {
          "now says so, as the README did), and the script wants a terminal if/else's",
     279: "a var in code run as a function body ends with the call (documented: the README said it stayed global), "
          "and the script wants it kept",
+    282: "Firefox's debugger has no pause for a promise rejected without a throw (documented: the README, the "
+         "description and the reply say so), and the script wants a pause on Promise.reject()",
     257: "a revoked Proxy cannot be returned: Chrome reads its `then` as `await` does and Firefox's serialiser "
          "fails on it, so the call fails with that TypeError (documented; tests/differential/value_matrix.py "
          "skips that cell, saying why, and checks one inside an object, an array, a Map and a Set)",

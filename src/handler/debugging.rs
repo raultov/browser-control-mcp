@@ -486,14 +486,38 @@ impl PauseOnExceptions {
 
     /// `pause_on_exceptions`' reply.
     pub(crate) fn reply(self) -> CallToolResult {
-        let first = match self {
+        text(self.said(), &json!({"pause_on_exceptions": self.as_str()}))
+    }
+
+    /// [`Self::reply`] on Firefox, which pauses only where a value is
+    /// thrown: its debugger has no pause for a promise rejected without a
+    /// throw, and with `uncaught` a throw inside an async function counts
+    /// as caught (its promise takes it). Chrome pauses on both as unhandled
+    /// rejections (#282: measured on Firefox 162 and Chrome 158).
+    pub(crate) fn reply_on_firefox(self) -> CallToolResult {
+        let said = match self {
+            Self::None => self.said().to_string(),
+            Self::Uncaught => format!("{} {FIREFOX_UNCAUGHT}", self.said()),
+            Self::All => format!("{} {FIREFOX_ALL}", self.said()),
+        };
+        text(&said, &json!({"pause_on_exceptions": self.as_str()}))
+    }
+
+    /// The reply's first sentence.
+    fn said(self) -> &'static str {
+        match self {
             Self::None => "The debugger does not pause on exceptions in this tab.",
             Self::Uncaught => "The debugger pauses on uncaught exceptions in this tab.",
             Self::All => "The debugger pauses on every exception, caught or not, in this tab.",
-        };
-        text(first, &json!({"pause_on_exceptions": self.as_str()}))
+        }
     }
 }
+
+/// [`PauseOnExceptions::reply_on_firefox`]'s note for `uncaught`.
+const FIREFOX_UNCAUGHT: &str = "Firefox pauses only where a value is thrown and nothing catches it: not on a promise rejected without a throw (Promise.reject(), an executor's reject()), nor on a throw inside an async function; their errors show in get_console_logs as Uncaught (in promise).";
+
+/// [`PauseOnExceptions::reply_on_firefox`]'s note for `all`.
+const FIREFOX_ALL: &str = "Firefox pauses only where a value is thrown: not on a promise rejected without a throw (Promise.reject(), an executor's reject()).";
 
 /// `resume`'s reply (`paused` true when it stopped again right away).
 pub(crate) fn resumed(location: Option<&PauseLocation>) -> CallToolResult {
@@ -741,6 +765,31 @@ mod tests {
             text.starts_with("The debugger pauses on every exception, caught or not, in this tab."),
             "{text}"
         );
+    }
+
+    /// #282 (Firefox): the reply says that Firefox pauses only where a
+    /// value is thrown: a rejection without a throw never pauses it, and
+    /// with `uncaught` neither does a throw inside an async function.
+    #[test]
+    fn firefox_says_it_pauses_only_on_throws() {
+        let first = |reply: CallToolResult| match &reply.content[0] {
+            rust_mcp_sdk::schema::ContentBlock::TextContent(t) => t.text.clone(),
+            _ => String::new(),
+        };
+        // Given each mode, When Firefox's reply is written
+        let none = first(PauseOnExceptions::None.reply_on_firefox());
+        let uncaught = first(PauseOnExceptions::Uncaught.reply_on_firefox());
+        let all = first(PauseOnExceptions::All.reply_on_firefox());
+        // Then the modes that pause name the rejections that do not
+        assert_eq!(none, first(PauseOnExceptions::None.reply()));
+        for text in [&uncaught, &all] {
+            assert!(text.contains("Promise.reject()"), "{text}");
+        }
+        assert!(uncaught.contains("inside an async function"), "{uncaught}");
+        assert!(!all.contains("async function"), "{all}");
+        // And they end with the same JSON as on Chrome
+        let json = "\"pause_on_exceptions\": \"uncaught\"";
+        assert!(uncaught.contains(json), "{uncaught}");
     }
 
     /// ISSUE-1: a call interrupted by a pause says where the page stopped

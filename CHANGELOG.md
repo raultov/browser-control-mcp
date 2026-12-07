@@ -10,6 +10,17 @@ from a copy of its code: entries describe the differences from that release.
 
 ## [Unreleased]
 
+### Changed
+
+- `pause_on_exceptions` on Firefox: the README, the description and the
+  reply now say what Firefox pauses on. Its debugger pauses only where a
+  value is thrown: `uncaught` on a throw nothing catches (not one inside
+  an async function), `all` on every throw, and neither on a promise
+  rejected without a throw (`Promise.reject()`, an executor's
+  `reject()`), which Firefox's debugger has no pause for. The README
+  ticked Firefox for "`uncaught` (and unhandled rejections)", which only
+  Chrome does; the Firefox column is now `partial` (#282).
+
 ### Fixed
 
 - `evaluate_js` on Firefox: code declaring a top-level function named

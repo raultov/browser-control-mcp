@@ -1116,7 +1116,7 @@ pub(crate) async fn pause_on_exceptions(
         Ok(())
     })
     .await?;
-    Ok(args.state.reply())
+    Ok(args.state.reply_on_firefox())
 }
 
 /// `evaluate_on_call_frame`: in the top frame of the current pause, or the
