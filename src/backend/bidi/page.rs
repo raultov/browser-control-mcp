@@ -889,14 +889,15 @@ fn is_exception(reply: &Value) -> bool {
     reply.get("type").and_then(Value::as_str) == Some("exception")
 }
 
-/// `input.setFiles` on the element `selector` names (BiDi takes the
-/// element's shared reference).
+/// `input.setFiles` on the element `selector` names, or on the file input
+/// of the `<label>` it names (BiDi takes the element's shared reference).
 pub(crate) async fn set_files(
     tab: &Tab,
     selector: &str,
     files: Vec<String>,
 ) -> Result<(), BackendError> {
-    let element = evaluate_raw(tab, &crate::util::js::element(selector), "none").await?;
+    let input = crate::util::js::file_input_element(selector);
+    let element = evaluate_raw(tab, &input, "none").await?;
     let shared = element
         .pointer("/result/sharedId")
         .cloned()

@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 #[macros::mcp_tool(
     name = "upload_file",
-    description = "Sets the files of an <input type=file> as if picked in the file chooser (the page gets input and change). Paths: absolute files under the upload roots (the working and temp directories and --upload-root ones)."
+    description = "Sets the files of an <input type=file>, or of the one a <label> is for, as if picked in the file chooser (the page gets input and change). Paths: absolute files under the upload roots (the working and temp directories and --upload-root ones)."
 )]
 #[derive(Debug, ::serde::Deserialize, ::serde::Serialize, macros::JsonSchema)]
 pub struct UploadFileTool {
@@ -65,18 +65,23 @@ impl UploadFileTool {
         Ok(checked)
     }
 
-    /// Whether the input can take the files (shared by every browser).
+    /// Whether the input can take the files (shared by every browser):
+    /// `outcome` is [`crate::util::js::file_input`]'s.
     pub(crate) fn check_input(&self, outcome: &Value) -> Result<(), CallToolError> {
         let selector = &self.selector;
         let fail = |message: String| Err(CallToolError::from_message(message));
+        let named = match outcome["via_label"] == true {
+            true => format!("'{selector}' is a <label> whose file input"),
+            false => format!("'{selector}'"),
+        };
         match outcome["status"].as_str() {
             Some("ok") if self.paths.len() > 1 && outcome["multiple"] != true => fail(format!(
-                "'{selector}' takes one file (no 'multiple' attribute); {} were given",
+                "{named} takes one file (no 'multiple' attribute); {} were given",
                 self.paths.len()
             )),
             Some("ok") => Ok(()),
             Some("not_file") => fail(format!("'{selector}' is not an <input type=file>")),
-            Some("disabled") => fail(format!("'{selector}' is disabled")),
+            Some("disabled") => fail(format!("{named} is disabled")),
             _ => fail(format!(
                 "Element not found for selector: {selector}{}",
                 crate::util::js::ref_hint(selector)
@@ -84,19 +89,24 @@ impl UploadFileTool {
         }
     }
 
-    /// The reply from the names the input holds (shared by every browser).
-    pub(crate) fn reply(&self, names: &Value) -> CallToolResult {
+    /// The reply from the names the input holds (shared by every browser),
+    /// naming the input when a `<label>` led to it (`input`,
+    /// [`crate::util::js::file_input`]'s outcome).
+    pub(crate) fn reply(&self, names: &Value, input: &Value) -> CallToolResult {
         let names: Vec<&str> = names
             .as_array()
             .map(|n| n.iter().filter_map(Value::as_str).collect())
             .unwrap_or_default();
         let body = serde_json::to_string_pretty(&json!({ "files": names })).unwrap_or_default();
-        let first = format!(
-            "Set {} file(s) on '{}': {}.",
-            names.len(),
-            self.selector,
-            names.join(", ")
-        );
+        let on = match input["via_label"] == true {
+            true => format!(
+                "the file input of the <label> '{}' ({})",
+                self.selector,
+                input["input"].as_str().unwrap_or("input")
+            ),
+            false => format!("'{}'", self.selector),
+        };
+        let first = format!("Set {} file(s) on {on}: {}.", names.len(), names.join(", "));
         CallToolResult::text_content(vec![format!("{first}\n{body}").into()])
     }
 
@@ -115,10 +125,12 @@ impl UploadFileTool {
         .await?;
         let selector = &args.selector;
         let input = crate::util::js::file_input(selector);
-        args.check_input(&crate::handler::snippet_value(&target, &input).await?)?;
+        let input = crate::handler::snippet_value(&target, &input).await?;
+        args.check_input(&input)?;
         set_files(&target, selector, files).await?;
         let names = crate::util::js::file_names(selector);
-        Ok(args.reply(&crate::handler::snippet_value(&target, &names).await?))
+        let names = crate::handler::snippet_value(&target, &names).await?;
+        Ok(args.reply(&names, &input))
     }
 }
 
@@ -151,14 +163,15 @@ fn browser_path(resolved: &Path) -> String {
     text.strip_prefix(r"\\?\").unwrap_or(&text).to_string()
 }
 
-/// `DOM.setFileInputFiles` on the element `selector` names (by its remote
-/// object, released afterwards).
+/// `DOM.setFileInputFiles` on the element `selector` names, or on the file
+/// input of the `<label>` it names (by its remote object, released
+/// afterwards).
 async fn set_files(
     target: &CdpTarget,
     selector: &str,
     files: Vec<String>,
 ) -> Result<(), CallToolError> {
-    let params = json!({"expression": crate::util::js::element(selector)});
+    let params = json!({"expression": crate::util::js::file_input_element(selector)});
     let found = crate::handler::send_or(target, "Runtime.evaluate", params, "CDP Error").await?;
     let object = found
         .result
@@ -261,6 +274,45 @@ mod tests {
         assert!(error(&two, json!({"status": "ok", "multiple": false})).contains("takes one file"));
         assert!(error(&one, json!({"status": "not_file"})).contains("is not an <input type=file>"));
         assert!(error(&one, json!({"status": "missing"})).starts_with("Element not found"));
+    }
+
+    /// #285: a `<label>` leads to the file input it is for: the checks
+    /// apply to that input and name the label, and the reply names the
+    /// input; every snippet reaches the input the same way.
+    #[test]
+    fn a_label_leads_to_its_file_input() {
+        // Given a label whose control is the file input #u1
+        let label = |paths: &[&str]| -> UploadFileTool {
+            serde_json::from_value(json!({"selector": "#l1", "paths": paths})).unwrap()
+        };
+        let via = |status: &str| json!({"status": status, "multiple": false, "via_label": true, "input": "input#u1"});
+        let error = |t: UploadFileTool, v: Value| t.check_input(&v).unwrap_err().to_string();
+        // When its input is disabled, or takes one file and gets two
+        let disabled = error(label(&["/a"]), via("disabled"));
+        let two = error(label(&["/a", "/b"]), via("ok"));
+        // Then the errors name the label and its input
+        assert_eq!(disabled, "'#l1' is a <label> whose file input is disabled");
+        assert!(
+            two.starts_with("'#l1' is a <label> whose file input takes one file"),
+            "{two}"
+        );
+        // And the reply names the input the files went to
+        let reply = label(&["/a"]).reply(&json!(["a.txt"]), &via("ok"));
+        let text = crate::handler::cdp_domains::tests::reply_text(&reply);
+        assert!(
+            text.starts_with(
+                "Set 1 file(s) on the file input of the <label> '#l1' (input#u1): a.txt."
+            ),
+            "{text}"
+        );
+        // And the check, the element and the names all go through the label
+        for snippet in [
+            crate::util::js::file_input("#l1"),
+            crate::util::js::file_input_element("#l1"),
+            crate::util::js::file_names("#l1"),
+        ] {
+            assert!(snippet.contains("fileInput(el)") && snippet.contains("el.control"));
+        }
     }
 
     /// ISSUE-6 (Chrome): the element's remote object gets the files through

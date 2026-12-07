@@ -10,6 +10,16 @@ from a copy of its code: entries describe the differences from that release.
 
 ## [Unreleased]
 
+### Added
+
+- `upload_file` takes the `<label>` of a file input as well as the input:
+  the files go to the input the label is for (its `for`, or the input it
+  wraps), as the browser associates them, so a styled label over a hidden
+  input can be named as the agent sees it (a snapshot ref or a selector).
+  The input's own checks apply, the errors name the label, and the reply
+  names the input. A label of another kind of field keeps the error
+  (#285).
+
 ### Changed
 
 - `pause_on_exceptions` on Firefox: the README, the description and the

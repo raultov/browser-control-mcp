@@ -358,6 +358,13 @@ def _(a, c):
     expect(a.value("window.__one") == ["a.txt:5"], f"window.__one is {a.value('window.__one')!r}")
 
 
+@scenario("upload.label", 2, "Upload through the styled label of a hidden file input")
+def _(a, c):
+    a.goto(c.url("/upload.html"))
+    a.upload(a.find(T("clickable", "Choose avatar", "#styled")), [c.files[0]])
+    expect(a.value("window.__avatar") == ["a.txt:5"], f"window.__avatar is {a.value('window.__avatar')!r}")
+
+
 @scenario("console.exception", 2, "See an uncaught exception")
 def _(a, c):
     a.goto(c.url("/observe.html"))

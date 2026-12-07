@@ -630,11 +630,11 @@ pub(crate) async fn upload_file(params: CallToolRequestParams, handler: &McpHand
     let (session, id, tab) = target_at(handler, &ids, Some(&args.selector)).await?;
     let selector = &args.selector;
     let setting = async {
-        let input = crate::util::js::file_input(selector);
-        args.check_input(&page::run_snippet(&tab.tab, &input).await?)?;
+        let input = page::run_snippet(&tab.tab, &crate::util::js::file_input(selector)).await?;
+        args.check_input(&input)?;
         page::set_files(&tab.tab, selector, files).await?;
         let names = crate::util::js::file_names(selector);
-        Ok(args.reply(&page::run_snippet(&tab.tab, &names).await?))
+        Ok(args.reply(&page::run_snippet(&tab.tab, &names).await?, &input))
     };
     unless_paused(&session, &id, "upload_file", setting).await
 }

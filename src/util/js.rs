@@ -502,18 +502,28 @@ pub fn focus(selector: &str) -> String {
     )
 }
 
-/// Whether the element `selector` names can take files (`upload_file`):
-/// `{status}` `missing`, `not_file` (not an `<input type=file>`), `disabled`
-/// or `ok` (with `multiple`).
+/// Defines `fileInput(el)`: the `<input type=file>` a `<label>` is for (its
+/// `control`, by `for` or by wrapping it), else `el` itself (#285). The
+/// browser's own association: no other container, and no button that
+/// opens a chooser from a script.
+const FILE_INPUT: &str = "const fileInput = el => { const W = el.ownerDocument.defaultView, c = el.control; \
+     return el instanceof W.HTMLLabelElement && c instanceof W.HTMLInputElement && c.type === 'file' ? c : el; };";
+
+/// Whether the element `selector` names, or the file input of the
+/// `<label>` it names, can take files (`upload_file`): `{status}`
+/// `missing`, `not_file` (not an `<input type=file>`), `disabled` or `ok`
+/// (with `multiple`); with `via_label` and the input's tag, id or name
+/// (`input`) when a label led to it.
 pub fn file_input(selector: &str) -> String {
-    status_of(
-        selector,
-        "const W = el.ownerDocument.defaultView; \
-         if (!(el instanceof W.HTMLInputElement) || el.type !== 'file') return { status: 'not_file' }; \
-         if (el.disabled) return { status: 'disabled' }; \
-         return { status: 'ok', multiple: el.multiple };",
-    )
+    status_of(selector, &[FILE_INPUT, FILE_INPUT_STATUS].concat())
 }
+
+/// [`file_input`]'s checks, on `input` ([`FILE_INPUT`]'s `fileInput`).
+const FILE_INPUT_STATUS: &str = " const input = fileInput(el), W = el.ownerDocument.defaultView; \
+     const via = input !== el ? { via_label: true, input: 'input' + (input.id ? '#' + input.id : input.name ? '[name=' + input.name + ']' : '') } : {}; \
+     if (!(input instanceof W.HTMLInputElement) || input.type !== 'file') return { status: 'not_file' }; \
+     if (input.disabled) return { status: 'disabled', ...via }; \
+     return { status: 'ok', multiple: input.multiple, ...via };";
 
 /// The element `selector` names itself (`null` when none), for commands
 /// that take an element reference rather than a value.
@@ -521,12 +531,23 @@ pub fn element(selector: &str) -> String {
     on_element(selector, "null", "return el;")
 }
 
-/// The names of the files the `<input type=file>` `selector` names holds.
+/// The element `upload_file` sets the files of: the one `selector` names,
+/// or the file input of the `<label>` it names (`null` when none).
+pub fn file_input_element(selector: &str) -> String {
+    on_element(
+        selector,
+        "null",
+        &format!("{FILE_INPUT} return fileInput(el);"),
+    )
+}
+
+/// The names of the files held by the `<input type=file>` `selector`
+/// names, or by the file input of the `<label>` it names.
 pub fn file_names(selector: &str) -> String {
     on_element(
         selector,
         "[]",
-        "return Array.from(el.files || []).map(f => f.name);",
+        &format!("{FILE_INPUT} return Array.from(fileInput(el).files || []).map(f => f.name);"),
     )
 }
 

@@ -144,6 +144,17 @@ mod e2e {
 
     /// ISSUE-85: two fields with neither an id nor a name (Chrome reports
     /// each twice) and a synchronous XHR (a deprecation on both browsers).
+    /// #285: file inputs reached through their `<label>`: by `for` (the
+    /// input hidden), by wrapping it, a disabled one, and a label of a
+    /// text field.
+    const UPLOAD285: &str = "<!doctype html><title>upload285</title>\
+        <label for=\"u1\" id=\"l1\">Explicit</label><input type=\"file\" id=\"u1\" hidden \
+        onchange=\"window.__u1 = (window.__u1 || 0) + 1; window.__u1n = this.files[0].name\">\
+        <label id=\"l2\">Wrapping <input type=\"file\" id=\"u2\" style=\"display:none\" \
+        onchange=\"window.__u2 = this.files[0].name\"></label>\
+        <label for=\"u3\" id=\"l3\">Disabled</label><input type=\"file\" id=\"u3\" disabled>\
+        <label for=\"t4\" id=\"l4\">Text</label><input id=\"t4\">";
+
     const FORMS85: &str = "<!doctype html><title>forms85</title><form><input class=\"f85\"><input class=\"f85\"></form>\
         <script>const x = new XMLHttpRequest(); x.open('GET', '/api?sync85', false); x.send();</script>";
 
@@ -168,7 +179,7 @@ mod e2e {
     ];
 
     /// The pages served as they are (by path prefix): content type, body.
-    const PAGES: [(&str, &str, &str); 12] = [
+    const PAGES: [(&str, &str, &str); 13] = [
         ("/data.csv", "text/csv", "a,b\n1,2\n"),
         (
             "/object247.html",
@@ -185,6 +196,7 @@ mod e2e {
         ("/drag.html", "text/html", DRAG),
         ("/e2e86.css", "text/css", CSS86),
         ("/forms85.html", "text/html", FORMS85),
+        ("/upload285.html", "text/html", UPLOAD285),
         (
             "/close90.html",
             "text/html",
@@ -2362,6 +2374,107 @@ mod e2e {
         ]
     }
 
+    /// #285: upload_file on a `<label>` sets the files of the file input it
+    /// is for (by `for` or by wrapping it, the input hidden), which fires
+    /// one change; the input's own checks apply and name the label, and a
+    /// label of another kind of field keeps the plain error.
+    fn upload_label_steps(instance: &str, base: &str) -> Vec<Step> {
+        let i = json!(instance);
+        let open = (
+            "#285 a page of labelled file inputs",
+            "open_tab",
+            json!({"instance_id": i, "url": format!("{base}/upload285.html")}),
+            "tab_id",
+        );
+        let close = (
+            "#285 close its tab",
+            "close_tab",
+            json!({"instance_id": i, "tab_id": "$TAB"}),
+            "closed_tab_id",
+        );
+        [vec![open], label_upload_steps(instance), vec![close]].concat()
+    }
+
+    /// One call of [`LABEL_UPLOADS`]: (step, selector, files, expected) for
+    /// `upload_file`, or (step, expression, 0, expected) for `evaluate_js`.
+    type LabelUpload = (&'static str, &'static str, usize, &'static str);
+
+    /// [`upload_label_steps`] on its tab, reading what the page got.
+    const LABEL_UPLOADS: [LabelUpload; 8] = [
+        (
+            "#285 a label by for sets its hidden input",
+            "#l1",
+            1,
+            "Set 1 file(s) on the file input of the <label> '#l1' (input#u1): Cargo.toml.",
+        ),
+        (
+            "#285 its single-file input refuses two",
+            "#l1",
+            2,
+            "!'#l1' is a <label> whose file input takes one file",
+        ),
+        (
+            "#285 one change, the refused call changed nothing",
+            "window.__u1 + ':' + window.__u1n",
+            0,
+            "1:Cargo.toml",
+        ),
+        (
+            "#285 a wrapping label sets its input",
+            "#l2",
+            1,
+            "<label> '#l2' (input#u2): Cargo.toml.",
+        ),
+        (
+            "#285 the wrapped input got the file",
+            "window.__u2",
+            0,
+            "Cargo.toml",
+        ),
+        (
+            "#285 a disabled input is refused",
+            "#l3",
+            1,
+            "!'#l3' is a <label> whose file input is disabled",
+        ),
+        (
+            "#285 the disabled input stays empty",
+            "document.getElementById('u3').files.length + '-files'",
+            0,
+            "0-files",
+        ),
+        (
+            "#285 a label of a text field keeps the plain error",
+            "#l4",
+            1,
+            "!'#l4' is not an <input type=file>",
+        ),
+    ];
+
+    /// [`LABEL_UPLOADS`] as steps of `instance`.
+    fn label_upload_steps(instance: &str) -> Vec<Step> {
+        let manifest = format!("{}/Cargo.toml", env!("CARGO_MANIFEST_DIR"));
+        let on = |key: &str, value: Value| {
+            let mut args = json!({"instance_id": instance, "tab_id": "$TAB"});
+            args[key] = value;
+            args
+        };
+        let step = |&(label, target, files, expected): &LabelUpload| match files {
+            0 => (
+                label,
+                "evaluate_js",
+                on("expression", json!(target)),
+                expected,
+            ),
+            n => {
+                let mut args = on("selector", json!(target));
+                args["paths"] = json!(vec![manifest.as_str(); n]);
+                (label, "upload_file", args, expected)
+            }
+        };
+        LABEL_UPLOADS.iter().map(step).collect()
+    }
+
     /// ISSUE-13: save_pdf writes the first page to a file under the
     /// server's working directory (an upload root), and without a path
     /// returns the PDF in the reply.
@@ -3536,6 +3649,7 @@ mod e2e {
         [
             other_page_steps(instance, base),
             form_issue_steps(instance, base, chrome),
+            upload_label_steps(instance, base),
             agent_error_steps(instance, base),
         ]
         .concat()
@@ -4990,6 +5104,7 @@ mod e2e {
             request_detail_steps("default"),
             other_page_steps("default", base),
             form_issue_steps("default", base, chrome),
+            upload_label_steps("default", base),
             debugger_steps("default", base, chrome),
         ]
         .concat()
