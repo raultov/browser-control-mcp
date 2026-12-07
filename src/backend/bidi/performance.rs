@@ -94,7 +94,7 @@ pub(crate) async fn profile(params: CallToolRequestParams, handler: &McpHandler)
     let mut summary = summary(&vitals, duration);
     if args.insights.unwrap_or(false) {
         let found = page::run_snippet(&tab.tab, &insights::snippet(since)).await?;
-        let mut annotated = insights::annotate(found);
+        let mut annotated = insights::annotate_on_firefox(found);
         insights::add_unused_code(&mut annotated, Err(NO_COVERAGE.into()));
         insights::add_forced_reflows(&mut annotated, Err(NO_TRACE.into()));
         summary["insights"] = annotated;

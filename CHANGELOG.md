@@ -66,6 +66,11 @@ from a copy of its code: entries describe the differences from that release.
   back-forward cache without committing a document. Once a navigation
   starts, the call now also fails saying the page navigated as soon as
   the tab shows another document, as on Chrome (#281).
+- `profile_page_performance` and `lighthouse_report` insights on
+  Firefox: `render_blocking` stays `null`, with a note. Firefox 162 added
+  `renderBlockingStatus`, but calls a stylesheet and a synchronous script
+  of the head non-blocking, where Chrome calls them blocking, so the
+  insights said nothing blocked rendering (an empty list).
 - Debugger steps on Firefox: a step leaving the outermost frame (`step_out`
   from a function a timer called, `step_over` or `step_into` past its end)
   answered `paused: false`, but Firefox's debugger then paused in the next

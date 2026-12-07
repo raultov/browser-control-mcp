@@ -168,10 +168,37 @@ pub(crate) fn snippet(since: Option<f64>) -> String {
 
 /// The page's insights with notes for what the browser does not report,
 /// and the findings they show.
-pub(crate) fn annotate(mut found: Value) -> Value {
+pub(crate) fn annotate(found: Value) -> Value {
+    annotated(found, NO_RENDER_BLOCKING)
+}
+
+/// Why `render_blocking` is `null` on a browser without
+/// `renderBlockingStatus`.
+const NO_RENDER_BLOCKING: &str =
+    "this browser does not say which requests block rendering (renderBlockingStatus)";
+
+/// Why `render_blocking` is `null` on Firefox, whatever it reports.
+const FIREFOX_RENDER_BLOCKING: &str = "Firefox does not say which requests block rendering: Firefox 162 calls a stylesheet and a script of the head non-blocking (renderBlockingStatus), which Chrome calls blocking";
+
+/// [`annotate`] on Firefox: its render-blocking requests are `null`, with
+/// a note, not the empty list its `renderBlockingStatus` gives. Firefox
+/// 162 reports one, but a stylesheet and a synchronous script of the
+/// head as `non-blocking`, where Chrome reports them `blocking`: the
+/// insights said that nothing blocked rendering.
+pub(crate) fn annotate_on_firefox(mut found: Value) -> Value {
+    if let Some(object) = found.as_object_mut() {
+        object.insert("render_blocking".into(), Value::Null);
+    }
+    annotated(found, FIREFOX_RENDER_BLOCKING)
+}
+
+/// [`annotate`], `render_blocking` explained by `render_blocking` when it
+/// is `null`.
+fn annotated(mut found: Value, render_blocking: &str) -> Value {
     let lcp_supported = found.get("lcp_supported") == Some(&Value::Bool(true));
     let inp_unsupported = found.get("inp_supported") == Some(&Value::Bool(false));
-    let notes = missing_notes(&found, lcp_supported, inp_unsupported);
+    let supported = (lcp_supported, inp_unsupported);
+    let notes = missing_notes(&found, supported, render_blocking);
     let findings: Vec<String> = [
         lcp_finding(&found["lcp"]),
         lcp_discovery_finding(&found["lcp"]),
@@ -350,7 +377,11 @@ fn unused_code_findings(unused: &Value) -> Vec<String> {
 }
 
 /// Why each `null` section is missing.
-fn missing_notes(found: &Value, lcp_supported: bool, inp_unsupported: bool) -> Vec<String> {
+fn missing_notes(
+    found: &Value,
+    (lcp_supported, inp_unsupported): (bool, bool),
+    render_blocking: &str,
+) -> Vec<String> {
     let lcp = if lcp_supported {
         "the page painted no largest-contentful-paint candidate yet"
     } else {
@@ -360,7 +391,7 @@ fn missing_notes(found: &Value, lcp_supported: bool, inp_unsupported: bool) -> V
         ("document", "the page has no navigation timing"),
         ("lcp", lcp),
         ("cls", "this browser does not report layout shifts"),
-        ("render_blocking", "this browser does not say which requests block rendering (renderBlockingStatus)"),
+        ("render_blocking", render_blocking),
         ("long_frames", "this browser does not report long animation frames, which split a long frame into script, style, layout and render"),
         ("long_scripts", "this browser does not report long animation frames, which name the scripts of long tasks"),
     ]
@@ -627,6 +658,34 @@ mod tests {
         assert!(notes[1].starts_with("render_blocking is null"), "{notes:?}");
         assert!(notes[2].starts_with("long_frames is null"), "{notes:?}");
         assert!(notes[3].starts_with("long_scripts is null"), "{notes:?}");
+    }
+
+    /// Firefox 162 reports `renderBlockingStatus`, but calls a stylesheet
+    /// and a script of the head non-blocking: on Firefox the render-
+    /// blocking requests stay null, with a note saying why, never the
+    /// empty list that read as none found.
+    #[test]
+    fn firefox_render_blocking_is_not_used() {
+        // Given what Firefox 162 answers: an empty render_blocking list
+        let mut found = fixture(include_str!(
+            "../../tests/fixtures/insights/firefox-wikipedia.json"
+        ));
+        found["render_blocking"] = json!([]);
+        // When it is annotated for Firefox
+        let insights = annotate_on_firefox(found);
+        // Then render_blocking is null, and the note names Firefox's values
+        assert_eq!(insights["render_blocking"], Value::Null);
+        let notes = insights["notes"].as_array().unwrap();
+        let note = notes
+            .iter()
+            .filter_map(Value::as_str)
+            .find(|n| n.starts_with("render_blocking"));
+        assert!(
+            note.is_some_and(
+                |n| n.contains("calls a stylesheet and a script of the head non-blocking")
+            ),
+            "{notes:?}"
+        );
     }
 
     /// ISSUE-22: findings from the web.dev thresholds.

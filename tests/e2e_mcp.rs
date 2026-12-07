@@ -4581,7 +4581,7 @@ mod e2e {
         let expected = if browser == "chrome" {
             "\"render_blocking\": ["
         } else {
-            "render_blocking is null: this browser does not say"
+            "render_blocking is null: Firefox does not say"
         };
         vec![
             (
