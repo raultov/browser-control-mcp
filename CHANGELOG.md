@@ -8,6 +8,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 `browser-control-mcp` is the successor of `chrome-debug-mcp` 1.5.6 and starts
 from a copy of its code: entries describe the differences from that release.
 
+## [1.3.1] - 2026-12-08
+
+1.3.0's code, released again after a CI fix: its continuous integration
+run failed on macOS in a test, so 1.3.0 was not published to crates.io
+(its GitHub Release, Homebrew formula and npm package are out). No change
+in behaviour from 1.3.0.
+
+### Development
+
+- The hermetic test of a debugger step that ends running
+  (`a_step_that_did_not_stop_is_ended`) waits for the `resume` it checks:
+  the RDP mock's extra answer to the `interrupt` let the step return
+  before the mock recorded it, which failed on macOS.
+
 ## [1.3.0] - 2026-12-08
 
 The issues filed against 1.2.0 (#280 to #285). `click_element` and
