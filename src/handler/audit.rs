@@ -124,7 +124,11 @@ const AUDIT: &str = r#"const audit = (wanted, maxElements) => {
     const matches = (el, selector) => { try { return el.matches(selector); } catch (e) { return false; } };
     const roleAttr = el => (el.getAttribute('role') || '').trim().split(/\s+/)[0];
     const shown = el => el.checkVisibility ? el.checkVisibility({ visibilityProperty: true }) : el.getClientRects().length > 0;
-    const exposed = el => shown(el) && !el.closest('[aria-hidden="true"], [inert]');
+    // Up the flat tree, as assistive technology and inert see the page:
+    // into the slot an element is assigned to, out of a shadow root to its host.
+    const parentOf = node => node.assignedSlot || node.parentElement || (node.parentNode && node.parentNode.host) || null;
+    const within = (el, selector) => { for (let node = el; node; node = parentOf(node)) if (matches(node, selector)) return true; return false; };
+    const exposed = el => shown(el) && !within(el, '[aria-hidden="true"], [inert]');
     const add = (category, id, title, failed, checked) => audits.push({ category, id, title, checked, count: failed.length,
         elements: failed.slice(0, maxElements).map(({ el, detail }) => Object.assign(
             el ? { ref: refOf(el), selector: selectorOf(el), snippet: snippetOf(el) } : {}, detail ? { detail } : {})) });
@@ -212,7 +216,7 @@ const AUDIT: &str = r#"const audit = (wanted, maxElements) => {
             const a = top[3] + bottom[3] * (1 - top[3]); if (!a) return [0, 0, 0, 0];
             return [0, 1, 2].map(i => (top[i] * top[3] + bottom[i] * bottom[3] * (1 - top[3])) / a).concat(a);
         };
-        const ancestorsOf = el => { const chain = []; for (let node = el; node; node = node.parentElement || node.getRootNode().host || null) chain.push(node); return chain; };
+        const ancestorsOf = el => { const chain = []; for (let node = el; node; node = parentOf(node)) chain.push(node); return chain; };
         const clear = node => { const style = getComputedStyle(node), color = parseColor(style.backgroundColor); return style.backgroundImage === 'none' && !!color && color[3] === 0; };
         // What is painted under the middle of the element's text, top first:
         // the element, then what the browser has beneath it there, an
@@ -248,7 +252,7 @@ const AUDIT: &str = r#"const audit = (wanted, maxElements) => {
         const hex = c => '#' + c.slice(0, 3).map(v => Math.round(v).toString(16).padStart(2, '0')).join('');
         const NO_TEXT = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'TITLE', 'OPTION', 'HEAD']);
         const texts = elements.filter(el => !NO_TEXT.has(el.tagName) && Array.from(el.childNodes).some(n => n.nodeType === 3 && n.data.trim())
-            && !matches(el, ':disabled') && !el.closest('[aria-disabled="true"]') && exposed(el)).slice(0, 3000);
+            && !matches(el, ':disabled') && !within(el, '[aria-disabled="true"]') && exposed(el)).slice(0, 3000);
         let unknown = 0; const faint = [];
         for (const el of texts) {
             const style = getComputedStyle(el), color = parseColor(style.color), size = parseFloat(style.fontSize);
@@ -542,6 +546,33 @@ mod tests {
         assert!(AUDIT.contains("PICTURES.has("), "{AUDIT}");
         // And the ancestors remain where hit testing cannot say
         assert!(AUDIT.contains("if (at < 0) return chain;"), "{AUDIT}");
+    }
+
+    /// #286: an element under an aria-hidden, inert or aria-disabled
+    /// ancestor is exempt also across a shadow root or a slot: every walk
+    /// up goes through the flat tree (`closest` stops at the shadow root,
+    /// and an image in the shadow root of a hidden host was listed).
+    #[test]
+    fn ancestors_are_those_of_the_flat_tree() {
+        assert!(
+            AUDIT.contains(
+                "const parentOf = node => node.assignedSlot || node.parentElement || (node.parentNode && node.parentNode.host) || null;"
+            ),
+            "{AUDIT}"
+        );
+        assert!(
+            AUDIT.contains("!within(el, '[aria-hidden=\"true\"], [inert]')"),
+            "{AUDIT}"
+        );
+        assert!(
+            AUDIT.contains("!within(el, '[aria-disabled=\"true\"]')"),
+            "{AUDIT}"
+        );
+        assert!(
+            AUDIT.contains("node = parentOf(node)) chain.push(node)"),
+            "{AUDIT}"
+        );
+        assert!(!AUDIT.contains(".closest("), "{AUDIT}");
     }
 
     fn tool(args: Value) -> AuditPageTool {

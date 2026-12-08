@@ -26,6 +26,12 @@ from a copy of its code: entries describe the differences from that release.
   console messages (#288). The messages a console `clear` removes that
   read as issues are kept for `get_issues` until its own `clear`, or the
   tab moves to another site, as Chrome keeps its issues apart.
+- `audit_page`: an image, button, field or link in the open shadow root
+  of an `aria-hidden="true"` or `inert` host was listed as failing, as
+  `closest()` stops at the shadow root (#286). The audit now goes up the
+  flat tree (out of a shadow root to its host, into the slot an element
+  is assigned to) for `aria-hidden`, `inert` and `aria-disabled`, and for
+  the layers under a text's contrast check.
 
 ### Development
 

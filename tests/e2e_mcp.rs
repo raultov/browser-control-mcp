@@ -191,8 +191,20 @@ mod e2e {
         <meta http-equiv=\"Content-Security-Policy\" content=\"script-src 'none'\">\
         <script>document.title = 'ran'</script>";
 
+    /// #286: an image without alt text and a named button, shown; and
+    /// nameless images and buttons hidden from assistive technology across
+    /// a shadow boundary: in the shadow root of an aria-hidden host and of
+    /// an inert one, and slotted into an aria-hidden part of a shadow root.
+    const AUDIT286: &str = "<!doctype html><html lang=\"en\"><title>audit286</title><h1>Audit 286</h1>\
+        <img id=\"v286\" src=\"data:image/gif;base64,R0lGODlhAQABAAAAACw=\" width=\"30\" height=\"30\">\
+        <button>Named</button><div aria-hidden=\"true\"><div id=\"h\"></div></div><div inert><div id=\"n\"></div></div>\
+        <div id=\"s\"><img src=\"data:image/gif;base64,R0lGODlhAQABAAAAACw=\" width=\"30\" height=\"30\"><button></button></div>\
+        <script>for (const id of ['h', 'n']) document.getElementById(id).attachShadow({mode: 'open'}).innerHTML = \
+        '<img src=\"data:image/gif;base64,R0lGODlhAQABAAAAACw=\" width=\"30\" height=\"30\"><button></button>'; \
+        document.getElementById('s').attachShadow({mode: 'open'}).innerHTML = '<div aria-hidden=\"true\"><slot></slot></div>';</script>";
+
     /// The pages served as they are (by path prefix): content type, body.
-    const PAGES: [(&str, &str, &str); 15] = [
+    const PAGES: [(&str, &str, &str); 16] = [
         ("/data.csv", "text/csv", "a,b\n1,2\n"),
         (
             "/object247.html",
@@ -220,6 +232,7 @@ mod e2e {
         ("/focus-policy.html", "text/html", FOCUS_POLICY_TOP),
         ("/xo-inner.html", "text/html", XO_INNER),
         ("/csp288.html", "text/html", CSP288),
+        ("/audit286.html", "text/html", AUDIT286),
     ];
 
     /// The content type and body served for `path`.
@@ -2508,18 +2521,54 @@ mod e2e {
         ("#288 it is gone", "get_issues", "{}", "0 issue(s)"),
     ];
 
-    /// #288, each in a tab of its own.
+    /// #286: elements hidden from assistive technology across a shadow
+    /// boundary are not listed: only the shown image fails, and the named
+    /// button passes.
+    const AUDIT_HIDDEN_CALLS: [PointCall; 3] = [
+        (
+            "#286 one failing check",
+            "audit_page",
+            r#"{"categories": ["accessibility"]}"#,
+            "1 failing check(s) (accessibility 1)",
+        ),
+        (
+            "#286 one image without alt text",
+            "audit_page",
+            r#"{"categories": ["accessibility"]}"#,
+            "\"count\": 1,",
+        ),
+        (
+            "#286 the buttons pass",
+            "audit_page",
+            r#"{"categories": ["accessibility"]}"#,
+            "\"passed\": [\n    \"button-name\",",
+        ),
+    ];
+
+    /// #286, #288, each in a tab of its own.
     fn frame_issue_audit_steps(instance: &str, base: &str) -> Vec<Step> {
-        [own_tab_steps(
-            instance,
-            base,
-            (
-                "#288 a page whose script is blocked",
-                "/csp288.html",
-                "#288 close its tab",
+        [
+            own_tab_steps(
+                instance,
+                base,
+                (
+                    "#288 a page whose script is blocked",
+                    "/csp288.html",
+                    "#288 close its tab",
+                ),
+                &CONSOLE_CLEAR_CALLS,
             ),
-            &CONSOLE_CLEAR_CALLS,
-        )]
+            own_tab_steps(
+                instance,
+                base,
+                (
+                    "#286 hidden shadow content",
+                    "/audit286.html",
+                    "#286 close its tab",
+                ),
+                &AUDIT_HIDDEN_CALLS,
+            ),
+        ]
         .concat()
     }
 
