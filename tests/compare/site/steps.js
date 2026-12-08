@@ -10,3 +10,6 @@ async function waits() {
   await new Promise(r => setTimeout(r, 300));
   window.waited = 1;
 }
+function idle() {
+  window.idle = 1;
+}

@@ -7,11 +7,13 @@ stop in: Firefox's debugger then stepped into the next script to run, so
 its first line (#283); `step_over` and `step_into` past the end of the
 frame do the same. Here such a step must answer `paused: false` and leave
 nothing behind: `evaluate_js` then answers. A step with somewhere to stop
-(a caller, the line after an `await`) must still stop there.
+(a caller, the line after an `await`) must still stop there. Each way runs
+alone and with another breakpoint set, in code that never runs: Chrome
+kept such a step armed while a breakpoint was left (#289).
 
 Usage (from the repository root):
     python3 -I tests/differential/step_matrix.py [--browser chrome|firefox]
-        [--bin target/debug/browser-control-mcp] [--only way]
+        [--bin target/debug/browser-control-mcp] [--only way|way+bp]
 Exits 1 when a cell fails.
 """
 
@@ -41,6 +43,10 @@ WAYS = {
 # How many steps a way that must not stop may take to leave the frame.
 MAX_STEPS = 4
 
+# The 0-based line of steps.js in `idle`, which never runs: the other
+# breakpoint of a way's "+bp" cell.
+IDLE_LINE = 13
+
 
 def body(reply):
     return json.loads(reply.text[reply.text.index("{"):])
@@ -55,10 +61,24 @@ def paused(server):
     return False
 
 
-def check(server, site, function, line, step, stops):
-    """Pauses on `line` in `function`, steps; whether it held, and what was seen."""
+def check(server, site, function, line, step, stops, other):
+    """Pauses on `line` in `function` (with a breakpoint in `idle` too when
+    `other`), steps; whether it held, and what was seen."""
     server.call("navigate", {"url": site.url("/steps.html")})
     time.sleep(0.5)
+    if other:
+        idle = server.call("set_breakpoint", {"url": site.url("/steps.js"), "line_number": IDLE_LINE})
+        if idle.is_error:
+            return False, "set_breakpoint in idle: " + idle.short(120)
+        try:
+            return check_stepping(server, site, function, line, step, stops)
+        finally:
+            server.call("remove_breakpoint", {"breakpoint_id": body(idle)["breakpoint_id"]})
+    return check_stepping(server, site, function, line, step, stops)
+
+
+def check_stepping(server, site, function, line, step, stops):
+    """The part of `check` once the page is loaded."""
     set_bp = server.call("set_breakpoint", {"url": site.url("/steps.js"), "line_number": line})
     if set_bp.is_error:
         return False, "set_breakpoint: " + set_bp.short(120)
@@ -103,16 +123,19 @@ def main():
     server = Server(command, timeout=120)
     failures = count = 0
     try:
-        for way, (function, line, step, stops) in WAYS.items():
-            if args.only and args.only != way:
+        cells = [(way, other) for way in WAYS for other in (False, True)]
+        for way, other in cells:
+            cell = way + ("+bp" if other else "")
+            if args.only and args.only not in (way, cell):
                 continue
+            function, line, step, stops = WAYS[way]
             count += 1
             try:
-                ok, detail = check(server, site, function, line, step, stops)
+                ok, detail = check(server, site, function, line, step, stops, other)
             except Exception as error:  # a cell that cannot run is a failure
                 ok, detail = False, str(error)[:220]
             failures += not ok
-            print("%s %-16s %s" % ("PASS" if ok else "FAIL", way, detail), flush=True)
+            print("%s %-19s %s" % ("PASS" if ok else "FAIL", cell, detail), flush=True)
     finally:
         server.close()
         site.stop()

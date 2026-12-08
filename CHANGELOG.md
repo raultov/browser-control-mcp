@@ -10,6 +10,18 @@ from a copy of its code: entries describe the differences from that release.
 
 ## [Unreleased]
 
+### Fixed
+
+- `step_out`, `step_over` and `step_into` on Chrome: a step that answered
+  `paused: false` left the page with nothing armed only when no other
+  breakpoint was set; with one set (in code that does not run), the next
+  script paused at its first line, `evaluate_js` failing with "paused in
+  the debugger" (#289). Chrome keeps such a step armed: its pause, which
+  no step waits for, is now resumed at once, and the tab's breakpoints
+  stay on. `tests/differential/step_matrix.py` runs each way also with
+  another breakpoint set: 1.3.1 failed the three ways leaving the frame on
+  Chrome; all ten cells pass on both browsers.
+
 ### Development
 
 - `pin-project-lite` 0.2.17, yanked from crates.io, is updated to 0.2.19

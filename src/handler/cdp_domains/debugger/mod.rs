@@ -59,8 +59,8 @@ pub(crate) async fn process_debugger_event(
 /// their tab's script ids (`frames::frame_script_id`), and its pauses and
 /// resumes announced (`frames::FrameEvents`); events of a frame no longer
 /// debugged are ignored. Returns `true` for a pause the tab must not keep
-/// (`DebuggerState::drops_pauses`): it is not recorded, and the listener
-/// resumes it.
+/// (`DebuggerState::drops_pauses`, or [`stray_step`]): it is not recorded,
+/// and the listener resumes it.
 pub(crate) async fn process_debugger_event_in(
     event: &WsResponse,
     state: &Arc<Mutex<DebuggerState>>,
@@ -68,7 +68,7 @@ pub(crate) async fn process_debugger_event_in(
 ) -> bool {
     let method = event.method.as_deref();
     let mut st = state.lock().await;
-    if method == Some("Debugger.paused") && st.drops_pauses() {
+    if method == Some("Debugger.paused") && (st.drops_pauses() || stray_step(&event.params, &st)) {
         return true;
     }
     let number = match frame.map(|session| st.frame_number(session)) {
@@ -95,6 +95,23 @@ pub(crate) async fn process_debugger_event_in(
         st.frame_events.announce(event.clone());
     }
     false
+}
+
+/// Whether the pause `params` announce is a step's that no step waits for:
+/// a step that found nowhere to stop before its frame returned (no caller)
+/// stays armed in Chrome, and the next script to run paused at its first
+/// line, though the step had answered `paused: false` (#289; without a
+/// breakpoint left, `Debugger.setSkipAllPauses` hid it). A breakpoint the
+/// pause hit makes it the breakpoint's.
+fn stray_step(params: &Option<serde_json::Value>, st: &DebuggerState) -> bool {
+    let Some(params) = params else {
+        return false;
+    };
+    !st.stepping
+        && params["reason"].as_str() == Some("step")
+        && params["hitBreakpoints"]
+            .as_array()
+            .is_none_or(Vec::is_empty)
 }
 
 /// The document of the tab (`frame` `None`) or of its frame `number`
@@ -461,7 +478,8 @@ pub(crate) fn pause_settings(state: &DebuggerState) -> [(&'static str, serde_jso
 /// Keeps the tab's debugger state from its `Debugger` events. A pause with
 /// no breakpoint and no `pause_on_load` (the page's own `debugger;`) is
 /// resumed at once: `Debugger.setSkipAllPauses` does not survive a
-/// cross-process navigation, so it is sent again too.
+/// cross-process navigation, so it is sent again too. A step's stray pause
+/// ([`stray_step`]) is only resumed: the tab's breakpoints stay on.
 pub(crate) fn start_debugger_listener(
     target: &crate::handler::cdp_domains::cdp_target::CdpTarget,
     state: Arc<Mutex<DebuggerState>>,
@@ -482,10 +500,12 @@ pub(crate) fn start_debugger_listener_in(
         let frame = frame.clone();
         async move {
             if process_debugger_event_in(&event, &state, frame.as_deref()).await {
-                let skip = serde_json::json!({ "skip": true });
-                let _ = page
-                    .send_raw_command("Debugger.setSkipAllPauses", skip)
-                    .await;
+                if state.lock().await.skips_pauses() {
+                    let skip = serde_json::json!({ "skip": true });
+                    let _ = page
+                        .send_raw_command("Debugger.setSkipAllPauses", skip)
+                        .await;
+                }
                 let _ = page
                     .send_raw_command("Debugger.resume", serde_json::json!({}))
                     .await;
@@ -1022,6 +1042,72 @@ pub(crate) mod tests {
         let debugging = with_breakpoint();
         assert!(!process_debugger_event(&paused(), &debugging).await);
         assert!(debugging.lock().await.paused_call_frame_id.is_some());
+    }
+
+    /// #289: a step's pause that no step waits for (the step answered
+    /// `paused: false`, and Chrome left it armed for the next script) is
+    /// resumed at once, though the tab has a breakpoint; a step's pause
+    /// while the agent steps, and a breakpoint's, are kept.
+    #[tokio::test]
+    async fn a_step_pause_no_step_waits_for_is_dropped() {
+        let paused = |params: serde_json::Value| make_event("Debugger.paused", params);
+        let step = json!({"reason": "step", "callFrames": [{"callFrameId": "F1"}]});
+        // Given a tab with a breakpoint whose agent is not stepping
+        let state = with_breakpoint();
+        // When a step's pause comes, Then it is resumed, unrecorded
+        assert!(process_debugger_event(&paused(step.clone()), &state).await);
+        assert!(state.lock().await.paused_call_frame_id.is_none());
+        // And one at a breakpoint is kept
+        let at_breakpoint = json!({"reason": "step", "hitBreakpoints": ["1:3:0:http://a/app.js"],
+            "callFrames": [{"callFrameId": "F2"}]});
+        assert!(!process_debugger_event(&paused(at_breakpoint), &state).await);
+        assert!(state.lock().await.paused_call_frame_id.is_some());
+        // And while the agent steps, its step's pause is kept
+        state.lock().await.clear_pause();
+        state.lock().await.stepping = true;
+        assert!(!process_debugger_event(&paused(step), &state).await);
+        assert!(state.lock().await.paused_call_frame_id.is_some());
+    }
+
+    /// #289: the listener resumes such a pause and leaves the tab's
+    /// breakpoints on: no `Debugger.setSkipAllPauses`, which a pause the
+    /// tab drops for having nothing to pause on sends.
+    #[tokio::test]
+    async fn a_stray_step_pause_is_resumed_keeping_the_breakpoints() {
+        use crate::handler::cdp_domains::tests::{mock_handler, spawn_recording_mock};
+        // Given a connected tab with a breakpoint
+        let mock = spawn_recording_mock().await;
+        let handler = mock_handler(mock.http_port);
+        let session = handler.session(None).await.unwrap();
+        session.target(None).await.unwrap();
+        let state = session.debugger_state(None).unwrap();
+        state
+            .lock()
+            .await
+            .breakpoints
+            .add(frames::ChromeBreakpoint::on_tab("1:3:0:http://a/app.js"));
+        let skips = mock.commands_named("Debugger.setSkipAllPauses").len();
+        // When Chrome pauses for a step no step waits for
+        let frame = json!({"callFrameId": "c1", "location": {"scriptId": "5", "lineNumber": 0, "columnNumber": 0}});
+        mock.emit(
+            "Debugger.paused",
+            json!({"reason": "step", "callFrames": [frame]}),
+            None,
+        );
+        // Then the listener resumes it
+        for _ in 0..200 {
+            if !mock.commands_named("Debugger.resume").is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(mock.commands_named("Debugger.resume").len(), 1);
+        // And the tab still pauses on its breakpoints
+        assert_eq!(
+            mock.commands_named("Debugger.setSkipAllPauses").len(),
+            skips
+        );
+        assert!(state.lock().await.paused_call_frame_id.is_none());
     }
 
     /// Found with #283: a step's pause is the agent's, kept though the tab
