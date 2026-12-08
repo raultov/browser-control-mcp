@@ -8,6 +8,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 `browser-control-mcp` is the successor of `chrome-debug-mcp` 1.5.6 and starts
 from a copy of its code: entries describe the differences from that release.
 
+## [Unreleased]
+
+### Development
+
+- `pin-project-lite` 0.2.17, yanked from crates.io, is updated to 0.2.19
+  in `Cargo.lock`.
+
 ## [1.3.1] - 2026-12-08
 
 1.3.0's code, released again after a CI fix: its continuous integration
