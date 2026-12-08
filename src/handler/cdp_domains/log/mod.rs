@@ -97,6 +97,30 @@ fn same_instant(a: f64, b: f64) -> bool {
     a > 0.0 && a.floor().to_bits() == b.floor().to_bits()
 }
 
+/// Where in `messages` the copy of `msg` Firefox's other feed pushed first
+/// is, if any still waits for it: the oldest message of that feed with its
+/// stamp (see [`same_instant`]) and first line. Each feed delivers in
+/// order, so the oldest copy waiting is this message's: of errors thrown in
+/// one millisecond, the newest was taken, which listed them newest first
+/// (#218). `messages` is sorted, so the search ends at the first older
+/// message, however many came since (a lookback of 64 messages listed
+/// twice an error whose first copy was further back).
+fn twin_in(messages: &VecDeque<ConsoleMessage>, msg: &ConsoleMessage) -> Option<usize> {
+    let other = msg.channel.other()?;
+    let older =
+        |m: &ConsoleMessage| m.timestamp > 0.0 && m.timestamp.floor() < msg.timestamp.floor();
+    let recent = messages.iter().enumerate().rev();
+    recent
+        .take_while(|(_, m)| !older(m))
+        .filter(|(_, m)| {
+            m.channel == other
+                && same_instant(m.timestamp, msg.timestamp)
+                && twin_key(&m.text) == twin_key(&msg.text)
+        })
+        .last()
+        .map(|(at, _)| at)
+}
+
 /// Most characters kept of a console message's text: a page can log
 /// megabytes, which `get_console_logs` would return whole.
 const CONSOLE_TEXT_MAX: usize = 10_000;
@@ -129,6 +153,15 @@ pub(crate) struct LogState {
     /// Firefox: by issue code, the time up to which `get_issues` with
     /// `clear` returned that code's issues (they are read from messages).
     pub(crate) issues_cleared_at: std::collections::BTreeMap<String, f64>,
+    /// Firefox: the tab's issues are read from its messages
+    /// (`issues::firefox_issues`), so a console `clear` sets those aside
+    /// ([`Self::issue_messages`]).
+    issues_from_messages: bool,
+    /// Firefox: the messages read as issues (`issues::from_firefox`) that
+    /// `get_console_logs` removed with `clear`: `get_issues` still lists
+    /// them, as Chrome keeps its issues apart from the console (#288).
+    /// Emptied with the old site's issues; at most `issues::MAX_ISSUES`.
+    pub(crate) issue_messages: VecDeque<ConsoleMessage>,
     /// Same-document navigations of the tab (history API, fragment) so
     /// far, and the URL the last reached, so an action can say it changed
     /// the URL (ISSUE-81).
@@ -154,6 +187,33 @@ pub(crate) struct LogState {
 }
 
 impl LogState {
+    /// The state of a Firefox tab, whose issues are read from its messages.
+    pub(crate) fn of_firefox() -> Self {
+        Self {
+            issues_from_messages: true,
+            ..Self::default()
+        }
+    }
+
+    /// Removes the messages at `returned` (ascending indexes), which
+    /// `get_console_logs` returned with `clear`; on Firefox, those read as
+    /// issues are set aside for `get_issues` ([`Self::issue_messages`]).
+    pub(crate) fn clear_returned(&mut self, returned: &[usize]) {
+        let messages = std::mem::take(&mut self.messages);
+        for (index, message) in messages.into_iter().enumerate() {
+            if returned.binary_search(&index).is_err() {
+                self.messages.push_back(message);
+            } else if self.issues_from_messages
+                && crate::handler::issues::from_firefox(&message).is_some()
+            {
+                self.issue_messages.push_back(message);
+                if self.issue_messages.len() > crate::handler::issues::MAX_ISSUES {
+                    self.issue_messages.pop_front();
+                }
+            }
+        }
+    }
+
     /// Notes a same-document navigation of the tab to `url`.
     pub(crate) fn note_same_document(&mut self, url: &str) {
         self.same_document += 1;
@@ -218,34 +278,33 @@ impl LogState {
         }
     }
 
-    /// Where the copy of `msg` Firefox's other feed pushed first is, if
-    /// any still waits for it: the oldest message of that feed with its
-    /// stamp (see [`same_instant`]) and first line. Each feed delivers in
-    /// order, so the oldest copy waiting is this message's: of errors
-    /// thrown in one millisecond, the newest was taken, which listed them
-    /// newest first (#218). The buffer is sorted, so the search ends at
-    /// the first older message, however many came since (a lookback of 64
-    /// messages listed twice an error whose first copy was further back).
+    /// [`twin_in`] the buffer.
     fn twin_of(&self, msg: &ConsoleMessage) -> Option<usize> {
-        let other = msg.channel.other()?;
-        let older =
-            |m: &ConsoleMessage| m.timestamp > 0.0 && m.timestamp.floor() < msg.timestamp.floor();
-        let recent = self.messages.iter().enumerate().rev();
-        recent
-            .take_while(|(_, m)| !older(m))
-            .filter(|(_, m)| {
-                m.channel == other
-                    && same_instant(m.timestamp, msg.timestamp)
-                    && twin_key(&m.text) == twin_key(&msg.text)
-            })
-            .last()
-            .map(|(at, _)| at)
+        twin_in(&self.messages, msg)
+    }
+
+    /// `first` and `msg`, two feeds' copies of one message, kept once (as
+    /// the watcher gives it: its labels and stack say more), counted once
+    /// as uncaught, and pairing with no later copy.
+    fn paired(&mut self, first: ConsoleMessage, msg: ConsoleMessage) -> ConsoleMessage {
+        // Counted once: when the first copy said so, or now.
+        self.uncaught += u64::from(msg.uncaught && !first.uncaught);
+        let uncaught = msg.uncaught || first.uncaught;
+        let kept = match msg.channel {
+            Channel::Watcher => msg,
+            _ => first,
+        };
+        ConsoleMessage {
+            uncaught,
+            channel: Channel::Both,
+            ..kept
+        }
     }
 
     /// Pushes a message that another feed may report too (Firefox): with
     /// the copy the other feed already pushed (see [`Self::twin_of`]) it is
-    /// kept once, as the watcher gives it (its labels and stack say more),
-    /// and pairs with no later copy.
+    /// kept once ([`Self::paired`]). A copy whose first one a console
+    /// `clear` set aside as an issue joins it there, not the console (#288).
     pub(crate) fn push_deduplicated(&mut self, msg: ConsoleMessage) {
         let before = self
             .cleared_before
@@ -258,23 +317,19 @@ impl LogState {
             return;
         }
         let msg = bounded(msg);
-        let first = self.twin_of(&msg).and_then(|at| self.messages.remove(at));
-        let Some(first) = first else {
-            self.push_bounded(msg);
+        if let Some(first) = self.twin_of(&msg).and_then(|at| self.messages.remove(at)) {
+            let pair = self.paired(first, msg);
+            self.place(pair);
             return;
-        };
-        // Counted once: when the first copy said so, or now.
-        self.uncaught += u64::from(msg.uncaught && !first.uncaught);
-        let uncaught = msg.uncaught || first.uncaught;
-        let kept = match msg.channel {
-            Channel::Watcher => msg,
-            _ => first,
-        };
-        self.place(ConsoleMessage {
-            uncaught,
-            channel: Channel::Both,
-            ..kept
-        });
+        }
+        let aside = twin_in(&self.issue_messages, &msg);
+        match aside.and_then(|at| Some((at, self.issue_messages.remove(at)?))) {
+            Some((at, first)) => {
+                let pair = self.paired(first, msg);
+                self.issue_messages.insert(at, pair);
+            }
+            None => self.push_bounded(msg),
+        }
     }
 
     /// Notes that Firefox started navigation `navigation` in the tab at `at`
@@ -346,6 +401,7 @@ impl LogState {
             self.cleared_before = at;
             // The old site's issues too (ISSUE-60).
             self.issues.reset();
+            self.issue_messages.clear();
         }
         self.site = Some(site);
     }

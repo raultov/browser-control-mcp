@@ -62,12 +62,7 @@ impl GetConsoleLogsTool {
         let messages: Vec<super::ConsoleMessage> =
             returned.iter().map(|&i| st.messages[i].clone()).collect();
         if self.clear.unwrap_or(false) {
-            let mut index = 0;
-            st.messages.retain(|_| {
-                let keep = !returned.contains(&index);
-                index += 1;
-                keep
-            });
+            st.clear_returned(returned);
         }
         let notes: Vec<String> = st.take_cleared_note().into_iter().chain(note).collect();
         drop(st);

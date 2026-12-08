@@ -220,7 +220,7 @@ impl FirefoxTabs {
             tab,
             label,
             url: url.to_string(),
-            log: Default::default(),
+            log: Arc::new(Mutex::new(LogState::of_firefox())),
             workers: Default::default(),
             network: Default::default(),
             custom: Default::default(),

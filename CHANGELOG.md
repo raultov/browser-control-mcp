@@ -21,6 +21,11 @@ from a copy of its code: entries describe the differences from that release.
   stay on. `tests/differential/step_matrix.py` runs each way also with
   another breakpoint set: 1.3.1 failed the three ways leaving the frame on
   Chrome; all ten cells pass on both browsers.
+- `get_issues` on Firefox: a `get_console_logs` `clear` also removed the
+  issues `get_issues` listed, since Firefox's issues are read from its
+  console messages (#288). The messages a console `clear` removes that
+  read as issues are kept for `get_issues` until its own `clear`, or the
+  tab moves to another site, as Chrome keeps its issues apart.
 
 ### Development
 

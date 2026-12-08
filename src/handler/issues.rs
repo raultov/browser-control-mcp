@@ -544,18 +544,21 @@ async fn locate_node(target: &CdpTarget, node: u64, locate: &str, group: &str) -
     value.is_object().then_some(value)
 }
 
-/// The issues of a Firefox tab's console (`log`), folded, after its last
-/// `clear`; `clear` moves that mark past them.
+/// The issues of a Firefox tab's console (`log`, with the messages a
+/// console `clear` set aside), folded, after its last `clear`; `clear`
+/// moves that mark past them.
 pub(crate) fn firefox_issues(args: &GetIssuesTool, log: &mut LogState) -> Vec<Issue> {
     let code = args.code.as_deref();
     let mut folded = IssueBuffer::default();
     let mut returned: std::collections::BTreeMap<String, f64> = Default::default();
-    for message in &log.messages {
+    for message in log.issue_messages.iter().chain(&log.messages) {
         let Some(issue) = from_firefox(message).filter(|i| code_matches(code, &i.code)) else {
             continue;
         };
+        // Up to the millisecond of the last one returned: the other feed's
+        // copy of it, coming later, is stamped in that one (#288).
         let cleared = log.issues_cleared_at.get(&issue.code);
-        if cleared.is_some_and(|at| message.timestamp <= *at) {
+        if cleared.is_some_and(|at| message.timestamp.floor() <= at.floor()) {
             continue;
         }
         let last = returned
@@ -566,6 +569,14 @@ pub(crate) fn firefox_issues(args: &GetIssuesTool, log: &mut LogState) -> Vec<Is
     }
     if args.clear == Some(true) {
         log.issues_cleared_at.extend(returned);
+        let marks = &log.issues_cleared_at;
+        log.issue_messages.retain(|message| {
+            from_firefox(message).is_some_and(|issue| {
+                marks
+                    .get(&issue.code)
+                    .is_none_or(|at| message.timestamp.floor() > at.floor())
+            })
+        });
     }
     folded.list()
 }
@@ -790,6 +801,96 @@ mod tests {
             .map(|i| i.code)
             .collect();
         assert_eq!(left, ["CorsIssue"]);
+    }
+
+    /// #288 (Firefox): a console `clear` leaves the issues: the messages it
+    /// removed that read as issues are set aside for get_issues, until its
+    /// own `clear` or a move to another site; a Chrome tab, whose issues
+    /// are kept apart, sets nothing aside.
+    #[test]
+    fn a_console_clear_leaves_the_issues() {
+        let csp = |at: f64| ConsoleMessage {
+            timestamp: at,
+            ..message(
+                "security",
+                "Content-Security-Policy: blocked an inline script",
+            )
+        };
+        let all: GetIssuesTool = serde_json::from_value(json!({})).unwrap();
+        let clear: GetIssuesTool = serde_json::from_value(json!({"clear": true})).unwrap();
+        let codes = |args: &GetIssuesTool, log: &mut LogState| -> Vec<String> {
+            firefox_issues(args, log)
+                .into_iter()
+                .map(|i| i.code)
+                .collect()
+        };
+        // Given a Firefox tab's console with a CSP report and a log
+        let mut log = LogState::of_firefox();
+        log.on_document_committed("http://a/", None);
+        log.push_message(csp(1.0));
+        log.push_message(ConsoleMessage {
+            timestamp: 2.0,
+            ..message("console-api", "hello")
+        });
+        // When get_console_logs returns both with clear
+        log.clear_returned(&[0, 1]);
+        // Then the console is empty, and get_issues still lists the report
+        assert!(log.messages.is_empty());
+        assert_eq!(codes(&all, &mut log), ["ContentSecurityPolicyIssue"]);
+        // And get_issues' own clear removes it
+        assert_eq!(codes(&clear, &mut log), ["ContentSecurityPolicyIssue"]);
+        assert!(codes(&all, &mut log).is_empty());
+        assert!(log.issue_messages.is_empty());
+        // And one set aside goes when the tab moves to another site
+        log.push_message(csp(3.0));
+        log.clear_returned(&[0]);
+        log.on_document_committed("http://b.test/", None);
+        assert!(codes(&all, &mut log).is_empty());
+        // And a Chrome tab sets nothing aside
+        let mut chrome = LogState::default();
+        chrome.push_message(csp(1.0));
+        chrome.clear_returned(&[0]);
+        assert!(chrome.messages.is_empty() && chrome.issue_messages.is_empty());
+    }
+
+    /// #288 (Firefox): the other feed's copy of a message that comes after
+    /// a `clear` is that message, not a new issue: Firefox stamps it in the
+    /// same millisecond (BiDi cuts the stamp there, the watcher keeps the
+    /// microseconds), and one whose first copy a console `clear` set aside
+    /// joins it there, not the console.
+    #[test]
+    fn a_late_copy_from_the_other_feed_is_no_new_issue() {
+        let copy = |at: f64, channel: Channel| ConsoleMessage {
+            timestamp: at,
+            channel,
+            ..message(
+                "security",
+                "Content-Security-Policy: blocked an inline script",
+            )
+        };
+        let all: GetIssuesTool = serde_json::from_value(json!({})).unwrap();
+        let clear: GetIssuesTool = serde_json::from_value(json!({"clear": true})).unwrap();
+        // Given BiDi's copy, which get_issues returns with clear
+        let mut log = LogState::of_firefox();
+        log.push_deduplicated(copy(1000.0, Channel::Primary));
+        assert_eq!(firefox_issues(&clear, &mut log).len(), 1);
+        // When the watcher's copy comes after
+        log.push_deduplicated(copy(1000.4, Channel::Watcher));
+        // Then it is cleared too
+        assert!(firefox_issues(&all, &mut log).is_empty());
+        // And given BiDi's copy of another, set aside by a console clear
+        log.push_deduplicated(copy(2000.0, Channel::Primary));
+        let last = log.messages.len() - 1;
+        log.clear_returned(&[last]);
+        // When the watcher's copy comes after
+        log.push_deduplicated(copy(2000.4, Channel::Watcher));
+        // Then it joins the one set aside: the console stays clear, and
+        // get_issues lists one report
+        assert!(log.messages.iter().all(|m| m.timestamp < 2000.0));
+        assert_eq!(log.issue_messages.len(), 1);
+        assert_eq!(log.issue_messages[0].channel, Channel::Both);
+        let listed = firefox_issues(&all, &mut log);
+        assert_eq!((listed.len(), listed[0].count), (1, 1));
     }
 
     /// A Chrome form issue about backend node `node`, from session `S`.

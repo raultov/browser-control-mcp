@@ -185,8 +185,14 @@ mod e2e {
         ),
     ];
 
+    /// #288: an inline script the page's Content-Security-Policy blocks
+    /// (an issue on both browsers, and a console error).
+    const CSP288: &str = "<!doctype html><title>csp288</title>\
+        <meta http-equiv=\"Content-Security-Policy\" content=\"script-src 'none'\">\
+        <script>document.title = 'ran'</script>";
+
     /// The pages served as they are (by path prefix): content type, body.
-    const PAGES: [(&str, &str, &str); 14] = [
+    const PAGES: [(&str, &str, &str); 15] = [
         ("/data.csv", "text/csv", "a,b\n1,2\n"),
         (
             "/object247.html",
@@ -213,6 +219,7 @@ mod e2e {
         ("/xo-top.html", "text/html", XO_TOP),
         ("/focus-policy.html", "text/html", FOCUS_POLICY_TOP),
         ("/xo-inner.html", "text/html", XO_INNER),
+        ("/csp288.html", "text/html", CSP288),
     ];
 
     /// The content type and body served for `path`.
@@ -2403,8 +2410,8 @@ mod e2e {
         [vec![open], label_upload_steps(instance), vec![close]].concat()
     }
 
-    /// One call of [`POINT_CALLS`]: (step, tool, its arguments as JSON,
-    /// expected).
+    /// One call of [`own_tab_steps`] ([`POINT_CALLS`], ...): (step, tool,
+    /// its arguments as JSON, expected).
     type PointCall = (&'static str, &'static str, &'static str, &'static str);
 
     /// [`viewport_point_steps`] on its tab.
@@ -2463,20 +2470,81 @@ mod e2e {
     /// events there, on both browsers; a partial point, a point with a
     /// selector and one outside the viewport send nothing.
     fn viewport_point_steps(instance: &str, base: &str) -> Vec<Step> {
+        let tab = (
+            "#284 a canvas page",
+            "/canvas284.html",
+            "#284 close its tab",
+        );
+        own_tab_steps(instance, base, tab, &POINT_CALLS)
+    }
+
+    /// #288: an issue get_issues listed stays after a console `clear`,
+    /// until get_issues' own.
+    const CONSOLE_CLEAR_CALLS: [PointCall; 5] = [
+        (
+            "#288 the blocked script is an issue",
+            "get_issues",
+            r#"{"code": "ContentSecurityPolicy"}"#,
+            "[ContentSecurityPolicyIssue]",
+        ),
+        (
+            "#288 clear the console",
+            "get_console_logs",
+            r#"{"clear": true}"#,
+            "console message(s)",
+        ),
+        (
+            "#288 the issue stays",
+            "get_issues",
+            r#"{"code": "ContentSecurityPolicy"}"#,
+            "[ContentSecurityPolicyIssue]",
+        ),
+        (
+            "#288 get_issues clears it",
+            "get_issues",
+            r#"{"clear": true}"#,
+            "[ContentSecurityPolicyIssue]",
+        ),
+        ("#288 it is gone", "get_issues", "{}", "0 issue(s)"),
+    ];
+
+    /// #288, each in a tab of its own.
+    fn frame_issue_audit_steps(instance: &str, base: &str) -> Vec<Step> {
+        [own_tab_steps(
+            instance,
+            base,
+            (
+                "#288 a page whose script is blocked",
+                "/csp288.html",
+                "#288 close its tab",
+            ),
+            &CONSOLE_CLEAR_CALLS,
+        )]
+        .concat()
+    }
+
+    /// `calls` in a tab of their own opened on `path` (`labels`: of the
+    /// opening, the path, of the closing).
+    fn own_tab_steps(
+        instance: &str,
+        base: &str,
+        (opening, path, closing): (&'static str, &str, &'static str),
+        calls: &[PointCall],
+    ) -> Vec<Step> {
         let i = json!(instance);
         let open = (
-            "#284 a canvas page",
+            opening,
             "open_tab",
-            json!({"instance_id": i, "url": format!("{base}/canvas284.html")}),
+            json!({"instance_id": i, "url": format!("{base}{path}")}),
             "tab_id",
         );
         let close = (
-            "#284 close its tab",
+            closing,
             "close_tab",
             json!({"instance_id": i, "tab_id": "$TAB"}),
             "closed_tab_id",
         );
-        let calls = POINT_CALLS.iter().map(|&(label, tool, args, expected)| {
+        let calls = calls.iter().map(|&(label, tool, args, expected)| {
             let mut args: Value = serde_json::from_str(args).unwrap();
             args["instance_id"] = i.clone();
             args["tab_id"] = json!("$TAB");
@@ -3744,6 +3812,7 @@ mod e2e {
             form_issue_steps(instance, base, chrome),
             upload_label_steps(instance, base),
             viewport_point_steps(instance, base),
+            frame_issue_audit_steps(instance, base),
             agent_error_steps(instance, base),
         ]
         .concat()
