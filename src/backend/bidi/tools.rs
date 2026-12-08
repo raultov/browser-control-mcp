@@ -718,6 +718,10 @@ impl PointCheck for PointOnTab<'_> {
     }
 }
 
+/// Most frames of another origin, one inside the other, that a viewport
+/// point's input goes down through ([`OnTab::aimed`]).
+const MAX_FRAME_HOPS: usize = 8;
+
 /// A Firefox tab the input tools act on, with what the pause race needs.
 pub(crate) struct OnTab<'a> {
     pub(crate) session: &'a FirefoxSession,
@@ -820,12 +824,38 @@ impl OnTab<'_> {
         )
     }
 
+    /// Where input to the viewport point `point` goes: the browsing context
+    /// of the frame of another origin under it (a nested one too) with the
+    /// point in that frame's viewport, else the tab and the point. Input
+    /// sent to the tab does not reach such a frame (#287).
+    async fn aimed(
+        &self,
+        point: (f64, f64),
+        action: &str,
+    ) -> Result<(Tab, (f64, f64)), CallToolError> {
+        let (mut tab, mut at) = (self.tab.clone(), point);
+        for _ in 0..MAX_FRAME_HOPS {
+            let expression = crate::util::js::frame_at(at);
+            let finding = page::frame_at(&tab, &expression);
+            let Some((context, inner)) =
+                unless_paused(self.session, self.id, action, finding).await?
+            else {
+                break;
+            };
+            tab = super::frames::frame_tab(self.tab, &context).await?;
+            at = inner;
+        }
+        Ok((tab, at))
+    }
+
     /// Clicks the viewport point `point` as `options` say (`click_element`
     /// with x and y, #284): the same pointer actions and pause race as an
-    /// element's click, without the element's checks.
+    /// element's click, without the element's checks, in the frame of
+    /// another origin under it if any ([`Self::aimed`]).
     pub(crate) async fn click_at(&self, point: (f64, f64), options: &ClickOptions) -> ToolResult {
         let point = self.in_viewport(point, "clicked").await?;
-        let clicking = page::click_at(self.tab, point, options);
+        let (tab, at) = self.aimed(point, "clicked").await?;
+        let clicking = page::click_at(&tab, at, options);
         let interrupted = match race_pause(self.session, self.id, clicking).await {
             Ok(clicked) => clicked?,
             Err(paused) => Some(paused),
@@ -834,10 +864,11 @@ impl OnTab<'_> {
     }
 
     /// Moves the mouse to the viewport point `point` (`hover` with x and
-    /// y, #284).
+    /// y, #284), in the frame of another origin under it if any.
     pub(crate) async fn hover_at(&self, point: (f64, f64)) -> ToolResult {
         let point = self.in_viewport(point, "hovered").await?;
-        let moving = page::hover_at(self.tab, point);
+        let (tab, at) = self.aimed(point, "hovered").await?;
+        let moving = page::hover_at(&tab, at);
         unless_paused(self.session, self.id, "hover", moving).await?;
         Ok(point::hovered_reply(point))
     }
@@ -2266,6 +2297,17 @@ mod tests {
         ts::stop(&handler).await;
     }
 
+    /// Of each evaluation the mock received, whether it looked for the frame
+    /// under a point (`util::js::frame_at`).
+    fn frame_lookups(mock: &MockFirefox) -> Vec<bool> {
+        let evaluated = mock.bidi().commands_named("script.evaluate");
+        evaluated
+            .iter()
+            .map(|c| c.params["expression"].as_str().unwrap_or_default())
+            .map(|expression| expression.contains("elementFromPoint"))
+            .collect()
+    }
+
     /// #284 (Firefox): with x and y, click_element and hover act at that
     /// viewport point through the same pointer actions, without the
     /// element's checks; a point outside the viewport sends no input.
@@ -2307,8 +2349,9 @@ mod tests {
             .collect();
         let at = |x: i32, y: i32| (json!(x), json!(y), json!("viewport"));
         assert_eq!(points, [at(12, 34), at(56, 78)]);
-        // And only the viewport was read: the element's checks did not run
-        assert_eq!(mock.bidi().commands_named("script.evaluate").len(), 2);
+        // And only the viewport and what is under the point were read: the
+        // element's checks did not run
+        assert_eq!(frame_lookups(&mock), [false, true, false, true]);
         // And points outside the viewport send no input
         let before = mock.bidi().commands_named("input.performActions").len();
         let outside = json!({"x": -1, "y": 10});
@@ -2321,6 +2364,51 @@ mod tests {
         assert_eq!(
             mock.bidi().commands_named("input.performActions").len(),
             before
+        );
+        ts::stop(&handler).await;
+    }
+
+    /// #287 (Firefox): a point over a frame of another origin is clicked
+    /// and hovered in the frame's browsing context, at the point in the
+    /// frame's viewport (sent to the tab's context, the input reached the
+    /// top document); the reply names the point of the top-level viewport.
+    #[tokio::test]
+    async fn a_point_over_a_frame_of_another_origin_goes_to_its_context() {
+        // Given an 800 x 600 viewport where (100, 50) is over a frame of
+        // another origin (context ctx-9), at (90, 30) in its viewport
+        let mock = MockFirefox::start(false).await.unwrap();
+        mock.bidi().respond_with("script.evaluate", |params| {
+            let expression = params["expression"].as_str().unwrap_or_default();
+            if !expression.contains("elementFromPoint") {
+                return evaluate_success(ts::remote(&json!({"width": 800, "height": 600})));
+            }
+            if params["target"]["context"] == "ctx-9" {
+                return evaluate_success(json!({"type": "null"}));
+            }
+            let window = json!({"type": "window", "value": {"context": "ctx-9"}});
+            let number = |n: i32| json!({"type": "number", "value": n});
+            evaluate_success(json!({"type": "array", "value": [window, number(90), number(30)]}))
+        });
+        let handler = ts::handler(&mock);
+        // When the point is clicked, then hovered
+        let point = json!({"x": 100, "y": 50});
+        let clicked = click_element(call("click_element", point.clone()), &handler)
+            .await
+            .unwrap();
+        hover(call("hover", point), &handler).await.unwrap();
+        // Then both went to the frame's context, at its point
+        let sent = mock.bidi().commands_named("input.performActions");
+        assert_eq!(sent.len(), 2);
+        for actions in &sent {
+            assert_eq!(actions.params["context"], "ctx-9");
+            let first = &actions.params["actions"][0]["actions"][0];
+            assert_eq!((&first["x"], &first["y"]), (&json!(90), &json!(30)));
+        }
+        // And the reply names the point the agent gave
+        assert!(
+            ts::text(&clicked).starts_with("Clicked at the viewport point (100, 50)."),
+            "{}",
+            ts::text(&clicked)
         );
         ts::stop(&handler).await;
     }

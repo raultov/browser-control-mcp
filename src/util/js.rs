@@ -140,6 +140,31 @@ const FRAME_ORIGIN: &str = "let win = el.ownerDocument.defaultView; \
          } \
          return { status: 'ok', x, y };";
 
+/// The frame of another origin under the viewport point `(x, y)`, reached
+/// through the same-origin frames over it: `[its window, x, y]` with the
+/// point in that frame's viewport (whole CSS pixels), or `null` when the
+/// point is in this document or one of its same-origin frames (on the
+/// frame's border or padding too), which input sent here reaches. Firefox
+/// sends a tab's input to the top document, never into a frame of another
+/// process (#287).
+pub fn frame_at((x, y): (f64, f64)) -> String {
+    format!(
+        "(() => {{ let doc = document, x = {x}, y = {y}; \
+         for (let depth = 0; depth < 32; depth++) {{ \
+             const el = doc.elementFromPoint(x, y); \
+             if (!el || (el.localName !== 'iframe' && el.localName !== 'frame') || !el.contentWindow) return null; \
+             const r = el.getBoundingClientRect(), style = el.ownerDocument.defaultView.getComputedStyle(el); \
+             const pad = side => parseFloat(style['padding' + side]); \
+             const inner = [Math.floor(x - r.left - el.clientLeft - pad('Left')), Math.floor(y - r.top - el.clientTop - pad('Top'))]; \
+             const width = el.clientWidth - pad('Left') - pad('Right'), height = el.clientHeight - pad('Top') - pad('Bottom'); \
+             if (inner[0] < 0 || inner[1] < 0 || inner[0] >= width || inner[1] >= height) return null; \
+             let content = null; try {{ content = el.contentDocument; }} catch (e) {{}} \
+             if (!content) return [el.contentWindow, inner[0], inner[1]]; \
+             doc = content; [x, y] = inner; \
+         }} return null; }})()"
+    )
+}
+
 /// Arms the window it runs in to note the next `pointermove` it gets
 /// ([`POINTER_SEEN`]): whether mouse input sent to the page reaches it.
 pub const POINTER_ARM: &str = "(() => { const key = Symbol.for('browser-control-mcp.pointer'); window[key] = false; \
@@ -1399,6 +1424,30 @@ mod tests {
             "{origin}"
         );
         assert!(origin.contains("while (win.frameElement)"), "{origin}");
+    }
+
+    /// #287: the frame of another origin under a point is found through
+    /// the same-origin frames over it, with the point in its own viewport
+    /// (past its border and padding); a point in this document, or on the
+    /// frame's border or padding, finds none.
+    #[test]
+    fn frame_at_goes_down_to_a_frame_of_another_origin() {
+        let found = frame_at((100.0, 50.0));
+        assert!(
+            found.contains("let doc = document, x = 100, y = 50;"),
+            "{found}"
+        );
+        assert!(
+            found.contains("const el = doc.elementFromPoint(x, y);"),
+            "{found}"
+        );
+        assert!(
+            found.contains("x - r.left - el.clientLeft - pad('Left')"),
+            "{found}"
+        );
+        assert!(found.contains("inner[0] >= width || inner[1] >= height) return null;"));
+        assert!(found.contains("if (!content) return [el.contentWindow, inner[0], inner[1]];"));
+        assert!(found.contains("doc = content; [x, y] = inner;"), "{found}");
     }
 
     /// ISSUE-35: before an element is focused for typing, each iframe it

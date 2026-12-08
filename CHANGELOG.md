@@ -21,11 +21,20 @@ from a copy of its code: entries describe the differences from that release.
   stay on. `tests/differential/step_matrix.py` runs each way also with
   another breakpoint set: 1.3.1 failed the three ways leaving the frame on
   Chrome; all ten cells pass on both browsers.
+- `click_element` and `hover` at a point (`x`, `y`) on Firefox: over a
+  frame of another origin the input went to the top document, which got
+  the click instead of the frame's element (#287). The input now goes to
+  that frame's browsing context, at the point in its viewport, through
+  same-origin frames and nested frames of another origin, as Chrome does.
 - `get_issues` on Firefox: a `get_console_logs` `clear` also removed the
   issues `get_issues` listed, since Firefox's issues are read from its
   console messages (#288). The messages a console `clear` removes that
   read as issues are kept for `get_issues` until its own `clear`, or the
-  tab moves to another site, as Chrome keeps its issues apart.
+  tab moves to another site, as Chrome keeps its issues apart. The copy
+  of such a message that Firefox's other feed sends later joins the one
+  kept, not the console, and `get_issues` `clear` covers the millisecond
+  of the last issue it returned: that copy, stamped with microseconds
+  where the first had milliseconds, listed the issue again.
 - `audit_page`: an image, button, field or link in the open shadow root
   of an `aria-hidden="true"` or `inert` host was listed as failing, as
   `closest()` stops at the shadow root (#286). The audit now goes up the

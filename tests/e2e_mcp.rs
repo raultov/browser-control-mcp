@@ -185,6 +185,13 @@ mod e2e {
         ),
     ];
 
+    /// #287: the frame of another origin of [`XO_TOP`], at the viewport's
+    /// corner, for a click at a point of it.
+    const XO_POINT: &str = r#"<!doctype html><html><head><style>body { margin: 0 }</style></head><body>
+    <iframe id="xo" style="position: fixed; left: 0; top: 0; width: 300px; height: 120px; border: 0"></iframe>
+    <script>document.getElementById('xo').src = 'http://localhost:' + location.port + '/xo-inner.html';</script>
+    </body></html>"#;
+
     /// #288: an inline script the page's Content-Security-Policy blocks
     /// (an issue on both browsers, and a console error).
     const CSP288: &str = "<!doctype html><title>csp288</title>\
@@ -204,7 +211,7 @@ mod e2e {
         document.getElementById('s').attachShadow({mode: 'open'}).innerHTML = '<div aria-hidden=\"true\"><slot></slot></div>';</script>";
 
     /// The pages served as they are (by path prefix): content type, body.
-    const PAGES: [(&str, &str, &str); 16] = [
+    const PAGES: [(&str, &str, &str); 17] = [
         ("/data.csv", "text/csv", "a,b\n1,2\n"),
         (
             "/object247.html",
@@ -231,6 +238,7 @@ mod e2e {
         ("/xo-top.html", "text/html", XO_TOP),
         ("/focus-policy.html", "text/html", FOCUS_POLICY_TOP),
         ("/xo-inner.html", "text/html", XO_INNER),
+        ("/xo-point.html", "text/html", XO_POINT),
         ("/csp288.html", "text/html", CSP288),
         ("/audit286.html", "text/html", AUDIT286),
     ];
@@ -2491,6 +2499,22 @@ mod e2e {
         own_tab_steps(instance, base, tab, &POINT_CALLS)
     }
 
+    /// #287: a point over a frame of another origin clicks in the frame.
+    const FRAME_POINT_CALLS: [PointCall; 2] = [
+        (
+            "#287 click a point over a frame of another origin",
+            "click_element",
+            r#"{"x": 20, "y": 15}"#,
+            "Clicked at the viewport point (20, 15).",
+        ),
+        (
+            "#287 the frame's button got it",
+            "find_in_snapshot",
+            r#"{"text": "xo clicked"}"#,
+            "1 matches",
+        ),
+    ];
+
     /// #288: an issue get_issues listed stays after a console `clear`,
     /// until get_issues' own.
     const CONSOLE_CLEAR_CALLS: [PointCall; 5] = [
@@ -2545,9 +2569,19 @@ mod e2e {
         ),
     ];
 
-    /// #286, #288, each in a tab of its own.
+    /// #286, #287, #288, each in a tab of its own.
     fn frame_issue_audit_steps(instance: &str, base: &str) -> Vec<Step> {
         [
+            own_tab_steps(
+                instance,
+                base,
+                (
+                    "#287 a frame at the corner",
+                    "/xo-point.html",
+                    "#287 close its tab",
+                ),
+                &FRAME_POINT_CALLS,
+            ),
             own_tab_steps(
                 instance,
                 base,

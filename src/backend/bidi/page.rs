@@ -868,6 +868,27 @@ pub(crate) async fn window_context(
         .map(str::to_string))
 }
 
+/// The frame of another origin `expression` ([`crate::util::js::frame_at`])
+/// found under a point of `tab`: its browsing context (BiDi serializes a
+/// window as its context) and the point in its viewport; `None` when the
+/// point is in `tab`'s document.
+pub(crate) async fn frame_at(
+    tab: &Tab,
+    expression: &str,
+) -> Result<Option<(String, (f64, f64))>, BackendError> {
+    let reply = evaluate_raw(tab, expression, "none").await?;
+    thrown(&reply)?;
+    let found = &reply["result"]["value"];
+    let context = (reply["result"]["type"] == "array" && found[0]["type"] == "window")
+        .then(|| found[0].pointer("/value/context").and_then(Value::as_str))
+        .flatten();
+    let (x, y) = (found[1]["value"].as_f64(), found[2]["value"].as_f64());
+    Ok(match (context, x, y) {
+        (Some(context), Some(x), Some(y)) => Some((context.to_string(), (x, y))),
+        _ => None,
+    })
+}
+
 pub(crate) fn outcome(reply: &Value) -> Result<Value, BackendError> {
     thrown(reply)?;
     Ok(remote_value::to_json(&reply["result"]))

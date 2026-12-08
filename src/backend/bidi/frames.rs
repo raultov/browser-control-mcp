@@ -41,13 +41,18 @@ impl FrameReader for FirefoxFrames {
                 "The iframe is gone from the page: take a new snapshot.",
             ));
         };
-        let browser = BrowserClient::from_client(self.page.client().clone());
-        let frame = browser
-            .attach(&context)
-            .await
-            .map_err(|e| super::protocol_error("browsingContext.getTree", &e))?;
-        Ok((frame, context))
+        Ok((frame_tab(&self.page, &context).await?, context))
     }
+}
+
+/// The frame of browsing context `context`, over `page`'s connection.
+pub(crate) async fn frame_tab(page: &Tab, context: &str) -> Result<Tab, CallToolError> {
+    let browser = BrowserClient::from_client(page.client().clone());
+    let frame = browser
+        .attach(context)
+        .await
+        .map_err(|e| super::protocol_error("browsingContext.getTree", &e))?;
+    Ok(frame)
 }
 
 /// `tab` acting in frame `number` (from `tables`, under the tab's MCP id
