@@ -8,7 +8,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 `browser-control-mcp` is the successor of `chrome-debug-mcp` 1.5.6 and starts
 from a copy of its code: entries describe the differences from that release.
 
-## [Unreleased]
+## [1.4.0] - 2026-12-08
+
+The issues filed against 1.3.1 (#286 to #289). On Chrome, a debugger
+step that answered `paused: false` no longer pauses the next script when
+another breakpoint is set. On Firefox, `click_element` and `hover` at a
+point over a frame of another origin act in that frame, and a
+`get_console_logs` `clear` no longer removes the issues `get_issues`
+lists. `audit_page` no longer lists elements hidden from assistive
+technology across a shadow root or a slot. `pin-project-lite` 0.2.17,
+yanked, is replaced by 0.2.19.
 
 ### Fixed
 

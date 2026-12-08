@@ -15,7 +15,7 @@ It is the successor of
 from a copy of its code) and complements Playwright MCP or
 chrome-devtools-mcp with runtime JavaScript debugging on both browsers.
 
-> **Status: stable (1.3.1).** Tools, their arguments and the fields of
+> **Status: stable (1.4.0).** Tools, their arguments and the fields of
 > their replies follow semantic versioning: a change that breaks them
 > waits for a new major version. Differences between Chrome and Firefox are
 > in [Limitations and TODO](#limitations-and-todo); what has not been
