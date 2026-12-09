@@ -1,5 +1,5 @@
 use super::click_element::{checked_point, move_mouse};
-use super::point::{Aim, VIEWPORT_SIZE, in_viewport};
+use super::point::{Aim, in_viewport};
 use crate::handler::McpHandler;
 use rust_mcp_sdk::{
     macros,
@@ -47,7 +47,7 @@ impl HoverTool {
                 Ok(hovered_reply(selector, point))
             }
             Aim::Point(point) => {
-                let size = crate::handler::snippet_value(&target, VIEWPORT_SIZE).await?;
+                let size = super::point::drawn_viewport_size(&target).await?;
                 let point = in_viewport(point, &size, "hovered")?;
                 move_mouse(&target, point).await?;
                 Ok(super::point::hovered_reply(point))

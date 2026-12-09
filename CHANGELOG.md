@@ -44,6 +44,15 @@ from a copy of its code: entries describe the differences from that release.
   `tests/differential/frame_point_matrix.py` puts such a frame under a
   point in 15 places: 1.4.0 failed 6 on Firefox; all pass on both
   browsers.
+- `click_element` and `hover` at a point on Chrome: over a frame of
+  another origin that had just loaded, the input sometimes reached the
+  top document instead (about 1 click in 10 right after `open_tab`, and
+  the first click after a `navigate`; 1.4.0 too, found by `make e2e`):
+  Chrome routes a point's input by what the page drew. The viewport is
+  now read once the page drew two frames (at most 100 ms).
+  `frame_point_matrix.py`'s `right-after-load` clicks such a frame as
+  soon as `navigate` answers, in 20 fresh loads: 1.4.0 failed the first;
+  all pass on both browsers.
 - `get_issues` on Firefox: an issue was no longer listed once the page
   logged 1000 more console messages (#292), since Firefox's issues were
   read from the console, which keeps its newest 1000. They are now kept

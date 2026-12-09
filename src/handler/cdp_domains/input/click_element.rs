@@ -127,14 +127,15 @@ impl ClickElementTool {
 }
 
 /// Clicks the viewport point `point` on Chrome (#284): once it is checked
-/// to be in the viewport, the mouse moves there, then presses and releases
-/// with the modifiers held, as for an element.
+/// to be in the viewport (read once the page drew, see
+/// [`super::point::DRAWN_VIEWPORT_SIZE`]), the mouse moves there, then
+/// presses and releases with the modifiers held, as for an element.
 async fn click_at(
     target: &CdpTarget,
     point: (f64, f64),
     options: &ClickOptions,
 ) -> Result<CallToolResult, CallToolError> {
-    let size = crate::handler::snippet_value(target, super::point::VIEWPORT_SIZE).await?;
+    let size = super::point::drawn_viewport_size(target).await?;
     let point = super::point::in_viewport(point, &size, "clicked")?;
     move_mouse(target, point).await?;
     let clicking = press_and_release(target, point, options);
@@ -542,13 +543,16 @@ mod tests {
                     == (json!(120.0), json!(45.0)))
         );
         assert_eq!(mouse[1].params["modifiers"], 8);
-        // And the element's checks did not run: only the viewport was read
+        // And the element's checks did not run: only the viewport was read,
+        // once the page drew (a frame of another origin that had just
+        // loaded lost about 1 click in 10 on Chrome 158)
         let read = mock.commands_named("Runtime.evaluate");
         assert_eq!(read.len(), 1);
         assert_eq!(
             read[0].params["expression"],
-            super::super::point::VIEWPORT_SIZE
+            super::super::point::DRAWN_VIEWPORT_SIZE
         );
+        assert_eq!(read[0].params["awaitPromise"], true);
         // And a point outside the viewport, or a mix, sends no input
         for args in [
             json!({"x": 800, "y": 10}),

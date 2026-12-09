@@ -12,7 +12,10 @@ scaled, under a scaled ancestor, rotated, on a scrolled page or in a
 scrolled box, under a same-origin frame or a frame of another origin,
 under a layer that takes no pointer events), and the frame's button must
 get the click at the point the cell names in the frame's viewport (or the
-top document, for a point on the frame's border).
+top document, for a point on the frame's border). The cells wait a moment
+after the page loads; `right-after-load` clicks the plain frame as soon
+as navigate answers, in 20 fresh loads: Chrome lost about 1 such click in
+10 (the e2e found it).
 
 Usage (from the repository root):
     python3 -I tests/differential/frame_point_matrix.py [--browser chrome|firefox]
@@ -89,6 +92,10 @@ CELLS = {
         + '<div style="position:absolute;left:0;top:0;width:300px;height:150px;pointer-events:none"></div>',
         (150, 75), (150, 75)),
 }
+
+# Cells clicked as soon as navigate answers, each that many times in a
+# fresh load of another cell's page.
+FRESH = {"right-after-load": ("plain", 20)}
 
 TOP = ("<!doctype html><html><head><style>body{margin:0}</style></head><body>%s<script>"
        "addEventListener('message', e => { window.got = String(e.data); });"
@@ -180,6 +187,24 @@ def main():
                 ok, detail = False, str(error)[:220]
             failures += not ok
             print("%s %-38s %s" % ("PASS" if ok else "FAIL", name, "" if ok else detail), flush=True)
+        for name, (cell, times) in FRESH.items():
+            if args.only and args.only != name:
+                continue
+            count += 1
+            wanted = "frame %d,%d" % CELLS[cell][2]
+            ok, detail = True, ""
+            try:
+                for n in range(times):
+                    url = "http://127.0.0.1:%d/cell/%s?%d" % (httpd.server_port, cell, n)
+                    server.call("navigate", {"url": url})
+                    got = clicked(server, CELLS[cell][1])
+                    if got != wanted:
+                        ok, detail = False, "load %d of %d: clicked %s, wanted %s" % (n + 1, times, got, wanted)
+                        break
+            except Exception as error:  # a cell that cannot run is a failure
+                ok, detail = False, str(error)[:220]
+            failures += not ok
+            print("%s %-38s %s" % ("PASS" if ok else "FAIL", name, detail), flush=True)
     finally:
         server.close()
         httpd.shutdown()

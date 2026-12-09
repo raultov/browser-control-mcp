@@ -56,6 +56,25 @@ impl<'a> Aim<'a> {
 /// The size of the top-level viewport, in CSS pixels.
 pub(crate) const VIEWPORT_SIZE: &str = "({ width: innerWidth, height: innerHeight })";
 
+/// [`VIEWPORT_SIZE`] once the page drew two frames (at most 100 ms: a tab
+/// in the background draws none). Chrome routes a point's input by what
+/// was drawn: over a frame of another origin that had just loaded, about
+/// 1 click in 10 reached the top document instead (measured on Chrome 158,
+/// `frame_point_matrix.py`'s `right-after-load`).
+pub(crate) const DRAWN_VIEWPORT_SIZE: &str = "new Promise(resolve => { \
+    const size = () => resolve({ width: innerWidth, height: innerHeight }); \
+    const late = setTimeout(size, 100); \
+    requestAnimationFrame(() => requestAnimationFrame(() => { clearTimeout(late); size(); })); })";
+
+/// [`DRAWN_VIEWPORT_SIZE`] of the Chrome page `target`.
+pub(crate) async fn drawn_viewport_size(
+    target: &crate::handler::cdp_domains::cdp_target::CdpTarget,
+) -> Result<Value, rust_mcp_sdk::schema::CallToolError> {
+    let params = serde_json::json!({"expression": DRAWN_VIEWPORT_SIZE, "awaitPromise": true, "returnByValue": true});
+    let reply = crate::handler::send_or(target, "Runtime.evaluate", params, "CDP Error").await?;
+    crate::handler::snippet_outcome(reply.result.unwrap_or_default())
+}
+
 /// `point` when it lies in the viewport [`VIEWPORT_SIZE`] answered `size`
 /// for (0 to width - 1, 0 to height - 1); else why nothing was `action`.
 pub(crate) fn in_viewport(
