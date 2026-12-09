@@ -141,21 +141,31 @@ const FRAME_ORIGIN: &str = "let win = el.ownerDocument.defaultView; \
          return { status: 'ok', x, y };";
 
 /// The frame of another origin under the viewport point `(x, y)`, reached
-/// through the same-origin frames over it: `[its window, x, y]` with the
-/// point in that frame's viewport (whole CSS pixels), or `null` when the
-/// point is in this document or one of its same-origin frames (on the
-/// frame's border or padding too), which input sent here reaches. Firefox
-/// sends a tab's input to the top document, never into a frame of another
-/// process (#287).
+/// through the same-origin frames and open shadow roots over it: `[its
+/// window, x, y]` with the point in that frame's viewport (whole CSS
+/// pixels), or `null` when the point is in this document or one of its
+/// same-origin frames (on the frame's border or padding too), which input
+/// sent here reaches. Firefox sends a tab's input to the top document,
+/// never into a frame of another process (#287). The point in the frame is
+/// the browser's own: the `offsetX`/`offsetY` of an event of a type of the
+/// server's, which goes through the CSS transforms over the frame (#291).
 pub fn frame_at((x, y): (f64, f64)) -> String {
     format!(
         "(() => {{ let doc = document, x = {x}, y = {y}; \
+         const offset = (el, x, y) => {{ let at = null; const type = 'browser-control-mcp-point'; \
+             const note = e => {{ at = [e.offsetX, e.offsetY]; e.stopImmediatePropagation(); }}; \
+             el.addEventListener(type, note); \
+             const {{ MouseEvent }} = el.ownerDocument.defaultView; \
+             try {{ el.dispatchEvent(new MouseEvent(type, {{ clientX: x, clientY: y }})); }} finally {{ el.removeEventListener(type, note); }} \
+             return at; }}; \
          for (let depth = 0; depth < 32; depth++) {{ \
-             const el = doc.elementFromPoint(x, y); \
+             let el = doc.elementFromPoint(x, y); \
+             while (el && el.shadowRoot) {{ const inner = el.shadowRoot.elementFromPoint(x, y); if (!inner || inner === el) break; el = inner; }} \
              if (!el || (el.localName !== 'iframe' && el.localName !== 'frame') || !el.contentWindow) return null; \
-             const r = el.getBoundingClientRect(), style = el.ownerDocument.defaultView.getComputedStyle(el); \
+             const style = el.ownerDocument.defaultView.getComputedStyle(el), at = offset(el, x, y); \
+             if (!at) return null; \
              const pad = side => parseFloat(style['padding' + side]); \
-             const inner = [Math.floor(x - r.left - el.clientLeft - pad('Left')), Math.floor(y - r.top - el.clientTop - pad('Top'))]; \
+             const inner = [Math.floor(at[0] - pad('Left')), Math.floor(at[1] - pad('Top'))]; \
              const width = el.clientWidth - pad('Left') - pad('Right'), height = el.clientHeight - pad('Top') - pad('Bottom'); \
              if (inner[0] < 0 || inner[1] < 0 || inner[0] >= width || inner[1] >= height) return null; \
              let content = null; try {{ content = el.contentDocument; }} catch (e) {{}} \
@@ -1438,16 +1448,44 @@ mod tests {
             "{found}"
         );
         assert!(
-            found.contains("const el = doc.elementFromPoint(x, y);"),
-            "{found}"
-        );
-        assert!(
-            found.contains("x - r.left - el.clientLeft - pad('Left')"),
+            found.contains("let el = doc.elementFromPoint(x, y);"),
             "{found}"
         );
         assert!(found.contains("inner[0] >= width || inner[1] >= height) return null;"));
         assert!(found.contains("if (!content) return [el.contentWindow, inner[0], inner[1]];"));
         assert!(found.contains("doc = content; [x, y] = inner;"), "{found}");
+    }
+
+    /// #291: a frame of another origin in an open shadow root is found
+    /// (the document's hit test names its host), and the point in a frame
+    /// under a CSS transform is the one the browser maps it to: the
+    /// `offsetX`/`offsetY` of an event of the server's own type, which no
+    /// page listens for (a scaled frame got the click at the point in the
+    /// top viewport), made in the frame element's own window (Firefox
+    /// gives `0, 0` for one made in the window above it).
+    #[test]
+    fn frame_at_goes_through_shadow_roots_and_transforms() {
+        let found = frame_at((100.0, 50.0));
+        assert!(
+            found.contains(
+                "while (el && el.shadowRoot) { const inner = el.shadowRoot.elementFromPoint(x, y);"
+            ),
+            "{found}"
+        );
+        assert!(
+            found.contains("const { MouseEvent } = el.ownerDocument.defaultView;"),
+            "{found}"
+        );
+        assert!(
+            found.contains("new MouseEvent(type, { clientX: x, clientY: y })"),
+            "{found}"
+        );
+        assert!(
+            found.contains("at = [e.offsetX, e.offsetY]; e.stopImmediatePropagation();"),
+            "{found}"
+        );
+        assert!(found.contains("Math.floor(at[0] - pad('Left'))"), "{found}");
+        assert!(!found.contains("getBoundingClientRect"), "{found}");
     }
 
     /// ISSUE-35: before an element is focused for typing, each iframe it

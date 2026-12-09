@@ -23,6 +23,15 @@ from a copy of its code: entries describe the differences from that release.
   text is slotted into, a nested one, the host, the light tree or an
   outer shadow root under text in a shadow root, a translucent layer):
   1.4.0 failed 6 on both browsers; all pass.
+- `click_element` and `hover` at a point (`x`, `y`) on Firefox: a frame of
+  another origin in an open shadow root did not get the input, which went
+  to the top document, and a frame under a CSS transform got it at the
+  point in the top viewport, not in its own (#291). The frame is now found
+  through open shadow roots, and the point in it is the one the browser
+  maps it to, through the transforms of the frame and its ancestors.
+  `tests/differential/frame_point_matrix.py` puts such a frame under a
+  point in 15 places: 1.4.0 failed 6 on Firefox; all pass on both
+  browsers.
 
 ### Security
 
