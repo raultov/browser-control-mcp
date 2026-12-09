@@ -8,7 +8,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 `browser-control-mcp` is the successor of `chrome-debug-mcp` 1.5.6 and starts
 from a copy of its code: entries describe the differences from that release.
 
-## [Unreleased]
+## [1.5.0] - 2026-12-09
+
+The issues filed against 1.4.0 (#290 to #297). `click_element` takes the
+side mouse buttons `back` and `forward`. On Firefox, a point click
+reaches a frame of another origin in a shadow root or under a CSS
+transform, `get_issues` keeps an issue past the console's bound, and
+accepting the `beforeunload` of a history move names the URL reached.
+On Chrome, `navigate` with `history` works from a failed navigation's
+error page, a point click over a frame that just loaded reaches it, and
+input actions after the last tab closed no longer wait 2 s. On both
+browsers, `reload` and history moves onto a page that now asks for HTTP
+authentication fail naming it. `audit_page` reads a layer painted in an
+open shadow root as a text's background. Four dependencies with
+advisories are updated.
 
 ### Added
 
