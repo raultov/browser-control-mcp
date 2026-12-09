@@ -66,6 +66,17 @@ from a copy of its code: entries describe the differences from that release.
   navigation within 1 s says there is no entry. `navigation_matrix.py`
   goes back after a failed navigation: 1.4.0 failed it on Chrome; it
   passes on both browsers.
+- `reload` and `navigate` with `history` onto a page that now asks for
+  HTTP authentication (its session expired): on Chrome they answered
+  "Page reloaded." or "Went back to" with status 401, and on Firefox a
+  history move failed with a raw `browsingContext.traverseHistory`
+  error (#295). They now fail naming the scheme and realm and how to log
+  in, as `navigate` to a URL does: on Chrome every navigation reads the
+  document's response (a 401 with a `WWW-Authenticate` challenge), and on
+  Firefox a history move watches for the challenge as `navigate` and
+  `reload` do. `navigation_matrix.py` reaches such a page by a URL, a
+  reload and a move back or forward (the test site's `/session`, whose
+  session expires): 1.4.0 failed 3 on Chrome and 2 on Firefox; all pass.
 - `tests/differential/leave_matrix.py` leaves a page with a
   `beforeunload` handler in 8 ways (`navigate`, `reload`, a `history`
   move back or forward, the page's link, form, `location.href` and

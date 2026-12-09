@@ -1,6 +1,6 @@
 """The test site: the pages under `site/` plus endpoints a static server
 cannot give (redirects, status codes, slow answers, form posts, cookies,
-basic auth, downloads, a PDF, a CSP header, an event stream). It runs in a thread of the
+basic auth, a session that expires, downloads, a PDF, a CSP header, an event stream). It runs in a thread of the
 benchmark on 127.0.0.1 and a free port; `localhost` on the same port is
 another origin, for frames and requests across origins.
 """
@@ -107,6 +107,21 @@ class Handler(SimpleHTTPRequestHandler):
                 return self.send_body(401, "<!doctype html><title>Unauthorized</title>",
                                       headers=[("WWW-Authenticate", 'Basic realm="bench"')])
             return self.send_body(200, "<!doctype html><title>Authorized</title><h1>Welcome</h1>")
+        if path == "/session":
+            # A page whose session /session/expire ends: it then asks for HTTP
+            # authentication, until /session/renew. A move back asks for it
+            # again: never cached, and its WebSocket (refused) keeps it out
+            # of Chrome's back-forward cache, which restores a no-store page.
+            no_store = [("Cache-Control", "no-store")]
+            if getattr(self.server, "session_expired", False):
+                return self.send_body(401, "<!doctype html><title>Expired</title>",
+                                      headers=no_store + [("WWW-Authenticate", 'Basic realm="session"')])
+            page = ("<!doctype html><title>Session</title><h1>Session page</h1>"
+                    "<script>window.socket = new WebSocket('ws://' + location.host + '/no-socket')</script>")
+            return self.send_body(200, page, headers=no_store)
+        if path in ("/session/expire", "/session/renew"):
+            self.server.session_expired = path == "/session/expire"
+            return self.send_body(200, "ok", "text/plain")
         if path == "/download":
             return self.send_body(200, "a,b\n1,2\n", "text/csv", [("Content-Disposition", "attachment; filename=data.csv")])
         if path == "/data.csv":

@@ -232,7 +232,8 @@ async fn traverse_history(
     // The entry may be one a redirect left on a remote address.
     let local = handler.flags.local;
     let traversal = async {
-        let traversed = page::traverse(&tab.tab, step).await;
+        // A page that now asks for HTTP authentication fails it (#295).
+        let traversed = unless_auth(&tab, page::traverse(&tab.tab, step)).await;
         page::stay_local_after(&tab.tab, local, traversed).await
     };
     let on = Replacing {
@@ -1632,6 +1633,7 @@ mod tests {
         let navigation = async {
             match tool {
                 "reload" => reload(call("reload", json!({})), &handler).await,
+                "back" => navigate(call("navigate", json!({"history": "back"})), &handler).await,
                 _ => navigate(call("navigate", json!({"url": url})), &handler).await,
             }
         };
@@ -1662,6 +1664,20 @@ mod tests {
         let url = "http://127.0.0.1:8/page";
         // When it is reloaded, Then the reload fails at once, naming it
         let error = asked_for_auth("reload", url).await;
+        let expected = crate::handler::navigation::auth_required(Some("Basic realm=\"bench\""));
+        assert_eq!(error, format!("Navigation failed: {expected} ({url})"));
+    }
+
+    /// #295 (Firefox): a move back to a page that now asks for HTTP
+    /// authentication fails at once too, naming it: Firefox's prompt held
+    /// the move, which failed with a raw `browsingContext.traverseHistory`
+    /// error ("History was not updated ... after 1000 ms").
+    #[tokio::test]
+    async fn history_back_behind_authentication_fails_at_once() {
+        // Given a previous page that now asks for HTTP authentication
+        let url = "http://127.0.0.1:8/flip";
+        // When the tab goes back, Then it fails at once, naming it
+        let error = asked_for_auth("back", url).await;
         let expected = crate::handler::navigation::auth_required(Some("Basic realm=\"bench\""));
         assert_eq!(error, format!("Navigation failed: {expected} ({url})"));
     }

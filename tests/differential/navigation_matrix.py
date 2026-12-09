@@ -7,11 +7,14 @@ Each browser names the document's request its own way (Chrome a loader
 id, Firefox a navigation id), and the issues about it were found one way
 at a time: a page holding an `<object>` document (#247), a move in the
 history (#253), a move back from the error page of a navigation that
-failed (#294). Here each way of getting a document must answer the
-status the server gave it, with the note from 400 up: a URL, a redirect,
-a reload, a move back or forward (to another document or within the same
-one, or from a failed navigation's error page), and a page holding an
-`<object>`.
+failed (#294), a reload or a move to a page that now asks for HTTP
+authentication (#295, after ISSUE-50 for a URL). Here each way of getting
+a document must answer the status the server gave it, with the note from
+400 up: a URL, a redirect, a reload, a move back or forward (to another
+document or within the same one, or from a failed navigation's error
+page), and a page holding an `<object>`; and each way of reaching a page
+that asks for HTTP authentication (a URL, a reload, a move back or
+forward) must fail naming it, as `navigate` does.
 
 Usage (from the repository root):
     python3 -I tests/differential/navigation_matrix.py [--browser chrome|firefox]
@@ -24,6 +27,7 @@ import json
 import os
 import socket
 import sys
+import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
@@ -45,6 +49,12 @@ RELOAD = {"reload": {}}
 # A navigation that fails (nothing listens on the port): Chrome shows its
 # error page.
 FAILED = {"refused": None}
+# The site's /session page starts asking for HTTP authentication (its
+# session expires), or stops.
+EXPIRE = {"session": "expire"}
+RENEW = {"session": "renew"}
+# The status of a cell whose last step must fail naming the authentication.
+AUTH = "auth"
 
 # Each way: the steps (the last one's reply is checked), and the status the
 # server gave the document the tab ends on.
@@ -62,6 +72,10 @@ WAYS = {
     "forward-same-document": ([to("/status/404"), PUSH, BACK, FORWARD], 404),
     "object-page": ([to("/object.html")], 200),
     "back-to-object-page": ([to("/object.html"), to("/second.html"), BACK], 200),
+    "url-asking-auth": ([to("/auth")], AUTH),
+    "reload-asking-auth": ([RENEW, to("/session"), EXPIRE, RELOAD], AUTH),
+    "back-to-asking-auth": ([RENEW, to("/session"), to("/second.html"), EXPIRE, BACK], AUTH),
+    "forward-to-asking-auth": ([RENEW, to("/second.html"), to("/session"), BACK, EXPIRE, FORWARD], AUTH),
 }
 
 
@@ -78,11 +92,14 @@ def refused_url():
 
 
 def run(server, site, steps):
-    """Runs `steps` in a new tab; the last reply's body."""
+    """Runs `steps` in a new tab; the last reply (the others must succeed)."""
     server.call("open_tab", {"url": "about:blank"})
     reply = None
-    for step in steps:
+    for number, step in enumerate(steps, 1):
         (tool, arg), = step.items()
+        if tool == "session":
+            urllib.request.urlopen(site.url("/session/" + arg), timeout=10).read()
+            continue
         if tool == "refused":
             failed = server.call("navigate", {"url": refused_url()}, timeout=60)
             if not failed.is_error:
@@ -96,10 +113,24 @@ def run(server, site, steps):
             reply = server.call("reload", {}, timeout=60)
         else:
             reply = server.call("evaluate_js", {"expression": arg})
-        if reply.is_error:
+        if reply.is_error and number < len(steps):
             raise RuntimeError("%s: %s" % (tool, reply.short(160)))
     server.call("close_tab", {})
-    return body_of(reply)
+    return reply
+
+
+def checked(reply, status):
+    """Whether `reply` is what a document of `status` gives, and why not."""
+    if status == AUTH:
+        ok = reply.is_error and "asks for HTTP authentication" in reply.text
+        return ok, reply.short(160)
+    if reply.is_error:
+        return False, reply.short(160)
+    body = body_of(reply)
+    notes = body.get("notes") or []
+    note = "the server answered HTTP %d" % status
+    ok = body.get("status") == status and (note in notes) == (status >= 400)
+    return ok, "status %s, notes %s; wanted %d" % (body.get("status"), notes, status)
 
 
 def main():
@@ -119,12 +150,8 @@ def main():
             if args.only and args.only != way:
                 continue
             count += 1
-            note = "the server answered HTTP %d" % status
             try:
-                body = run(server, site, steps)
-                notes = body.get("notes") or []
-                ok = body.get("status") == status and (note in notes) == (status >= 400)
-                detail = "status %s, notes %s; wanted %d" % (body.get("status"), notes, status)
+                ok, detail = checked(run(server, site, steps), status)
             except Exception as error:  # a cell that cannot run is a failure
                 ok, detail = False, str(error)[:220]
             failures += not ok

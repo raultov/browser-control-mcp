@@ -363,7 +363,7 @@ pub(crate) async fn load_and_wait(
         Err(cdp_browser_lite::CdpError::Timeout { .. }) => {
             let loaded = load_before(&mut page_events, deadline, is_load).await;
             let outcome = finish(target, url, json!({}), loaded).await;
-            return Ok(with_status(outcome, target, network).await);
+            return with_status(outcome, target, network).await;
         }
         Err(e) => {
             return Err(CallToolError::from_message(crate::handler::cdp_failure(
@@ -385,10 +385,10 @@ pub(crate) async fn load_and_wait(
                 browser,
                 ..Default::default()
             };
-            return Ok(with_status(outcome, target, network).await);
+            return with_status(outcome, target, network).await;
         }
         let outcome = finish(target, url, browser, true).await;
-        return Ok(with_status(outcome, target, network).await);
+        return with_status(outcome, target, network).await;
     }
     let loader = browser
         .get("loaderId")
@@ -396,7 +396,7 @@ pub(crate) async fn load_and_wait(
         .unwrap_or_default();
     let loaded = wait_for_load_of(&mut page_events, loader).await;
     let outcome = finish(target, url, browser, loaded).await;
-    Ok(with_status(outcome, target, network).await)
+    with_status(outcome, target, network).await
 }
 
 /// How long a same-document navigation waits for Chrome's
@@ -469,7 +469,7 @@ async fn traverse_and_wait(
     let loaded = load_before(&mut page_events, deadline, is_commit).await
         && document_loaded(target, deadline).await;
     let outcome = finish(target, &url, json!({}), loaded).await;
-    Ok(with_status(outcome, target, network).await)
+    with_status(outcome, target, network).await
 }
 
 /// What Chrome answers `Page.getNavigationHistory` on its error page (a
@@ -501,7 +501,7 @@ async fn traverse_from_error_page(
     let committed = committed || load_before(&mut page_events, deadline, is_commit).await;
     let loaded = committed && document_loaded(target, deadline).await;
     let outcome = finish(target, &url, json!({}), loaded).await;
-    Ok(with_status(outcome, target, network).await)
+    with_status(outcome, target, network).await
 }
 
 /// Whether the tab's top frame started a navigation within [`START_WAIT`]
@@ -633,18 +633,34 @@ pub(crate) async fn finish(
 }
 
 /// `outcome` with its document's HTTP status, read from the tab's request
-/// log `network` (the document request id is its loader id).
+/// log `network` (the document request id is its loader id); a failure
+/// when the document asks for HTTP authentication (a 401 with a
+/// challenge), as `navigate` fails on Chrome's
+/// `ERR_INVALID_AUTH_CREDENTIALS`: Chrome reloads such a page, or moves
+/// back to it, without an error (#295).
 pub(crate) async fn with_status(
     outcome: NavigationOutcome,
     target: &CdpTarget,
     network: &Mutex<NetworkState>,
-) -> NavigationOutcome {
+) -> Result<NavigationOutcome, CallToolError> {
     let loader = match outcome.browser.get("loaderId").and_then(Value::as_str) {
         Some(id) => Some(id.to_string()),
         None => main_loader(target).await,
     };
     let document = document_response(network, loader.as_deref(), &outcome.url).await;
-    outcome.with_status(document.and_then(|d| d.response_status))
+    if let Some(challenge) = document.as_ref().and_then(challenge_of) {
+        let reason = crate::handler::navigation::auth_required(Some(challenge));
+        return Err(navigation_failed(&reason, &outcome.url));
+    }
+    Ok(outcome.with_status(document.and_then(|d| d.response_status)))
+}
+
+/// The `WWW-Authenticate` challenge of `document` when it is a 401: the
+/// page asks for HTTP authentication.
+fn challenge_of(document: &crate::handler::NetworkRequest) -> Option<&str> {
+    (document.response_status == Some(401))
+        .then(|| document.response_header("www-authenticate"))
+        .flatten()
 }
 
 /// The loader id of the tab's current document (its document request id),

@@ -56,7 +56,7 @@ impl ReloadTool {
         let browser = resp.result.unwrap_or_else(|| json!({}));
         let network = session.network_state(ids.tab_id.clone())?;
         let outcome = super::navigate::finish(&target, "", browser, loaded).await;
-        let outcome = super::navigate::with_status(outcome, &target, &network).await;
+        let outcome = super::navigate::with_status(outcome, &target, &network).await?;
         // The page's server may now redirect elsewhere.
         super::navigate::stay_local(&target, handler.flags.local, &outcome.url).await?;
         let tab_id = session.tab_id_of(ids.tab_id.as_deref());
@@ -254,6 +254,53 @@ mod tests {
             .to_string();
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
         assert!(error.contains("while running reload"), "{error}");
+    }
+
+    /// #295: a reload onto a page that now asks for HTTP authentication
+    /// fails naming its challenge, as navigate does: Chrome reloads it
+    /// without an error, and the call answered "Page reloaded." with
+    /// status 401. A 401 without a challenge stays a page with its status.
+    #[tokio::test]
+    async fn a_reload_asking_for_authentication_fails_saying_so() {
+        use crate::handler::cdp_domains::tests::fire_events_after;
+        for challenged in [true, false] {
+            // Given a page whose reload is answered 401, with a Basic
+            // challenge or none
+            let mock = spawn_recording_mock().await;
+            let url = "http://127.0.0.1:8/flip";
+            committed_url(mock, url);
+            mock.respond_with("Page.getFrameTree", move |_| {
+                json!({"frameTree": {"frame": {"id": "F1", "loaderId": "L2", "url": url}}})
+            });
+            let headers = match challenged {
+                true => json!({"WWW-Authenticate": "Basic realm=\"flip\""}),
+                false => json!({}),
+            };
+            let request = json!({"requestId": "L2", "loaderId": "L2", "type": "Document", "request": {"url": url, "method": "GET", "headers": {}}});
+            let response = json!({"requestId": "L2", "loaderId": "L2", "type": "Document", "response": {"url": url, "status": 401, "statusText": "Unauthorized", "headers": headers}});
+            let events = vec![
+                ("Network.requestWillBeSent", request),
+                ("Network.responseReceived", response),
+                ("Page.loadEventFired", json!({"timestamp": 1.0})),
+            ];
+            fire_events_after(mock, "Page.reload", events);
+            let handler = mock_handler(mock.http_port);
+            // When reload runs
+            let reloaded = ReloadTool::handle(call("reload", json!({})), &handler).await;
+            // Then it fails naming the challenge, or answers the 401
+            match challenged {
+                true => {
+                    let expected =
+                        crate::handler::navigation::auth_required(Some("Basic realm=\"flip\""));
+                    let error = reloaded.unwrap_err().to_string();
+                    assert_eq!(error, format!("Navigation failed: {expected} ({url})"));
+                }
+                false => {
+                    let text = reply_text(&reloaded.unwrap());
+                    assert!(text.contains("\"status\": 401"), "{text}");
+                }
+            }
+        }
     }
 
     /// PAG-RL1: reload right after navigate retries the transient
