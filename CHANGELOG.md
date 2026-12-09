@@ -10,6 +10,20 @@ from a copy of its code: entries describe the differences from that release.
 
 ## [Unreleased]
 
+### Fixed
+
+- `audit_page` contrast: a layer painted in an open shadow root was not
+  read as a text's background, since the document's hit test names only
+  the shadow host: white text slotted into a shadow root's black wrapper
+  was listed as `#ffffff on #ffffff` (#290), and text in a shadow root
+  had only its ancestors read. Each shadow host under the text now has
+  its shadow root's own elements there read too, above it, through nested
+  shadow roots. `tests/differential/contrast_matrix.py` puts a text over
+  one layer in 12 places (an ancestor, a sibling, the shadow root the
+  text is slotted into, a nested one, the host, the light tree or an
+  outer shadow root under text in a shadow root, a translucent layer):
+  1.4.0 failed 6 on both browsers; all pass.
+
 ### Security
 
 - Dependencies with known advisories are updated to their fixed patch

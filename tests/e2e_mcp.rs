@@ -1638,11 +1638,12 @@ mod e2e {
 
     /// ISSUE-55: audit_page finds an image without alt text and faint text,
     /// naming each element (the same checks on both browsers); #244: a
-    /// text's background is what is painted under it, an ancestor or not.
+    /// text's background is what is painted under it, an ancestor or not;
+    /// #290: in the shadow root it is slotted into too.
     fn audit_steps(instance: &str) -> Vec<Step> {
         let i = json!(instance);
         let run = |expression: &str| json!({"instance_id": i, "expression": expression});
-        let build = "document.body.insertAdjacentHTML('beforeend', '<div id=\"d55\"><img id=\"i55\" src=\"data:image/gif;base64,R0lGODlhAQABAAAAACw=\" width=\"30\" height=\"30\"><p id=\"p55\" style=\"color:#bbb;background:#fff\">D55 faint</p><div style=\"position:fixed;top:0;left:0;width:300px;height:60px;background:#fff\"><div style=\"position:absolute;inset:0;background:rgba(0,0,0,0.5)\"></div><p id=\"p244\" style=\"position:absolute;margin:0;color:#fff\">D244 on a layer</p></div></div>'); 1";
+        let build = "document.body.insertAdjacentHTML('beforeend', '<div id=\"d55\"><img id=\"i55\" src=\"data:image/gif;base64,R0lGODlhAQABAAAAACw=\" width=\"30\" height=\"30\"><p id=\"p55\" style=\"color:#bbb;background:#fff\">D55 faint</p><div style=\"position:fixed;top:0;left:0;width:300px;height:60px;background:#fff\"><div style=\"position:absolute;inset:0;background:rgba(0,0,0,0.5)\"></div><p id=\"p244\" style=\"position:absolute;margin:0;color:#fff\">D244 on a layer</p></div><div id=\"h290\"><span style=\"color:#181818\">D290 slotted</span></div></div>'); document.getElementById('h290').attachShadow({mode: 'open'}).innerHTML = '<div style=\"background:#000;padding:8px\"><slot></slot></div>'; 1";
         let audit = json!({"instance_id": i, "categories": ["accessibility"]});
         vec![
             (
@@ -1666,8 +1667,14 @@ mod e2e {
             (
                 "#244 text over a layer that is its sibling has that layer's colour",
                 "audit_page",
-                audit,
+                audit.clone(),
                 "contrast 3.98:1, needs 4.5:1 (#ffffff on #808080",
+            ),
+            (
+                "#290 text slotted into a shadow root has its wrapper's colour",
+                "audit_page",
+                audit,
+                "(#181818 on #000000",
             ),
             (
                 "ISSUE-55 remove them",

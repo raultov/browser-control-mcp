@@ -218,18 +218,31 @@ const AUDIT: &str = r#"const audit = (wanted, maxElements) => {
         };
         const ancestorsOf = el => { const chain = []; for (let node = el; node; node = parentOf(node)) chain.push(node); return chain; };
         const clear = node => { const style = getComputedStyle(node), color = parseColor(style.backgroundColor); return style.backgroundImage === 'none' && !!color && color[3] === 0; };
+        // What is at a point, top first, through open shadow roots: the
+        // document's hit test names a shadow host for what its shadow tree
+        // paints there (#290), and the shadow root's names those elements,
+        // put above their host. Browsers differ in what else a shadow root's
+        // lists (Chrome: the whole stack, Firefox: its own elements only).
+        const stackAt = (x, y) => {
+            const deep = stack => stack.flatMap(node => {
+                const shadow = node.shadowRoot;
+                if (!shadow || !shadow.elementsFromPoint) return [node];
+                return deep(shadow.elementsFromPoint(x, y).filter(node => node.getRootNode() === shadow)).concat(node);
+            });
+            return deep(doc.elementsFromPoint(x, y));
+        };
         // What is painted under the middle of the element's text, top first:
         // the element, then what the browser has beneath it there, an
         // ancestor or not (#244: a layer that is its sibling). Hit testing
-        // says so for a point in the viewport, in the document's own tree,
-        // and leaves out what takes no pointer events: else the ancestors.
+        // says so for a point in the viewport, and leaves out what takes no
+        // pointer events: else the ancestors.
         const under = el => {
             const chain = ancestorsOf(el), root = doc.documentElement;
-            if (el.getRootNode() !== doc || chain.some(node => getComputedStyle(node).pointerEvents === 'none')) return chain;
+            if (chain.some(node => getComputedStyle(node).pointerEvents === 'none')) return chain;
             const text = Array.from(el.childNodes).find(n => n.nodeType === 3 && n.data.trim());
             const range = doc.createRange(); range.selectNodeContents(text);
             const rect = Array.from(range.getClientRects()).find(r => r.width > 0 && r.height > 0);
-            const stack = rect ? doc.elementsFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2) : [], at = stack.indexOf(el);
+            const stack = rect ? stackAt(rect.left + rect.width / 2, rect.top + rect.height / 2) : [], at = stack.indexOf(el);
             if (at < 0) return chain;
             const below = stack.slice(at).filter(node => node !== root);
             // The body's background is the page's when the root has none, also past the body's box.
@@ -546,6 +559,24 @@ mod tests {
         assert!(AUDIT.contains("PICTURES.has("), "{AUDIT}");
         // And the ancestors remain where hit testing cannot say
         assert!(AUDIT.contains("if (at < 0) return chain;"), "{AUDIT}");
+    }
+
+    /// #290: what an open shadow root paints under a text is its
+    /// background: the document's hit test names only the shadow host
+    /// (slotted white text on the black of the shadow root's wrapper was
+    /// `#fff on #fff`), so each host's shadow root is asked for its own
+    /// elements there, and text in a shadow root is found in that stack
+    /// too instead of reading its ancestors alone.
+    #[test]
+    fn layers_in_open_shadow_roots_are_under_a_text() {
+        assert!(
+            AUDIT.contains(
+                "shadow.elementsFromPoint(x, y).filter(node => node.getRootNode() === shadow)"
+            ),
+            "{AUDIT}"
+        );
+        assert!(AUDIT.contains("const stack = rect ? stackAt("), "{AUDIT}");
+        assert!(!AUDIT.contains("el.getRootNode() !== doc"), "{AUDIT}");
     }
 
     /// #286: an element under an aria-hidden, inert or aria-disabled
