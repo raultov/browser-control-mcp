@@ -58,6 +58,14 @@ from a copy of its code: entries describe the differences from that release.
   input action in a tab opened afterwards waited 2 s for Chrome to
   announce that tab, which it never does on the same connection (target
   discovery was on already); a tab registered is no longer awaited.
+- `navigate` with `history` on Chrome: from the error page of a
+  navigation that failed (a refused connection), `back` and `forward`
+  failed with a raw "Not attached to an active page" (#294), as Chrome
+  does not read the history of its error page. The page's own
+  `history.go` now moves the tab there, and a move that starts no
+  navigation within 1 s says there is no entry. `navigation_matrix.py`
+  goes back after a failed navigation: 1.4.0 failed it on Chrome; it
+  passes on both browsers.
 - `tests/differential/leave_matrix.py` leaves a page with a
   `beforeunload` handler in 8 ways (`navigate`, `reload`, a `history`
   move back or forward, the page's link, form, `location.href` and

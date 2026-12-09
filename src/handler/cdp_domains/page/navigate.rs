@@ -441,10 +441,19 @@ async fn traverse_and_wait(
     step: HistoryStep,
 ) -> Result<NavigationOutcome, CallToolError> {
     let failure = "CDP Error";
-    let history = crate::handler::send_or(target, "Page.getNavigationHistory", json!({}), failure)
-        .await?
-        .result
-        .unwrap_or_default();
+    let history = match target
+        .send_raw_command("Page.getNavigationHistory", json!({}))
+        .await
+    {
+        Err(e) if e.to_string().contains(NOT_ACTIVE) => {
+            return traverse_from_error_page(target, network, step).await;
+        }
+        read => {
+            read.map_err(|e| CallToolError::from_message(crate::handler::cdp_failure(failure, &e)))
+        }
+    }?
+    .result
+    .unwrap_or_default();
     let index = history["currentIndex"].as_i64().unwrap_or_default() + step.delta();
     let entry = usize::try_from(index)
         .ok()
@@ -461,6 +470,56 @@ async fn traverse_and_wait(
         && document_loaded(target, deadline).await;
     let outcome = finish(target, &url, json!({}), loaded).await;
     Ok(with_status(outcome, target, network).await)
+}
+
+/// What Chrome answers `Page.getNavigationHistory` on its error page (a
+/// navigation that failed: `chrome-error://chromewebdata/`), #294.
+const NOT_ACTIVE: &str = "Not attached to an active page";
+
+/// How long a history move from Chrome's error page waits for its
+/// navigation to start: a move without an entry to go to starts none, and
+/// one with an entry starts at once, however slow its server.
+const START_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// [`traverse_and_wait`] from Chrome's error page, whose history Chrome
+/// does not read (#294): the page's own `history.go` moves the tab (as
+/// `navigateToHistoryEntry` would), and a move that starts no navigation
+/// within [`START_WAIT`] had no entry to go to.
+async fn traverse_from_error_page(
+    target: &CdpTarget,
+    network: &Mutex<NetworkState>,
+    step: HistoryStep,
+) -> Result<NavigationOutcome, CallToolError> {
+    // Subscribed first: the move starts before the reply is read.
+    let mut page_events = target.on_domain("Page");
+    let deadline = tokio::time::Instant::now() + LOAD_TIMEOUT;
+    let go = json!({"expression": format!("history.go({})", step.delta())});
+    crate::handler::send_or(target, "Runtime.evaluate", go, "CDP Error").await?;
+    let Some((committed, url)) = navigation_started(&mut page_events).await else {
+        return Err(CallToolError::from_message(step.missing()));
+    };
+    let committed = committed || load_before(&mut page_events, deadline, is_commit).await;
+    let loaded = committed && document_loaded(target, deadline).await;
+    let outcome = finish(target, &url, json!({}), loaded).await;
+    Ok(with_status(outcome, target, network).await)
+}
+
+/// Whether the tab's top frame started a navigation within [`START_WAIT`]
+/// (`Some`): whether that event committed it already, and the URL it
+/// names (empty when it names none).
+async fn navigation_started(events: &mut cdp_browser_lite::EventFilter) -> Option<(bool, String)> {
+    crate::handler::navigation::first_of(events, START_WAIT, |event| {
+        let committed = is_commit(&event);
+        let event = event.ok()?;
+        let starts = matches!(
+            event.method.as_deref(),
+            Some("Page.frameStartedNavigating" | "Page.frameRequestedNavigation")
+        );
+        let params = event.params.filter(|_| committed || starts)?;
+        let url = params["url"].as_str().or(params["frame"]["url"].as_str());
+        Some((committed, url.unwrap_or_default().to_string()))
+    })
+    .await
 }
 
 /// Whether entry `index` of `history` (`Page.getNavigationHistory`) is the
@@ -800,6 +859,105 @@ pub(crate) mod tests {
             reply_text(&reply)
         );
         assert!(body(&reply).get("notes").is_none(), "{}", body(&reply));
+    }
+
+    /// A tab on Chrome's error page (a navigation that failed), whose
+    /// history Chrome cannot read ("Not attached to an active page") until
+    /// the page's `history.go(-1)` moved it to `http://127.0.0.1:8/page`
+    /// (announcing the move and its commit when `moves`).
+    fn error_page_history(
+        mock: &'static cdp_browser_lite::test_support::mock_devtools::MockDevTools,
+        moves: bool,
+    ) {
+        let went = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let read = went.clone();
+        mock.respond_with("Page.getNavigationHistory", move |_| {
+            match read.load(std::sync::atomic::Ordering::SeqCst) {
+                false => {
+                    json!({"error": {"code": -32000, "message": "Not attached to an active page"}})
+                }
+                true => {
+                    let entries = [
+                        (1, "about:blank"),
+                        (2, "http://127.0.0.1:8/page"),
+                        (3, "http://127.0.0.1:9/"),
+                    ]
+                    .map(|(id, url)| json!({"id": id, "url": url}));
+                    json!({"currentIndex": 1, "entries": entries})
+                }
+            }
+        });
+        mock.respond_with("Runtime.evaluate", move |params| {
+            if moves && params["expression"] == "history.go(-1)" {
+                went.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            json!({"result": {"result": {"type": "boolean", "value": true}}})
+        });
+        tokio::spawn(async move {
+            for _ in 0..500 {
+                let sent = mock.commands_named("Runtime.evaluate");
+                let go = sent
+                    .iter()
+                    .find(|c| c.params["expression"] == "history.go(-1)");
+                if let Some(go) = go.filter(|_| moves) {
+                    let session = go.session_id.clone();
+                    let started = json!({"frameId": "F1", "url": "http://127.0.0.1:8/page", "loaderId": "L7", "navigationType": "historyDifferentDocument"});
+                    mock.emit("Page.frameStartedNavigating", started, session.as_deref());
+                    let committed = json!({"frame": {"id": "F1", "loaderId": "L7", "url": "http://127.0.0.1:8/page", "securityOrigin": "", "mimeType": "text/html"}, "type": "Navigation"});
+                    mock.emit("Page.frameNavigated", committed, session.as_deref());
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        });
+    }
+
+    /// #294 (Chrome): on the error page of a navigation that failed,
+    /// Chrome cannot read the tab's history ("Not attached to an active
+    /// page", which `navigate` with `history` returned): the page's own
+    /// history moves the tab, and the reply names the entry reached.
+    #[tokio::test]
+    async fn history_back_from_an_error_page_goes_through_the_page() {
+        // Given a tab on Chrome's error page
+        let mock = spawn_recording_mock().await;
+        error_page_history(mock, true);
+        let handler = mock_handler(mock.http_port);
+        // When it goes back
+        let args = json!({"history": "back"});
+        let reply = NavigateTool::handle(call("navigate", args), &handler)
+            .await
+            .unwrap();
+        // Then the page's history moved it, and the entry reached is named
+        assert!(
+            reply_text(&reply).starts_with("Went back to http://127.0.0.1:8/page."),
+            "{}",
+            reply_text(&reply)
+        );
+        assert!(
+            mock.commands_named("Page.navigateToHistoryEntry")
+                .is_empty()
+        );
+    }
+
+    /// #294 (Chrome): from the error page, a move that starts no navigation
+    /// had no entry to go to: it fails as one whose history says so, at
+    /// once, not after the 30 s load timeout.
+    #[tokio::test]
+    async fn history_back_from_an_error_page_without_an_entry_fails() {
+        // Given a tab on Chrome's error page with nothing to go back to
+        let mock = spawn_recording_mock().await;
+        error_page_history(mock, false);
+        let handler = mock_handler(mock.http_port);
+        // When it goes back
+        let start = std::time::Instant::now();
+        let back = json!({"history": "back"});
+        let error = NavigateTool::handle(call("navigate", back), &handler)
+            .await
+            .unwrap_err()
+            .to_string();
+        // Then it fails saying there is no entry, within the start wait
+        assert_eq!(error, HistoryStep::Back.missing());
+        assert!(start.elapsed() < std::time::Duration::from_secs(3));
     }
 
     /// NAV-09 (#116): on Chrome a blank first entry is the page the tab was

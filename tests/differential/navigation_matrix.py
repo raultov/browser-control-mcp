@@ -6,10 +6,12 @@ and a note for an error status (README, "Same replies on both browsers").
 Each browser names the document's request its own way (Chrome a loader
 id, Firefox a navigation id), and the issues about it were found one way
 at a time: a page holding an `<object>` document (#247), a move in the
-history (#253). Here each way of getting a document must answer the
+history (#253), a move back from the error page of a navigation that
+failed (#294). Here each way of getting a document must answer the
 status the server gave it, with the note from 400 up: a URL, a redirect,
 a reload, a move back or forward (to another document or within the same
-one), and a page holding an `<object>`.
+one, or from a failed navigation's error page), and a page holding an
+`<object>`.
 
 Usage (from the repository root):
     python3 -I tests/differential/navigation_matrix.py [--browser chrome|firefox]
@@ -20,6 +22,7 @@ Exits 1 when a cell fails.
 import argparse
 import json
 import os
+import socket
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -39,6 +42,9 @@ def to(path):
 BACK = {"navigate": {"history": "back"}}
 FORWARD = {"navigate": {"history": "forward"}}
 RELOAD = {"reload": {}}
+# A navigation that fails (nothing listens on the port): Chrome shows its
+# error page.
+FAILED = {"refused": None}
 
 # Each way: the steps (the last one's reply is checked), and the status the
 # server gave the document the tab ends on.
@@ -50,6 +56,7 @@ WAYS = {
     "reload-error": ([to("/status/404"), RELOAD], 404),
     "back": ([to("/basic.html"), to("/second.html"), BACK], 200),
     "back-to-error": ([to("/status/404"), to("/second.html"), BACK], 404),
+    "back-after-a-failed-navigation": ([to("/basic.html"), FAILED, BACK], 200),
     "forward-to-error": ([to("/basic.html"), to("/status/404"), BACK, FORWARD], 404),
     "back-same-document": ([to("/status/404"), PUSH, BACK], 404),
     "forward-same-document": ([to("/status/404"), PUSH, BACK, FORWARD], 404),
@@ -63,12 +70,24 @@ def body_of(reply):
     return json.loads(text[text.find("{"):text.rfind("}") + 1])
 
 
+def refused_url():
+    """A URL of 127.0.0.1 on a port nothing listens on."""
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return "http://127.0.0.1:%d/" % sock.getsockname()[1]
+
+
 def run(server, site, steps):
     """Runs `steps` in a new tab; the last reply's body."""
     server.call("open_tab", {"url": "about:blank"})
     reply = None
     for step in steps:
         (tool, arg), = step.items()
+        if tool == "refused":
+            failed = server.call("navigate", {"url": refused_url()}, timeout=60)
+            if not failed.is_error:
+                raise RuntimeError("navigate to a refused port: " + failed.short(160))
+            continue
         if tool == "navigate" and isinstance(arg, str):
             reply = server.call("navigate", {"url": site.url(arg)}, timeout=60)
         elif tool == "navigate":

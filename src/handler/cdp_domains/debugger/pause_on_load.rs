@@ -103,21 +103,23 @@ async fn load_pause(
              + Unpin
          ),
 ) -> Option<PauseLocation> {
-    use tokio_stream::StreamExt;
-    let waiting = async {
-        let mut injected = Vec::new();
-        while let Some(event) = events.next().await {
-            let Ok(event) = event else { continue };
-            let params = event.params.as_ref();
-            match event.method.as_deref() {
-                Some("Debugger.scriptParsed")
-                    if params.and_then(|p| p["url"].as_str()) == Some(PAUSE_ON_LOAD_URL) =>
-                {
-                    let id = params.and_then(|p| p["scriptId"].as_str());
-                    injected.extend(id.map(str::to_string));
-                }
-                Some("Debugger.paused") => {
-                    let mut at = params.and_then(super::pause_location)?;
+    let mut injected = Vec::new();
+    // The pause, or `None` from the closure for any other event; a pause
+    // without a location ends the wait without one.
+    let paused = crate::handler::navigation::first_of(events, LOAD_PAUSE_WAIT, |event| {
+        let event = event.ok()?;
+        let params = event.params.as_ref();
+        match event.method.as_deref() {
+            Some("Debugger.scriptParsed")
+                if params.and_then(|p| p["url"].as_str()) == Some(PAUSE_ON_LOAD_URL) =>
+            {
+                let id = params.and_then(|p| p["scriptId"].as_str());
+                injected.extend(id.map(str::to_string));
+                None
+            }
+            Some("Debugger.paused") => {
+                let at = params.and_then(super::pause_location);
+                Some(at.map(|mut at| {
                     if at
                         .script_id
                         .as_ref()
@@ -125,17 +127,13 @@ async fn load_pause(
                     {
                         at.url = Some(PAUSE_ON_LOAD_URL.to_string());
                     }
-                    return Some(at);
-                }
-                _ => {}
+                    at
+                }))
             }
+            _ => None,
         }
-        None
-    };
-    tokio::time::timeout(LOAD_PAUSE_WAIT, waiting)
-        .await
-        .ok()
-        .flatten()
+    });
+    paused.await.flatten()
 }
 
 /// pause_on_load's reply: where the page paused (before its scripts, at

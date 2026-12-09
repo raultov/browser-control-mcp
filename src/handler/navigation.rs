@@ -139,6 +139,25 @@ pub(crate) async fn load_before<I>(
         .unwrap_or(false)
 }
 
+/// What `pick` makes of the first of `events` it makes something of,
+/// within `wait`; `None` when none came in time.
+pub(crate) async fn first_of<I, T>(
+    events: &mut (impl tokio_stream::Stream<Item = I> + Unpin),
+    wait: std::time::Duration,
+    mut pick: impl FnMut(I) -> Option<T>,
+) -> Option<T> {
+    use tokio_stream::StreamExt;
+    let first = async {
+        while let Some(event) = events.next().await {
+            if let Some(picked) = pick(event) {
+                return Some(picked);
+            }
+        }
+        None
+    };
+    tokio::time::timeout(wait, first).await.ok().flatten()
+}
+
 /// What a finished navigation reports.
 #[derive(Debug, Default)]
 pub(crate) struct NavigationOutcome {
