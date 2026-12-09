@@ -39,6 +39,26 @@ from a copy of its code: entries describe the differences from that release.
   panel's): neither a console `clear` (#288) nor the console's bound
   removes them, and a report repeated past the 200 kept makes room by
   its own oldest copy, not by another report.
+- `handle_dialog` on Firefox: accepting the `beforeunload` that held a
+  history move (`navigate` with `history`, or the page's
+  `history.back()`) waited 5 s and said no navigation committed, though
+  the tab had moved (#293): Firefox announces no commit for such a move.
+  The move is now also seen in the tab's URL, and the reply names it at
+  once.
+- `click_element` on Firefox: a link or a form's submit button whose
+  navigation met a `beforeunload` failed saying the dialog opened "while
+  running input.releaseActions", though the click happened; it is now
+  noted in a successful reply, as when the dialog opens during the click.
+- Input actions: a dialog that opened after the action's last command
+  answered, before the page was watched to settle, was in no reply, and
+  the watch waited for its limit (Chrome, a `history.back()` meeting a
+  `beforeunload`); it is now noted, once, and a page a dialog blocks is
+  not watched.
+- `tests/differential/leave_matrix.py` leaves a page with a
+  `beforeunload` handler in 8 ways (`navigate`, `reload`, a `history`
+  move back or forward, the page's link, form, `location.href` and
+  `history.back()`): accepting the dialog must name the URL reached.
+  1.4.0 failed 5 on Firefox; all pass on both browsers.
 
 ### Security
 

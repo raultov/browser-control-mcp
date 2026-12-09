@@ -99,25 +99,19 @@ pub(crate) async fn handle_dialog(
     let (_, tab) = session.tab(args.tab_id.as_deref()).await?;
     // Read first: closing it makes Firefox announce it closed.
     let dialog = tab.dialog.lock().await.open.clone();
-    let mut prompt = json!({"context": tab.tab.context_id(), "accept": args.accept});
-    let answer = crate::handler::dialogs::prompt_answer(
-        args.accept,
-        args.prompt_text.as_deref(),
-        dialog.as_ref(),
-    );
-    if let Some(text) = answer {
-        prompt["userText"] = json!(text);
-    }
+    let prompt = prompt_params(&tab.tab, &args, dialog.as_ref());
     let leaving = crate::handler::dialogs::leaving(args.accept, dialog.as_ref());
+    let before = match leaving {
+        true => page::url_now(&tab.tab).await,
+        false => None,
+    };
     // Subscribed first: the navigation can commit before the reply is read.
     let events = tab.tab.on_module("browsingContext");
     let reply = page::command(&tab.tab, "browsingContext.handleUserPrompt", prompt).await;
     tab.dialog.lock().await.open = None;
     match reply {
         Ok(_) if leaving => {
-            // Firefox answers before the navigation commits; a navigation
-            // started meanwhile would cancel it (ISSUE-76).
-            let reached = crate::handler::dialogs::left_to(events, committed_url).await;
+            let reached = left_to(&tab.tab, events, before.as_deref()).await;
             Ok(crate::handler::dialogs::handled_leaving(
                 dialog.as_ref(),
                 reached.as_deref(),
@@ -131,6 +125,39 @@ pub(crate) async fn handle_dialog(
             crate::handler::dialogs::NO_DIALOG,
         )),
         Err(e) => Err(e.into()),
+    }
+}
+
+/// `browsingContext.handleUserPrompt`'s parameters answering `dialog` on
+/// `tab` as `args` say.
+fn prompt_params(
+    tab: &bidi_browser_lite::Tab,
+    args: &crate::handler::cdp_domains::page::handle_dialog::HandleDialogTool,
+    dialog: Option<&crate::handler::dialogs::OpenDialog>,
+) -> Value {
+    let mut prompt = json!({"context": tab.context_id(), "accept": args.accept});
+    let text = args.prompt_text.as_deref();
+    if let Some(text) = crate::handler::dialogs::prompt_answer(args.accept, text, dialog) {
+        prompt["userText"] = json!(text);
+    }
+    prompt
+}
+
+/// The URL `tab` reached once an accepted `beforeunload` let it go (at
+/// URL `before`), within `dialogs::LEAVE_WAIT`: Firefox answers before
+/// the navigation commits, and a navigation started meanwhile would
+/// cancel it (ISSUE-76). A history move commits announcing nothing
+/// (`events`): its URL tells (#293).
+async fn left_to(
+    tab: &bidi_browser_lite::Tab,
+    events: impl tokio_stream::Stream<
+        Item = bidi_browser_lite::BidiResult<bidi_browser_lite::WsResponse>,
+    > + Unpin,
+    before: Option<&str>,
+) -> Option<String> {
+    tokio::select! {
+        reached = crate::handler::dialogs::left_to(events, committed_url) => reached,
+        moved = page::moved_from(tab, before) => Some(moved),
     }
 }
 
@@ -2969,6 +2996,57 @@ mod tests {
             .await
             .unwrap();
         assert!(start.elapsed() < std::time::Duration::from_millis(200));
+        ts::stop(&handler).await;
+    }
+
+    /// #293 (Firefox): a history move a `beforeunload` held commits
+    /// without `browsingContext.navigationCommitted` (nor `load`) once the
+    /// dialog is accepted: the move is seen in the tab's URL instead, and
+    /// the reply names the URL reached at once, not after 5 s.
+    #[tokio::test]
+    async fn accepted_beforeunload_of_a_history_move_names_the_url() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        // Given a tab at http://a/bu with a beforeunload open, which goes
+        // to http://a/first once it is accepted, announcing no commit
+        let mock = MockFirefox::start(false).await.unwrap();
+        let left = std::sync::Arc::new(AtomicBool::new(false));
+        let leaving = left.clone();
+        mock.bidi()
+            .respond_with("browsingContext.handleUserPrompt", move |_| {
+                leaving.store(true, Ordering::SeqCst);
+                json!({})
+            });
+        mock.bidi()
+            .respond_with("browsingContext.getTree", move |_| {
+                let url = match left.load(Ordering::SeqCst) {
+                    true => "http://a/first",
+                    false => "http://a/bu",
+                };
+                json!({"contexts": [{"context": "ctx-0", "url": url, "children": [], "parent": null,
+                "userContext": "default", "originalOpener": null, "clientWindow": "w"}]})
+            });
+        let handler = ts::handler(&mock);
+        let session = handler.firefox(None).await.unwrap();
+        session.browser().await.unwrap();
+        let (_, tab) = session.tab(None).await.unwrap();
+        let open = json!({"context": "ctx-0", "type": "beforeunload", "message": "Leave?", "handler": "ignore"});
+        mock.bidi().emit("browsingContext.userPromptOpened", open);
+        opened(&tab).await;
+        // When it is accepted
+        let start = std::time::Instant::now();
+        let accept = call("handle_dialog", json!({"accept": true}));
+        let reply = handle_dialog(accept, &handler).await.unwrap();
+        // Then the reply names the URL reached, well before the 5 s wait
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(2),
+            "{:?}",
+            start.elapsed()
+        );
+        assert!(
+            ts::text(&reply).contains("The tab navigated to http://a/first."),
+            "{}",
+            ts::text(&reply)
+        );
         ts::stop(&handler).await;
     }
 

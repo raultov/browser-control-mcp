@@ -602,6 +602,8 @@ struct NetworkBefore {
 /// What the tab's page had done before an input action (ISSUE-81).
 struct PageBefore {
     dialog: Arc<Mutex<super::dialogs::DialogState>>,
+    /// Whether a dialog was open: one open after the action is not its.
+    dialog_open: bool,
     file_choosers: u64,
     log: Arc<Mutex<cdp_domains::log::LogState>>,
     same_document: u64,
@@ -614,13 +616,17 @@ impl PageBefore {
         dialog: Arc<Mutex<super::dialogs::DialogState>>,
         log: Arc<Mutex<cdp_domains::log::LogState>>,
     ) -> Self {
-        let file_choosers = dialog.lock().await.file_choosers;
+        let (file_choosers, dialog_open) = {
+            let state = dialog.lock().await;
+            (state.file_choosers, state.open.is_some())
+        };
         let (same_document, uncaught) = {
             let log = log.lock().await;
             (log.same_document, log.uncaught)
         };
         Self {
             dialog,
+            dialog_open,
             file_choosers,
             log,
             same_document,
@@ -628,6 +634,34 @@ impl PageBefore {
         }
     }
 
+    /// The dialog that opened since, if one is open: the page it blocks
+    /// answers nothing, so it is not watched to settle.
+    async fn dialog_since(&self) -> Option<crate::handler::interruption::Interruption> {
+        if self.dialog_open {
+            return None;
+        }
+        let open = self.dialog.lock().await.open.clone()?;
+        Some(crate::handler::interruption::Interruption::Dialog(open))
+    }
+}
+
+/// `dialog` unless `reply` tells it already (the action met it): one that
+/// opened after the action's last command answered, before the page was
+/// watched, was in no reply (a `history.back()` or a link meeting a
+/// `beforeunload`, measured by `tests/differential/leave_matrix.py`).
+fn untold(
+    dialog: crate::handler::interruption::Interruption,
+    reply: &CallToolResult,
+) -> Option<crate::handler::interruption::Interruption> {
+    let note = dialog.note();
+    let told = reply.content.iter().any(|block| match block {
+        rust_mcp_sdk::schema::ContentBlock::TextContent(text) => text.text.contains(&note),
+        _ => false,
+    });
+    (!told).then_some(dialog)
+}
+
+impl PageBefore {
     /// The notes for what the page did since: a file chooser it opened, the
     /// URL it moved to without loading a page, the uncaught errors it
     /// raised.
@@ -1107,24 +1141,19 @@ async fn settled(
     before: NetworkBefore,
     mut result: CallToolResult,
 ) -> CallToolResult {
-    let Some(page) = page_after(handler, before.browser, &before.ids).await else {
-        // The tab may have closed itself (ISSUE-90).
-        let note = closed_after(handler, &before, true).await;
-        append_notes(&mut result, None, note.into_iter());
-        return result;
+    let opened = before.page.dialog_since().await;
+    let page = match opened {
+        Some(_) => None,
+        None => page_after(handler, before.browser, &before.ids).await,
     };
-    let (reacted, interruption) = reaction(handler, &before, &page).await;
+    let Some(page) = page else {
+        return unwatched(handler, &before, opened, result).await;
+    };
+    let (reacted, interruption) = reaction(handler, &before, &page, &result).await;
     // Its page gone (Chrome's `Inspector.detached`): the tab may be closing,
     // which the browser reports a moment later (ISSUE-90).
     let gone = before.page.dialog.lock().await.crashed;
-    let opened = tabs_opened(handler, before.browser, &before.ids, &before.tabs).await;
-    let untracked = untracked_now(handler, before.browser, &before.ids).await;
-    let untracked = untracked_note(before.untracked, untracked);
-    if !opened.is_empty() || untracked.is_some() {
-        // The browser shows the new tab; the agent stays on its tab.
-        front_active(handler, before.browser, &before.ids).await;
-    }
-    let opened = opened_note(&opened);
+    let (opened, untracked) = tab_notes(handler, &before).await;
     let (downloads, begun) = &before.downloads;
     let started = crate::handler::downloads::wait_ended(downloads, *begun, ACTION_WAIT).await;
     let downloaded = crate::handler::downloads::action_note(&started);
@@ -1136,12 +1165,46 @@ async fn settled(
     result
 }
 
+/// The notes for the tabs an action opened, and those the instance could
+/// not track; the agent's tab is brought back to the front when there are
+/// any (the browser shows the new tab).
+async fn tab_notes(
+    handler: &McpHandler,
+    before: &NetworkBefore,
+) -> (Option<String>, Option<String>) {
+    let opened = tabs_opened(handler, before.browser, &before.ids, &before.tabs).await;
+    let untracked = untracked_now(handler, before.browser, &before.ids).await;
+    let untracked = untracked_note(before.untracked, untracked);
+    if !opened.is_empty() || untracked.is_some() {
+        front_active(handler, before.browser, &before.ids).await;
+    }
+    (opened_note(&opened), untracked)
+}
+
+/// `result` of an input action whose page was not watched: it no longer
+/// answers (the tab may have closed itself, ISSUE-90), or a dialog it
+/// `opened` blocks it (that tab did not close; the dialog is noted unless
+/// `result` tells it).
+async fn unwatched(
+    handler: &McpHandler,
+    before: &NetworkBefore,
+    opened: Option<crate::handler::interruption::Interruption>,
+    mut result: CallToolResult,
+) -> CallToolResult {
+    let note = closed_after(handler, before, opened.is_none()).await;
+    let opened = opened.and_then(|dialog| untold(dialog, &result));
+    append_notes(&mut result, opened, note.into_iter());
+    result
+}
+
 /// How the page reacted to the action (its note), and what interrupted it
-/// while it settled, if anything.
+/// while it settled, if anything: also a dialog that opened before the
+/// watch listened, unless `reply` tells it.
 async fn reaction(
     handler: &McpHandler,
     before: &NetworkBefore,
     page: &settle::Page,
+    reply: &CallToolResult,
 ) -> (
     Option<String>,
     Option<crate::handler::interruption::Interruption>,
@@ -1151,7 +1214,11 @@ async fn reaction(
     let watched = settle::settle(page, &before.network, &before.known);
     let watched = tokio::time::timeout(limit, watched);
     match unless_blocked(handler, before, page, watched).await {
-        Ok(reaction) => (reaction.ok().flatten().and_then(|r| r.note()), None),
+        Ok(reaction) => {
+            let opened = before.page.dialog_since().await;
+            let note = reaction.ok().flatten().and_then(|r| r.note());
+            (note, opened.and_then(|dialog| untold(dialog, reply)))
+        }
         // A tab that closed is noted with the tabs closed (ISSUE-90).
         Err(crate::handler::interruption::Interruption::Closed) => (None, None),
         Err(interruption) => (None, Some(interruption)),
@@ -1722,6 +1789,47 @@ The page reacted (the DOM changed) and settled after ",
         let text = reply_text(&reply);
         assert!(text.contains("The page paused in the debugger"), "{text}");
         assert!(text.contains("\"paused\": true"), "{text}");
+        assert!(start.elapsed() < std::time::Duration::from_millis(900));
+    }
+
+    /// tests/differential/leave_matrix.py (Chrome): a dialog that opens
+    /// after the click's last command answered, before the page is watched
+    /// (a `history.back()` meeting a `beforeunload`), was in the tab's
+    /// state but in no reply, and the watch waited for its limit: it is
+    /// noted, once, and the blocked page is not watched.
+    #[tokio::test]
+    async fn a_dialog_opened_before_the_watch_is_noted() {
+        use crate::handler::cdp_domains::tests::{mock_handler, reply_text, spawn_recording_mock};
+        // Given a click whose release opens a beforeunload the press did
+        // not see
+        let mock = spawn_recording_mock().await;
+        let handler = mock_handler(mock.http_port);
+        let session = handler.session(None).await.unwrap();
+        let dialog = session.dialog_state(None).unwrap();
+        mock.respond_with("Input.dispatchMouseEvent", move |params| {
+            if params["type"] == "mouseReleased"
+                && let Ok(mut state) = dialog.try_lock()
+            {
+                let open = serde_json::json!({"type": "beforeunload", "message": "Leave?"});
+                state.open = Some(crate::handler::dialogs::OpenDialog::from_chrome(&open));
+            }
+            serde_json::json!({})
+        });
+        mock.respond_with("Runtime.evaluate", |params| page_reacting(params, 0));
+        // When the element is clicked
+        let start = std::time::Instant::now();
+        let args = serde_json::json!({"selector": "#b"});
+        let reply = call(&handler, params("click_element", args)).await.unwrap();
+        // Then the reply notes the dialog once, and the page was not watched
+        let text = reply_text(&reply);
+        assert_eq!(text.matches("beforeunload dialog").count(), 1, "{text}");
+        assert!(text.contains("\"type\": \"beforeunload\""), "{text}");
+        let watched = mock.commands_named("Runtime.evaluate").iter().any(|c| {
+            c.params["expression"]
+                .to_string()
+                .contains("MutationObserver")
+        });
+        assert!(!watched, "{text}");
         assert!(start.elapsed() < std::time::Duration::from_millis(900));
     }
 

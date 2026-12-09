@@ -358,19 +358,40 @@ fn navigation_error(method: &str, url: &str, error: &BidiError) -> BackendError 
 /// (after redirects; BiDi's reply carries the requested one) and the BiDi
 /// ids of the reply.
 async fn settled(tab: &Tab, browser: Value, requested: &str) -> NavigationOutcome {
-    let params = json!({"root": tab.context_id(), "maxDepth": 0});
-    let tree = command(tab, "browsingContext.getTree", params).await.ok();
-    let url = tree
-        .as_ref()
-        .and_then(|t| t.pointer("/contexts/0/url"))
-        .and_then(Value::as_str)
-        .unwrap_or(requested)
-        .to_string();
+    let url = url_now(tab).await.unwrap_or_else(|| requested.to_string());
     NavigationOutcome {
         url,
         browser,
         notes: Vec::new(),
         status: None,
+    }
+}
+
+/// The URL of the document `tab` shows (`browsingContext.getTree`), if
+/// Firefox tells it.
+pub(crate) async fn url_now(tab: &Tab) -> Option<String> {
+    let params = json!({"root": tab.context_id(), "maxDepth": 0});
+    let tree = command(tab, "browsingContext.getTree", params).await.ok()?;
+    let url = tree.pointer("/contexts/0/url")?.as_str()?;
+    Some(url.to_string())
+}
+
+/// How often [`moved_from`] reads the tab's URL.
+const MOVE_POLL: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// The URL `tab` shows once it is another than `before`: pending for ever
+/// while it is not (or without a `before` to compare with). A history move
+/// a `beforeunload` held commits without `navigationCommitted` once the
+/// dialog is accepted (#293).
+pub(crate) async fn moved_from(tab: &Tab, before: Option<&str>) -> String {
+    let Some(before) = before else {
+        return std::future::pending().await;
+    };
+    loop {
+        tokio::time::sleep(MOVE_POLL).await;
+        if let Some(url) = url_now(tab).await.filter(|url| url != before) {
+            return url;
+        }
     }
 }
 
@@ -1145,13 +1166,26 @@ async fn perform_then(
     }
     let method = "input.releaseActions";
     let send = tab.send_raw_command(method, releasing);
-    match unless_prompt(tab, method, send).await? {
-        Ok(_) => Ok(None),
+    after_release(method, race_prompt(tab, send).await)
+}
+
+/// What releasing the input state (`method`) after actions that happened
+/// says of them: the dialog they opened meanwhile (a link's navigation
+/// meets a `beforeunload` as the button is released), or nothing.
+fn after_release(
+    method: &str,
+    released: Result<bidi_browser_lite::BidiResult<bidi_browser_lite::WsResponse>, Interruption>,
+) -> Result<Option<Interruption>, BackendError> {
+    match released {
+        Err(dialog) => Ok(Some(dialog)),
+        Ok(Ok(_)) => Ok(None),
         // The actions closed their own tab (a click handler calling
         // `window.close()`): they happened, and there is no input state
         // left to release (ISSUE-90).
-        Err(BidiError::ProtocolError { error, .. }) if error == codes::NO_SUCH_FRAME => Ok(None),
-        Err(error) => Err(protocol_error(method, &error)),
+        Ok(Err(BidiError::ProtocolError { error, .. })) if error == codes::NO_SUCH_FRAME => {
+            Ok(None)
+        }
+        Ok(Err(error)) => Err(protocol_error(method, &error)),
     }
 }
 
@@ -1269,6 +1303,32 @@ pub(crate) async fn screenshot(tab: &Tab, req: &ShotRequest<'_>) -> Result<Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// tests/differential/leave_matrix.py (Firefox): a link's navigation
+    /// meets a `beforeunload` as the click releases the input state: the
+    /// click happened, and the dialog it opened is noted, as one opened
+    /// while the actions run ("while running input.releaseActions" failed
+    /// the click). A tab the actions closed is no error either (ISSUE-90).
+    #[test]
+    fn a_dialog_while_releasing_the_input_is_noted() {
+        let method = "input.releaseActions";
+        let open = json!({"type": "beforeunload", "message": "Leave?"});
+        let dialog = Interruption::Dialog(crate::handler::dialogs::OpenDialog::from_firefox(&open));
+        let noted = after_release(method, Err(dialog.clone()));
+        assert!(matches!(noted, Ok(Some(d)) if d == dialog));
+        let gone = BidiError::ProtocolError {
+            error: codes::NO_SUCH_FRAME.into(),
+            message: "Browsing Context with id ctx-0 not found".into(),
+            stacktrace: None,
+        };
+        assert!(matches!(after_release(method, Ok(Err(gone))), Ok(None)));
+        let other = BidiError::ProtocolError {
+            error: "unknown error".into(),
+            message: "boom".into(),
+            stacktrace: None,
+        };
+        assert!(after_release(method, Ok(Err(other))).is_err());
+    }
 
     /// ISSUE-103: a URL Firefox lets no automation open (about:config,
     /// chrome://) is worded for the agent, not as a raw protocol error.
