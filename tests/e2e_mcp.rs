@@ -2523,10 +2523,23 @@ mod e2e {
     ];
 
     /// #288: an issue get_issues listed stays after a console `clear`,
-    /// until get_issues' own.
-    const CONSOLE_CLEAR_CALLS: [PointCall; 5] = [
+    /// until get_issues' own; #292: and after the page logs more messages
+    /// than the console keeps.
+    const CONSOLE_CLEAR_CALLS: [PointCall; 7] = [
         (
             "#288 the blocked script is an issue",
+            "get_issues",
+            r#"{"code": "ContentSecurityPolicy"}"#,
+            "[ContentSecurityPolicyIssue]",
+        ),
+        (
+            "#292 the page logs 1100 messages",
+            "evaluate_js",
+            r#"{"expression": "for (let i = 0; i < 1100; i++) console.log('m' + i); 1"}"#,
+            "",
+        ),
+        (
+            "#292 the issue stays",
             "get_issues",
             r#"{"code": "ContentSecurityPolicy"}"#,
             "[ContentSecurityPolicyIssue]",

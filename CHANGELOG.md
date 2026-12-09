@@ -32,6 +32,13 @@ from a copy of its code: entries describe the differences from that release.
   `tests/differential/frame_point_matrix.py` puts such a frame under a
   point in 15 places: 1.4.0 failed 6 on Firefox; all pass on both
   browsers.
+- `get_issues` on Firefox: an issue was no longer listed once the page
+  logged 1000 more console messages (#292), since Firefox's issues were
+  read from the console, which keeps its newest 1000. They are now kept
+  apart from the console as they come (as Chrome keeps its Issues
+  panel's): neither a console `clear` (#288) nor the console's bound
+  removes them, and a report repeated past the 200 kept makes room by
+  its own oldest copy, not by another report.
 
 ### Security
 
