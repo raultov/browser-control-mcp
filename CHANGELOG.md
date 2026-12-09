@@ -8,6 +8,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 `browser-control-mcp` is the successor of `chrome-debug-mcp` 1.5.6 and starts
 from a copy of its code: entries describe the differences from that release.
 
+## [Unreleased]
+
+### Security
+
+- Dependencies with known advisories are updated to their fixed patch
+  releases (#296): `serde_json` 1.0.157 (RUSTSEC-2026-0649, -0650 and
+  -0659; `Cargo.toml` now asks for at least 1.0.157, so a `cargo install`
+  without the lock file gets it too), `rustls-webpki` 0.103.16 and
+  `webpki-root-certs` 1.0.10 (CVE-2026-111943), and `rustix` 1.1.6
+  (RUSTSEC-2026-0486). No other package of `Cargo.lock` changes.
+
 ## [1.4.0] - 2026-12-08
 
 The issues filed against 1.3.1 (#286 to #289). On Chrome, a debugger
