@@ -54,6 +54,10 @@ from a copy of its code: entries describe the differences from that release.
   the watch waited for its limit (Chrome, a `history.back()` meeting a
   `beforeunload`); it is now noted, once, and a page a dialog blocks is
   not watched.
+- Input actions on Chrome: once `close_tab` closed the last tab, each
+  input action in a tab opened afterwards waited 2 s for Chrome to
+  announce that tab, which it never does on the same connection (target
+  discovery was on already); a tab registered is no longer awaited.
 - `tests/differential/leave_matrix.py` leaves a page with a
   `beforeunload` handler in 8 ways (`navigate`, `reload`, a `history`
   move back or forward, the page's link, form, `location.href` and

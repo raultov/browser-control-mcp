@@ -130,7 +130,13 @@ impl TabRegistry {
             tracing::warn!(pages = before.len(), "more open pages than are remembered");
         }
         self.preexisting = before.into_iter().take(MAX_KNOWN_PAGES).collect();
-        self.replay_pending = announced.into_iter().take(MAX_KNOWN_PAGES).collect();
+        // Those registered already (by open_tab) need no announcement.
+        let registered: HashSet<&str> = self.tabs.values().map(|e| e.tab.target_id()).collect();
+        self.replay_pending = announced
+            .into_iter()
+            .filter(|page| !registered.contains(page.as_str()))
+            .take(MAX_KNOWN_PAGES)
+            .collect();
         self.listing = false;
     }
 
@@ -213,6 +219,10 @@ impl TabRegistry {
         enable_webmcp: bool,
     ) -> Result<TabId, String> {
         let NewTab { label, url } = info;
+        // A page registered needs no announcement: on a browser connection
+        // whose discovery was on before the listener started (the last tab
+        // closed), Chrome replays none, and every action waited for it.
+        self.replayed(tab.target_id());
         // `open_tab` and the `Target.targetCreated` listener race to register
         // the same target: the second one gets the existing id.
         let existing = self
@@ -416,6 +426,37 @@ mod tests {
         registry.remove_tab("tab-1");
         // Then tab-4 becomes active
         assert_eq!(registry.active_tab_id.as_deref(), Some("tab-4"));
+    }
+
+    /// A page registered as a tab (by `open_tab`) needs no announcement:
+    /// once the last tab closed, a new lifecycle listener on the browser
+    /// connection, whose target discovery was already on, waited for a
+    /// replay Chrome never sends, and every input action then waited 2 s
+    /// for it (measured on Chrome 158 with open_tab, click_element and
+    /// close_tab).
+    #[tokio::test]
+    async fn a_registered_page_is_no_longer_awaited() {
+        // Given a page the lifecycle listener awaits Chrome's announcement of
+        let port = crate::handler::cdp_domains::tests::spawn_mock_chrome_server().await;
+        let address = format!("127.0.0.1:{port}");
+        let timeout = std::time::Duration::from_secs(5);
+        let browser = cdp_browser_lite::BrowserClient::connect(&address, timeout)
+            .await
+            .unwrap();
+        let tab = browser.new_tab("about:blank").await.unwrap();
+        let page = tab.target_id().to_string();
+        let mut registry = TabRegistry::new(16);
+        registry.set_preexisting(vec![page.clone()], vec![page.clone()]);
+        assert!(registry.discovering());
+        // When open_tab registers it
+        registry
+            .register_tab(tab, NewTab::new(None, "about:blank"), false)
+            .unwrap();
+        // Then nothing awaits it
+        assert!(!registry.discovering());
+        // And one registered before the listener lists it is not awaited
+        registry.set_preexisting(vec![page.clone()], vec![page]);
+        assert!(!registry.discovering());
     }
 
     /// #273: a tab's ref numbering lives as long as the tab. The tables of
