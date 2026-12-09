@@ -570,7 +570,7 @@ pub(crate) async fn click_element(
     handler: &McpHandler,
 ) -> ToolResult {
     let args: ClickElementTool = parse_args(params)?;
-    let options = args.options()?;
+    let options = args.options(handler.flags.local)?;
     let aim = args.aim()?;
     let ids = ids(&args.instance_id, &args.tab_id);
     on_input(handler, ids, aim.selector(), async |on| match aim {
@@ -2338,6 +2338,36 @@ mod tests {
             (&json!("viewport"), &json!(5), &json!(7))
         );
         ts::stop(&handler).await;
+    }
+
+    /// #297 (Firefox): the back and forward mouse buttons are WebDriver's
+    /// buttons 3 and 4 (the page gets button 3 and 4, measured on Firefox
+    /// 162), pressed and released in the click's pointer actions.
+    #[tokio::test]
+    async fn side_buttons_are_webdriver_buttons_3_and_4() {
+        for (button, number) in [("back", 3), ("forward", 4)] {
+            let mock = MockFirefox::start(false).await.unwrap();
+            page_with_button(&mock);
+            let handler = ts::handler(&mock);
+            let args = json!({"selector": "#go", "button": button});
+            click_element(call("click_element", args), &handler)
+                .await
+                .unwrap();
+            let performed = mock.bidi().commands_named("input.performActions");
+            let pressed: Vec<&Value> = performed
+                .iter()
+                .flat_map(|c| {
+                    c.params["actions"][0]["actions"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                })
+                .filter(|a| a["type"] == "pointerDown" || a["type"] == "pointerUp")
+                .map(|a| &a["button"])
+                .collect();
+            assert_eq!(pressed, [&json!(number), &json!(number)], "{button}");
+            ts::stop(&handler).await;
+        }
     }
 
     /// Of each evaluation the mock received, whether it looked for the frame

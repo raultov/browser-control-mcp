@@ -176,6 +176,12 @@ pub enum MouseButton {
     /// The wheel button.
     #[serde(rename = "middle")]
     Middle,
+    /// The back side button (X1): the page's button 3 (#297).
+    #[serde(rename = "back")]
+    Back,
+    /// The forward side button (X2): the page's button 4 (#297).
+    #[serde(rename = "forward")]
+    Forward,
 }
 
 impl MouseButton {
@@ -185,6 +191,8 @@ impl MouseButton {
             Self::Left => "left",
             Self::Right => "right",
             Self::Middle => "middle",
+            Self::Back => "back",
+            Self::Forward => "forward",
         }
     }
 
@@ -194,7 +202,16 @@ impl MouseButton {
             Self::Left => 0,
             Self::Middle => 1,
             Self::Right => 2,
+            Self::Back => 3,
+            Self::Forward => 4,
         }
+    }
+
+    /// Whether its click moves the tab in its history on Chrome (when the
+    /// page does not cancel its `mouseup`, measured on Chrome 158; Firefox
+    /// 162 moves it not).
+    pub(crate) fn moves_history(self) -> bool {
+        matches!(self, Self::Back | Self::Forward)
     }
 }
 

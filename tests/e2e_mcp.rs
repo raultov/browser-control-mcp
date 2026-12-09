@@ -151,6 +151,13 @@ mod e2e {
         for (const t of ['mousemove', 'mousedown', 'mouseup', 'click']) document.getElementById('c').addEventListener(t, \
         e => __ev.push(t + ':' + e.offsetX + ',' + e.offsetY + ':' + e.isTrusted + (e.shiftKey ? ':shift' : '')));</script>";
 
+    /// #297: a target logging the mouse events it gets with their button
+    /// and whether they are trusted; its `mouseup` is cancelled, so a side
+    /// button does not move Chrome's tab in its history.
+    const SIDE297: &str = "<!doctype html><title>side297</title><div id=\"s\" style=\"width: 200px; height: 100px\">side</div>\
+        <script>window.__ev = []; for (const t of ['mousedown', 'mouseup', 'auxclick']) document.getElementById('s').addEventListener(t, \
+        e => { __ev.push(t + ':' + e.button + ':' + e.isTrusted); if (t === 'mouseup') e.preventDefault(); });</script>";
+
     /// #285: file inputs reached through their `<label>`: by `for` (the
     /// input hidden), by wrapping it, a disabled one, and a label of a
     /// text field.
@@ -211,7 +218,7 @@ mod e2e {
         document.getElementById('s').attachShadow({mode: 'open'}).innerHTML = '<div aria-hidden=\"true\"><slot></slot></div>';</script>";
 
     /// The pages served as they are (by path prefix): content type, body.
-    const PAGES: [(&str, &str, &str); 17] = [
+    const PAGES: [(&str, &str, &str); 18] = [
         ("/data.csv", "text/csv", "a,b\n1,2\n"),
         (
             "/object247.html",
@@ -230,6 +237,7 @@ mod e2e {
         ("/forms85.html", "text/html", FORMS85),
         ("/upload285.html", "text/html", UPLOAD285),
         ("/canvas284.html", "text/html", CANVAS284),
+        ("/side297.html", "text/html", SIDE297),
         (
             "/close90.html",
             "text/html",
@@ -2589,7 +2597,42 @@ mod e2e {
         ),
     ];
 
-    /// #286, #287, #288, each in a tab of its own.
+    /// #297: the back and forward mouse buttons reach the page as trusted
+    /// events with button 3 and 4, on both browsers, and click once.
+    const SIDE_BUTTON_CALLS: [PointCall; 5] = [
+        (
+            "#297 click with the back button",
+            "click_element",
+            r##"{"selector": "#s", "button": "back"}"##,
+            "Successfully clicked (back button) on element '#s'",
+        ),
+        (
+            "#297 the page got button 3",
+            "evaluate_js",
+            r#"{"expression": "__ev.join(' ')"}"#,
+            "mousedown:3:true mouseup:3:true auxclick:3:true",
+        ),
+        (
+            "#297 click with the forward button",
+            "click_element",
+            r##"{"selector": "#s", "button": "forward"}"##,
+            "Successfully clicked (forward button) on element '#s'",
+        ),
+        (
+            "#297 the page got button 4",
+            "evaluate_js",
+            r#"{"expression": "__ev.slice(3).join(' ')"}"#,
+            "mousedown:4:true mouseup:4:true auxclick:4:true",
+        ),
+        (
+            "#297 a side button clicks once",
+            "click_element",
+            r##"{"selector": "#s", "button": "back", "click_count": 2}"##,
+            "!click_count must be 1 with the back and forward buttons",
+        ),
+    ];
+
+    /// #286, #287, #288, #297, each in a tab of its own.
     fn frame_issue_audit_steps(instance: &str, base: &str) -> Vec<Step> {
         [
             own_tab_steps(
@@ -2621,6 +2664,16 @@ mod e2e {
                     "#286 close its tab",
                 ),
                 &AUDIT_HIDDEN_CALLS,
+            ),
+            own_tab_steps(
+                instance,
+                base,
+                (
+                    "#297 a target of side buttons",
+                    "/side297.html",
+                    "#297 close its tab",
+                ),
+                &SIDE_BUTTON_CALLS,
             ),
         ]
         .concat()

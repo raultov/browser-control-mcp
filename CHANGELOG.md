@@ -10,6 +10,18 @@ from a copy of its code: entries describe the differences from that release.
 
 ## [Unreleased]
 
+### Added
+
+- `click_element` takes the side mouse buttons, `button: "back"` and
+  `"forward"` (#297): the page gets trusted `mousedown`, `mouseup` and
+  `auxclick` with button 3 and 4 (CDP's `back` and `forward` buttons,
+  WebDriver's 3 and 4), measured on Chrome 158 and Firefox 162. On
+  Chrome their click also moves the tab in its history unless the page
+  cancels its `mouseup`; on Firefox it does not. They click once
+  (`click_count` over 1 is refused), and `--local` refuses them, since
+  the page a history move reaches is not checked there: `navigate` with
+  `history` is the way. `make e2e` checks both buttons on both browsers.
+
 ### Fixed
 
 - `audit_page` contrast: a layer painted in an open shadow root was not

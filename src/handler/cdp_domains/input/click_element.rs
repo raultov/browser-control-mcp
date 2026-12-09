@@ -25,7 +25,7 @@ pub struct ClickElementTool {
     pub x: Option<i32>,
     /// With x.
     pub y: Option<i32>,
-    /// Mouse button ('right' opens context menus). Default: 'left'.
+    /// 'right': context menu. Default: 'left'.
     pub button: Option<MouseButton>,
     /// 1, 2 (double click) or 3. Default: 1.
     pub click_count: Option<u8>,
@@ -74,17 +74,31 @@ impl ClickOptions {
     }
 }
 
+/// Why `--local` refuses the side buttons (#297).
+const SIDE_BUTTON_LOCAL: &str = "The back and forward mouse buttons are refused with --local: on Chrome their click moves the tab in its history, to a page --local does not check. To move in the history, use navigate with history 'back' or 'forward', which checks where it lands.";
+
 impl ClickElementTool {
-    /// The click asked for, or why it makes no sense.
-    pub(crate) fn options(&self) -> Result<ClickOptions, CallToolError> {
+    /// The click asked for, or why it makes no sense: a side button
+    /// clicks once, and not with `local` (`--local`, see
+    /// [`SIDE_BUTTON_LOCAL`]). Read before any input.
+    pub(crate) fn options(&self, local: bool) -> Result<ClickOptions, CallToolError> {
         let count = self.click_count.unwrap_or(1);
         if !(1..=3).contains(&count) {
             return Err(CallToolError::from_message(format!(
                 "click_count must be 1, 2 or 3, got {count}"
             )));
         }
+        let button = self.button.unwrap_or_default();
+        if button.moves_history() && count > 1 {
+            return Err(CallToolError::from_message(format!(
+                "click_count must be 1 with the back and forward buttons, got {count}"
+            )));
+        }
+        if button.moves_history() && local {
+            return Err(CallToolError::from_message(SIDE_BUTTON_LOCAL));
+        }
         Ok(ClickOptions {
-            button: self.button.unwrap_or_default(),
+            button,
             count,
             modifiers: self.modifiers.clone().unwrap_or_default(),
         })
@@ -100,7 +114,7 @@ impl ClickElementTool {
         handler: &McpHandler,
     ) -> Result<CallToolResult, CallToolError> {
         let args: Self = crate::handler::parse_args(params)?;
-        let options = args.options()?;
+        let options = args.options(handler.flags.local)?;
         let aim = args.aim()?;
         let (instance_id, tab_id) = (args.instance_id.clone(), args.tab_id.clone());
         let target =
@@ -949,10 +963,67 @@ mod tests {
         let error =
             serde_json::from_value::<ClickElementTool>(json!({"selector": "#b", "click_count": 4}))
                 .unwrap()
-                .options()
+                .options(false)
                 .unwrap_err()
                 .to_string();
         assert_eq!(error, "click_count must be 1, 2 or 3, got 4");
+    }
+
+    /// #297 (Chrome): the back and forward mouse buttons (X1, X2) are
+    /// Chrome's `back` and `forward` buttons (the page gets button 3 and 4,
+    /// measured on Chrome 158), pressed and released once.
+    #[tokio::test]
+    async fn side_buttons_reach_the_mouse_events() {
+        let mock = page_answering(json!({"status": "ok", "x": 16, "y": 497})).await;
+        let handler = crate::handler::cdp_domains::tests::mock_handler(mock.http_port);
+        let args = json!({"selector": "#b", "button": "back"});
+        let params = crate::handler::cdp_domains::tests::call("click_element", args);
+        let reply = ClickElementTool::handle(params, &handler).await.unwrap();
+        let text = crate::handler::cdp_domains::tests::reply_text(&reply);
+        assert_eq!(
+            text,
+            "Successfully clicked (back button) on element '#b' at coordinates (16, 497)"
+        );
+        let buttons: Vec<Value> = mock
+            .commands_named("Input.dispatchMouseEvent")
+            .iter()
+            .filter(|c| c.params["type"] != "mouseMoved")
+            .map(|c| c.params["button"].clone())
+            .collect();
+        assert_eq!(buttons, [json!("back"), json!("back")]);
+    }
+
+    /// #297: a side button clicks once, and not with --local: on Chrome
+    /// its click moves the tab in its history, to a page --local does not
+    /// check (navigate with history checks it). Both are refused before
+    /// any input.
+    #[tokio::test]
+    async fn side_buttons_click_once_and_not_with_local() {
+        let tool = |args: Value| serde_json::from_value::<ClickElementTool>(args).unwrap();
+        let twice = json!({"selector": "#b", "button": "forward", "click_count": 2});
+        let error = tool(twice).options(false).unwrap_err().to_string();
+        assert_eq!(
+            error,
+            "click_count must be 1 with the back and forward buttons, got 2"
+        );
+        let back = json!({"selector": "#b", "button": "back"});
+        let error = tool(back.clone()).options(true).unwrap_err().to_string();
+        assert!(
+            error.contains("--local") && error.contains("navigate with history"),
+            "{error}"
+        );
+        assert!(
+            tool(json!({"selector": "#b", "button": "right"}))
+                .options(true)
+                .is_ok()
+        );
+        // And nothing reaches the page
+        let mock = page_answering(json!({"status": "ok", "x": 16, "y": 497})).await;
+        let mut handler = crate::handler::cdp_domains::tests::mock_handler(mock.http_port);
+        handler.flags.local = true;
+        let params = crate::handler::cdp_domains::tests::call("click_element", back);
+        assert!(ClickElementTool::handle(params, &handler).await.is_err());
+        assert!(mock.commands_named("Input.dispatchMouseEvent").is_empty());
     }
 
     /// ISSUE-11: a click a dialog or a pause interrupted is a success (the
