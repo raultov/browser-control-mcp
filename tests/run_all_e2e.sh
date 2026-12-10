@@ -57,6 +57,8 @@ status=$?
 # aborted routes, and the tab's emulation and offline switch) must work in
 # every kind of target a tab has, listed once (target_matrix.py), every
 # way a request ends must be listed once, saying how (outcome_matrix.py),
+# a request still listed must give its bodies by its id after the tab
+# navigated, or say why not (body_matrix.py),
 # every kind of value evaluate_js returns must have the JSON form the page's
 # own JSON.stringify gives, or be described (value_matrix.py), and so must
 # what evaluate_on_call_frame returns in a paused frame (--paused),
@@ -85,7 +87,8 @@ status=$?
 visible=()
 [ "${E2E_VISIBLE:-0}" = 1 ] && visible=(--visible)
 for check in "fuzz_tla.py:top-level await" "ws_matrix.py:WebSocket closes" "target_matrix.py:target matrix" \
-    "outcome_matrix.py:request outcomes" "value_matrix.py:evaluated values" \
+    "outcome_matrix.py:request outcomes" "body_matrix.py:request bodies" \
+    "value_matrix.py:evaluated values" \
     "value_matrix.py --paused:values in a paused frame" \
     "navigation_matrix.py:navigation status" \
     "eval_navigation_matrix.py:navigation while evaluating" \

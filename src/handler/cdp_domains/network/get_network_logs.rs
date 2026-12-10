@@ -157,6 +157,7 @@ impl GetNetworkLogsTool {
         if args.wants_bodies() {
             let loading =
                 fetch_bodies(&target, &mut snapshot.requests, &snapshot.current_ids).await;
+            note_earlier_bodies(&mut snapshot.requests, &snapshot.current_ids);
             notes.extend(still_loading_note(loading));
         }
         args.finish(snapshot, notes)
@@ -470,15 +471,39 @@ const BODY_MAX_CHARS: usize = 64_000;
 /// response finished, so this only bounds a browser that does not answer.
 pub(crate) const BODY_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// Whether the body of `request` (`id`) is asked for: an answered request
-/// of the current navigation, finished loading, without a body yet, and
-/// not over [`BODY_LIMIT`].
+/// Whether the body of `request` (`id`) is asked for on Chrome: one of
+/// the current navigation's that [`body_wanted`] (Chrome keeps no body of
+/// an earlier one, see [`EARLIER_BODY`]).
 pub(crate) fn wants_body(id: &str, request: &NetworkRequest, current: &HashSet<String>) -> bool {
-    current.contains(id)
-        && request.response_status.is_some()
+    current.contains(id) && body_wanted(request)
+}
+
+/// Whether the body of `request` is asked for, if the browser keeps it: an
+/// answered request, finished loading, without a body yet, and not over
+/// [`BODY_LIMIT`].
+pub(crate) fn body_wanted(request: &NetworkRequest) -> bool {
+    request.response_status.is_some()
         && request.finished
         && request.response_body.is_none()
         && body_size(request).is_none_or(|length| length <= BODY_LIMIT)
+}
+
+/// Why a request of an earlier navigation has no response body on Chrome:
+/// Chrome drops them when the tab navigates (`Network.getResponseBody`
+/// then finds no resource, measured on Chrome 158). Firefox keeps them
+/// (#301).
+pub(crate) const EARLIER_BODY: &str =
+    "Chrome keeps no response body of the tab's earlier navigations";
+
+/// Notes [`EARLIER_BODY`] on the requests of `requests` outside `current`
+/// whose body Chrome would have been asked for ([`body_wanted`]).
+fn note_earlier_bodies(requests: &mut Requests, current: &HashSet<String>) {
+    let earlier = requests
+        .iter_mut()
+        .filter(|(id, request)| !current.contains(*id) && body_wanted(request));
+    for (_, request) in earlier {
+        request.response_body_omitted = Some(EARLIER_BODY.to_string());
+    }
 }
 
 /// How many answered requests of the current navigation are still loading
@@ -1092,6 +1117,40 @@ mod tests {
         assert_eq!(
             output["big"]["response_body_omitted"],
             "2500000 bytes, over the 2000000-byte limit of get_network_logs"
+        );
+    }
+
+    /// #301 (Chrome): Chrome keeps no response body of a tab's earlier
+    /// navigations ("No resource with given identifier found", measured on
+    /// Chrome 158): such a request says why its body is missing, instead
+    /// of a bare null; one of the current navigation, still loading, or
+    /// with its body, says nothing.
+    #[test]
+    fn earlier_navigations_say_why_their_body_is_missing() {
+        // Given an answered request of an earlier navigation, and others
+        let old = answered(json!({}), None);
+        let loading = NetworkRequest {
+            finished: false,
+            ..old.clone()
+        };
+        let with_body = NetworkRequest {
+            response_body: Some("ok".into()),
+            ..old.clone()
+        };
+        let mut requests = HashMap::from([
+            ("old".to_string(), old.clone()),
+            ("current".to_string(), old),
+            ("loading".to_string(), loading),
+            ("kept".to_string(), with_body),
+        ]);
+        // When the missing bodies are noted
+        note_earlier_bodies(&mut requests, &HashSet::from(["current".to_string()]));
+        // Then only the earlier navigation's answered request says why
+        let noted = |id: &str| requests[id].response_body_omitted.clone();
+        assert_eq!(noted("old").as_deref(), Some(EARLIER_BODY));
+        assert_eq!(
+            (noted("current"), noted("loading"), noted("kept")),
+            (None, None, None)
         );
     }
 

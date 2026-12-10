@@ -1105,24 +1105,25 @@ fn frames_note(has_debugger: bool) -> &'static str {
     }
 }
 
-/// Response bodies of the requests `get_network_logs::wants_body` picks
-/// (spike H11), and request bodies of the current navigation's requests
-/// that have one (ISSUE-78); how many are still loading (Firefox answers
-/// `network.getData` for those only once they end).
+/// Response bodies of the requests `get_network_logs::body_wanted` picks
+/// (spike H11), and request bodies of the requests that have one
+/// (ISSUE-78), of every navigation listed: Firefox keeps them across
+/// navigations (#301: they were asked for the current one's only, and
+/// Chrome reports a request's body with the request); how many are still
+/// loading (Firefox answers `network.getData` for those only once they
+/// end).
 async fn fetch_bodies(
     tab: &bidi_browser_lite::Tab,
     snapshot: &mut get_network_logs::NetworkSnapshot,
 ) -> usize {
-    let current = &snapshot.current_ids;
-    let loading = get_network_logs::still_loading(&snapshot.requests, current);
+    let loading = get_network_logs::still_loading(&snapshot.requests, &snapshot.current_ids);
     for (id, request) in snapshot.requests.iter_mut() {
-        let sent = current.contains(id) && request.has_request_body;
-        if sent && request.request_post_data.is_none() {
+        if request.has_request_body && request.request_post_data.is_none() {
             let (body, encoding) = get_data(tab, id, "request").await.unzip();
             request.request_post_data = body;
             request.request_post_data_encoding = encoding.flatten();
         }
-        if get_network_logs::wants_body(id, request, current) {
+        if get_network_logs::body_wanted(request) {
             let (body, encoding) = get_data(tab, id, "response").await.unzip();
             request.response_body = body;
             request.response_body_encoding = encoding.flatten();
@@ -3718,6 +3719,39 @@ mod tests {
                 .get("request_post_data")
                 .is_none_or(Value::is_null)
         );
+        ts::stop(&handler).await;
+    }
+
+    /// #301 (Firefox): a request of an earlier navigation still listed
+    /// gives its bodies, request and response: Firefox keeps them across
+    /// navigations (measured on Firefox 162, same site and another), and
+    /// they were asked for the current navigation's requests only.
+    #[tokio::test]
+    async fn an_earlier_navigations_request_gives_its_bodies() {
+        // Given an answered POST with a body, then a navigation
+        let mock = MockFirefox::start(false).await.unwrap();
+        mock.bidi().respond_with("network.getData", kept_body);
+        let handler = ts::handler(&mock);
+        let session = handler.firefox(None).await.unwrap();
+        let (_, tab) = session.tab(None).await.unwrap();
+        {
+            let mut network = tab.network.lock().await;
+            let request = json!({"request": "TXT", "url": "http://a/echo", "method": "POST", "headers": [], "bodySize": 7});
+            let answer = json!({"request": request, "response": {"status": 200, "headers": []}});
+            let sent = json!({"request": request});
+            super::super::pump::on_network("network.beforeRequestSent", &sent, &mut network);
+            super::super::pump::on_network("network.responseCompleted", &answer, &mut network);
+            network.split_after_navigation(None);
+        }
+        // When get_network_logs reads it by its id
+        let args = json!({"request_id": "TXT", "include_sensitive_headers": true});
+        let reply = network_logs(call("get_network_logs", args), &handler)
+            .await
+            .unwrap();
+        // Then both bodies were asked for, and are in the reply
+        let one = ts::json_of(&reply);
+        assert_eq!(one["request_post_data"], "{\"a\":1}", "{one}");
+        assert_eq!(one["response_body"], "ok", "{one}");
         ts::stop(&handler).await;
     }
 

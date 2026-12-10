@@ -12,6 +12,16 @@ from a copy of its code: entries describe the differences from that release.
 
 ### Fixed
 
+- `get_network_logs` with `request_id` on Firefox: a request of an
+  earlier navigation, still listed, gave no request body (#301), and on
+  both browsers no response body, with no reason. Firefox keeps both
+  across navigations (measured on Firefox 162, same site and another),
+  and the server asked for the current navigation's only: it now asks
+  for every listed request's. Chrome drops a tab's response bodies when
+  it navigates (measured on Chrome 158), and such a request now says so
+  in `response_body_omitted`. The new `body_matrix.py` reads a POST by
+  its id on its page and after one, two and a cross-site navigation:
+  1.5.0 failed 6 of 8 cells on each browser; all pass on both.
 - `get_console_logs` and `get_issues` on Firefox: a message whose first
   copy a `clear` had removed came back when the other feed's copy came
   (BiDi's and the debugger's, which the first log call on a tab starts
