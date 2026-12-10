@@ -656,7 +656,8 @@ pub(crate) async fn finish(
 /// when the document asks for HTTP authentication (a 401 with a
 /// challenge), as `navigate` fails on Chrome's
 /// `ERR_INVALID_AUTH_CREDENTIALS`: Chrome reloads such a page, or moves
-/// back to it, without an error (#295).
+/// back to it, without an error (#295); and when its request failed
+/// ([`failed_document`]), as `navigate` fails on Chrome's `errorText`.
 pub(crate) async fn with_status(
     outcome: NavigationOutcome,
     target: &CdpTarget,
@@ -667,11 +668,31 @@ pub(crate) async fn with_status(
         None => main_loader(target).await,
     };
     let document = document_response(network, loader.as_deref(), &outcome.url).await;
+    if document.is_none()
+        && let Some(error) = failed_document(network, loader.as_deref()).await
+    {
+        return Err(navigation_failed(&error, &outcome.url));
+    }
     if let Some(challenge) = document.as_ref().and_then(challenge_of) {
         let reason = crate::handler::navigation::auth_required(Some(challenge));
         return Err(navigation_failed(&reason, &outcome.url));
     }
     Ok(outcome.with_status(document.and_then(|d| d.response_status)))
+}
+
+/// The network error of the document request `loader` of the tab's log
+/// when it failed without an answer: Chrome reloads a page, or moves to an
+/// entry, whose server does not answer without an error of its own, and
+/// shows its error page (a move onto a failed navigation said "Went
+/// forward", measured on Chrome 158).
+async fn failed_document(network: &Mutex<NetworkState>, loader: Option<&str>) -> Option<String> {
+    let network = network.lock().await;
+    let request = network.document(loader?)?;
+    request
+        .response_status
+        .is_none()
+        .then(|| request.error.clone())
+        .flatten()
 }
 
 /// The `WWW-Authenticate` challenges of `document` when it is a 401 one of
@@ -937,6 +958,52 @@ pub(crate) mod tests {
             mock,
             "Page.navigateToHistoryEntry",
             vec![("Page.frameNavigated", committed)],
+        );
+    }
+
+    /// Chrome: a move onto the entry of a navigation whose server does not
+    /// answer fails as `navigate` does, naming the network error: Chrome
+    /// moves there without an error of its own and shows its error page
+    /// (it said "Went forward", measured on Chrome 158).
+    #[tokio::test]
+    async fn a_move_onto_a_failing_entry_fails() {
+        // Given a tab whose next entry's server refuses connections
+        let mock = spawn_recording_mock().await;
+        history_of(
+            mock,
+            0,
+            ["http://127.0.0.1:8/one", "http://127.0.0.1:9/two"],
+        );
+        mock.respond_with(
+            "Page.getFrameTree",
+            |_| json!({"frameTree": {"frame": {"id": "F1", "loaderId": "L7"}}}),
+        );
+        let url = "http://127.0.0.1:9/two";
+        fire_events_after(
+            mock,
+            "Page.navigateToHistoryEntry",
+            vec![
+                (
+                    "Network.requestWillBeSent",
+                    json!({"requestId": "L7", "loaderId": "L7", "type": "Document", "request": {"url": url, "method": "GET", "headers": {}}}),
+                ),
+                (
+                    "Network.loadingFailed",
+                    json!({"requestId": "L7", "errorText": "net::ERR_CONNECTION_REFUSED", "canceled": false}),
+                ),
+            ],
+        );
+        let handler = mock_handler(mock.http_port);
+        // When it goes forward
+        let forward = json!({"history": "forward"});
+        let error = NavigateTool::handle(call("navigate", forward), &handler)
+            .await
+            .unwrap_err()
+            .to_string();
+        // Then it fails with the network error and the entry's URL
+        assert_eq!(
+            error,
+            format!("Navigation failed: net::ERR_CONNECTION_REFUSED ({url})")
         );
     }
 

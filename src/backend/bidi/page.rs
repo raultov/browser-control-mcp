@@ -224,6 +224,7 @@ pub(crate) async fn traverse(
     let deadline = tokio::time::Instant::now() + LOAD_TIMEOUT;
     // Subscribed first: Firefox answers once the entry is committed.
     let mut events = tab.on_module("browsingContext");
+    let mut requests = tab.on_module("network");
     let method = "browsingContext.traverseHistory";
     let params = json!({"context": tab.context_id(), "delta": step.delta()});
     unless_prompt(tab, method, tab.send_raw_command(method, params))
@@ -234,6 +235,9 @@ pub(crate) async fn traverse(
             }
             other => protocol_error(method, &other),
         })?;
+    if let Some(failed) = document_failed(&mut requests).await {
+        return Err(failed);
+    }
     let loaded = tokio::time::timeout_at(deadline, evaluate(tab, crate::util::js::LOADED)).await;
     // Its id names the document's request, whose status the reply gives (#253).
     let browser = match navigation_seen(&mut events).await {
@@ -245,6 +249,46 @@ pub(crate) async fn traverse(
         outcome.notes.push(NOT_LOADED_NOTE.to_string());
     }
     Ok(outcome)
+}
+
+/// The failure of a navigation's document request among the `network`
+/// events `events` already received (Firefox sends `network.fetchError`
+/// before it commits its error page, and answers the move after that): a
+/// move onto the entry of a navigation whose server does not answer
+/// committed the error page, whose `load` the move then waited 10 s for,
+/// and said "Went forward" (measured on Firefox 162).
+async fn document_failed(
+    events: &mut (
+             impl tokio_stream::Stream<
+        Item = bidi_browser_lite::BidiResult<bidi_browser_lite::WsResponse>,
+    > + Unpin
+         ),
+) -> Option<BackendError> {
+    use tokio_stream::StreamExt;
+    let mut failed = None;
+    while let Ok(Some(event)) = tokio::time::timeout(std::time::Duration::ZERO, events.next()).await
+    {
+        let Ok(event) = event else { continue };
+        let Some(params) = event
+            .params
+            .filter(|_| event.method.as_deref() == Some("network.fetchError"))
+        else {
+            continue;
+        };
+        if params.get("navigation").is_some_and(Value::is_string) {
+            failed = Some(BackendError::Navigation {
+                reason: params["errorText"]
+                    .as_str()
+                    .unwrap_or("network error")
+                    .to_string(),
+                url: params["request"]["url"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string(),
+            });
+        }
+    }
+    failed
 }
 
 /// The id of the last navigation `events` (the tab's `browsingContext`
@@ -305,8 +349,10 @@ pub(crate) async fn reload(tab: &Tab) -> Result<NavigationOutcome, BackendError>
         else {
             return Ok(None);
         };
-        let reply = reply.map_err(|e| navigation_error(method, "", &e))?;
-        Ok::<_, BackendError>(Some(reply))
+        match reply {
+            Ok(reply) => Ok::<_, BackendError>(Some(reply)),
+            Err(e) => Err(with_tab_url(tab, navigation_error(method, "", &e)).await),
+        }
     };
     let reply = match once().await {
         Ok(Some(reply)) => reply,
@@ -328,6 +374,18 @@ pub(crate) async fn reload(tab: &Tab) -> Result<NavigationOutcome, BackendError>
         .unwrap_or_default()
         .to_string();
     Ok(settled(tab, browser, &requested).await)
+}
+
+/// `failure` naming the URL of `tab` when it names none: a reload's
+/// command gives no URL (it failed with "()", measured on Firefox 162).
+async fn with_tab_url(tab: &Tab, failure: BackendError) -> BackendError {
+    match failure {
+        BackendError::Navigation { reason, url } if url.is_empty() => BackendError::Navigation {
+            reason,
+            url: url_now(tab).await.unwrap_or_default(),
+        },
+        other => other,
+    }
 }
 
 /// A failed navigation: Firefox reports network errors as `unknown error`
@@ -1603,6 +1661,33 @@ mod tests {
         assert!(error.starts_with("no result after 100 ms: "), "{error}");
         assert!(error.contains("close_tab"), "{error}");
         ts::stop(&handler).await;
+    }
+
+    /// Firefox: a move whose document request failed (`network.fetchError`
+    /// of a navigation, before the move answered) fails with its error and
+    /// URL; a failed request of the page's own (no navigation), or none,
+    /// is no failure of the move.
+    #[tokio::test]
+    async fn a_moves_failed_document_is_its_failure() {
+        let fetch_error = |navigation: Value| {
+            let params = json!({"navigation": navigation, "errorText": "NS_ERROR_CONNECTION_REFUSED", "request": {"request": "1", "url": "http://127.0.0.1:9/"}});
+            Ok(bidi_browser_lite::WsResponse {
+                method: Some("network.fetchError".into()),
+                params: Some(params),
+                ..Default::default()
+            })
+        };
+        let failed = |events: Vec<_>| async move {
+            let mut events =
+                tokio_stream::StreamExt::chain(tokio_stream::iter(events), tokio_stream::pending());
+            document_failed(&mut events).await.map(|e| e.to_string())
+        };
+        assert_eq!(
+            failed(vec![fetch_error(json!("nav-1"))]).await.as_deref(),
+            Some("Navigation failed: NS_ERROR_CONNECTION_REFUSED (http://127.0.0.1:9/)")
+        );
+        assert_eq!(failed(vec![fetch_error(Value::Null)]).await, None);
+        assert_eq!(failed(Vec::new()).await, None);
     }
 
     /// #276 (Firefox): code that navigates the page while the command

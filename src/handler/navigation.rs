@@ -194,7 +194,8 @@ const RESPONSE_WAIT: std::time::Duration = std::time::Duration::from_millis(500)
 
 /// The document request of navigation `id` (Chrome's loader id, BiDi's
 /// navigation id) once its response is logged, for an http(s) `url` (other
-/// schemes have no HTTP status); `None` after [`RESPONSE_WAIT`].
+/// schemes have no HTTP status); `None` once it failed without one, or
+/// after [`RESPONSE_WAIT`].
 pub(crate) async fn document_response(
     network: &tokio::sync::Mutex<crate::handler::NetworkState>,
     id: Option<&str>,
@@ -203,13 +204,15 @@ pub(crate) async fn document_response(
     let id = id.filter(|_| url.starts_with("http://") || url.starts_with("https://"))?;
     let deadline = tokio::time::Instant::now() + RESPONSE_WAIT;
     loop {
-        let found = network
-            .lock()
-            .await
-            .document(id)
-            .filter(|request| request.response_status.is_some())
-            .cloned();
-        if found.is_some() || tokio::time::Instant::now() >= deadline {
+        let (found, failed) = {
+            let network = network.lock().await;
+            let request = network.document(id);
+            let failed = request.is_some_and(|r| r.error.is_some());
+            let found = request.filter(|r| r.response_status.is_some()).cloned();
+            (found, failed)
+        };
+        // A request that failed before its answer gets none.
+        if found.is_some() || failed || tokio::time::Instant::now() >= deadline {
             return found;
         }
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;

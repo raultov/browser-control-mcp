@@ -12,6 +12,16 @@ from a copy of its code: entries describe the differences from that release.
 
 ### Fixed
 
+- `navigate` with `history` and `reload` onto a page whose server does
+  not answer (the entry of a navigation that failed): on Chrome `forward`
+  answered "Went forward" and `reload` "Page reloaded." on the error
+  page; on Firefox `forward` took 10.5 s to say "Went forward", and
+  `reload` failed with an empty URL, `()`. Both now fail as `navigate`
+  does, with the network error and the URL, at once: Chrome's document
+  request failed without an answer (its log says so), and Firefox sends
+  `network.fetchError` for the move's document before it answers the
+  move. `navigation_matrix.py` gained both cells: 1.5.0 failed both on
+  each browser; all 32 cells pass on both.
 - `get_network_logs` on an attached Chrome (`--port`): the note that the
   requests sent before the connection are not captured came only when
   `get_network_logs` itself made the connection; after a first

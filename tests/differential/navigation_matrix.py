@@ -62,6 +62,9 @@ AUTH = "auth"
 # The status of a cell whose last step must fail finding no entry, the tab
 # left where it was (#302: Chrome went to the page the tab was created with).
 NO_ENTRY = "no entry"
+# The status of a cell whose last step must fail as the navigation to the
+# refused port failed, naming its URL (a move or a reload onto it).
+FAILED_AGAIN = "failed again"
 
 # Each way: the steps (the last one's reply is checked), and the status the
 # server gave the document the tab ends on.
@@ -76,6 +79,8 @@ WAYS = {
     "back-after-a-failed-navigation": ([to("/basic.html"), FAILED, BACK], 200),
     "back-after-a-failed-first-navigation": ([FAILED, BACK], NO_ENTRY),
     "back-after-a-failed-open-tab": ([OPEN_FAILED, BACK], NO_ENTRY),
+    "forward-to-a-failed-navigation": ([to("/basic.html"), FAILED, BACK, FORWARD], FAILED_AGAIN),
+    "reload-of-a-failed-navigation": ([to("/basic.html"), FAILED, RELOAD], FAILED_AGAIN),
     "forward-to-error": ([to("/basic.html"), to("/status/404"), BACK, FORWARD], 404),
     "back-same-document": ([to("/status/404"), PUSH, BACK], 404),
     "forward-same-document": ([to("/status/404"), PUSH, BACK, FORWARD], 404),
@@ -163,6 +168,9 @@ def checked(reply, href, status):
     """Whether `reply` is what a document of `status` gives, and why not."""
     if status == AUTH:
         ok = reply.is_error and "asks for HTTP authentication" in reply.text
+        return ok, reply.short(160)
+    if status == FAILED_AGAIN:
+        ok = reply.is_error and "Navigation failed:" in reply.text and "(http://127.0.0.1:" in reply.text
         return ok, reply.short(160)
     if status == NO_ENTRY:
         ok = reply.is_error and "There is no previous page" in reply.text and "about:blank" not in href
