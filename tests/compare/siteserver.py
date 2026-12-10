@@ -26,6 +26,21 @@ PDF = (b"%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n"
        b"trailer<</Root 1 0 R>>\n%%EOF\n")
 
 
+# The WWW-Authenticate headers a 401 of /challenge (and an expired /session)
+# sends for each `scheme`: one list item per header.
+CHALLENGES = {
+    "basic": ['Basic realm="c"'],
+    "digest": ['Digest realm="c", qop="auth", nonce="dcd98b7102dd2f0e", opaque="5ccc069c403e"'],
+    "ntlm": ["NTLM"],
+    "negotiate": ["Negotiate"],
+    "bearer": ['Bearer realm="api", error="invalid_token"'],
+    "custom": ['Custom realm="c"'],
+    "quoted-comma": ['Bearer realm="api, Basic realm=c"'],
+    "bearer-then-basic": ['Bearer realm="api", Basic realm="c"'],
+    "bearer-and-basic-headers": ['Bearer realm="api"', 'Basic realm="c"'],
+}
+
+
 def silence(ms):
     """A silent mono 8 kHz 8-bit WAV `ms` long, made at run time (no
     binary in the repository) for the media page."""
@@ -107,20 +122,29 @@ class Handler(SimpleHTTPRequestHandler):
                 return self.send_body(401, "<!doctype html><title>Unauthorized</title>",
                                       headers=[("WWW-Authenticate", 'Basic realm="bench"')])
             return self.send_body(200, "<!doctype html><title>Authorized</title><h1>Welcome</h1>")
+        if path == "/challenge":
+            # A 401 with the challenges CHALLENGES names for `scheme`.
+            challenges = [("WWW-Authenticate", c) for c in CHALLENGES[query.get("scheme", "basic")]]
+            return self.send_body(401, "<!doctype html><title>Challenge</title><h1>Challenge page</h1>",
+                                  headers=challenges)
         if path == "/session":
-            # A page whose session /session/expire ends: it then asks for HTTP
-            # authentication, until /session/renew. A move back asks for it
-            # again: never cached, and its WebSocket (refused) keeps it out
-            # of Chrome's back-forward cache, which restores a no-store page.
+            # A page whose session /session/expire ends: it then answers 401
+            # with the challenges of the scheme expire named (Basic by
+            # default), until /session/renew. A move back asks again: never
+            # cached, and its WebSocket (refused) keeps it out of Chrome's
+            # back-forward cache, which restores a no-store page.
             no_store = [("Cache-Control", "no-store")]
-            if getattr(self.server, "session_expired", False):
+            expired = getattr(self.server, "session_expired", None)
+            if expired:
+                challenges = [("WWW-Authenticate", c) for c in CHALLENGES[expired]]
                 return self.send_body(401, "<!doctype html><title>Expired</title>",
-                                      headers=no_store + [("WWW-Authenticate", 'Basic realm="session"')])
+                                      headers=no_store + challenges)
             page = ("<!doctype html><title>Session</title><h1>Session page</h1>"
                     "<script>window.socket = new WebSocket('ws://' + location.host + '/no-socket')</script>")
             return self.send_body(200, page, headers=no_store)
         if path in ("/session/expire", "/session/renew"):
-            self.server.session_expired = path == "/session/expire"
+            expired = path == "/session/expire"
+            self.server.session_expired = query.get("scheme", "basic") if expired else None
             return self.send_body(200, "ok", "text/plain")
         if path == "/download":
             return self.send_body(200, "a,b\n1,2\n", "text/csv", [("Content-Disposition", "attachment; filename=data.csv")])

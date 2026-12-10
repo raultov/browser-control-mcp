@@ -655,12 +655,15 @@ pub(crate) async fn with_status(
     Ok(outcome.with_status(document.and_then(|d| d.response_status)))
 }
 
-/// The `WWW-Authenticate` challenge of `document` when it is a 401: the
-/// page asks for HTTP authentication.
+/// The `WWW-Authenticate` challenges of `document` when it is a 401 one of
+/// which Chrome answers with a login: the page asks for HTTP
+/// authentication. A 401 with only others (`Bearer`) is a page (#303).
 fn challenge_of(document: &crate::handler::NetworkRequest) -> Option<&str> {
+    use crate::handler::navigation::{Reading, login_challenge};
     (document.response_status == Some(401))
         .then(|| document.response_header("www-authenticate"))
         .flatten()
+        .filter(|header| login_challenge(header, Reading::FirstOfEachHeader).is_some())
 }
 
 /// The loader id of the tab's current document (its document request id),
@@ -1680,6 +1683,47 @@ pub(crate) mod tests {
             .to_string();
         let expected = crate::handler::navigation::auth_required(Some("Basic realm=\"bench\""));
         assert_eq!(error, format!("Navigation failed: {expected} ({url})"));
+    }
+
+    /// #303: a loaded 401 fails as asking for a login only when a header
+    /// line starts with a challenge Chrome answers with one (Chrome reads
+    /// the first challenge of each line): with a Bearer challenge, or one
+    /// put after it on its line, it is a page with its status.
+    #[tokio::test]
+    async fn only_a_login_challenge_fails_a_loaded_401() {
+        for (challenge, fails) in [
+            ("Bearer realm=\"api\", error=\"invalid_token\"", false),
+            ("Negotiate", false),
+            ("Bearer realm=\"api\", Basic realm=\"c\"", false),
+            ("Bearer realm=\"api\"\nBasic realm=\"c\"", true),
+            ("Digest realm=\"c\", nonce=\"n\"", true),
+        ] {
+            // Given a page Chrome loaded although it answered 401 with it
+            let mock = spawn_recording_mock().await;
+            mock.respond_with(
+                "Page.navigate",
+                |_| json!({"frameId": "F1", "loaderId": "L1"}),
+            );
+            committed_url(mock, "http://127.0.0.1:8/page");
+            let mut events = document_events(401);
+            events[1].1["response"]["headers"] = json!({"WWW-Authenticate": challenge});
+            fire_events_after(mock, "Page.navigate", events);
+            let handler = mock_handler(mock.http_port);
+            // When navigate runs
+            let args = json!({"url": "http://127.0.0.1:8/page"});
+            let reply = NavigateTool::handle(call("navigate", args), &handler).await;
+            // Then only a login challenge fails it; else the status is noted
+            match reply {
+                Ok(reply) => {
+                    assert!(!fails, "{challenge}");
+                    assert_eq!(body(&reply)["status"], 401, "{challenge}");
+                }
+                Err(error) => {
+                    assert!(fails, "{challenge}: {error}");
+                    assert!(error.to_string().contains("asks for HTTP authentication"));
+                }
+            }
+        }
     }
 
     /// NAV-03: a network error fails the call (Chrome reports it inside a

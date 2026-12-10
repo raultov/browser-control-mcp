@@ -59,28 +59,131 @@ pub(crate) fn left_local_error(landed: &str, blanked: bool) -> crate::backend::B
 /// showed its prompt while `navigate` waited 30 s. Both browsers take the
 /// credentials in the URL and keep them for the session.
 pub(crate) fn auth_required(challenge: Option<&str>) -> String {
-    let described = challenge.map(describe_challenge).filter(|d| !d.is_empty());
+    let described = challenge.and_then(describe_challenge);
     let what = described.map_or_else(String::new, |d| format!(" ({d})"));
     format!(
         "the page asks for HTTP authentication{what} and the browser has no credentials for it or they were rejected: to log in, navigate to the URL with them in it (http://user:password@host/path), which the browser then keeps for the session"
     )
 }
 
-/// The scheme of a `WWW-Authenticate` challenge and its realm when it
-/// names one: `Basic, realm "staging"`.
-fn describe_challenge(header: &str) -> String {
-    let scheme = header.split([' ', ',']).next().unwrap_or_default().trim();
-    let at = header.to_ascii_lowercase().find("realm=");
-    let realm = at.and_then(|at| {
-        let rest = &header[at + "realm=".len()..];
-        match rest.strip_prefix('"') {
-            Some(quoted) => quoted.split('"').next(),
-            None => rest.split([',', ' ']).next(),
+/// The challenge of a `WWW-Authenticate` header that asks for a login, else
+/// its first, by its scheme and its realm when it names one: `Basic, realm
+/// "staging"`.
+fn describe_challenge(header: &str) -> Option<String> {
+    let challenge = login_challenge(header, Reading::Every)
+        .or_else(|| challenges(header).into_iter().next().map(|(_, c)| c))?;
+    Some(match challenge.realm {
+        Some(realm) => format!("{}, realm \"{realm}\"", challenge.scheme),
+        None => challenge.scheme.to_string(),
+    })
+}
+
+/// The schemes of HTTP authentication both browsers ask a login for
+/// (credentials in the URL answer them): measured on Chrome 158 and
+/// Firefox 162 (`navigation_matrix.py`). Neither asks one for `Negotiate`
+/// (the system's ticket, or nothing), `Bearer` or a scheme of an API's
+/// own, whose 401 is a page like any other error status (#303).
+const LOGIN_SCHEMES: [&str; 3] = ["basic", "digest", "ntlm"];
+
+/// How a browser reads the challenges of a `WWW-Authenticate` header, its
+/// lines joined by line breaks (as Chrome and the request log give them):
+/// Firefox reads every challenge, Chrome only the first of each line
+/// (`Bearer realm="api", Basic realm="c"` in one line is a page on Chrome,
+/// a login on Firefox; measured on Chrome 158 and Firefox 162).
+#[derive(Clone, Copy)]
+pub(crate) enum Reading {
+    Every,
+    FirstOfEachHeader,
+}
+
+/// One challenge of a `WWW-Authenticate` header.
+#[derive(Debug, PartialEq)]
+pub(crate) struct Challenge<'a> {
+    pub(crate) scheme: &'a str,
+    pub(crate) realm: Option<&'a str>,
+}
+
+/// The first challenge of `header` that asks for a login
+/// ([`LOGIN_SCHEMES`]) as a browser `reading` it so sees it.
+pub(crate) fn login_challenge(header: &str, reading: Reading) -> Option<Challenge<'_>> {
+    let mut lines_seen = std::collections::HashSet::new();
+    challenges(header)
+        .into_iter()
+        .filter(|(line, _)| match reading {
+            Reading::Every => true,
+            Reading::FirstOfEachHeader => lines_seen.insert(*line),
+        })
+        .map(|(_, challenge)| challenge)
+        .find(|c| {
+            LOGIN_SCHEMES
+                .iter()
+                .any(|s| c.scheme.eq_ignore_ascii_case(s))
+        })
+}
+
+/// The challenges of `header`, in order, each with the number of its line:
+/// of its comma-separated items (a comma in quotes splits nothing), one
+/// that starts with a token not followed by `=` starts a challenge, and
+/// the others are its parameters (RFC 9110, section 11.6.1).
+fn challenges(header: &str) -> Vec<(usize, Challenge<'_>)> {
+    let mut found: Vec<(usize, Challenge<'_>)> = Vec::new();
+    for (line, text) in header.lines().enumerate() {
+        for item in items(text) {
+            let item = item.trim();
+            let end = item.find([' ', '\t', '=']).unwrap_or(item.len());
+            let (token, rest) = item.split_at(end);
+            let rest = rest.trim_start();
+            if token.is_empty() {
+                continue;
+            }
+            if let Some(value) = rest.strip_prefix('=') {
+                if let Some((_, current)) = found.last_mut()
+                    && token.eq_ignore_ascii_case("realm")
+                {
+                    current.realm = Some(unquoted(value));
+                }
+                continue;
+            }
+            // A challenge, with its first parameter (or token68) after it.
+            let realm = rest
+                .split_once('=')
+                .filter(|(name, _)| name.trim().eq_ignore_ascii_case("realm"))
+                .map(|(_, value)| unquoted(value));
+            let challenge = Challenge {
+                scheme: token,
+                realm,
+            };
+            found.push((line, challenge));
         }
-    });
-    match realm {
-        Some(realm) => format!("{scheme}, realm \"{realm}\""),
-        None => scheme.to_string(),
+    }
+    found
+}
+
+/// The comma-separated items of `line`, a comma within quotes kept.
+fn items(line: &str) -> Vec<&str> {
+    let (mut items, mut start, mut quoted, mut escaped) = (Vec::new(), 0, false, false);
+    for (at, c) in line.char_indices() {
+        match c {
+            _ if escaped => escaped = false,
+            '\\' if quoted => escaped = true,
+            '"' => quoted = !quoted,
+            ',' if !quoted => {
+                items.push(&line[start..at]);
+                start = at + 1;
+            }
+            _ => {}
+        }
+    }
+    items.push(&line[start..]);
+    items
+}
+
+/// A parameter's value without its quotes.
+fn unquoted(value: &str) -> &str {
+    let value = value.trim();
+    match value.strip_prefix('"') {
+        Some(quoted) => quoted.split('"').next().unwrap_or_default(),
+        None => value.split_whitespace().next().unwrap_or_default(),
     }
 }
 
@@ -349,6 +452,56 @@ mod tests {
         }
     }
 
+    /// #303: a 401 asks for a login only with a challenge of a scheme the
+    /// browsers answer with one (Basic, Digest, NTLM); Bearer, Negotiate
+    /// and the others do not. Chrome reads the first challenge of each
+    /// header line, Firefox every one; a comma in quotes splits nothing.
+    #[test]
+    fn login_challenges_are_told_from_the_others() {
+        use super::Reading::{Every, FirstOfEachHeader};
+        fn scheme(header: &str, reading: super::Reading) -> Option<&str> {
+            login_challenge(header, reading).map(|c| c.scheme)
+        }
+        // Given challenges of every kind
+        for (header, every, first_of_each) in [
+            (r#"Basic realm="c""#, Some("Basic"), Some("Basic")),
+            (
+                r#"digest realm="c", qop="auth", nonce="n""#,
+                Some("digest"),
+                Some("digest"),
+            ),
+            ("NTLM", Some("NTLM"), Some("NTLM")),
+            ("Negotiate", None, None),
+            ("Negotiate YIIBhw==", None, None),
+            (r#"Bearer realm="api", error="invalid_token""#, None, None),
+            (r#"Custom realm="c""#, None, None),
+            (r#"Bearer realm="api, Basic realm=c""#, None, None),
+            (
+                r#"Bearer realm = "api" , Basic realm="c""#,
+                Some("Basic"),
+                None,
+            ),
+            (
+                "Bearer realm=\"api\"\nBasic realm=\"c\"",
+                Some("Basic"),
+                Some("Basic"),
+            ),
+            (
+                "Bearer realm=\"a\\\"b, Basic x\"\nDigest realm=\"c\"",
+                Some("Digest"),
+                Some("Digest"),
+            ),
+            ("", None, None),
+        ] {
+            // Then each reading finds the login the browser would ask for
+            assert_eq!(scheme(header, Every), every, "{header}");
+            assert_eq!(scheme(header, FirstOfEachHeader), first_of_each, "{header}");
+        }
+        // And the realm is read, quoted or not
+        let basic = login_challenge("Bearer x=1, Basic realm=plain", Every).unwrap();
+        assert_eq!(basic.realm, Some("plain"));
+    }
+
     #[test]
     fn authentication_is_explained() {
         let basic = super::auth_required(Some(r#"Basic realm="staging area", charset="UTF-8""#));
@@ -357,10 +510,16 @@ mod tests {
             "{basic}"
         );
         assert!(basic.contains("http://user:password@host/path"), "{basic}");
-        let bare = super::auth_required(Some("Negotiate"));
+        let bare = super::auth_required(Some("NTLM"));
         assert!(
-            bare.starts_with("the page asks for HTTP authentication (Negotiate) and"),
+            bare.starts_with("the page asks for HTTP authentication (NTLM) and"),
             "{bare}"
+        );
+        // The challenge named is the one asking for a login (#303)
+        let second = super::auth_required(Some(r#"Bearer realm="api", Basic realm="c""#));
+        assert!(
+            second.starts_with(r#"the page asks for HTTP authentication (Basic, realm "c") and"#),
+            "{second}"
         );
         let unknown = super::auth_required(None);
         assert!(

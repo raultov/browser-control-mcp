@@ -14,7 +14,8 @@ a document must answer the status the server gave it, with the note from
 document or within the same one, or from a failed navigation's error
 page), and a page holding an `<object>`; and each way of reaching a page
 that asks for HTTP authentication (a URL, a reload, a move back or
-forward) must fail naming it, as `navigate` does.
+forward) must fail naming it, as `navigate` does, while a 401 whose
+challenges ask for no login (#303: Bearer) is a page with its status.
 
 Usage (from the repository root):
     python3 -I tests/differential/navigation_matrix.py [--browser chrome|firefox]
@@ -52,6 +53,7 @@ FAILED = {"refused": None}
 # The site's /session page starts asking for HTTP authentication (its
 # session expires), or stops.
 EXPIRE = {"session": "expire"}
+EXPIRE_BEARER = {"session": "expire?scheme=bearer"}
 RENEW = {"session": "renew"}
 # The status of a cell whose last step must fail naming the authentication.
 AUTH = "auth"
@@ -76,7 +78,30 @@ WAYS = {
     "reload-asking-auth": ([RENEW, to("/session"), EXPIRE, RELOAD], AUTH),
     "back-to-asking-auth": ([RENEW, to("/session"), to("/second.html"), EXPIRE, BACK], AUTH),
     "forward-to-asking-auth": ([RENEW, to("/second.html"), to("/session"), BACK, EXPIRE, FORWARD], AUTH),
+    "reload-to-bearer": ([RENEW, to("/session"), EXPIRE_BEARER, RELOAD], 401),
+    "back-to-bearer": ([RENEW, to("/session"), to("/second.html"), EXPIRE_BEARER, BACK], 401),
 }
+
+# A 401 asks for a login only with a challenge of a scheme the browsers
+# answer with one (Basic, Digest, NTLM); with no such challenge (Bearer,
+# Negotiate, a scheme of an API's own) it is a page like any other error
+# status (#303). Chrome reads the first challenge of each header line,
+# Firefox every one: a Basic challenge after a Bearer one in the same line
+# is a login on Firefox only. One cell per kind of `WWW-Authenticate` of
+# the site's /challenge page.
+SCHEMES = {
+    "basic": AUTH,
+    "digest": AUTH,
+    "ntlm": AUTH,
+    "negotiate": 401,
+    "bearer": 401,
+    "custom": 401,
+    "quoted-comma": 401,
+    "bearer-then-basic": {"chrome": 401, "firefox": AUTH},
+    "bearer-and-basic-headers": AUTH,
+}
+for scheme, outcome in SCHEMES.items():
+    WAYS["url-" + scheme] = ([to("/challenge?scheme=" + scheme)], outcome)
 
 
 def body_of(reply):
@@ -150,6 +175,8 @@ def main():
             if args.only and args.only != way:
                 continue
             count += 1
+            if isinstance(status, dict):
+                status = status[args.browser]
             try:
                 ok, detail = checked(run(server, site, steps), status)
             except Exception as error:  # a cell that cannot run is a failure

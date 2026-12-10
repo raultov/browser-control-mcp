@@ -8,6 +8,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 `browser-control-mcp` is the successor of `chrome-debug-mcp` 1.5.6 and starts
 from a copy of its code: entries describe the differences from that release.
 
+## [Unreleased]
+
+### Fixed
+
+- `navigate`, `reload` and history moves on Chrome: a page answered 401
+  with a `Bearer` challenge (or `Negotiate`, or a scheme of an API's
+  own) failed as asking for HTTP authentication, with advice credentials
+  in the URL cannot follow, although Chrome showed the page (#303). Only
+  a `Basic`, `Digest` or `NTLM` challenge asks for a login, as both
+  browsers measured; Chrome reads the first challenge of each
+  `WWW-Authenticate` header, Firefox every one, and the README says so.
+  The error names the challenge that asks for the login, not the first
+  one. `navigation_matrix.py` gained a cell per kind of challenge and the
+  reload and back cells of a `Bearer` page: 1.5.0 failed 7 on Chrome; all
+  pass on both browsers.
+
 ## [1.5.0] - 2026-12-09
 
 The issues filed against 1.4.0 (#290 to #297). `click_element` takes the
