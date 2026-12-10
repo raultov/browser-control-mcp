@@ -58,9 +58,10 @@ type Requests = HashMap<String, NetworkRequest>;
 type Frames = HashMap<String, VecDeque<WebSocketFrame>>;
 type Closes = HashMap<String, WsConnection>;
 
-/// The note of the call that opened the connection: Chrome replays console
-/// messages to a new connection, but not network traffic.
-const NOT_CAPTURED_BEFORE: &str = "this call connected to the browser: requests sent before it are not captured (reload to see the page's own requests)";
+/// The note of a tab's first reply when its page loaded before the server
+/// connected to it: Chrome replays console messages to a new connection,
+/// but not network traffic.
+const NOT_CAPTURED_BEFORE: &str = "the page loaded before the server connected to the browser: requests sent before the connection are not captured (reload to see the page's own requests)";
 
 /// The parsed filters of one call, all lowercase.
 struct Filters {
@@ -150,7 +151,9 @@ impl GetNetworkLogsTool {
         }
         let network_state = session.network_state(args.tab_id.clone())?;
         let mut snapshot = args.collect(&network_state).await;
-        let mut notes: Vec<String> = first
+        // Once per tab, whichever tool connected (#304).
+        let uncaptured = std::mem::take(&mut network_state.lock().await.loaded_before_connection);
+        let mut notes: Vec<String> = uncaptured
             .then(|| NOT_CAPTURED_BEFORE.to_string())
             .into_iter()
             .collect();

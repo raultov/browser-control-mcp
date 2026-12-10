@@ -418,6 +418,12 @@ pub(crate) struct NetworkState {
     /// routes gave, by request id: Firefox reports no response for one, so
     /// a mocked redirect's hop takes them from here (#198).
     mocked: crate::util::bounded::BoundedMap<String, (i64, Option<String>), MAX_EXTRA_HEADERS>,
+    /// On Chrome, whether the tab's document loaded before the server
+    /// connected to it (a page of an attached browser): the requests it
+    /// sent then are not captured, which the tab's first
+    /// `get_network_logs` says, whichever tool connected (#304). Off once
+    /// it said so, or the tab navigated.
+    pub(crate) loaded_before_connection: bool,
 }
 
 /// URL schemes of the browser's own requests (the new-tab page, DevTools,
@@ -500,6 +506,7 @@ impl Default for NetworkState {
             auth_asked: 0,
             last_auth: None,
             mocked: Default::default(),
+            loaded_before_connection: false,
         }
     }
 }
@@ -717,6 +724,7 @@ impl NetworkState {
         });
         self.navigations.push_front(NavigationBucket::default());
         self.navigations.truncate(MAX_NAVIGATIONS_RETAINED);
+        self.loaded_before_connection = false;
         if let (Some((id, request)), Some(bucket)) = (moved, self.navigations.front_mut()) {
             bucket.order.push_back(id.clone());
             bucket.requests.insert(id, request);

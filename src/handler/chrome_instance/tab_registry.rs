@@ -249,12 +249,18 @@ impl TabRegistry {
             ..Default::default()
         };
 
+        // A web page open before the connection sent requests unseen (#304).
+        let web = url.starts_with("http://") || url.starts_with("https://");
+        let network = NetworkState {
+            loaded_before_connection: web && self.was_open(tab.target_id()),
+            ..NetworkState::default()
+        };
         let entry = TabEntry {
             tab,
             label,
             url,
             debugger_state: Arc::new(Mutex::new(DebuggerState::default())),
-            network_state: Arc::new(Mutex::new(NetworkState::default())),
+            network_state: Arc::new(Mutex::new(network)),
             log_state: Arc::new(Mutex::new(LogState::default())),
             tracing_state: Arc::new(Mutex::new(TracingState::default())),
             custom_state: Arc::new(Mutex::new(CustomState::default())),
@@ -457,6 +463,45 @@ mod tests {
         // And one registered before the listener lists it is not awaited
         registry.set_preexisting(vec![page.clone()], vec![page]);
         assert!(!registry.discovering());
+    }
+
+    /// #304: a tab whose web page was loaded before the server connected
+    /// (an attached browser) is marked, whichever tool made the
+    /// connection, so its first `get_network_logs` says the requests sent
+    /// before were not captured; a blank page, or a page a tool opened,
+    /// sent none.
+    #[tokio::test]
+    async fn pages_loaded_before_the_connection_are_marked() {
+        let port = crate::handler::cdp_domains::tests::spawn_mock_chrome_server().await;
+        let address = format!("127.0.0.1:{port}");
+        let timeout = std::time::Duration::from_secs(5);
+        let browser = cdp_browser_lite::BrowserClient::connect(&address, timeout)
+            .await
+            .unwrap();
+        for (open_before, url, marked) in [
+            (true, "http://a.test/page", true),
+            (true, "about:blank", false),
+            (false, "http://a.test/page", false),
+        ] {
+            // Given a page open before the connection, or not, on `url`
+            let tab = browser.new_tab("about:blank").await.unwrap();
+            let page = tab.target_id().to_string();
+            let mut registry = TabRegistry::new(16);
+            let before = if open_before {
+                vec![page.clone()]
+            } else {
+                Vec::new()
+            };
+            registry.set_preexisting(before, Vec::new());
+            // When it is registered
+            let id = registry
+                .register_tab(tab, NewTab::new(None, url), false)
+                .unwrap();
+            // Then only a web page loaded before is marked
+            let network = registry.tabs[&id].network_state.clone();
+            let noted = network.lock().await.loaded_before_connection;
+            assert_eq!(noted, marked, "{open_before} {url}");
+        }
     }
 
     /// #273: a tab's ref numbering lives as long as the tab. The tables of

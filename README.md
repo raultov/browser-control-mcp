@@ -619,7 +619,8 @@ To debug JavaScript, add `--tool-groups debug` (see [Tool groups](#tool-groups))
   the same way. On Chrome both log tools connect first, so on an attached
   browser the first call already sees the page's console messages (Chrome
   replays them; network requests sent before the connection are not
-  captured, and the reply says so).
+  captured, and the first `get_network_logs` reply of a tab whose web page
+  loaded before it says so, whichever tool connected).
 - **Firefox allows a single automation session.** Each Firefox instance holds
   one WebDriver BiDi session shared by its tabs; `close_instance`,
   `stop_browser` and every server shutdown path end it, so the next run can

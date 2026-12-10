@@ -12,6 +12,14 @@ from a copy of its code: entries describe the differences from that release.
 
 ### Fixed
 
+- `get_network_logs` on an attached Chrome (`--port`): the note that the
+  requests sent before the connection are not captured came only when
+  `get_network_logs` itself made the connection; after a first
+  `get_console_logs` it answered `0 request(s)` with no note (#304). A
+  tab whose web page loaded before the connection is now marked when it
+  is registered, and its first `get_network_logs` reply carries the note,
+  whichever tool connected; a blank start page, a page a tool opened, or
+  a tab that navigated since, gets none.
 - Input actions with the `tab_id` of a tab in the background: on Chrome
   `click_element` and `hover` answered after 5 to 7 s, `drag` after 15 s
   (#298), and on Firefox `drag` after 10 s. Chrome holds a mouse move for

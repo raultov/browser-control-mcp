@@ -332,9 +332,9 @@ mod tests {
                 !mock.commands_named("Runtime.enable").is_empty(),
                 "{name} read the buffers without connecting"
             );
+            // And the mock's blank page sent no request to miss (#304)
             let text = crate::handler::cdp_domains::tests::reply_text(&reply.unwrap());
-            let noted = text.contains("requests sent before it are not captured");
-            assert_eq!(noted, name == "get_network_logs", "{name}: {text}");
+            assert!(!text.contains("not captured"), "{name}: {text}");
         }
     }
     use crate::handler::cdp_domains::log::{ConsoleMessage, LogState};
