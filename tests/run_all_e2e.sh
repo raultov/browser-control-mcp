@@ -79,7 +79,8 @@ status=$?
 # another origin must reach the frame at the point in its viewport, wherever
 # the frame is (frame_point_matrix.py),
 # accepting the beforeunload of a page left in any way must name the URL
-# reached (leave_matrix.py),
+# reached (leave_matrix.py), each input action on a tab in the background
+# must act and answer within 2 s, the page left hidden (background_matrix.py),
 # credential headers sent and answered must be hidden
 # and standard ones shown (headers.py), and a secret the page writes
 # through its encoders must show in no reply (secrets.py). One PASS or FAIL
@@ -99,6 +100,7 @@ for check in "fuzz_tla.py:top-level await" "ws_matrix.py:WebSocket closes" "targ
     "contrast_matrix.py:contrast backgrounds" \
     "frame_point_matrix.py:point clicks in frames" \
     "leave_matrix.py:leaving a beforeunload page" \
+    "background_matrix.py:input on a background tab" \
     "headers.py:header redaction" "secrets.py:secret masking"; do
   for browser in chrome firefox; do
     read -r -a script <<< "${check%%:*}"

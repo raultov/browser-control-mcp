@@ -522,12 +522,21 @@ async fn dispatch(
             &paused,
         )));
     }
+    let shown = shown_while_input(handler, browser, &target_args(&params)).await;
     let before = network_before(handler, browser, target_args(&params)).await;
-    let result = run(&entry, browser, params, handler).await?;
-    Ok(match before {
-        Some(before) => settled(handler, before, result).await,
-        None => result,
-    })
+    // The error as text: the tool error type is not `Send`, and the page
+    // is hidden again whatever the outcome.
+    let ran = run(&entry, browser, params, handler)
+        .await
+        .map_err(|e| e.to_string());
+    let outcome = match (ran, before) {
+        (Ok(result), Some(before)) => Ok(settled(handler, before, result).await),
+        (ran, _) => ran,
+    };
+    if let Some(shown) = shown {
+        shown.hide().await;
+    }
+    outcome.map_err(CallToolError::from_message)
 }
 
 /// Runs `entry`'s implementation for `browser`.
@@ -572,6 +581,22 @@ async fn input_turn(
         }
     };
     Some(input.lock_owned().await)
+}
+
+/// On Chrome, the page of the tab `ids` address shown to itself for an
+/// input action when it is hidden (#298, see
+/// `cdp_domains::input::background`); Firefox delivers input to a hidden
+/// page as to a shown one.
+async fn shown_while_input(
+    handler: &McpHandler,
+    browser: BrowserKind,
+    ids: &TargetArgs,
+) -> Option<cdp_domains::input::background::Shown> {
+    if browser != BrowserKind::Chrome {
+        return None;
+    }
+    let target = super::resolve_target(handler, ids.instance_id.clone(), ids.tab_id.clone());
+    cdp_domains::input::background::shown_if_hidden(&target.await.ok()?).await
 }
 
 /// The `instance_id` / `tab_id` a call addresses.
@@ -1752,6 +1777,60 @@ The page reacted (the DOM changed) and settled after ",
             .filter(|kind| kind != "mouseMoved")
             .collect();
         assert_eq!(buttons, ["mousePressed", "mouseReleased"].repeat(3));
+    }
+
+    /// #298 (Chrome): an input action on a hidden page (a tab in the
+    /// background) shows the page to itself while it runs, then hides it
+    /// again: Chrome holds a mouse move until the page draws, which a
+    /// hidden page never does (the move answered after 5 s). A shown page
+    /// is left as it is.
+    #[tokio::test]
+    async fn input_on_a_hidden_page_shows_it_while_it_runs() {
+        use crate::handler::cdp_domains::tests::{mock_handler, spawn_recording_mock};
+        for state in ["hidden", "visible"] {
+            // Given a page in that state, with a button
+            let mock = spawn_recording_mock().await;
+            mock.respond_with("Runtime.evaluate", move |params| {
+                match params["expression"] == "document.visibilityState" {
+                    true => serde_json::json!({"result": {"result": {"type": "string", "value": state}}}),
+                    false => page_reacting(params, 0),
+                }
+            });
+            let handler = mock_handler(mock.http_port);
+            // When the button is clicked
+            let args = serde_json::json!({"selector": "#b"});
+            call(&handler, params("click_element", args)).await.unwrap();
+            // Then a hidden page was shown before the mouse moved, and
+            // hidden again once it settled
+            let sent: Vec<String> = mock
+                .commands()
+                .into_iter()
+                .filter_map(|c| match c.method.as_str() {
+                    "Emulation.setFocusEmulationEnabled" => {
+                        Some(format!("shown {}", c.params["enabled"]))
+                    }
+                    "Input.dispatchMouseEvent" => c.params["type"].as_str().map(str::to_string),
+                    "Runtime.evaluate"
+                        if c.params["expression"]
+                            .to_string()
+                            .contains("MutationObserver") =>
+                    {
+                        Some("watched".to_string())
+                    }
+                    _ => None,
+                })
+                .collect();
+            let input = ["mouseMoved", "mousePressed", "mouseReleased", "watched"];
+            let wanted: Vec<&str> = match state {
+                "hidden" => ["shown true"]
+                    .into_iter()
+                    .chain(input)
+                    .chain(["shown false"])
+                    .collect(),
+                _ => input.to_vec(),
+            };
+            assert_eq!(sent, wanted, "{state}");
+        }
     }
 
     /// ISSUE-65 (Chrome): a handler that pauses in the debugger after an

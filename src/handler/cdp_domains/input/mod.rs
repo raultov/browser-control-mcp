@@ -1,3 +1,4 @@
+pub mod background;
 pub mod click_element;
 pub mod drag;
 pub mod fill_form;

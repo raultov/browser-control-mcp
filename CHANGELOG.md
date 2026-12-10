@@ -12,6 +12,20 @@ from a copy of its code: entries describe the differences from that release.
 
 ### Fixed
 
+- Input actions with the `tab_id` of a tab in the background: on Chrome
+  `click_element` and `hover` answered after 5 to 7 s, `drag` after 15 s
+  (#298), and on Firefox `drag` after 10 s. Chrome holds a mouse move for
+  a page until the page draws, which a hidden page never does: the move
+  answered after 5 s (measured on Chrome 158). On Chrome the page is now
+  shown to itself while the action runs
+  (`Emulation.setFocusEmulationEnabled`) and hidden again after; the tab
+  stays in the background. Firefox's drag replays an HTML5 drag by
+  script with a 40 ms pause between steps, which a hidden page's timers
+  stretched to 1 s: on a hidden page each step now waits for a task. The
+  new `background_matrix.py` runs each input action on a background tab:
+  1.5.0 failed 5 of 7 cells on Chrome (5 to 15 s) and the drag on
+  Firefox; all pass on both, Chrome answering in under 0.6 s and Firefox
+  in about 1 s.
 - Input actions on Chrome: a click that fetched a response not to be
   stored (`Cache-Control: no-store`) that the page never reads waited the
   full 1 s and said the page was still changing (#299): Chrome never

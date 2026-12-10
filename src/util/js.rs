@@ -416,7 +416,9 @@ pub const DRAG_ARM: &str = "(() => { const key = Symbol.for('browser-control-mcp
 /// HTML5 drag by script along `path` (top-window viewport points, the last
 /// one the drop point): `dragstart` on the element, `dragenter`/`dragleave`
 /// and `dragover` on the element under each point (a pause before each, as
-/// sortable lists animate), then `drop` where the last `dragover` was
+/// sortable lists animate; on a hidden page, whose timers wait 1 s, a task
+/// instead: a drag on a tab in the background took 10 s, #298), then
+/// `drop` where the last `dragover` was
 /// cancelled (else `dragleave`) and `dragend`, sharing one `DataTransfer`.
 /// Returns `{status: 'pointer'}` when no drag started (the mouse goes on),
 /// else `{status: 'simulated', dropped}`.
@@ -428,7 +430,8 @@ pub fn html5_drag(path: &[(f64, f64)], pause_ms: u128) -> String {
          if (state.disarm) state.disarm(); delete window[key]; \
          const source = state.source, path = {path}; \
          if (!source || !path.length) return {{ status: 'pointer' }}; \
-         const data = new DataTransfer(), wait = () => new Promise(resolve => setTimeout(resolve, {pause_ms})); \
+         const data = new DataTransfer(), wait = () => new Promise(resolve => {{ if (!document.hidden) return setTimeout(resolve, {pause_ms}); \
+             const channel = new MessageChannel(); channel.port1.onmessage = () => resolve(); channel.port2.postMessage(0); }}); \
          const fire = (node, type, [x, y]) => node.dispatchEvent(new DragEvent(type, {{ bubbles: true, cancelable: true, composed: true, dataTransfer: data, clientX: x, clientY: y }})); \
          fire(source, 'dragstart', path[0]); \
          let over = null, dropped = false; \

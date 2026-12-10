@@ -525,7 +525,13 @@ To debug JavaScript, add `--tool-groups debug` (see [Tool groups](#tool-groups))
   front. Once the last tab is closed, a tool says to open one, and
   `open_tab` does. On Chrome a tab whose page crashed is refused at once,
   naming `reload`. Background tabs are hidden to their pages (no
-  `requestAnimationFrame`, throttled timers). An argument a tool does not have fails the
+  `requestAnimationFrame`, throttled timers). An input action with the
+  `tab_id` of a tab in the background acts there and leaves it in the
+  background: on Chrome, which holds a mouse move for a page until it
+  draws, the page is shown to itself while the action runs (it gets
+  `visibilitychange` twice) and hidden again; on Firefox it stays hidden
+  and the action answers after about 1 s, its timers' wait
+  (`background_matrix.py`, Chrome 158 and Firefox 162). An argument a tool does not have fails the
   call before anything runs (a `tabId` typo answers "did you mean
   `tab_id`?"), so a typo never falls back to the active tab.
 - **Same replies on both browsers.** `navigate` and `reload` answer once the

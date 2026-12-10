@@ -32,7 +32,7 @@ const BACKGROUND: &str = "The tab is in the background (its page is hidden) and 
 /// Whether the page is hidden (its tab in the background, or the window
 /// minimized). Read without awaiting a promise, so a page paused in the
 /// debugger still answers; a page that does not answer counts as shown.
-async fn hidden(target: &crate::handler::cdp_domains::cdp_target::CdpTarget) -> bool {
+pub(crate) async fn hidden(target: &crate::handler::cdp_domains::cdp_target::CdpTarget) -> bool {
     let params = json!({"expression": "document.visibilityState", "returnByValue": true});
     let reply = target.send_raw_command("Runtime.evaluate", params).await;
     reply
