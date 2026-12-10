@@ -8,7 +8,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 `browser-control-mcp` is the successor of `chrome-debug-mcp` 1.5.6 and starts
 from a copy of its code: entries describe the differences from that release.
 
-## [Unreleased]
+## [1.6.0] - 2026-12-10
+
+The issues filed against 1.5.0 (#298 to #304). Input actions on a tab in
+the background answer at once on Chrome (they took 5 to 15 s) and a
+drag in about 1 s on Firefox (10 s). On Chrome, a click fetching a
+`no-store` response the page never reads settles, a 401 with a `Bearer`
+challenge is a page rather than a login, and `back` from a failed first
+navigation fails without moving. On Firefox, a late copy of a console
+message no longer comes back after a `clear`, and a request of an
+earlier navigation gives its bodies (Chrome says why its response body
+is gone). On an attached Chrome, the first `get_network_logs` of a tab
+notes the requests it missed. On both browsers, a history move or a
+reload onto a page that fails again fails as `navigate` does. New test
+matrices: `body_matrix.py` and `background_matrix.py`.
 
 ### Fixed
 
