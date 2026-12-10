@@ -12,6 +12,20 @@ from a copy of its code: entries describe the differences from that release.
 
 ### Fixed
 
+- `navigate` with `history` on Chrome, from the error page of a tab's
+  first navigation (an `open_tab` or `navigate` that failed): `back` went
+  to the page the tab was created with and failed with a raw "Inspected
+  target navigated or closed" (#302). Chrome commits its error page a
+  few milliseconds after it answers the navigation, and refuses to read
+  the tab's history until then ("Not attached to an active page", #294),
+  so 1.5.0 moved through the page's own `history.go`, which knows no
+  creation page. Now a navigation that failed answers once its error
+  page stopped loading (at most 1 s), and a history move whose history
+  Chrome refuses reads it again for at most 1 s: the move goes as from
+  any page, and `back` there fails without moving, as on Firefox.
+  `navigation_matrix.py` gained `back` after a failed first navigation
+  and after a failed `open_tab`: 1.5.0 failed both on Chrome; all pass
+  on both browsers.
 - `navigate`, `reload` and history moves on Chrome: a page answered 401
   with a `Bearer` challenge (or `Negotiate`, or a scheme of an API's
   own) failed as asking for HTTP authentication, with advice credentials

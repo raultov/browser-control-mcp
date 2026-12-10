@@ -12,7 +12,8 @@ authentication (#295, after ISSUE-50 for a URL). Here each way of getting
 a document must answer the status the server gave it, with the note from
 400 up: a URL, a redirect, a reload, a move back or forward (to another
 document or within the same one, or from a failed navigation's error
-page), and a page holding an `<object>`; and each way of reaching a page
+page, also of a tab's first navigation, #302), and a page holding an
+`<object>`; and each way of reaching a page
 that asks for HTTP authentication (a URL, a reload, a move back or
 forward) must fail naming it, as `navigate` does, while a 401 whose
 challenges ask for no login (#303: Bearer) is a page with its status.
@@ -48,8 +49,9 @@ BACK = {"navigate": {"history": "back"}}
 FORWARD = {"navigate": {"history": "forward"}}
 RELOAD = {"reload": {}}
 # A navigation that fails (nothing listens on the port): Chrome shows its
-# error page.
+# error page. As a cell's first step, the tab opens on that URL instead.
 FAILED = {"refused": None}
+OPEN_FAILED = {"open-refused": None}
 # The site's /session page starts asking for HTTP authentication (its
 # session expires), or stops.
 EXPIRE = {"session": "expire"}
@@ -57,6 +59,9 @@ EXPIRE_BEARER = {"session": "expire?scheme=bearer"}
 RENEW = {"session": "renew"}
 # The status of a cell whose last step must fail naming the authentication.
 AUTH = "auth"
+# The status of a cell whose last step must fail finding no entry, the tab
+# left where it was (#302: Chrome went to the page the tab was created with).
+NO_ENTRY = "no entry"
 
 # Each way: the steps (the last one's reply is checked), and the status the
 # server gave the document the tab ends on.
@@ -69,6 +74,8 @@ WAYS = {
     "back": ([to("/basic.html"), to("/second.html"), BACK], 200),
     "back-to-error": ([to("/status/404"), to("/second.html"), BACK], 404),
     "back-after-a-failed-navigation": ([to("/basic.html"), FAILED, BACK], 200),
+    "back-after-a-failed-first-navigation": ([FAILED, BACK], NO_ENTRY),
+    "back-after-a-failed-open-tab": ([OPEN_FAILED, BACK], NO_ENTRY),
     "forward-to-error": ([to("/basic.html"), to("/status/404"), BACK, FORWARD], 404),
     "back-same-document": ([to("/status/404"), PUSH, BACK], 404),
     "forward-same-document": ([to("/status/404"), PUSH, BACK, FORWARD], 404),
@@ -117,8 +124,15 @@ def refused_url():
 
 
 def run(server, site, steps):
-    """Runs `steps` in a new tab; the last reply (the others must succeed)."""
-    server.call("open_tab", {"url": "about:blank"})
+    """Runs `steps` in a new tab; the last reply (the others must succeed)
+    and the tab's `location.href` after it."""
+    if steps[0] == OPEN_FAILED:
+        opened = server.call("open_tab", {"url": refused_url()}, timeout=60)
+        if not opened.is_error or "stays open" not in opened.text:
+            raise RuntimeError("open_tab on a refused port: " + opened.short(160))
+        steps = steps[1:]
+    else:
+        server.call("open_tab", {"url": "about:blank"})
     reply = None
     for number, step in enumerate(steps, 1):
         (tool, arg), = step.items()
@@ -140,15 +154,19 @@ def run(server, site, steps):
             reply = server.call("evaluate_js", {"expression": arg})
         if reply.is_error and number < len(steps):
             raise RuntimeError("%s: %s" % (tool, reply.short(160)))
+    href = server.call("evaluate_js", {"expression": "location.href"}).text
     server.call("close_tab", {})
-    return reply
+    return reply, href
 
 
-def checked(reply, status):
+def checked(reply, href, status):
     """Whether `reply` is what a document of `status` gives, and why not."""
     if status == AUTH:
         ok = reply.is_error and "asks for HTTP authentication" in reply.text
         return ok, reply.short(160)
+    if status == NO_ENTRY:
+        ok = reply.is_error and "There is no previous page" in reply.text and "about:blank" not in href
+        return ok, "%s; then at %s" % (reply.short(120), href.replace("\n", " ")[:80])
     if reply.is_error:
         return False, reply.short(160)
     body = body_of(reply)
@@ -178,7 +196,7 @@ def main():
             if isinstance(status, dict):
                 status = status[args.browser]
             try:
-                ok, detail = checked(run(server, site, steps), status)
+                ok, detail = checked(*run(server, site, steps), status)
             except Exception as error:  # a cell that cannot run is a failure
                 ok, detail = False, str(error)[:220]
             failures += not ok
