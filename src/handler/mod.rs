@@ -204,6 +204,9 @@ pub struct NetworkRequest {
     /// [`Self::body_size`] leaves out.
     #[serde(skip)]
     pub header_bytes: u64,
+    /// On Chrome, the body as `Network.dataReceived` reported it so far.
+    #[serde(skip)]
+    pub received: BodyReceived,
     /// On Chrome, the session of the frame of another origin that made the
     /// request: its body is only known there.
     #[serde(skip)]
@@ -213,6 +216,20 @@ pub struct NetworkRequest {
     /// session (a popup's, #141) is not a redirect hop.
     #[serde(skip)]
     pub sent_at: Option<f64>,
+}
+
+/// What Chrome's `Network.dataReceived` reported of a response's body.
+#[derive(Clone, Debug, Default)]
+pub struct BodyReceived {
+    /// Its bytes, decoded.
+    pub decoded: u64,
+    /// Its bytes as received (an encoded body's are fewer).
+    pub encoded: u64,
+    /// Whether all of it arrived (as many bytes as its `Content-Length`)
+    /// before `loadingFinished`: Chrome sends none for a `no-store`
+    /// response the page never reads (#299, measured on Chrome 158), and
+    /// the settle watch waits for no such request.
+    pub arrived: bool,
 }
 
 /// One hop of a redirect chain: the URL redirected from, with the status
@@ -865,7 +882,7 @@ impl NetworkState {
             .flat_map(|bucket| bucket.requests.iter())
             .filter(|(id, _)| !known.contains(*id));
         new.fold((0, 0), |(seen, loading), (_, request)| {
-            let open = !request.finished && request.error.is_none();
+            let open = !request.finished && !request.received.arrived && request.error.is_none();
             (seen + 1, loading + usize::from(open))
         })
     }

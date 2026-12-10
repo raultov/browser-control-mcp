@@ -199,6 +199,11 @@ mod e2e {
     <script>document.getElementById('xo').src = 'http://localhost:' + location.port + '/xo-inner.html';</script>
     </body></html>"#;
 
+    /// #299: a button fetching a response not to be stored, which the page
+    /// never reads.
+    const FETCH299: &str = "<!doctype html><title>fetch299</title>\
+        <button id=\"b\" onclick=\"fetch('/nostore299')\">fetch</button>";
+
     /// #288: an inline script the page's Content-Security-Policy blocks
     /// (an issue on both browsers, and a console error).
     const CSP288: &str = "<!doctype html><title>csp288</title>\
@@ -218,7 +223,7 @@ mod e2e {
         document.getElementById('s').attachShadow({mode: 'open'}).innerHTML = '<div aria-hidden=\"true\"><slot></slot></div>';</script>";
 
     /// The pages served as they are (by path prefix): content type, body.
-    const PAGES: [(&str, &str, &str); 18] = [
+    const PAGES: [(&str, &str, &str); 19] = [
         ("/data.csv", "text/csv", "a,b\n1,2\n"),
         (
             "/object247.html",
@@ -249,6 +254,7 @@ mod e2e {
         ("/xo-point.html", "text/html", XO_POINT),
         ("/csp288.html", "text/html", CSP288),
         ("/audit286.html", "text/html", AUDIT286),
+        ("/fetch299.html", "text/html", FETCH299),
     ];
 
     /// The content type and body served for `path`.
@@ -267,7 +273,8 @@ mod e2e {
 
     /// The status line (and extra headers) answering `request` for `path`:
     /// `/auth` asks for HTTP authentication (Basic, user:pass) until it
-    /// gets it; `/hop78` redirects to `/api?after-hop78` (ISSUE-78).
+    /// gets it; `/hop78` redirects to `/api?after-hop78` (ISSUE-78);
+    /// `/nostore299` is not to be stored (#299).
     fn status_line(path: &str, request: &str) -> &'static str {
         let authorized = request
             .to_ascii_lowercase()
@@ -277,6 +284,9 @@ mod e2e {
         }
         if path.starts_with("/hop78") {
             return "302 Found\r\nLocation: /api?after-hop78";
+        }
+        if path.starts_with("/nostore299") {
+            return "200 OK\r\nCache-Control: no-store";
         }
         "200 OK"
     }
@@ -2573,6 +2583,15 @@ mod e2e {
         ("#288 it is gone", "get_issues", "{}", "0 issue(s)"),
     ];
 
+    /// #299: a click whose fetch the page never reads settles once the
+    /// response arrived (Chrome never says such a response finished).
+    const UNREAD_FETCH_CALLS: [PointCall; 1] = [(
+        "#299 a click fetching a response nobody reads settles",
+        "click_element",
+        r##"{"selector": "#b"}"##,
+        "and settled after",
+    )];
+
     /// #300: an issues `clear` brings back nothing a console `clear`
     /// removed: on Firefox the copies of the debugger's feed, which the
     /// first log call on the tab starts, come after both clears.
@@ -2675,8 +2694,16 @@ mod e2e {
         &'static [PointCall],
     );
 
-    /// #286, #287, #288, #297, #300, each in a tab of its own.
-    const OWN_TABS: [OwnTab; 5] = [
+    /// #286, #287, #288, #297, #299, #300, each in a tab of its own.
+    const OWN_TABS: [OwnTab; 6] = [
+        (
+            (
+                "#299 a page fetching on click",
+                "/fetch299.html",
+                "#299 close its tab",
+            ),
+            &UNREAD_FETCH_CALLS,
+        ),
         (
             (
                 "#287 a frame at the corner",

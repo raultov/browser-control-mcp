@@ -12,6 +12,15 @@ from a copy of its code: entries describe the differences from that release.
 
 ### Fixed
 
+- Input actions on Chrome: a click that fetched a response not to be
+  stored (`Cache-Control: no-store`) that the page never reads waited the
+  full 1 s and said the page was still changing (#299): Chrome never
+  sends `loadingFinished` for such a response (measured on Chrome 158).
+  A response whose body all arrived (`Network.dataReceived` reached its
+  `Content-Length`, counted as received for an encoded body) now counts
+  as finished: the click settles in about 120 ms, as on Firefox. One
+  sent in chunks has no length to tell, and the README says it still
+  holds the wait. `make e2e` clicks such a button on both browsers.
 - `get_network_logs` with `request_id` on Firefox: a request of an
   earlier navigation, still listed, gave no request body (#301), and on
   both browsers no response body, with no reason. Firefox keeps both

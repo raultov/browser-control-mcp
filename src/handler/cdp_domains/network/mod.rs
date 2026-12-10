@@ -22,6 +22,7 @@ pub(crate) async fn process_network_event(event: &WsResponse, state: &Arc<Mutex<
         "Network.responseReceived" => on_response(&mut st, request_id, params),
         "Network.loadingFailed" => on_failure(&mut st, request_id, params),
         "Network.loadingFinished" => on_finished(&mut st, request_id, params),
+        "Network.dataReceived" => on_data(&mut st, request_id, params),
         "Network.requestWillBeSentExtraInfo" | "Network.responseReceivedExtraInfo" => {
             let response = method == "Network.responseReceivedExtraInfo";
             let headers = params.get("headers").cloned().unwrap_or_default();
@@ -124,6 +125,37 @@ fn on_finished(st: &mut NetworkState, request_id: &str, params: &serde_json::Val
         .get("encodedDataLength")
         .and_then(serde_json::Value::as_f64);
     req.body_size = received.map(|bytes| (bytes as u64).saturating_sub(req.header_bytes));
+}
+
+/// Counts the body's bytes a `Network.dataReceived` reports, and notes
+/// when they reach the response's `Content-Length` (see
+/// [`crate::handler::BodyReceived::arrived`]): counted as received for an
+/// encoded body (`Content-Encoding`), decoded otherwise.
+fn on_data(st: &mut NetworkState, request_id: &str, params: &serde_json::Value) {
+    let Some(req) = st.find_request_mut(request_id) else {
+        return;
+    };
+    let bytes = |key: &str| {
+        params
+            .get(key)
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0)
+    };
+    req.received.decoded += bytes("dataLength");
+    req.received.encoded += bytes("encodedDataLength");
+    let length = req.response_header("content-length");
+    let Some(length) = length.and_then(|l| l.trim().parse::<u64>().ok()) else {
+        return;
+    };
+    let encoded = req
+        .response_header("content-encoding")
+        .is_some_and(|e| !e.trim().eq_ignore_ascii_case("identity"));
+    let got = if encoded {
+        req.received.encoded
+    } else {
+        req.received.decoded
+    };
+    req.received.arrived = got >= length;
 }
 
 /// Records why a request failed (`errorText`, plus why it was blocked or
@@ -600,6 +632,50 @@ mod tests {
         let done = json!({"requestId": "r1", "encodedDataLength": 10});
         process_network_event(&make_event("Network.loadingFinished", done), &state).await;
         assert!(state.lock().await.find_request_mut("r1").unwrap().finished);
+    }
+
+    /// #299: Chrome sends no `loadingFinished` for a `no-store` response
+    /// the page never reads (measured on Chrome 158), so an action that
+    /// fetched one waited for the settle watch's limit: a response whose
+    /// body all arrived (`dataReceived` reached its `Content-Length`, in
+    /// bytes received for an encoded body) no longer keeps the page
+    /// loading. One without `Content-Length` (in chunks) still does.
+    #[tokio::test]
+    async fn a_body_that_all_arrived_ends_the_request_for_the_settle_watch() {
+        for (headers, chunks, loading) in [
+            (json!({"Content-Length": "4"}), vec![(4, 4)], 0),
+            (json!({"Content-Length": "10"}), vec![(4, 4)], 1),
+            (json!({"Content-Length": "10"}), vec![(4, 4), (6, 6)], 0),
+            (
+                json!({"Content-Length": "245", "Content-Encoding": "gzip"}),
+                vec![(200018, 245)],
+                0,
+            ),
+            (
+                json!({"Content-Length": "245", "Content-Encoding": "gzip"}),
+                vec![(200018, 0)],
+                1,
+            ),
+            (json!({"Transfer-Encoding": "chunked"}), vec![(4, 14)], 1),
+        ] {
+            // Given a request answered with `headers`
+            let state = Arc::new(Mutex::new(NetworkState::default()));
+            let known = state.lock().await.known_ids();
+            let sent = json!({"requestId": "r1", "request": {"url": "http://a/ping", "method": "GET", "headers": {}}});
+            process_network_event(&make_event("Network.requestWillBeSent", sent), &state).await;
+            let answered =
+                json!({"requestId": "r1", "response": {"status": 200, "headers": headers}});
+            process_network_event(&make_event("Network.responseReceived", answered), &state).await;
+            // When its body's chunks arrive, and nothing else
+            for (decoded, encoded) in &chunks {
+                let data =
+                    json!({"requestId": "r1", "dataLength": decoded, "encodedDataLength": encoded});
+                process_network_event(&make_event("Network.dataReceived", data), &state).await;
+            }
+            // Then it is still loading only while bytes are missing
+            let st = state.lock().await;
+            assert_eq!(st.new_since(&known), (1, loading), "{headers} {chunks:?}");
+        }
     }
 
     /// #278: a response without `Content-Length` (sent in chunks) has the

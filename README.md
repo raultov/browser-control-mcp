@@ -265,7 +265,12 @@ see the note.
 After `click_element`, `hover`, `drag`, `fill_input`, `fill_form` and
 `press_key` the server waits for the page to settle before answering: until its DOM
 stays unchanged for 50 ms (style changes, often animations, aside) and the
-requests the action started finished, at most 1 s, on both browsers.
+requests the action started finished, at most 1 s, on both browsers. A
+response whose body all arrived counts as finished: Chrome never says one
+the page does not read finished when it is not to be stored
+(`Cache-Control: no-store`), and only its `Content-Length` tells; one of
+those sent in chunks, without it, holds the wait to its 1 s on Chrome
+(measured on Chrome 158; Firefox 162 settles in about 130 ms).
 These actions share the instance's mouse and keyboard: sent at once, they
 run one after another, in the order they came, each with its own wait. An
 action nothing reacts to costs those 50 ms and keeps its reply; otherwise
