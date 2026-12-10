@@ -2573,6 +2573,42 @@ mod e2e {
         ("#288 it is gone", "get_issues", "{}", "0 issue(s)"),
     ];
 
+    /// #300: an issues `clear` brings back nothing a console `clear`
+    /// removed: on Firefox the copies of the debugger's feed, which the
+    /// first log call on the tab starts, come after both clears.
+    const BOTH_CLEARS_CALLS: [PointCall; 5] = [
+        (
+            "#300 the blocked script is an issue",
+            "get_issues",
+            r#"{"code": "ContentSecurityPolicy"}"#,
+            "[ContentSecurityPolicyIssue]",
+        ),
+        (
+            "#300 clear the console",
+            "get_console_logs",
+            r#"{"clear": true}"#,
+            "console message(s)",
+        ),
+        (
+            "#300 clear the issues",
+            "get_issues",
+            r#"{"clear": true}"#,
+            "issue(s)",
+        ),
+        (
+            "#300 a moment passes",
+            "evaluate_js",
+            r#"{"expression": "new Promise(r => setTimeout(() => r('waited'), 1500))"}"#,
+            "waited",
+        ),
+        (
+            "#300 the console stays clear",
+            "get_console_logs",
+            "{}",
+            "0 console message(s)",
+        ),
+    ];
+
     /// #286: elements hidden from assistive technology across a shadow
     /// boundary are not listed: only the shown image fails, and the named
     /// button passes.
@@ -2632,51 +2668,63 @@ mod e2e {
         ),
     ];
 
-    /// #286, #287, #288, #297, each in a tab of its own.
+    /// The tab of one group of [`frame_issue_audit_steps`]: (opening, path,
+    /// closing) labels, and its calls.
+    type OwnTab = (
+        (&'static str, &'static str, &'static str),
+        &'static [PointCall],
+    );
+
+    /// #286, #287, #288, #297, #300, each in a tab of its own.
+    const OWN_TABS: [OwnTab; 5] = [
+        (
+            (
+                "#287 a frame at the corner",
+                "/xo-point.html",
+                "#287 close its tab",
+            ),
+            &FRAME_POINT_CALLS,
+        ),
+        (
+            (
+                "#288 a page whose script is blocked",
+                "/csp288.html",
+                "#288 close its tab",
+            ),
+            &CONSOLE_CLEAR_CALLS,
+        ),
+        (
+            (
+                "#300 a page whose script is blocked",
+                "/csp288.html",
+                "#300 close its tab",
+            ),
+            &BOTH_CLEARS_CALLS,
+        ),
+        (
+            (
+                "#286 hidden shadow content",
+                "/audit286.html",
+                "#286 close its tab",
+            ),
+            &AUDIT_HIDDEN_CALLS,
+        ),
+        (
+            (
+                "#297 a target of side buttons",
+                "/side297.html",
+                "#297 close its tab",
+            ),
+            &SIDE_BUTTON_CALLS,
+        ),
+    ];
+
+    /// [`OWN_TABS`], each in a tab of its own.
     fn frame_issue_audit_steps(instance: &str, base: &str) -> Vec<Step> {
-        [
-            own_tab_steps(
-                instance,
-                base,
-                (
-                    "#287 a frame at the corner",
-                    "/xo-point.html",
-                    "#287 close its tab",
-                ),
-                &FRAME_POINT_CALLS,
-            ),
-            own_tab_steps(
-                instance,
-                base,
-                (
-                    "#288 a page whose script is blocked",
-                    "/csp288.html",
-                    "#288 close its tab",
-                ),
-                &CONSOLE_CLEAR_CALLS,
-            ),
-            own_tab_steps(
-                instance,
-                base,
-                (
-                    "#286 hidden shadow content",
-                    "/audit286.html",
-                    "#286 close its tab",
-                ),
-                &AUDIT_HIDDEN_CALLS,
-            ),
-            own_tab_steps(
-                instance,
-                base,
-                (
-                    "#297 a target of side buttons",
-                    "/side297.html",
-                    "#297 close its tab",
-                ),
-                &SIDE_BUTTON_CALLS,
-            ),
-        ]
-        .concat()
+        OWN_TABS
+            .iter()
+            .flat_map(|&(labels, calls)| own_tab_steps(instance, base, labels, calls))
+            .collect()
     }
 
     /// `calls` in a tab of their own opened on `path` (`labels`: of the

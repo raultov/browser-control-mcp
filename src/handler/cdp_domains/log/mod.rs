@@ -153,6 +153,10 @@ fn merged(first: ConsoleMessage, msg: ConsoleMessage) -> ConsoleMessage {
     }
 }
 
+/// Most first copies [`LogState::awaited`] keeps: as many as the console
+/// and the issues keep together.
+const MAX_AWAITED: usize = MAX_CONSOLE_MESSAGES + crate::handler::issues::MAX_ISSUES;
+
 /// Most characters kept of a console message's text: a page can log
 /// megabytes, which `get_console_logs` would return whole.
 const CONSOLE_TEXT_MAX: usize = 10_000;
@@ -196,6 +200,14 @@ pub(crate) struct LogState {
     /// apart. Emptied with the old site's issues; at most
     /// `issues::MAX_ISSUES` (see [`Self::keep_issue`]).
     pub(crate) issue_messages: VecDeque<ConsoleMessage>,
+    /// Firefox: the first copies of the messages whose other feed's copy
+    /// has not come yet (their first line, see [`twin_key`]), oldest
+    /// first, at most [`MAX_AWAITED`]. A copy pairs with its first one
+    /// here, whether the console and the issues still keep it or not: the
+    /// stores paired them before, and a copy whose first one a `clear` or
+    /// a bound had removed came back as a new message (#300, after #288
+    /// and #292).
+    awaited: VecDeque<ConsoleMessage>,
     /// Same-document navigations of the tab (history API, fragment) so
     /// far, and the URL the last reached, so an action can say it changed
     /// the URL (ISSUE-81).
@@ -285,6 +297,42 @@ impl LogState {
         self.push_bounded(msg);
     }
 
+    /// Notes `msg`, a first copy, as awaiting the other feed's copy
+    /// ([`Self::awaited`]) when another feed reports it.
+    fn await_copy(&mut self, msg: &ConsoleMessage) {
+        if msg.channel.other().is_none() {
+            return;
+        }
+        let key = ConsoleMessage {
+            text: twin_key(&msg.text).to_string(),
+            ..msg.clone()
+        };
+        insert_in_order(&mut self.awaited, key);
+        if self.awaited.len() > MAX_AWAITED {
+            self.awaited.pop_front();
+        }
+    }
+
+    /// `msg`, the other feed's copy of `first` ([`Self::awaited`]): merged
+    /// with the first copy wherever it is still kept ([`merged`]); where it
+    /// is not (a `clear`, a bound removed it), the message was listed
+    /// already, and is not again.
+    fn join(&mut self, first: &ConsoleMessage, msg: ConsoleMessage) {
+        if let Some(kept) =
+            twin_in(&self.issue_messages, &msg).and_then(|at| self.issue_messages.remove(at))
+        {
+            insert_in_order(&mut self.issue_messages, merged(kept, msg.clone()));
+        }
+        match self.twin_of(&msg).and_then(|at| self.messages.remove(at)) {
+            Some(kept) => {
+                let pair = self.paired(kept, msg);
+                self.place(pair);
+            }
+            // Counted once: when the first copy said so, or now.
+            None => self.uncaught += u64::from(msg.uncaught && !first.uncaught),
+        }
+    }
+
     /// Pushes a message whose text is already bounded.
     fn push_bounded(&mut self, msg: ConsoleMessage) {
         self.uncaught += u64::from(msg.uncaught);
@@ -300,38 +348,28 @@ impl LogState {
         }
     }
 
-    /// Firefox: keeps `msg` apart when it reads as an issue
-    /// ([`Self::issue_messages`]), with the other feed's copy of it kept
-    /// there once ([`merged`]); one `get_issues` already cleared
+    /// Firefox: keeps `msg`, a first copy, apart when it reads as an issue
+    /// ([`Self::issue_messages`]); one `get_issues` already cleared
     /// (`issues_cleared_at`) is not kept. A report repeated past
     /// `issues::MAX_ISSUES` makes room by its own oldest copy, else the
-    /// oldest goes. Whether it met the copy kept there: a copy the console
-    /// lost meanwhile (a `clear`, its bound) is not listed there again.
-    fn keep_issue(&mut self, msg: &ConsoleMessage) -> bool {
+    /// oldest goes. The other feed's copy joins it ([`Self::join`]).
+    fn keep_issue(&mut self, msg: &ConsoleMessage) {
         use crate::handler::issues::{MAX_ISSUES, from_firefox};
         let issue = self.issues_from_messages.then(|| from_firefox(msg));
         let Some(issue) = issue.flatten() else {
-            return false;
+            return;
         };
         let cleared = self.issues_cleared_at.get(&issue.code);
         if cleared.is_some_and(|at| msg.timestamp.floor() <= at.floor()) {
-            return false;
+            return;
         }
-        let twin = twin_in(&self.issue_messages, msg);
-        let first = twin.and_then(|at| self.issue_messages.remove(at));
-        let met = first.is_some();
-        let kept = match first {
-            Some(first) => merged(first, msg.clone()),
-            None => msg.clone(),
-        };
-        let same = |m: &ConsoleMessage| m.text == kept.text && m.url == kept.url;
+        let same = |m: &ConsoleMessage| m.text == msg.text && m.url == msg.url;
         let older = self.issue_messages.iter().position(same);
-        let at = insert_in_order(&mut self.issue_messages, kept);
+        let at = insert_in_order(&mut self.issue_messages, msg.clone());
         if self.issue_messages.len() > MAX_ISSUES {
             let older = older.map(|older| older + usize::from(at <= older));
             self.issue_messages.remove(older.unwrap_or(0));
         }
-        met
     }
 
     /// [`twin_in`] the buffer.
@@ -347,11 +385,11 @@ impl LogState {
         merged(first, msg)
     }
 
-    /// Pushes a message that another feed may report too (Firefox): with
-    /// the copy the other feed already pushed (see [`Self::twin_of`]) it is
-    /// kept once ([`Self::paired`]). A copy of an issue whose first one
-    /// left the console (a `clear`, its bound) only joins it among the
-    /// issues ([`Self::keep_issue`]): the console listed it once (#288).
+    /// Pushes a message that another feed may report too (Firefox): the
+    /// copy the other feed already pushed, still awaited
+    /// ([`Self::awaited`]), takes it in ([`Self::join`]); else it is a
+    /// first copy, listed in the console and, if an issue, among the
+    /// issues.
     pub(crate) fn push_deduplicated(&mut self, msg: ConsoleMessage) {
         let before = self
             .cleared_before
@@ -364,12 +402,13 @@ impl LogState {
             return;
         }
         let msg = bounded(msg);
-        let met_kept_issue = self.keep_issue(&msg);
-        if let Some(first) = self.twin_of(&msg).and_then(|at| self.messages.remove(at)) {
-            let pair = self.paired(first, msg);
-            self.place(pair);
-        } else if !met_kept_issue {
-            self.push_bounded(msg);
+        match twin_in(&self.awaited, &msg).and_then(|at| self.awaited.remove(at)) {
+            Some(first) => self.join(&first, msg),
+            None => {
+                self.await_copy(&msg);
+                self.keep_issue(&msg);
+                self.push_bounded(msg);
+            }
         }
     }
 
@@ -420,6 +459,7 @@ impl LogState {
                         .messages
                         .iter()
                         .chain(&self.issue_messages)
+                        .chain(&self.awaited)
                         .filter(|m| m.timestamp < at)
                         .filter_map(|m| m.document.clone())
                         .collect();
@@ -429,11 +469,13 @@ impl LogState {
                     self.messages.retain(new);
                     // The new page's issues stay too, as its messages.
                     self.issue_messages.retain(new);
+                    self.awaited.retain(new);
                     old
                 }
                 None => {
                     self.messages.clear();
                     self.issue_messages.clear();
+                    self.awaited.clear();
                     Default::default()
                 }
             };

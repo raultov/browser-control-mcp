@@ -893,6 +893,124 @@ mod tests {
         assert_eq!((listed.len(), listed[0].count), (1, 1));
     }
 
+    /// What can happen to a message of a Firefox tab once the first of its
+    /// two copies came (one per feed): the second copy comes, a console
+    /// `clear`, an issues `clear`, or the page logs past the console's
+    /// bound.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Then {
+        SecondCopy,
+        ConsoleClear,
+        IssuesClear,
+        Bound,
+    }
+
+    /// Every order of `steps`.
+    fn orders(steps: &[Then]) -> Vec<Vec<Then>> {
+        if steps.is_empty() {
+            return vec![Vec::new()];
+        }
+        let mut all = Vec::new();
+        for (at, first) in steps.iter().enumerate() {
+            let mut rest = steps.to_vec();
+            rest.remove(at);
+            for mut order in orders(&rest) {
+                order.insert(0, *first);
+                all.push(order);
+            }
+        }
+        all
+    }
+
+    /// The console lines and the issues of `text` once `log` went through
+    /// `steps` after the first copy of it came from `first`.
+    fn after((source, text): (&str, &str), first: Channel, steps: &[Then]) -> (usize, u32) {
+        let copy = |at: f64, channel: Channel| ConsoleMessage {
+            timestamp: at,
+            channel,
+            ..message(source, text)
+        };
+        let all: GetIssuesTool = serde_json::from_value(json!({})).unwrap();
+        let clear: GetIssuesTool = serde_json::from_value(json!({"clear": true})).unwrap();
+        let second = match first {
+            Channel::Primary => Channel::Watcher,
+            _ => Channel::Primary,
+        };
+        let mut log = LogState::of_firefox();
+        log.push_deduplicated(copy(1000.0, first));
+        for step in steps {
+            match step {
+                Then::SecondCopy => log.push_deduplicated(copy(1000.4, second)),
+                Then::ConsoleClear => {
+                    let returned: Vec<usize> = (0..log.messages.len()).collect();
+                    log.clear_returned(&returned);
+                }
+                Then::IssuesClear => drop(firefox_issues(&clear, &mut log)),
+                Then::Bound => {
+                    for n in 0..crate::handler::MAX_CONSOLE_MESSAGES {
+                        let filler = ConsoleMessage {
+                            timestamp: 2000.0 + n as f64,
+                            channel: Channel::Primary,
+                            ..message("console-api", &format!("m{n}"))
+                        };
+                        log.push_deduplicated(filler);
+                    }
+                }
+            }
+        }
+        let lines = log.messages.iter().filter(|m| m.text == text).count();
+        let issues = firefox_issues(&all, &mut log);
+        let issues = issues.iter().filter(|i| i.summary == text);
+        (lines, issues.map(|i| i.count).sum())
+    }
+
+    /// #288, #292, #300 (Firefox): whatever removes the first copy of a
+    /// message before the other feed's copy comes (a console `clear`, an
+    /// issues `clear`, the console's bound), in every order, before or
+    /// after that copy, the console lists the message once until its own
+    /// `clear` or bound removes it, and `get_issues` lists an issue once
+    /// until its own `clear`: a late copy brings back neither (#300: after
+    /// both clears it came back to the console, a CSP report and the
+    /// Quirks Mode warning alike).
+    #[test]
+    fn a_message_is_listed_once_whatever_removes_its_first_copy() {
+        let issue = (
+            "security",
+            "Content-Security-Policy: blocked an inline script",
+        );
+        let plain = ("console-api", "This page is in Quirks Mode.");
+        let removals = [Then::ConsoleClear, Then::IssuesClear, Then::Bound];
+        let mut cases = 0;
+        for subset in 0..8_u8 {
+            let chosen: Vec<Then> = (0..3)
+                .filter(|bit| subset & (1 << bit) != 0)
+                .map(|bit| removals[bit])
+                .chain([Then::SecondCopy])
+                .collect();
+            for steps in orders(&chosen) {
+                for first in [Channel::Primary, Channel::Watcher] {
+                    cases += 1;
+                    let left_console =
+                        !steps.contains(&Then::ConsoleClear) && !steps.contains(&Then::Bound);
+                    let left_issues = !steps.contains(&Then::IssuesClear);
+                    let wanted = (usize::from(left_console), u32::from(left_issues));
+                    let got = after(issue, first, &steps);
+                    assert_eq!(
+                        got, wanted,
+                        "{issue:?}, first from {first:?}, then {steps:?}"
+                    );
+                    let got = after(plain, first, &steps);
+                    assert_eq!(
+                        got,
+                        (wanted.0, 0),
+                        "{plain:?}, first from {first:?}, then {steps:?}"
+                    );
+                }
+            }
+        }
+        assert_eq!(cases, 98);
+    }
+
     /// #292 (Firefox): the issues are kept apart from the console as they
     /// come, so the console's bound leaves them: a report stays listed
     /// after the page logs 1100 messages. And a report repeated past the

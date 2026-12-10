@@ -12,6 +12,19 @@ from a copy of its code: entries describe the differences from that release.
 
 ### Fixed
 
+- `get_console_logs` and `get_issues` on Firefox: a message whose first
+  copy a `clear` had removed came back when the other feed's copy came
+  (BiDi's and the debugger's, which the first log call on a tab starts
+  and which replays the page's messages): after a `get_console_logs`
+  then a `get_issues` `clear`, the console listed a CSP report and the
+  Quirks Mode warning again (#300; #288 and #292 were the same family).
+  The copies now pair in a list of their own, whatever the console and
+  the issues still keep: a late copy joins its first one where it is
+  kept, and is listed nowhere else. A test runs every order of a
+  console `clear`, an issues `clear`, the console's bound and the late
+  copy, for an issue and a plain message (98 cases; 1.5.0 failed the
+  plain message after a console `clear`), and `make e2e` checks both
+  clears on both browsers.
 - `navigate` with `history` on Chrome, from the error page of a tab's
   first navigation (an `open_tab` or `navigate` that failed): `back` went
   to the page the tab was created with and failed with a raw "Inspected
