@@ -257,11 +257,19 @@ fn related(a: &str, b: &str) -> bool {
     a == b || a.starts_with(&format!("{b}-")) || b.starts_with(&format!("{a}-"))
 }
 
-/// Marks, in `rules` (highest priority first), each valid declaration
-/// another one of the same property beats: the first `!important` one,
-/// else the first one.
+/// Where a declaration ranks in the cascade, the lowest first: whether it
+/// is normal, then (for an `!important` one) its rule's origin and layer
+/// ([`important_ranks`]), then its rule's place in the list, then its own
+/// in the rule (a later one first).
+type Rank = (bool, (u8, usize), usize, std::cmp::Reverse<usize>);
+
+/// Marks, in `rules` (highest priority first for normal declarations),
+/// each valid declaration another one of the same property beats: an
+/// `!important` one in the order [`important_ranks`] gives, else the first
+/// rule's, and in a rule the later declaration.
 fn mark_overridden(rules: &mut [CssRule]) {
-    let mut winners: HashMap<String, (bool, usize, usize)> = HashMap::new();
+    let important = important_ranks(rules);
+    let mut winners: HashMap<String, (Rank, usize, usize)> = HashMap::new();
     for (r, rule) in rules.iter().enumerate() {
         for (d, declaration) in rule
             .declarations
@@ -270,9 +278,14 @@ fn mark_overridden(rules: &mut [CssRule]) {
             .filter(|(_, d)| !d.invalid)
         {
             let name = declaration.name.to_ascii_lowercase();
-            let beats = |won: &(bool, usize, usize)| declaration.important && !won.0;
-            if winners.get(&name).is_none_or(beats) {
-                winners.insert(name, (declaration.important, r, d));
+            let layer = if declaration.important {
+                important[r]
+            } else {
+                (0, 0)
+            };
+            let rank = (!declaration.important, layer, r, std::cmp::Reverse(d));
+            if winners.get(&name).is_none_or(|won| rank < won.0) {
+                winners.insert(name, (rank, r, d));
             }
         }
     }
@@ -283,6 +296,37 @@ fn mark_overridden(rules: &mut [CssRule]) {
                 !declaration.invalid && won.is_some_and(|w| (w.1, w.2) != (r, d));
         }
     }
+}
+
+/// How each of `rules` (in the order of normal declarations: the style
+/// attribute, the unlayered rules, the layers from the last declared, the
+/// browser's) ranks for its `!important` declarations, the lowest first:
+/// the browser's, the style attribute's, then the layers the other way
+/// round (an earlier layer beats a later one) and the unlayered rules last
+/// (#308: CSS Cascade 5; the applied declaration of an earlier layer was
+/// marked overridden).
+fn important_ranks(rules: &[CssRule]) -> Vec<(u8, usize)> {
+    let layer = |rule: &CssRule| -> String {
+        let layers = rule.at_rules.iter().filter(|a| a.starts_with("@layer"));
+        layers.map(String::as_str).collect::<Vec<_>>().join(" ")
+    };
+    let mut layers: Vec<String> = Vec::new();
+    for rule in rules {
+        let named = layer(rule);
+        if !named.is_empty() && !layers.contains(&named) {
+            layers.push(named);
+        }
+    }
+    let rank = |rule: &CssRule| match rule.origin.as_str() {
+        "user-agent" => (0, 0),
+        "inline-style" => (1, 0),
+        _ => {
+            let named = layer(rule);
+            let at = layers.iter().position(|l| *l == named);
+            (2, at.map_or(layers.len(), |at| layers.len() - 1 - at))
+        }
+    };
+    rules.iter().map(rank).collect()
 }
 
 /// `value` within [`VALUE_MAX_CHARS`].
@@ -955,6 +999,55 @@ mod tests {
         assert_eq!(overridden(&styles.matched[0]), [false, false]);
         assert_eq!(overridden(&styles.matched[1]), [true, false]);
         assert_eq!(overridden(&styles.matched[2]), [false, true]);
+    }
+
+    /// #308: among `!important` declarations the layers rank the other
+    /// way round: an earlier layer beats a later one, any layer beats the
+    /// unlayered rules, and the `style` attribute beats them all; a later
+    /// declaration of a rule beats an earlier one. The rules come in the
+    /// order of normal declarations (a later layer first).
+    #[test]
+    fn important_declarations_rank_layers_the_other_way_round() {
+        let layered = |selector: &str, layer: &str, value: &str| {
+            let mut rule = rule(selector, &[("color", value, true)]);
+            if !layer.is_empty() {
+                rule.at_rules = vec![format!("@layer {layer}")];
+            }
+            rule
+        };
+        // Given `@layer base, theme`, each setting color !important
+        let mut styles = CssStyles {
+            matched: vec![
+                layered("#t", "", "green"),
+                layered("#t", "theme", "blue"),
+                layered("#t", "base", "red"),
+            ],
+            ..Default::default()
+        };
+        // When they are marked, Then base's wins
+        styles.mark_overridden();
+        let applied = |styles: &CssStyles| -> Vec<bool> {
+            styles.matched.iter().flat_map(overridden).collect()
+        };
+        assert_eq!(applied(&styles), [true, true, false]);
+        // And the style attribute's beats them; normal ones lose to all
+        styles
+            .matched
+            .insert(0, rule("element.style", &[("color", "black", true)]));
+        styles.matched.push(rule("p", &[("color", "pink", false)]));
+        styles.matched[0].origin = "inline-style".into();
+        styles.mark_overridden();
+        assert_eq!(applied(&styles), [false, true, true, true, true]);
+        // And in one rule the later declaration wins
+        let mut twice = CssStyles {
+            matched: vec![rule(
+                "#t",
+                &[("color", "red", false), ("color", "blue", false)],
+            )],
+            ..Default::default()
+        };
+        twice.mark_overridden();
+        assert_eq!(overridden(&twice.matched[0]), [true, false]);
     }
 
     /// ISSUE-59: `properties` keeps those declarations (a shorthand its

@@ -21,6 +21,16 @@ from a copy of its code: entries describe the differences from that release.
   waiting for its answer, and Chrome runs it once the dialog closes: the
   click answers in about 20 ms and the page is hidden again after
   `handle_dialog`.
+- `get_css_styles` marked the applied `!important` declaration of an
+  earlier `@layer` `overridden` and a losing one applied (#308): among
+  `!important` declarations the layers rank the other way round. The
+  server now ranks them as CSS Cascade 5 does (an earlier layer first,
+  nested and anonymous layers included, the unlayered rules last, the
+  `style` attribute's first), and in one rule a later declaration of a
+  property beats an earlier one (the earlier was marked applied). The new
+  `cascade_matrix.py` (in `make e2e`) checks the unmarked declaration
+  against the browser's computed value in 10 cases: 1.6.0 failed 5 on
+  each browser; all pass on both.
 - `emulate` with `reset` on one Chrome tab revoked the geolocation another
   tab was given: that tab's page then read `PERMISSION_DENIED` (#306).
   Chrome grants the permission for every origin of the browser, and a
