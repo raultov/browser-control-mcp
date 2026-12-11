@@ -338,6 +338,15 @@ in one rule) must leave exactly one not marked `overridden` by
 `get_css_styles`: the one whose value the browser computed; and a
 shorthand declared with one of its longhands must be noted as not
 compared, one property or custom properties not, and
+`tree_matrix.py`: a text, a button and an image without `alt` in each
+place of the page's tree (the document, an open shadow root, a nested
+one, a slot, a same-origin iframe, a shadow root in one, a nested
+iframe) must be found there by each tool that reads the tree (`wait_for`
+by text and by selector, `inspect_dom`, `snapshot`, `find_in_snapshot`,
+a click by selector and by ref, `get_css_styles`, `audit_page`): 60
+cells; the three of `audit_page` in an iframe are skipped, as it states
+it does not audit them. 1.6.0 failed three on each browser (`wait_for`
+on a text node of a shadow root, #311), and
 `dialog_matrix.py`: each input action whose handler opens a dialog
 (`click_element` by selector and by point, `hover` likewise, a click on
 an element whose hover handler opens it, `press_key`, `fill_input` on a

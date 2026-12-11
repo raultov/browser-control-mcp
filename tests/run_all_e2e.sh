@@ -90,6 +90,8 @@ status=$?
 # (wait_text_matrix.py),
 # get_css_styles must leave unmarked the declaration whose value the
 # browser computed, however the cascade orders it (cascade_matrix.py),
+# each tool that reads the page's tree must find an element wherever it is
+# in it (tree_matrix.py),
 # credential headers sent and answered must be hidden
 # and standard ones shown (headers.py), and a secret the page writes
 # through its encoders must show in no reply (secrets.py). One PASS or FAIL
@@ -112,6 +114,7 @@ for check in "fuzz_tla.py:top-level await" "ws_matrix.py:WebSocket closes" "targ
     "background_matrix.py:input on a background tab" \
     "dialog_matrix.py:input opening a dialog" \
     "cascade_matrix.py:cascade order" \
+    "tree_matrix.py:places of the tree" \
     "wait_text_matrix.py:wait_for text" \
     "route_type_matrix.py:typed routes" \
     "headers.py:header redaction" "secrets.py:secret masking"; do

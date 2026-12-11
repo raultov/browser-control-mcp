@@ -68,6 +68,16 @@ from a copy of its code: entries describe the differences from that release.
   both unmarked, though the computed `margin-top` is `0px`. The cascade
   is the browser's to work out, and this is the family of #308: the mark
   is kept as a hint, and no shorthand table was added.
+- One walk of the page's tree. The snippets that read it (the outline of
+  `snapshot`, its modal finder, `wait_for`'s text, `inspect_dom`'s
+  serialisation, the hit test through frames, `audit_page`'s ancestors)
+  each walked the shadow roots and slots with code of their own, and five
+  issues came of it (#267, #286, #290, #291, #311). They now share
+  `util::js::COMPOSED` (the roots under a scope, the children and the
+  parent of the flat tree, the hit test through shadow roots), and the
+  new `tree_matrix.py` (in `make e2e`) puts a text, a button and an image
+  in seven places of the tree for nine reads: 60 cells on each browser.
+  No reply changes.
 
 ### Fixed
 

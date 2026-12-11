@@ -1,0 +1,217 @@
+"""Every tool that reads the page's tree, wherever an element is in it.
+
+A page's tree is more than its document: open shadow roots, slots and
+same-origin iframes hold what the page shows. Each tool that reads it
+(wait_for, inspect_dom, snapshot, find_in_snapshot, the selectors of the
+input tools, get_css_styles, audit_page) walked it with code of its own,
+and each had its own bug there: a modal dialog in a shadow root (#267),
+an image under an inert shadow host (#286), a text slotted over a shadow
+root's background (#290), a frame in a shadow root (#291), a text node of
+a shadow root (#311). Here one button, one text and one image without
+`alt` are put in each place of the tree, and every tool must find them
+there: the family's bug is a missing cell.
+
+A cell a tool states it does not cover is skipped, saying why.
+
+Usage (from the repository root):
+    python3 -I tests/differential/tree_matrix.py [--browser chrome|firefox]
+        [--bin target/debug/browser-control-mcp] [--only place[:tool]]
+Exits 1 when a cell fails.
+"""
+
+import argparse
+import json
+import os
+import re
+import sys
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(os.path.dirname(HERE))
+sys.path.insert(0, os.path.join(ROOT, "tests", "compare"))
+
+from mcp_client import Server  # noqa: E402
+
+# What every place holds: a text of its own, a button that counts its
+# clicks in the top document's title, and an image without alt.
+PIXEL = "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"
+MARK = ("MARK-text<button id=m onclick=\"top.document.title = 'clicks:' + (top.clicks = (top.clicks || 0) + 1)\">"
+        "MARK-btn</button><img id=im src=\"%s\" width=20 height=20>" % PIXEL)
+
+SHADOW = "<div id=h></div><script>document.getElementById('h').attachShadow({mode: 'open'}).innerHTML = %s</script>"
+
+
+def shadow(content):
+    return SHADOW % json.dumps(content)
+
+
+def frame(body, name="f"):
+    return "<iframe id=%s srcdoc=\"%s\" width=400 height=200></iframe>" % (
+        name, ("<!doctype html><body>" + body).replace("&", "&amp;").replace('"', "&quot;"))
+
+
+NESTED = ("<div id=h></div><script>const outer = document.getElementById('h').attachShadow({mode: 'open'});"
+          " outer.innerHTML = '<span id=k></span>'; outer.getElementById('k').attachShadow({mode: 'open'}).innerHTML = %s"
+          "</script>" % json.dumps(MARK))
+
+# Each place: the page's body, and the selector that reaches the button.
+PLACES = {
+    "document": (MARK, "#m"),
+    "shadow-root": (shadow(MARK), "#h >>> #m"),
+    "nested-shadow-root": (NESTED, "#h >>> #k >>> #m"),
+    "slotted": ("<div id=h>%s</div><script>document.getElementById('h').attachShadow({mode: 'open'})"
+                ".innerHTML = '<p><slot></slot></p>'</script>" % MARK, "#m"),
+    "iframe": (frame(MARK), "#f >>> #m"),
+    "iframe-shadow-root": (frame(shadow(MARK)), "#f >>> #h >>> #m"),
+    "nested-iframe": (frame(frame(MARK, "g")), "#f >>> #g >>> #m"),
+}
+
+# The cells a tool states it does not cover (README, feature matrix).
+GAPS = {
+    ("iframe", "audit_page"): "audit_page does not audit the content of iframes",
+    ("iframe-shadow-root", "audit_page"): "audit_page does not audit the content of iframes",
+    ("nested-iframe", "audit_page"): "audit_page does not audit the content of iframes",
+}
+
+
+def serve():
+    """Each place's page at /<place>, on 127.0.0.1 and a free port."""
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            body = PLACES.get(self.path.strip("/"), ("", ""))[0]
+            page = ("<!doctype html><html lang=en><head><title>tree</title><link rel=icon href=data:,></head>"
+                    "<body>%s</body></html>" % body).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", str(len(page)))
+            self.end_headers()
+            self.wfile.write(page)
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    return httpd
+
+
+def title(server):
+    reply = server.call("evaluate_js", {"expression": "document.title"})
+    return json.loads(reply.text).get("value")
+
+
+def wait_text(server, selector):
+    reply = server.call("wait_for", {"text": "MARK-text", "timeout_ms": 1000})
+    return not reply.is_error, reply.short(120)
+
+
+def wait_selector(server, selector):
+    reply = server.call("wait_for", {"selector": selector, "state": "visible", "timeout_ms": 1000})
+    return not reply.is_error, reply.short(120)
+
+
+def inspect_dom(server, selector):
+    reply = server.call("inspect_dom", {"query": "MARK-btn"})
+    return not reply.is_error and "MARK-btn" in reply.text and "not found" not in reply.text, reply.short(120)
+
+
+def snapshot(server, selector):
+    text = server.call("snapshot", {}).text
+    lines = [line.strip() for line in text.splitlines() if "MARK" in line]
+    ok = any(re.search(r'button "MARK-btn" \[ref=\w+\]', line) for line in lines) and any("MARK-text" in line for line in lines)
+    return ok, " | ".join(lines)[:160]
+
+
+def find_in_snapshot(server, selector):
+    reply = server.call("find_in_snapshot", {"text": "MARK-btn"})
+    return not reply.is_error and 'button "MARK-btn"' in reply.text, reply.short(120)
+
+
+def click_selector(server, selector):
+    before = title(server)
+    reply = server.call("click_element", {"selector": selector})
+    after = title(server)
+    return not reply.is_error and after != before and str(after).startswith("clicks:"), "%s; title %r" % (reply.short(100), after)
+
+
+def click_ref(server, selector):
+    found = re.search(r'button "MARK-btn" \[ref=(\w+)\]', server.call("snapshot", {}).text)
+    if not found:
+        return False, "no ref in the snapshot"
+    before = title(server)
+    reply = server.call("click_element", {"selector": found.group(1)})
+    after = title(server)
+    return not reply.is_error and after != before and str(after).startswith("clicks:"), "%s; title %r" % (reply.short(100), after)
+
+
+def get_css_styles(server, selector):
+    reply = server.call("get_css_styles", {"selector": selector, "properties": ["display"]})
+    return not reply.is_error and "button#m" in reply.text, reply.short(120)
+
+
+def audit_page(server, selector):
+    reply = server.call("audit_page", {"categories": ["accessibility"]})
+    if reply.is_error:
+        return False, reply.short(160)
+    report = json.loads(reply.text[reply.text.index("{"):])
+    failing = [check for check in report.get("failed", []) if check.get("id") == "image-alt"]
+    return bool(failing) and failing[0].get("count") == 1, json.dumps(failing)[:160]
+
+
+TOOLS = {
+    "wait_for-text": wait_text,
+    "wait_for-selector": wait_selector,
+    "inspect_dom": inspect_dom,
+    "snapshot": snapshot,
+    "find_in_snapshot": find_in_snapshot,
+    "click-selector": click_selector,
+    "click-ref": click_ref,
+    "get_css_styles": get_css_styles,
+    "audit_page": audit_page,
+}
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--browser", default="chrome", choices=["chrome", "firefox"])
+    parser.add_argument("--bin", default=os.path.join(ROOT, "target", "debug", "browser-control-mcp"))
+    parser.add_argument("--only", help="a place, or place:tool")
+    parser.add_argument("--visible", action="store_true")
+    args = parser.parse_args()
+
+    command = [args.bin, "--browser", args.browser, "--tool-groups", "perf"] + ([] if args.visible else ["--headless"])
+    only_place, _, only_tool = (args.only or "").partition(":")
+    httpd = serve()
+    base = "http://127.0.0.1:%d" % httpd.server_port
+    server = Server(command, timeout=120)
+    failures = count = 0
+    try:
+        for place, (_, selector) in PLACES.items():
+            if only_place and only_place != place:
+                continue
+            server.call("navigate", {"url": "%s/%s" % (base, place)})
+            for tool, check in TOOLS.items():
+                if only_tool and only_tool != tool:
+                    continue
+                name = "%s:%s" % (place, tool)
+                gap = GAPS.get((place, tool))
+                if gap:
+                    print("SKIP %-36s %s" % (name, gap), flush=True)
+                    continue
+                count += 1
+                try:
+                    ok, detail = check(server, selector)
+                except Exception as error:  # a cell that cannot run is a failure
+                    ok, detail = False, str(error)[:220]
+                failures += not ok
+                print("%s %-36s %s" % ("PASS" if ok else "FAIL", name, "" if ok else detail), flush=True)
+    finally:
+        server.close()
+        httpd.shutdown()
+    print("Tree matrix (%s): %d cells, %d failure(s)" % (args.browser, count, failures))
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

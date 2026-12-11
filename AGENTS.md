@@ -136,6 +136,13 @@ implements the semantic operations with its own protocol.
   or feature to `tests/differential/target_matrix.py` (or `ws_matrix.py`,
   or `outcome_matrix.py` for a way a request ends or a kind of request) in
   the same commit: a bug of this family is a missing cell.
+- **The page's tree is walked with `util::js::COMPOSED`.** A snippet that
+  goes through shadow roots, slots or the hit test uses its helpers
+  (`rootsIn`, `openRoots`, `flatChildren`, `flatParent`, `deepestAt`),
+  never a walk of its own: each tool had its own, and each its own bug
+  (#267, #286, #290, #291, #311). A tool that reads the tree, or a new
+  place in it, adds its column or row to
+  `tests/differential/tree_matrix.py` in the same commit.
 - **`overridden` in `get_css_styles` is a hint.** The cascade is the
   browser's: the mark compares the declarations of one property and the
   reply says what it did not compare. An issue about what the mark does

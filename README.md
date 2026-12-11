@@ -874,6 +874,14 @@ outside it, it is not.
   both are declared), a logical property with a physical one, the rules
   of the ancestors (not marked), and what a value does (`revert`,
   `revert-layer`, a `var()` that is not valid).
+- **The page's tree is read as the page shows it, as far as the page's
+  script can.** The tools that read it (`snapshot`, `find_in_snapshot`,
+  `wait_for`, `inspect_dom`, selectors and refs, `get_css_styles`) reach
+  the top document, its open shadow roots, slotted content and its
+  same-origin iframes, nested ones included. A closed shadow root is read
+  by `snapshot` on Chrome only; a frame of another origin through its own
+  target, where a tool says it does; `audit_page` does not audit the
+  content of iframes.
 - **`audit_page` and `lighthouse_report` are this server's own checks.**
   The checks are written here, run in the page, and take Lighthouse's
   ids, thresholds and scoring formula; they are not Lighthouse, and a

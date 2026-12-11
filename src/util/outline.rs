@@ -84,9 +84,7 @@ const FROM_CONTENT = new Set(['button', 'link', 'heading', 'tab', 'menuitem', 'm
 const flatText = node => {
     if (node.nodeType === 3) return node.data;
     if (node.nodeType !== 1 || ['SCRIPT', 'STYLE', 'TEMPLATE'].includes(node.tagName)) return '';
-    const assigned = node.tagName === 'SLOT' ? node.assignedNodes({ flatten: true }) : [];
-    const children = assigned.length ? assigned : Array.from((node.shadowRoot || node).childNodes);
-    return children.map(flatText).join(' ');
+    return flatChildren(node, host => host.shadowRoot).map(flatText).join(' ');
 };
 const textOf = el => clean(el.innerText !== undefined ? el.innerText : el.textContent)
     || (el.querySelector && el.querySelector('slot') ? clean(flatText(el)) : '');
@@ -139,7 +137,8 @@ const nameOf = (el, role) => {
 /// document's window counts from 0, and a ref of the page before (`e2`)
 /// named an element of the next one (#261).
 pub(crate) fn element_helpers(floor: u64) -> String {
-    format!("const refFloor = {floor};\n{ELEMENT_HELPERS}")
+    let composed = super::js::COMPOSED;
+    format!("const refFloor = {floor};\n{composed}\n{ELEMENT_HELPERS}")
 }
 
 /// An element's CSS selector and opening tag, declared after
@@ -174,18 +173,15 @@ const OUTLINE: &str = r#"const outline = (root, maxDepth, maxChars, maxOptions, 
     let size = 0, truncated = false, pending = '', pendingDepth = 0;
     const shadowOf = node => node.shadowRoot || (typeof __bcm_closed_roots__ !== 'undefined' && __bcm_closed_roots__.get(node));
     const up = node => {
-        if (node.assignedSlot) return node.assignedSlot;
-        const parent = node.parentNode;
-        if (!parent) return null;
-        if (parent.nodeType === 11) return parent.host || null;
-        if (parent.nodeType !== 9) return parent;
-        try { return parent.defaultView ? parent.defaultView.frameElement : null; } catch (e) { return null; }
+        const parent = flatParent(node);
+        if (parent) return parent;
+        const doc = node.parentNode;
+        if (!doc || doc.nodeType !== 9) return null;
+        try { return doc.defaultView ? doc.defaultView.frameElement : null; } catch (e) { return null; }
     };
     const holds = (outer, node) => { for (let n = node; n; n = up(n)) if (n === outer) return true; return false; };
     const findModal = scope => {
-        let found = null; try { found = scope.querySelector('dialog:modal'); } catch (e) { return null; }
-        if (found) return found;
-        for (const el of scope.querySelectorAll('*')) { const shadow = shadowOf(el); if (shadow && (found = findModal(shadow))) return found; }
+        try { for (const root of [scope, ...rootsIn(scope, shadowOf)]) { const found = root.querySelector('dialog:modal'); if (found) return found; } } catch (e) {}
         return null;
     };
     const modals = new Map();
@@ -356,12 +352,7 @@ const OUTLINE: &str = r#"const outline = (root, maxDepth, maxChars, maxOptions, 
         }
         if (more) push(depth, 'text: … ' + more + ' more options (find_in_snapshot searches them; fill_input picks one by its label or value)');
     };
-    const childrenOf = node => {
-        const shadow = shadowOf(node);
-        if (shadow) return Array.from(shadow.childNodes);
-        if (node.tagName === 'SLOT') { const assigned = node.assignedNodes({ flatten: true }); return assigned.length ? assigned : Array.from(node.childNodes); }
-        return Array.from(node.childNodes);
-    };
+    const childrenOf = node => flatChildren(node, shadowOf);
     const SKIP = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'HEAD', 'META', 'LINK', 'TITLE']);
     const walk = (node, depth) => {
         for (const child of childrenOf(node)) {
@@ -722,8 +713,13 @@ mod tests {
     #[test]
     fn slotted_text_names_elements() {
         assert!(
-            ELEMENT_HELPERS.contains("node.tagName === 'SLOT'"),
+            ELEMENT_HELPERS.contains("flatChildren(node, host => host.shadowRoot).map(flatText)"),
             "{ELEMENT_HELPERS}"
+        );
+        assert!(
+            crate::util::js::COMPOSED
+                .contains("node.tagName === 'SLOT' ? node.assignedNodes({ flatten: true }) : []"),
+            "the flat tree's children are the shared ones"
         );
         assert!(
             ELEMENT_HELPERS.contains(

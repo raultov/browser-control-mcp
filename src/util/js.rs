@@ -140,6 +140,34 @@ const FRAME_ORIGIN: &str = "let win = el.ownerDocument.defaultView; \
          } \
          return { status: 'ok', x, y };";
 
+/// The page's composed tree, for every snippet that walks it: the open
+/// shadow roots, the slots and the hit test through them. Each tool that
+/// reads the page walked it with code of its own, and each had its own
+/// bug there (#267, #286, #290, #291, #311): they share these, and
+/// `tests/differential/tree_matrix.py` puts an element in each place of
+/// the tree for every tool. `rootsIn(scope, rootOf)`: the shadow roots
+/// under a document or a root, nested ones included, each after the
+/// roots before its host, where `rootOf(element)` gives an element's
+/// root (the outline's also knows the closed ones Chrome hands it);
+/// `openRoots(scope)`: the open ones. `flatChildren(node, rootOf)`: down
+/// the flat tree, as the page is shown: a host's shadow tree, a slot's
+/// assigned nodes (else its own content), else a node's children.
+/// `flatParent(node)`: up it, into the slot a node is assigned to, else
+/// to its parent, out of a shadow root to its host; `null` at the
+/// document. `deepestAt(root, x, y)`: the element a hit test of `root`
+/// finds at a point, through the open shadow roots of the hosts it names.
+pub(crate) const COMPOSED: &str = "const rootsIn = (scope, rootOf) => { const roots = []; \
+        const walk = node => { for (const e of node.querySelectorAll('*')) { const root = rootOf(e); if (root) { roots.push(root); walk(root); } } }; \
+        walk(scope); return roots; }; \
+    const openRoots = scope => rootsIn(scope, e => e.shadowRoot); \
+    const flatChildren = (node, rootOf) => { const root = rootOf(node); if (root) return Array.from(root.childNodes); \
+        const assigned = node.tagName === 'SLOT' ? node.assignedNodes({ flatten: true }) : []; \
+        return assigned.length ? assigned : Array.from(node.childNodes); }; \
+    const flatParent = node => node.assignedSlot || node.parentElement || (node.parentNode && node.parentNode.host) || null; \
+    const deepestAt = (root, x, y) => { let el = root.elementFromPoint(x, y); \
+        while (el && el.shadowRoot) { const inner = el.shadowRoot.elementFromPoint(x, y); if (!inner || inner === el) break; el = inner; } \
+        return el; };";
+
 /// The frame of another origin under the viewport point `(x, y)`, reached
 /// through the same-origin frames and open shadow roots over it: `[its
 /// window, x, y]` with the point in that frame's viewport (whole CSS
@@ -151,7 +179,7 @@ const FRAME_ORIGIN: &str = "let win = el.ownerDocument.defaultView; \
 /// server's, which goes through the CSS transforms over the frame (#291).
 pub fn frame_at((x, y): (f64, f64)) -> String {
     format!(
-        "(() => {{ let doc = document, x = {x}, y = {y}; \
+        "(() => {{ {COMPOSED} let doc = document, x = {x}, y = {y}; \
          const offset = (el, x, y) => {{ let at = null; const type = 'browser-control-mcp-point'; \
              const note = e => {{ at = [e.offsetX, e.offsetY]; e.stopImmediatePropagation(); }}; \
              el.addEventListener(type, note); \
@@ -159,8 +187,7 @@ pub fn frame_at((x, y): (f64, f64)) -> String {
              try {{ el.dispatchEvent(new MouseEvent(type, {{ clientX: x, clientY: y }})); }} finally {{ el.removeEventListener(type, note); }} \
              return at; }}; \
          for (let depth = 0; depth < 32; depth++) {{ \
-             let el = doc.elementFromPoint(x, y); \
-             while (el && el.shadowRoot) {{ const inner = el.shadowRoot.elementFromPoint(x, y); if (!inner || inner === el) break; el = inner; }} \
+             const el = deepestAt(doc, x, y); \
              if (!el || (el.localName !== 'iframe' && el.localName !== 'frame') || !el.contentWindow) return null; \
              const style = el.ownerDocument.defaultView.getComputedStyle(el), at = offset(el, x, y); \
              if (!at) return null; \
@@ -835,12 +862,10 @@ const DOM_MAX_FRAME_DEPTH: usize = 3;
 /// comment. `state.skipped` counts the iframes another origin keeps out.
 fn serialize_document() -> String {
     format!(
-        "const state = {{ frames: 0, skipped: 0 }}; \
+        "{COMPOSED} const state = {{ frames: 0, skipped: 0 }}; \
          const serialize = (doc, depth) => {{ \
            const root = doc.documentElement; \
-           const roots = []; \
-           const walk = node => {{ for (const e of node.querySelectorAll('*')) if (e.shadowRoot) {{ roots.push(e.shadowRoot); walk(e.shadowRoot); }} }}; \
-           walk(doc); \
+           const roots = openRoots(doc); \
            let html = root.outerHTML; \
            if (typeof root.getHTML === 'function') {{ \
              const shell = root.cloneNode(false).outerHTML, close = shell.lastIndexOf('</'); \
@@ -909,7 +934,7 @@ pub struct WaitConditions<'a> {
 pub fn wait_check(wanted: &WaitConditions) -> String {
     let literal = |value: Option<&str>| value.map_or_else(|| "null".to_string(), string_literal);
     format!(
-        "(() => {{ const text = {}, gone = {}, selector = {}, state = {}, url = {}; {RESOLVE} {WAIT_CHECK} }})()",
+        "(() => {{ const text = {}, gone = {}, selector = {}, state = {}, url = {}; {RESOLVE} {COMPOSED} {WAIT_CHECK} }})()",
         literal(wanted.text),
         literal(wanted.text_gone),
         literal(wanted.selector),
@@ -920,9 +945,7 @@ pub fn wait_check(wanted: &WaitConditions) -> String {
 
 const WAIT_CHECK: &str = "const texts = []; \
     const read = (doc, depth) => { \
-        const roots = []; \
-        const walk = node => { for (const e of node.querySelectorAll('*')) if (e.shadowRoot) { roots.push(e.shadowRoot); walk(e.shadowRoot); } }; \
-        walk(doc); \
+        const roots = openRoots(doc); \
         if (doc.body) texts.push(doc.body.innerText); \
         const shown = text => { const range = doc.createRange(); range.selectNodeContents(text); return range.getClientRects().length > 0; }; \
         const collect = node => { for (const child of node.childNodes) { \
@@ -1312,7 +1335,10 @@ mod tests {
                 .contains(", gone = null, selector = null, state = \"visible\", url = \"/home\";"),
             "{expression}"
         );
-        assert!(expression.contains("e.shadowRoot"), "{expression}");
+        assert!(
+            expression.contains("const roots = openRoots(doc);"),
+            "{expression}"
+        );
         assert!(expression.contains("contentDocument"), "{expression}");
     }
 
@@ -1534,7 +1560,7 @@ mod tests {
             "{found}"
         );
         assert!(
-            found.contains("let el = doc.elementFromPoint(x, y);"),
+            found.contains("const el = deepestAt(doc, x, y);"),
             "{found}"
         );
         assert!(found.contains("inner[0] >= width || inner[1] >= height) return null;"));
@@ -1554,7 +1580,7 @@ mod tests {
         let found = frame_at((100.0, 50.0));
         assert!(
             found.contains(
-                "while (el && el.shadowRoot) { const inner = el.shadowRoot.elementFromPoint(x, y);"
+                "const deepestAt = (root, x, y) => { let el = root.elementFromPoint(x, y); while (el && el.shadowRoot) { const inner = el.shadowRoot.elementFromPoint(x, y);"
             ),
             "{found}"
         );
