@@ -21,6 +21,13 @@ from a copy of its code: entries describe the differences from that release.
   waiting for its answer, and Chrome runs it once the dialog closes: the
   click answers in about 20 ms and the page is hidden again after
   `handle_dialog`.
+- `wait_for`: a text that is a text node of an open shadow root (not
+  inside an element) was never seen, and the wait timed out (#311); and
+  the text of a hidden element of a shadow root was seen (`innerText`
+  gives all the text of an element that is not rendered). A root's shown
+  text nodes are now read, and its elements only when rendered. The new
+  `wait_text_matrix.py` (in `make e2e`) checks 10 places of a shown or
+  hidden text: 1.6.0 failed 4 on each browser; all pass on both.
 - `snapshot`: an element whose click handler a script set as a property
   (`el.onclick = f`) was a `text:` line without a ref; it is now
   `clickable`, as one with an `onclick` attribute (also `ondrop` and

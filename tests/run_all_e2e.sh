@@ -84,6 +84,8 @@ status=$?
 # each input action whose handler opens a dialog, in front and in the
 # background, must answer within 2 s naming it, succeed when its effect
 # happened and fail saying what was not done (dialog_matrix.py),
+# wait_for must see a shown text wherever it is, and no hidden one
+# (wait_text_matrix.py),
 # get_css_styles must leave unmarked the declaration whose value the
 # browser computed, however the cascade orders it (cascade_matrix.py),
 # credential headers sent and answered must be hidden
@@ -108,6 +110,7 @@ for check in "fuzz_tla.py:top-level await" "ws_matrix.py:WebSocket closes" "targ
     "background_matrix.py:input on a background tab" \
     "dialog_matrix.py:input opening a dialog" \
     "cascade_matrix.py:cascade order" \
+    "wait_text_matrix.py:wait_for text" \
     "headers.py:header redaction" "secrets.py:secret masking"; do
   for browser in chrome firefox; do
     read -r -a script <<< "${check%%:*}"

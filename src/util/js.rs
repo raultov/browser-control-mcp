@@ -901,8 +901,11 @@ pub struct WaitConditions<'a> {
 /// how many elements a CSS selector matches, when the first of them is
 /// not visible yet (the timeout then says only the first counts). The text is
 /// the visible text (`innerText`) of the top document, its open shadow
-/// roots and its same-origin iframes, as `inspect_dom` reads them; the
-/// selector is matched in the top document, as the input tools do.
+/// roots and its same-origin iframes, as `inspect_dom` reads them: in a
+/// shadow root, its rendered elements' and its own rendered text nodes'
+/// (#311: a text node of the root was never seen, and a hidden element's
+/// text was, `innerText` giving all the text of an element not rendered);
+/// the selector is matched in the top document, as the input tools do.
 pub fn wait_check(wanted: &WaitConditions) -> String {
     let literal = |value: Option<&str>| value.map_or_else(|| "null".to_string(), string_literal);
     format!(
@@ -921,8 +924,14 @@ const WAIT_CHECK: &str = "const texts = []; \
         const walk = node => { for (const e of node.querySelectorAll('*')) if (e.shadowRoot) { roots.push(e.shadowRoot); walk(e.shadowRoot); } }; \
         walk(doc); \
         if (doc.body) texts.push(doc.body.innerText); \
-        for (const root of roots) for (const child of root.children) \
-            if (!['STYLE', 'SCRIPT', 'TEMPLATE'].includes(child.tagName)) texts.push(child.innerText); \
+        const shown = text => { const range = doc.createRange(); range.selectNodeContents(text); return range.getClientRects().length > 0; }; \
+        const collect = node => { for (const child of node.childNodes) { \
+            if (child.nodeType === 3) { if (shown(child)) texts.push(child.textContent); continue; } \
+            if (child.nodeType !== 1 || ['STYLE', 'SCRIPT', 'TEMPLATE'].includes(child.tagName)) continue; \
+            if (child.getClientRects().length > 0) texts.push(child.innerText); \
+            else if (doc.defaultView.getComputedStyle(child).display === 'contents') collect(child); \
+        } }; \
+        for (const root of roots) collect(root); \
         if (depth >= 3) return; \
         for (const frame of [doc, ...roots].flatMap(n => Array.from(n.querySelectorAll('iframe, frame')))) { \
             let inner = null; try { inner = frame.contentDocument; } catch (e) {} \
@@ -1253,6 +1262,31 @@ mod tests {
             expression.contains("c >= high && c - 1 >= low ? c - 1")
                 && expression.contains("let x = mid(left, right), y = mid(top, bottom);"),
             "{expression}"
+        );
+    }
+
+    /// #311: in a shadow root, wait_for reads the text nodes of the root
+    /// that are shown, and an element's text only when it is rendered.
+    #[test]
+    fn wait_check_reads_a_shadow_roots_shown_text() {
+        let check = wait_check(&WaitConditions {
+            text: Some("x"),
+            text_gone: None,
+            selector: None,
+            state: "visible",
+            url: None,
+        });
+        assert!(
+            check.contains("if (child.nodeType === 3) { if (shown(child)) texts.push(child.textContent); continue; }"),
+            "{check}"
+        );
+        assert!(
+            check.contains("if (child.getClientRects().length > 0) texts.push(child.innerText);"),
+            "{check}"
+        );
+        assert!(
+            check.contains("for (const root of roots) collect(root);"),
+            "{check}"
         );
     }
 
