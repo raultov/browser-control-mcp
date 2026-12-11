@@ -285,12 +285,14 @@ const OUTLINE: &str = r#"const outline = (root, maxDepth, maxChars, maxOptions) 
         const aria = el.getAttribute('aria-invalid');
         return aria === null || aria === 'false' ? matches(el, ':user-invalid') : true;
     };
+    const REQUIRABLE = new Set(['checkbox', 'columnheader', 'combobox', 'gridcell', 'listbox', 'radiogroup', 'rowheader',
+        'searchbox', 'spinbutton', 'switch', 'textbox', 'tree', 'treegrid']);
     const details = (el, role, name) => {
         const out = [], flag = (on, state) => { if (on) out.push('[' + state + ']'); };
         const box = el.type === 'checkbox' || el.type === 'radio';
         flag(box ? el.checked : el.getAttribute('aria-checked') === 'true', 'checked');
         flag(el.disabled || el.getAttribute('aria-disabled') === 'true', 'disabled');
-        flag(el.required, 'required');
+        flag(el.required || el.getAttribute('aria-required') === 'true' && REQUIRABLE.has(role), 'required');
         flag(draggable(el), 'draggable');
         let why = '';
         if (invalid(el)) {
@@ -628,6 +630,23 @@ mod tests {
             OUTLINE.contains("flag(draggable(el), 'draggable');"),
             "{OUTLINE}"
         );
+    }
+
+    /// #314: a field is `[required]` from the native `required`, or from
+    /// `aria-required="true"` on a role WAI-ARIA 1.2 gives it to (its own
+    /// or inherited, as a searchbox's from textbox): once, never twice.
+    #[test]
+    fn aria_required_fields_are_required() {
+        assert!(
+            OUTLINE.contains("flag(el.required || el.getAttribute('aria-required') === 'true' && REQUIRABLE.has(role), 'required');"),
+            "{OUTLINE}"
+        );
+        assert!(
+            OUTLINE
+                .contains("'searchbox', 'spinbutton', 'switch', 'textbox', 'tree', 'treegrid']);"),
+            "{OUTLINE}"
+        );
+        assert!(!OUTLINE.contains("'button', 'columnheader'"), "{OUTLINE}");
     }
 
     /// #310: a handler set from script as a property (`el.onclick = f`)

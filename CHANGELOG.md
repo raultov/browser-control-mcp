@@ -10,6 +10,14 @@ from a copy of its code: entries describe the differences from that release.
 
 ## [Unreleased]
 
+### Added
+
+- `snapshot` marks a field `[required]` also from `aria-required="true"`,
+  on the roles WAI-ARIA 1.2 gives it to (a custom `combobox`, a
+  `textbox`, a `searchbox`, a `checkbox`...), not only from the native
+  `required` (#314). `aria-required="false"`, and a role without it (a
+  button), are not marked; a field with both is marked once.
+
 ### Fixed
 
 - `click_element`, `press_key` and the other input actions on a Chrome tab

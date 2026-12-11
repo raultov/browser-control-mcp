@@ -1760,6 +1760,62 @@ mod e2e {
         ]
     }
 
+    /// #314: snapshot marks `[required]` a native required field and a
+    /// field whose role takes `aria-required="true"`, its own or inherited
+    /// (a searchbox's), once; not `aria-required="false"`, nor a role
+    /// without it (a button). find_in_snapshot gives the same line.
+    fn required_field_steps(instance: &str) -> Vec<Step> {
+        let i = json!(instance);
+        let run = |expression: &str| json!({"instance_id": i, "expression": expression});
+        let build = "const d = document.createElement('div'); d.id = 'd314'; d.innerHTML = '<input aria-label=\"R314 native\" required aria-required=\"true\"><div role=\"combobox\" tabindex=\"0\" aria-label=\"R314 combo\" aria-required=\"true\"></div><input type=\"search\" aria-label=\"R314 search\" aria-required=\"true\"><input aria-label=\"R314 off\" aria-required=\"false\"><button aria-required=\"true\">R314 button</button>'; document.body.append(d); 1";
+        let snap = || json!({"instance_id": i, "selector": "#d314"});
+        vec![
+            ("#314 required fields", "evaluate_js", run(build), ""),
+            (
+                "#314 a native one is required, once",
+                "snapshot",
+                snap(),
+                "textbox \"R314 native\" [required] [ref=",
+            ),
+            (
+                "#314 an aria-required role is",
+                "snapshot",
+                snap(),
+                "combobox \"R314 combo\" [required] [ref=",
+            ),
+            (
+                "#314 an inherited one is",
+                "snapshot",
+                snap(),
+                "searchbox \"R314 search\" [required] [ref=",
+            ),
+            (
+                "#314 aria-required false is not",
+                "snapshot",
+                snap(),
+                "textbox \"R314 off\" [ref=",
+            ),
+            (
+                "#314 a role without it is not",
+                "snapshot",
+                snap(),
+                "button \"R314 button\" [ref=",
+            ),
+            (
+                "#314 the search gives the line",
+                "find_in_snapshot",
+                json!({"instance_id": i, "text": "R314 combo"}),
+                "combobox \"R314 combo\" [required]",
+            ),
+            (
+                "#314 remove them",
+                "evaluate_js",
+                run("document.getElementById('d314').remove(); 1"),
+                "",
+            ),
+        ]
+    }
+
     /// ISSUE-46: snapshot lists a native <select>'s options under its
     /// combobox, the first ones only on a long list, which the search reaches.
     fn select_option_steps(instance: &str) -> Vec<Step> {
@@ -4200,6 +4256,7 @@ mod e2e {
             media_steps(instance),
             select_option_steps(instance),
             invalid_field_steps(instance),
+            required_field_steps(instance),
             drag_ref_steps(instance),
             audit_steps(instance),
             multiple_select_steps(instance),
