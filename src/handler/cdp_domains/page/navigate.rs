@@ -276,6 +276,9 @@ const BLANK_TRIES: usize = 3;
 /// ends that try, and the next one closes it (#123: one failed blanking
 /// left the remote page readable).
 async fn blank(target: &CdpTarget) -> bool {
+    // It closes what blocks the page itself, then navigates at once: the
+    // tab's state may still hold the dialog it dismissed.
+    let target = &target.unguarded();
     for _ in 0..BLANK_TRIES {
         unblock(target).await;
         if let Ok(Some(blanked)) = target

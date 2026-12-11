@@ -564,8 +564,71 @@ async fn act(
     outcome.map_err(CallToolError::from_message)
 }
 
-/// Runs `entry`'s implementation for `browser`.
+/// Runs `entry`'s implementation for `browser`. A call that failed because
+/// the browser did not answer a command in time says what the server knows
+/// of its tab that explains it ([`tab_blocker`]): the timeout alone named a
+/// protocol command, not what to do.
 async fn run(
+    entry: &ToolEntry,
+    browser: BrowserKind,
+    params: CallToolRequestParams,
+    handler: &McpHandler,
+) -> Result<CallToolResult, CallToolError> {
+    let ids = target_args(&params);
+    // The error as text: the tool error type is not `Send`.
+    let failed = match unanswered(run_tool(entry, browser, params, handler).await) {
+        Ok(outcome) => return outcome,
+        Err(error) => error,
+    };
+    let error = match tab_blocker(handler, browser, &ids).await {
+        Some(why) => format!("{failed}. {why}"),
+        None => failed,
+    };
+    Err(CallToolError::from_message(error))
+}
+
+/// `outcome` as it is, unless it failed on a protocol command the browser
+/// did not answer in time (the lifecycle crates' `Command <method> timed
+/// out after <time>`, on either protocol): then its error text.
+fn unanswered(
+    outcome: Result<CallToolResult, CallToolError>,
+) -> Result<Result<CallToolResult, CallToolError>, String> {
+    let Err(error) = &outcome else {
+        return Ok(outcome);
+    };
+    let text = error.to_string();
+    let timed_out = text
+        .split_once("Command ")
+        .is_some_and(|(_, rest)| rest.contains(" timed out after "));
+    if timed_out { Err(text) } else { Ok(outcome) }
+}
+
+/// Why the page of the tab `ids` address does not answer, when the server
+/// knows: a JavaScript dialog is open on it, it crashed, or it is paused
+/// in the debugger. `None` when it knows nothing of the kind (a script
+/// that keeps the page busy looks the same from here).
+async fn tab_blocker(
+    handler: &McpHandler,
+    browser: BrowserKind,
+    ids: &TargetArgs,
+) -> Option<String> {
+    let (_, _, page) = tab_states(handler, browser, ids).await?;
+    let (open, crashed) = {
+        let state = page.dialog.lock().await;
+        (state.open.clone(), state.crashed)
+    };
+    if let Some(dialog) = open {
+        return Some(dialog.blocking());
+    }
+    if crashed {
+        return Some(crate::handler::interruption::PAGE_CRASHED.to_string());
+    }
+    let paused = paused_at(handler, browser, ids).await?;
+    Some(debugging::paused_note(paused.0.as_ref()))
+}
+
+/// Runs `entry`'s implementation for `browser`.
+async fn run_tool(
     entry: &ToolEntry,
     browser: BrowserKind,
     params: CallToolRequestParams,
@@ -1234,13 +1297,20 @@ async fn tab_notes(
 /// `result` of an input action whose page was not watched: it no longer
 /// answers (the tab may have closed itself, ISSUE-90), or a dialog it
 /// `opened` blocks it (that tab did not close; the dialog is noted unless
-/// `result` tells it).
+/// `result` tells it). The dialog is read again when none was seen: the
+/// one that keeps the page from answering reaches the tab's state on
+/// another task, and may have since the first read (a tab taken for
+/// closing was waited for, 2 s).
 async fn unwatched(
     handler: &McpHandler,
     before: &NetworkBefore,
     opened: Option<crate::handler::interruption::Interruption>,
     mut result: CallToolResult,
 ) -> CallToolResult {
+    let opened = match opened {
+        Some(opened) => Some(opened),
+        None => before.page.dialog_since().await,
+    };
     let note = closed_after(handler, before, opened.is_none()).await;
     let opened = opened.and_then(|dialog| untold(dialog, &result));
     append_notes(&mut result, opened, note.into_iter());
@@ -1861,6 +1931,50 @@ The page reacted (the DOM changed) and settled after ",
             };
             assert_eq!(sent, wanted, "{state}");
         }
+    }
+
+    /// A call that failed because the browser did not answer a command in
+    /// time says why when the server knows (a dialog a page's timer opened
+    /// after the tool started, a crash): the timeout named a protocol
+    /// command and nothing to do. Any other error is left as it is.
+    #[tokio::test]
+    async fn an_unanswered_command_says_what_blocks_the_tab() {
+        use crate::handler::cdp_domains::tests::{mock_handler, spawn_recording_mock};
+        let failed = |text: &str| Err::<CallToolResult, _>(CallToolError::from_message(text));
+        // Given errors of both protocols' timeouts, and others
+        let cdp = "CDP Error: Command Runtime.evaluate timed out after 10s";
+        let bidi = "Firefox (BiDi) protocol error in script.evaluate: Command script.evaluate timed out after 10s";
+        assert_eq!(unanswered(failed(cdp)).err().as_deref(), Some(cdp));
+        assert_eq!(unanswered(failed(bidi)).err().as_deref(), Some(bidi));
+        assert!(unanswered(failed("Element not found for selector: #a")).is_ok());
+        assert!(unanswered(failed("Timed out after 3002 ms waiting for the text")).is_ok());
+        // Given a Chrome tab nothing blocks, Then nothing is added
+        let mock = spawn_recording_mock().await;
+        let handler = mock_handler(mock.http_port);
+        let session = handler.session(None).await.unwrap();
+        session.target(None).await.unwrap();
+        let ids = TargetArgs::default();
+        assert_eq!(tab_blocker(&handler, BrowserKind::Chrome, &ids).await, None);
+        // When a dialog is open on it, Then it is named, with what to do
+        let alert = serde_json::json!({"type": "alert", "message": "late"});
+        let dialog = session.dialog_state(None).unwrap();
+        dialog.lock().await.open = Some(crate::handler::dialogs::OpenDialog::from_chrome(&alert));
+        let why = tab_blocker(&handler, BrowserKind::Chrome, &ids)
+            .await
+            .unwrap();
+        assert!(
+            why.starts_with("A JavaScript alert dialog is open on this tab (\"late\") and blocks the page. Call 'handle_dialog'"),
+            "{why}"
+        );
+        // And a crashed page says to load it again
+        *dialog.lock().await = crate::handler::dialogs::DialogState {
+            crashed: true,
+            ..Default::default()
+        };
+        let why = tab_blocker(&handler, BrowserKind::Chrome, &ids)
+            .await
+            .unwrap();
+        assert_eq!(why, crate::handler::interruption::PAGE_CRASHED);
     }
 
     /// What kind of evaluation a recorded command is, for the order tests.

@@ -9,9 +9,17 @@ fill_input failing for a `<select>` option it had picked. Here each input
 action, on the tab in front and on a tab in the background, must answer
 within 2 s and name the dialog. An action whose effect happened (a click,
 a key, an option picked, a value set, a drop) succeeds; one the dialog
-stopped part-way (typing before the last key, a form before its last
-field) fails saying what was not done. Once the dialog is closed the page
-must have the effect, and a background page must be hidden again.
+stopped part-way (typing, a form before its last field) fails saying what
+was not done. Once the dialog is closed the page must have the effect, and
+a background page must be hidden again.
+
+A dialog a timer of the page opens while an action is still sending its
+input (a drag between two of its moves, a long text between two of its
+keys) is no handler's: a browser drops the input it sends to the page
+while it is open. Chrome answered each event at once, and the drag
+reported a drop the page never got; the action must fail naming the
+dialog (on Firefox a drag whose moves go on once the dialog is closed
+notes it instead).
 
 Usage (from the repository root):
     python3 -I tests/differential/dialog_matrix.py [--browser chrome|firefox]
@@ -50,6 +58,8 @@ body { margin: 0 } .c { position: absolute; width: 120px; height: 30px }
 <input class=c id=f3 style="left: 200px; top: 210px">
 <div class=c id=dg draggable=true style="left: 400px; top: 10px; background: #ccc">dg</div>
 <div class=c id=dz style="left: 400px; top: 110px; background: #eee" ondrop="alert('drop')">dz</div>
+<div class=c id=ld style="left: 400px; top: 210px; background: #ccc" onmousedown="setTimeout(() => alert('late drag'), 150)">ld</div>
+<input class=c id=lk style="left: 200px; top: 260px" onkeydown="if (event.key === 'b') setTimeout(() => alert('late key'), 0)">
 <script>window.seen = [];
 const note = e => seen.push(e.type + ':' + (e.target.id || e.target.tagName));
 for (const k of ['mouseover', 'click', 'keydown', 'change', 'drop']) addEventListener(k, note, true);
@@ -70,9 +80,9 @@ CELLS = {
     "press-key": ("press_key", {"selector": "#pk", "key": "Enter"}, True, "seen.includes('keydown:pk')"),
     "fill-select": ("fill_input", {"selector": "#sl", "text": "b"}, True, "value('sl') === 'b'"),
     "fill-date": ("fill_input", {"selector": "#dt", "text": "2026-12-11"}, True, "value('dt') === '2026-12-11'"),
-    # Firefox goes on with the keys of its command once the dialog closes;
-    # Chrome drops the input sent while it is open.
-    "fill-typing": ("fill_input", {"selector": "#tk", "text": "abcdef"}, {"chrome": False, "firefox": True},
+    # Firefox goes on with the keys of its command once a dialog a key's
+    # handler opened closes; Chrome drops the input sent while it is open.
+    "fill-typing": ("fill_input", {"selector": "#tk", "text": "abcdef"}, False,
                     {"chrome": "value('tk') === 'abc'", "firefox": "value('tk') === 'abcdef'"}),
     "fill-readied": ("fill_input", {"selector": "#tf", "text": "xyz"}, False, "!value('tf').includes('x')"),
     "fill-form-last": ("fill_form", {"fields": [{"selector": "#f1", "value": "one"}, {"selector": "#f2", "value": "b"}]},
@@ -80,12 +90,18 @@ CELLS = {
     "fill-form-first": ("fill_form", {"fields": [{"selector": "#f2", "value": "b"}, {"selector": "#f3", "value": "three"}]},
                         False, "value('f2') === 'b' && value('f3') === ''"),
     "drag": ("drag", {"from": "#dg", "to": "#dz"}, True, "seen.includes('drop:dz')"),
+    # A dialog a timer opens while the action still sends its input.
+    "drag-late-dialog": ("drag", {"from": "#ld", "to": "#dz"}, {"chrome": False, "firefox": True}, "true"),
+    "typing-late-dialog": ("fill_input", {"selector": "#lk", "text": "ab" + "c" * 300}, False,
+                           "value('lk').length < 302"),
 }
 
 # What a reply must say, besides naming the dialog.
 SAYS = {
     "click-hover-handler": "nothing was clicked",
-    "fill-typing": {"chrome": "typing stopped", "firefox": "takes the rest of the keys"},
+    "fill-typing": "may hold only part of the text",
+    "drag-late-dialog": "late drag",
+    "typing-late-dialog": "late key",
     "fill-readied": "nothing was typed",
     "fill-form-first": "#f3",
 }
@@ -139,7 +155,7 @@ def run_cell(server, base, browser, cell, background):
         state = evaluate(server, tab, "document.visibilityState")
         active = json.loads(server.call("list_tabs", {}).text)["active_tab_id"]
         said = reply.text.lower()
-        ok = (reply.is_error != completes and reply.ms < LIMIT_MS and '"dialog"' in reply.text
+        ok = (reply.is_error != completes and reply.ms < LIMIT_MS and "dialog" in said
               and says.lower() in said and not closed.is_error and done is True
               and state == ("hidden" if background else "visible") and active == front)
         detail = "%d ms, error %s: %s; dialog closed: %s; effect %s; then %s, active %s" % (

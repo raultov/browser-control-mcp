@@ -16,9 +16,7 @@ use crate::handler::cdp_domains::input::drag::{
     DRAG_STEP_PAUSE, DragBlocked, DragTool, Dragged, drag_path, dragged_reply,
 };
 use crate::handler::cdp_domains::input::fill_form::{FillFormTool, FormOps};
-use crate::handler::cdp_domains::input::fill_input::{
-    FillInputTool, FillOps, Filled, TypingBlocked, fill_with,
-};
+use crate::handler::cdp_domains::input::fill_input::{FillInputTool, FillOps, Filled, fill_with};
 use crate::handler::cdp_domains::input::hover::{HoverTool, hovered_reply};
 use crate::handler::cdp_domains::input::keys::{Key, Modifier};
 use crate::handler::cdp_domains::input::point::{self, Aim};
@@ -728,7 +726,7 @@ impl FillOps for OnTab<'_> {
         &self,
         text: &str,
         multiline: bool,
-    ) -> Result<Option<TypingBlocked>, CallToolError> {
+    ) -> Result<Option<Interruption>, CallToolError> {
         Ok(page::type_text(self.tab, text, multiline).await?)
     }
 }

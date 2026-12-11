@@ -118,7 +118,7 @@ server only when a sentence of the README is broken too (see the README's
 - Chrome: when a field of a frame of another origin does not take the focus (on Chrome 158+ its embedder may deny it `focus-without-user-activation`), its `<iframe>` is focused from the page and the focus tried once more, and a focus the policy still refuses fails saying to `click_element` the field first
 - a dialog a handler opens (`dialog_matrix.py`, on both browsers): once an option is picked or a value set (by its `change` handler), the reply succeeds noting it
 - as the field is readied (an `input` handler on emptying it), the fill fails saying nothing was typed
-- while typing, on Chrome the keys after it are dropped (Chrome drops input sent while a dialog is open) and the fill fails saying the field gets only the start of the text, while Firefox types the rest of the text once the dialog is closed (measured on a short text) and the reply succeeds noting the dialog
+- while typing, the fill fails saying the field may hold only part of the text, and to read it once the dialog is closed: Chrome drops the keys sent while a dialog is open (`abc` of `abcdef` with a dialog opened by the `c` key's handler); Firefox types the rest once a dialog a key's handler opened is closed (`abcdef`), and drops the keys it sends while one a timer opened is open (`ab` of ten characters): measured on Chrome 158 and Firefox 162
 
 ## fill_form
 
@@ -342,7 +342,9 @@ an element whose hover handler opens it, `press_key`, `fill_input` on a
 last field and before others, `drag`'s drop), on the tab in front and on
 a tab in the background, must answer within 2 s naming the dialog,
 succeed when its effect happened and fail saying what was not done, and
-leave a background page hidden once the dialog is closed, and
+leave a background page hidden once the dialog is closed; and a drag and
+a long text during which a timer of the page opens a dialog must fail
+naming it (Firefox: the drag notes it), and
 `body_matrix.py`: a POST made on a page, read by its id on the page,
 after a navigation on the same site, to another site and after two, must
 give its request body, and its response body or, on Chrome after a
@@ -404,6 +406,44 @@ ones shown, by default and in one request's details, and `secrets.py`:
 a secret the page writes through its encoders into 34 places a tool reads
 (values, errors, the console, the DOM, the snapshot, requests, storage,
 the tab's URL) shows in no reply.
+
+## A page that cannot answer
+
+A JavaScript dialog blocks its page. A tool is refused while one is open
+on its tab, naming it and `handle_dialog`. One that opens while a tool
+runs:
+
+- as a command of the tool is waiting for its answer (a click whose
+  handler calls `alert()`): the tool answers at once, noting the dialog
+  when its effect happened, failing when it did not (see `click_element`,
+  `fill_input`, `drag` above);
+- between two commands of the tool (a timer of the page): no event says
+  it again. Chrome (measured on Chrome 158, with an `alert` open): it
+  answers `Runtime`, `DOM`, `CSS`, `Debugger`, `Emulation`, `Network` and
+  most `Page` commands once the dialog is closed, and answers mouse and
+  key events at once, dropping them: a drag during which a timer opened a
+  dialog reported a drop the page never got. The server sends none of
+  them while the tab's dialog is open: the tool fails at once with the
+  error it gives when a dialog is open as it starts. What the browser
+  process answers itself is still sent (the `Fetch`, `Target`, `Browser`,
+  `Storage`, `IO` and `Tracing` commands, the cookies, the tab's history,
+  closing the dialog): a mocked request is answered whatever the page
+  shows. Firefox (measured on Firefox 162, with an `alert` a timer
+  opened): it answers at once; a script runs (`script.evaluate` in 2 ms,
+  its change of the title made), a screenshot is taken, and a key is
+  dropped (`input.performActions` in 3 ms, no `keydown` in the page). The
+  server has no such guard there: a tool's commands after the dialog are
+  sent, and an input action's reply notes the dialog. Not promised on
+  Firefox: that input sent in the moment between a dialog opening and the
+  tool's next command reaches the page.
+
+A call that fails because the browser did not answer a command in time
+(`Command <method> timed out after 10s`, on either protocol) adds what
+the server knows of the tab that explains it: a dialog open on it, a
+crashed page, a pause in the debugger. It adds nothing when it knows
+nothing of the kind: a script that keeps the page busy looks the same
+from the server. Since the guard above no call was seen to end this way
+with a dialog open: a unit test holds the wording.
 
 ## Tabs in the background
 

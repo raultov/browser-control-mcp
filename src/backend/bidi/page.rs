@@ -5,7 +5,6 @@ use super::remote_value;
 use crate::backend::error::BackendError;
 use crate::handler::cdp_domains::input::click_element::ClickOptions;
 use crate::handler::cdp_domains::input::drag::DRAG_STEP_PAUSE;
-use crate::handler::cdp_domains::input::fill_input::TypingBlocked;
 use crate::handler::cdp_domains::input::fill_input::inserted_as_text;
 use crate::handler::cdp_domains::input::keys;
 use crate::handler::cdp_domains::page::navigate::HistoryStep;
@@ -1302,43 +1301,35 @@ pub(crate) const KEYS_PER_ACTION: usize = 500;
 /// no command that inserts text, and a key action pressed a key named
 /// `"\t"` (#216): each run of them is inserted from script
 /// ([`crate::util::js::insert_text`]), between the keys around it. What
-/// blocked the page meanwhile (a dialog a key's handler opened), if
-/// anything: Firefox goes on with the rest of the command once the dialog
-/// closes (the script inserting a run, or the keys of the batch), and the
-/// commands after it are not sent.
+/// blocked the page meanwhile (a dialog), if anything: the commands after
+/// it are not sent, and how many keys of the one it interrupted reach the
+/// page is not known (Firefox types the rest once a dialog a key's handler
+/// opened is closed, and drops the keys it sends while one a timer opened
+/// is open: measured on Firefox 162).
 pub(crate) async fn type_text(
     tab: &Tab,
     text: &str,
     multiline: bool,
-) -> Result<Option<TypingBlocked>, BackendError> {
+) -> Result<Option<Interruption>, BackendError> {
     let chars: Vec<char> = text.chars().collect();
     let inserted = |c: &char| inserted_as_text(*c, multiline);
     let mut pressed = false;
-    let runs: Vec<&[char]> = chars.chunk_by(|a, b| inserted(a) == inserted(b)).collect();
-    let last_run = runs.len().saturating_sub(1);
-    let blocked = |blocked, last: bool| match last {
-        true => TypingBlocked::Sent(blocked),
-        false => TypingBlocked::Stopped(blocked),
-    };
-    for (at, run) in runs.into_iter().enumerate() {
+    for run in chars.chunk_by(|a, b| inserted(a) == inserted(b)) {
         if run.first().is_some_and(inserted) {
             let run: String = run.iter().collect();
             let insert = crate::util::js::insert_text(&run);
-            if let Err(stopped) = run_snippet_unless_blocked(tab, &insert).await? {
+            if let Err(blocked) = run_snippet_unless_blocked(tab, &insert).await? {
                 if pressed {
                     release_later(tab);
                 }
-                return Ok(Some(blocked(stopped, at == last_run)));
+                return Ok(Some(blocked));
             }
             continue;
         }
         pressed = true;
-        let batches = run.chunks(KEYS_PER_ACTION);
-        let last_batch = batches.len().saturating_sub(1);
-        for (number, batch) in batches.enumerate() {
-            if let Some(stopped) = press_keys(tab, batch).await? {
-                let last = at == last_run && number == last_batch;
-                return Ok(Some(blocked(stopped, last)));
+        for batch in run.chunks(KEYS_PER_ACTION) {
+            if let Some(blocked) = press_keys(tab, batch).await? {
+                return Ok(Some(blocked));
             }
         }
     }

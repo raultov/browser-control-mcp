@@ -1,7 +1,7 @@
 use crate::handler::DebuggerState;
 use crate::handler::cdp_domains::debugger::with_script_url;
 use crate::handler::debugging::{PauseLocation, Paused};
-use crate::handler::dialogs::{OpenDialog, unless_blocked};
+use crate::handler::dialogs::{DialogState, OpenDialog, unless_blocked};
 use crate::handler::interruption::Interruption;
 use cdp_browser_lite::{CdpClient, CdpResult, EventFilter, Tab, WsResponse};
 use serde::Serialize;
@@ -22,6 +22,9 @@ pub(crate) struct CdpTarget {
     /// The frame of another origin the call acts in, if any (see
     /// `frame_scope`).
     frame: Option<Arc<super::frame_scope::FrameRoute>>,
+    /// The tab's dialog, kept from Chrome's events: a command the page
+    /// must answer is not sent while one is open ([`Self::guarding`]).
+    dialog: Option<Arc<Mutex<DialogState>>>,
 }
 
 #[derive(Clone)]
@@ -51,6 +54,7 @@ impl CdpTarget {
             connection: Connection::Client(client),
             debugger: None,
             frame: None,
+            dialog: None,
         }
     }
 
@@ -60,6 +64,7 @@ impl CdpTarget {
             connection: Connection::Tab(tab),
             debugger: None,
             frame: None,
+            dialog: None,
         }
     }
 
@@ -68,6 +73,36 @@ impl CdpTarget {
     pub(crate) fn with_debugger(mut self, state: Arc<Mutex<DebuggerState>>) -> Self {
         self.debugger = Some(state);
         self
+    }
+
+    /// The target refusing, while `dialog` says a JavaScript dialog is open
+    /// on the tab, the commands its page must answer
+    /// ([`needs_the_page`]): a tool is refused before it starts while one
+    /// is open (`BrowserSession::target`), and this refuses the commands
+    /// it sends once a dialog opened between two of them (a page's timer:
+    /// no event announces it again). Chrome answers such a command once
+    /// the dialog closes (the call waited for the 10 s command timeout),
+    /// or at once for input, which it drops (measured on Chrome 158: a
+    /// drag then reported a drop the page never got).
+    pub(crate) fn guarding(mut self, dialog: Arc<Mutex<DialogState>>) -> Self {
+        self.dialog = Some(dialog);
+        self
+    }
+
+    /// The target sending its commands whatever the tab's dialog state
+    /// says: for a flow that closes what blocks the page itself, before
+    /// the tab's listeners saw it closed (`--local` sending a page that is
+    /// not local back to about:blank).
+    pub(crate) fn unguarded(&self) -> Self {
+        Self {
+            dialog: None,
+            ..self.clone()
+        }
+    }
+
+    /// The dialog open on the tab, when the target guards against one.
+    async fn open_dialog(&self) -> Option<OpenDialog> {
+        self.dialog.as_ref()?.lock().await.open.clone()
     }
 
     /// The target acting in a frame of another origin of its tab: script
@@ -174,10 +209,15 @@ impl CdpTarget {
                 }
             }
         };
-        if ANSWERED_WHILE_BLOCKED.contains(&method) {
+        if !needs_the_page(method) {
             return Ok(send.await);
         }
-        self.race_interruptions(method, send).await
+        // Listening first: a dialog that opens from here on is an event.
+        let events = self.interruptions().await;
+        if let Some(open) = self.open_dialog().await {
+            return Ok(Err(blocked_error(&open)));
+        }
+        self.raced(method, send, events).await
     }
 
     /// Runs `work` (one command, or a `call` made of several such as a
@@ -188,6 +228,13 @@ impl CdpTarget {
         call: &str,
         work: impl Future<Output = T>,
     ) -> Result<T, Interruption> {
+        let events = self.interruptions().await;
+        self.raced(call, work, events).await
+    }
+
+    /// The events that say the page stopped answering, from now on: a
+    /// dialog, a debugger pause, a crash, its tab closing.
+    async fn interruptions(&self) -> EventStream {
         let frames = match &self.debugger {
             Some(state) => state.lock().await.frame_events.subscribe(),
             None => tokio::sync::broadcast::channel(1).1,
@@ -200,6 +247,17 @@ impl CdpTarget {
             .merge(debugger)
             .merge(self.on_domain("Inspector"))
             .merge(self.detached());
+        Box::pin(events)
+    }
+
+    /// [`Self::race_interruptions`] against `events`, listened to since
+    /// before `work` was sent.
+    async fn raced<T>(
+        &self,
+        call: &str,
+        work: impl Future<Output = T>,
+        events: EventStream,
+    ) -> Result<T, Interruption> {
         // The outcome is not held across the naming's await: a tool's error
         // (a possible `T`) is not `Send`.
         let location = match unless_interrupted(work, events, call).await {
@@ -245,14 +303,45 @@ impl CdpTarget {
     }
 }
 
-/// The commands Chrome's browser process answers itself, also while a
-/// dialog or a debugger pause blocks the page, so nothing interrupts them:
-/// closing a dialog, and reading the tab's history (where it committed).
-/// A dialog that opened just after `load` interrupted the history read, and
-/// `navigate` then took the URL it was given for the one the tab ended on,
-/// so `--local` let a redirect's remote target stay (#123).
-const ANSWERED_WHILE_BLOCKED: [&str; 2] =
-    ["Page.handleJavaScriptDialog", "Page.getNavigationHistory"];
+/// The domains Chrome's browser process answers itself, also while a
+/// dialog or a debugger pause blocks the page ([`needs_the_page`]).
+const BROWSER_DOMAINS: [&str; 6] = [
+    "Browser.", "Fetch.", "IO.", "Storage.", "Target.", "Tracing.",
+];
+
+/// The commands of the other domains the browser process answers itself:
+/// closing a dialog, reading the tab's history (where it committed),
+/// bringing the tab to the front, the cookies and the emulated position.
+const BROWSER_COMMANDS: [&str; 9] = [
+    "Emulation.clearGeolocationOverride",
+    "Emulation.setGeolocationOverride",
+    "Network.deleteCookies",
+    "Network.getCookies",
+    "Network.setCookie",
+    "Page.bringToFront",
+    "Page.getNavigationHistory",
+    "Page.handleJavaScriptDialog",
+    "Page.resetNavigationHistory",
+];
+
+/// Whether Chrome needs the page to answer `method`: it then answers once
+/// a dialog that blocks the page is closed. The others (measured on
+/// Chrome 158 with an `alert` open, each answering within 3 ms) the
+/// browser process answers itself: nothing interrupts them and an open
+/// dialog does not refuse them. A dialog that opened just after `load`
+/// interrupted the history read, and `navigate` then took the URL it was
+/// given for the one the tab ended on, so `--local` let a redirect's
+/// remote target stay (#123); and a mocked request must be answered
+/// whatever the page shows. `Page.navigate` and `Page.reload` answer too,
+/// but the dialog they open (a `beforeunload`) is theirs to report, and
+/// mouse and key events answer because Chrome drops them: all need the
+/// page.
+fn needs_the_page(method: &str) -> bool {
+    !BROWSER_COMMANDS.contains(&method)
+        && !BROWSER_DOMAINS
+            .iter()
+            .any(|domain| method.starts_with(domain))
+}
 
 /// How long a pause must last to interrupt a command: the debugger listener
 /// resumes the pauses a tab does not keep (a page's own `debugger;` while it
@@ -347,6 +436,15 @@ async fn unless_interrupted<T>(
     }
 }
 
+/// The error of a command not sent because `open` already blocks the page:
+/// what a tool answers when a dialog is open as it starts.
+fn blocked_error(open: &OpenDialog) -> cdp_browser_lite::CdpError {
+    cdp_browser_lite::CdpError::ProtocolError {
+        code: crate::handler::dialogs::INTERRUPTED_ERROR_CODE,
+        message: open.blocking(),
+    }
+}
+
 /// The error of CDP `method`, which `interruption` left unfinished.
 fn interrupted_error(interruption: &Interruption, method: &str) -> cdp_browser_lite::CdpError {
     cdp_browser_lite::CdpError::ProtocolError {
@@ -391,6 +489,93 @@ mod tests {
     /// The reply of a command nothing interrupted.
     fn answered(outcome: Result<CdpResult<u32>, Interruption>) -> Option<u32> {
         outcome.ok().and_then(Result::ok)
+    }
+
+    /// A dialog that opened between two commands of a tool (a page's
+    /// timer: the tool started with none open) refuses the commands the
+    /// page must answer, at once and unsent, naming the dialog: Chrome
+    /// answered them once the dialog closed (the call waited for the 10 s
+    /// command timeout), or dropped them and answered (a key, a mouse
+    /// move: the tool reported an input the page never got). What the
+    /// browser process answers itself is still sent.
+    #[tokio::test]
+    async fn a_dialog_already_open_refuses_what_the_page_must_answer() {
+        use crate::handler::cdp_domains::tests::{mock_handler, spawn_recording_mock};
+        // Given a tool's target, then a dialog a page's timer opened
+        let mock = spawn_recording_mock().await;
+        let handler = mock_handler(mock.http_port);
+        let session = handler.session(None).await.unwrap();
+        let target = session.target(None).await.unwrap();
+        let alert = json!({"type": "alert", "message": "late"});
+        let dialog = session.dialog_state(None).unwrap();
+        dialog.lock().await.open = Some(OpenDialog::from_chrome(&alert));
+        mock.clear_commands();
+        // When the tool sends a key, an evaluation and a history read
+        let key = json!({"type": "keyDown", "key": "a"});
+        let key = target.send_raw_command("Input.dispatchKeyEvent", key).await;
+        let evaluated = target.send_interruptible("Runtime.evaluate", json!({"expression": "1"}));
+        let evaluated = evaluated.await;
+        let history = target.send_raw_command("Page.getNavigationHistory", json!({}));
+        let history = history.await;
+        // Then the first two are refused naming the dialog, and were not sent
+        for refused in [key, evaluated.unwrap()] {
+            let error = refused.unwrap_err();
+            assert!(crate::handler::dialogs::interrupted(&error));
+            let text = crate::handler::cdp_failure("CDP Error", &error);
+            assert!(
+                text.starts_with(
+                    "A JavaScript alert dialog is open on this tab (\"late\") and blocks the page."
+                ),
+                "{text}"
+            );
+        }
+        assert!(mock.commands_named("Input.dispatchKeyEvent").is_empty());
+        assert!(mock.commands_named("Runtime.evaluate").is_empty());
+        // And the history, which the browser process answers, is read
+        assert!(history.is_ok());
+        assert_eq!(mock.commands_named("Page.getNavigationHistory").len(), 1);
+        // And once the dialog is closed the page's commands go again
+        dialog.lock().await.open = None;
+        let key = json!({"type": "keyUp", "key": "a"});
+        assert!(
+            target
+                .send_raw_command("Input.dispatchKeyEvent", key)
+                .await
+                .is_ok()
+        );
+    }
+
+    /// The commands the browser process answers itself are the measured
+    /// ones: a mocked request is answered and the cookies read whatever
+    /// the page shows; input, script and emulation need the page.
+    #[test]
+    fn only_the_browsers_own_commands_do_not_need_the_page() {
+        for method in [
+            "Fetch.fulfillRequest",
+            "Fetch.continueRequest",
+            "Target.closeTarget",
+            "Browser.grantPermissions",
+            "Network.getCookies",
+            "Page.handleJavaScriptDialog",
+            "Page.getNavigationHistory",
+            "IO.read",
+        ] {
+            assert!(!needs_the_page(method), "{method}");
+        }
+        for method in [
+            "Runtime.evaluate",
+            "Input.dispatchMouseEvent",
+            "Input.dispatchKeyEvent",
+            "Emulation.setFocusEmulationEnabled",
+            "Network.getResponseBody",
+            "Network.enable",
+            "Page.navigate",
+            "Page.captureScreenshot",
+            "Debugger.resume",
+            "DOM.describeNode",
+        ] {
+            assert!(needs_the_page(method), "{method}");
+        }
     }
 
     /// ISSUE-1: a pause the command's own code hits (a click on a button

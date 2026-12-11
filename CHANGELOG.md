@@ -99,6 +99,32 @@ from a copy of its code: entries describe the differences from that release.
   `cascade_matrix.py` (in `make e2e`) checks the unmarked declaration
   against the browser's computed value in 10 cases: 1.6.0 failed 5 on
   each browser; all pass on both.
+- A dialog that opens between two commands of a tool (a timer of the
+  page), on Chrome: no event announces it again, and the tool went on
+  sending. Chrome answers what the page must answer once the dialog is
+  closed, so the call waited for the 10 s command timeout; and it answers
+  mouse and key events at once, dropping them, so a `drag` during which a
+  timer opened a dialog answered "Dragged" for a drop the page never got.
+  A command the page must answer is no longer sent while the tab's dialog
+  is open: the tool fails at once, naming the dialog and `handle_dialog`,
+  as when one is open as it starts. Which commands need the page was
+  measured on Chrome 158 with an `alert` open; those the browser process
+  answers itself (`Fetch`, `Target`, `Browser`, `Storage`, `IO`,
+  `Tracing`, the cookies, the tab's history) are still sent, and no
+  longer taken for interrupted when a dialog opens as they run.
+  `dialog_matrix.py` gained a drag and a long text with a dialog a timer
+  opens: 1.6.0 failed the drag on Chrome. Firefox 162 answers a command
+  sent while a dialog is open (it runs a script, and drops a key), so
+  nothing waited there and no guard was added: `docs/BEHAVIOUR.md`, "A
+  page that cannot answer", has both measurements.
+- A call that failed with `Command <method> timed out after 10s` (either
+  protocol's wording) now adds what the server knows of the tab that
+  explains it: a dialog open on it, a crashed page, a pause in the
+  debugger.
+- An input action whose dialog reached the tab's state a moment after the
+  action answered could wait 2 s for the tab to close (seen once in 300
+  runs of a key opening an `alert` on a background Chrome tab): the state
+  is read again first.
 - `emulate` with `reset` on one Chrome tab revoked the geolocation another
   tab was given: that tab's page then read `PERMISSION_DENIED` (#306).
   Chrome grants the permission for every origin of the browser, and a
@@ -108,17 +134,16 @@ from a copy of its code: entries describe the differences from that release.
 - Input actions whose handler opens a dialog (#307 and its family): the
   new `dialog_matrix.py` (in `make e2e`) runs each input action against a
   handler opening a dialog, on the tab in front and in the background, on
-  both browsers. 1.6.0 failed 23 of its 26 cells on Chrome and 18 on
-  Firefox; all pass on both.
+  both browsers. 1.6.0 failed 23 of its first 26 cells on Chrome and 18
+  on Firefox; all 30 pass on both.
   - `fill_input` on a `<select>` or a date, time, range or colour input
     whose `change` handler opens a dialog failed saying the call did not
     finish, though the value was set (#307). It now succeeds, noting the
     dialog: the option or value is set first, and the page's events are
     sent apart. A dialog as the field is readied fails saying nothing was
-    typed. One while typing: Chrome drops the keys sent while it is open,
-    so the fill fails saying the field gets only the start of the text;
-    Firefox types the rest once it is closed, and the fill succeeds
-    noting it.
+    typed. One while typing fails saying the field may hold only part of
+    the text: Chrome drops the keys sent while a dialog is open, and
+    Firefox those it sends while one a timer opened is open.
   - `fill_form`: a field after which the page opened a dialog ends the
     form, noted at its last field, else failing with the fields not
     filled; it failed at that field saying the call did not finish.

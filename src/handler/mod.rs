@@ -1753,7 +1753,8 @@ impl BrowserSession {
             None if crashed && refuse_crashed => {
                 Err(CallToolError::from_message(interruption::PAGE_CRASHED))
             }
-            None => Ok(found),
+            // A dialog that opens later refuses the commands sent after it.
+            None => Ok(found.guarding(dialog)),
         }
     }
 
