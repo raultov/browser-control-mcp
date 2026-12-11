@@ -21,6 +21,12 @@ from a copy of its code: entries describe the differences from that release.
   waiting for its answer, and Chrome runs it once the dialog closes: the
   click answers in about 20 ms and the page is hidden again after
   `handle_dialog`.
+- `snapshot`: an element whose click handler a script set as a property
+  (`el.onclick = f`) was a `text:` line without a ref; it is now
+  `clickable`, as one with an `onclick` attribute (also `ondrop` and
+  `ondragover`; the body's handler does not count). A listener added
+  with `addEventListener` cannot be seen from the page: the README now
+  says such an element, without a pointer cursor, has no ref (#310).
 - README: `capture_screenshot`'s `full_page` limit is 16 384 CSS pixels
   per side, not image pixels: at a device pixel ratio of 2 the image of a
   page 9 050 px tall is 18 100 px tall, complete, with no note (#309). The

@@ -243,6 +243,7 @@ const OUTLINE: &str = r#"const outline = (root, maxDepth, maxChars, maxOptions) 
         if (el.paused || el.ended) out.push('[time=' + seconds(el.currentTime) + (isFinite(el.duration) ? '/' + seconds(el.duration) : '') + ']');
         return out;
     };
+    const handles = (el, event) => el.hasAttribute('on' + event) || el !== el.ownerDocument.body && typeof el['on' + event] === 'function';
     const roleOf = el => {
         const explicit = firstRole(el);
         if (explicit === 'presentation' || explicit === 'none') return null;
@@ -258,8 +259,8 @@ const OUTLINE: &str = r#"const outline = (root, maxDepth, maxChars, maxOptions) 
         if (TAGS[tag]) return TAGS[tag];
         if (el.isContentEditable && !(el.parentElement && el.parentElement.isContentEditable)) return 'textbox';
         if (live(el)) return 'generic';
-        return el.hasAttribute('onclick') || el.hasAttribute('tabindex') && el.tabIndex >= 0
-            || draggable(el) || el.hasAttribute('ondrop') || el.hasAttribute('ondragover') ? 'clickable' : null;
+        return handles(el, 'click') || el.hasAttribute('tabindex') && el.tabIndex >= 0
+            || draggable(el) || handles(el, 'drop') || handles(el, 'dragover') ? 'clickable' : null;
     };
     const LEAF = new Set(['button', 'link', 'heading', 'textbox', 'searchbox', 'combobox', 'checkbox', 'radio',
         'img', 'slider', 'spinbutton', 'option', 'switch', 'tab', 'menuitem', 'menuitemcheckbox', 'menuitemradio', 'clickable',
@@ -622,9 +623,25 @@ mod tests {
             OUTLINE.contains("const draggable = el => el.getAttribute('draggable') === 'true';"),
             "{OUTLINE}"
         );
-        assert!(OUTLINE.contains("|| draggable(el) || el.hasAttribute('ondrop') || el.hasAttribute('ondragover') ? 'clickable' : null;"), "{OUTLINE}");
+        assert!(OUTLINE.contains("|| draggable(el) || handles(el, 'drop') || handles(el, 'dragover') ? 'clickable' : null;"), "{OUTLINE}");
         assert!(
             OUTLINE.contains("flag(draggable(el), 'draggable');"),
+            "{OUTLINE}"
+        );
+    }
+
+    /// #310: a handler set from script as a property (`el.onclick = f`)
+    /// counts as one set as an attribute: the element is clickable, with a
+    /// ref (but the body's, which pages set to close their menus). A
+    /// listener added with `addEventListener` is out of the page's sight.
+    #[test]
+    fn handlers_set_from_script_count() {
+        assert!(
+            OUTLINE.contains("const handles = (el, event) => el.hasAttribute('on' + event) || el !== el.ownerDocument.body && typeof el['on' + event] === 'function';"),
+            "{OUTLINE}"
+        );
+        assert!(
+            OUTLINE.contains("return handles(el, 'click') || el.hasAttribute('tabindex')"),
             "{OUTLINE}"
         );
     }
