@@ -778,6 +778,34 @@ impl EmulateTool {
     }
 }
 
+/// The command of a reset that takes back the permissions `emulate`
+/// granted: those of the browser, every origin's (`Browser.grantPermissions`
+/// without an origin), so a reset sends it only when no other tab
+/// emulates a position ([`position_emulated_elsewhere`]).
+const RESET_PERMISSIONS: &str = "Browser.resetPermissions";
+
+/// Whether a tab of `session` other than the one whose emulation is `own`
+/// emulates a position: the geolocation permission Chrome grants for one
+/// is the browser's, and a reset of another tab took it back from it
+/// (#306: its page was refused its position).
+async fn position_emulated_elsewhere(
+    session: &crate::handler::BrowserSession,
+    own: &std::sync::Arc<tokio::sync::Mutex<Emulation>>,
+) -> bool {
+    let states: Vec<_> = {
+        let tabs = crate::util::sync::read(&session.tabs);
+        let tabs = tabs.tabs.values().map(|tab| tab.emulation_state.clone());
+        tabs.chain([session.emulation_state.clone()]).collect()
+    };
+    for state in states {
+        if !std::sync::Arc::ptr_eq(&state, own) && state.lock().await.identity.geolocation.is_some()
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// The CDP commands of a reset: every emulation removed, the offline
 /// switch of `state` (the tab reset) kept.
 fn reset_commands(state: &Emulation) -> Vec<(&'static str, Value)> {
@@ -795,7 +823,7 @@ fn reset_commands(state: &Emulation) -> Vec<(&'static str, Value)> {
         ("Emulation.setLocaleOverride", json!({})),
         ("Emulation.setTimezoneOverride", json!({"timezoneId": ""})),
         ("Emulation.clearGeolocationOverride", json!({})),
-        ("Browser.resetPermissions", json!({})),
+        (RESET_PERMISSIONS, json!({})),
         ("Emulation.setCPUThrottlingRate", json!({"rate": 1})),
         (BEST_EFFORT_ON_RESET, json!({})),
         (
@@ -848,9 +876,12 @@ impl EmulateTool {
         if let Some(check) = args.names_check() {
             Self::names_error(&crate::handler::snippet_value(&target, &check).await?)?;
         }
+        let own = session.emulation_state(args.tab_id.clone())?;
+        let shared = args.resets() && position_emulated_elsewhere(&session, &own).await;
         let merged = change(&session, args.tab_id.clone(), &target, |emulated| {
             let next = emulated.merged(&args);
-            let commands = args.cdp_commands(&next);
+            let mut commands = args.cdp_commands(&next);
+            commands.retain(|(method, _)| !(shared && *method == RESET_PERMISSIONS));
             Change {
                 next,
                 commands,
@@ -1110,6 +1141,47 @@ mod tests {
             (&json!(480), &json!(2.0)),
             "{last}"
         );
+    }
+
+    /// #306 (Chrome): the geolocation permission Chrome grants for a
+    /// position is the browser's: a reset of one tab leaves it while
+    /// another tab emulates a position (the other tab's page was refused
+    /// its position), and takes it back once none does.
+    #[tokio::test]
+    async fn a_reset_leaves_the_permission_another_tab_needs() {
+        use crate::handler::cdp_domains::tests::{call, mock_handler, spawn_recording_mock};
+        // Given two tabs, the second emulating a position
+        let mock = spawn_recording_mock().await;
+        mock.respond_with(
+            "Runtime.evaluate",
+            |_| json!({"result": {"result": {"type": "object", "value": {}}}}),
+        );
+        let handler = mock_handler(mock.http_port);
+        let session = handler.session(None).await.unwrap();
+        let tab = |id| {
+            crate::handler::cdp_domains::tests::register_target_on(&session, mock.http_port, id)
+        };
+        let (first, other) = (tab("T-page-1").await, tab("T-page-2").await);
+        let emulate = |args: Value| EmulateTool::handle(call("emulate", args), &handler);
+        let place = json!({"latitude": -33.9, "longitude": 151.2});
+        emulate(json!({"tab_id": other, "geolocation": place}))
+            .await
+            .unwrap();
+        // When the first tab is reset, Then the permission stays
+        emulate(json!({"tab_id": first, "reset": true}))
+            .await
+            .unwrap();
+        assert!(mock.commands_named("Browser.resetPermissions").is_empty());
+        assert_eq!(
+            mock.commands_named("Emulation.clearGeolocationOverride")
+                .len(),
+            1
+        );
+        // When the second one is reset too, Then it is taken back
+        emulate(json!({"tab_id": other, "reset": true}))
+            .await
+            .unwrap();
+        assert_eq!(mock.commands_named("Browser.resetPermissions").len(), 1);
     }
 
     /// #231 (Chrome): the network throttling and `set_offline`'s switch go

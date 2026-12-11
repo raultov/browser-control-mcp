@@ -21,6 +21,12 @@ from a copy of its code: entries describe the differences from that release.
   waiting for its answer, and Chrome runs it once the dialog closes: the
   click answers in about 20 ms and the page is hidden again after
   `handle_dialog`.
+- `emulate` with `reset` on one Chrome tab revoked the geolocation another
+  tab was given: that tab's page then read `PERMISSION_DENIED` (#306).
+  Chrome grants the permission for every origin of the browser, and a
+  reset took back every permission. A reset now leaves it while another
+  tab of the instance emulates a position, and takes it back once none
+  does.
 - Input actions whose handler opens a dialog (#307 and its family): the
   new `dialog_matrix.py` (in `make e2e`) runs each input action against a
   handler opening a dialog, on the tab in front and in the background, on
