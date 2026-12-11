@@ -534,7 +534,7 @@ async fn dispatch(
         (ran, _) => ran,
     };
     if let Some(shown) = shown {
-        shown.hide().await;
+        shown.hide();
     }
     outcome.map_err(CallToolError::from_message)
 }
@@ -1801,7 +1801,12 @@ The page reacted (the DOM changed) and settled after ",
             let args = serde_json::json!({"selector": "#b"});
             call(&handler, params("click_element", args)).await.unwrap();
             // Then a hidden page was shown before the mouse moved, and
-            // hidden again once it settled
+            // hidden again once it settled (sent without waiting, #305)
+            let shown = || mock.commands_named("Emulation.setFocusEmulationEnabled");
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+            while state == "hidden" && shown().len() < 2 && tokio::time::Instant::now() < deadline {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
             let sent: Vec<String> = mock
                 .commands()
                 .into_iter()

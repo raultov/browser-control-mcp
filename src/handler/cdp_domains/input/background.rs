@@ -29,13 +29,50 @@ pub(crate) async fn shown_if_hidden(target: &CdpTarget) -> Option<Shown> {
 }
 
 impl Shown {
-    /// Hides the page again. Best effort: a tab the action closed has
-    /// nothing to hide.
-    pub(crate) async fn hide(self) {
+    /// Hides the page again, without waiting for Chrome's answer: a dialog
+    /// the action opened blocks the page, which answers the command only
+    /// once the dialog closes (#305: the click answered after the 10 s
+    /// command timeout). Chrome runs it then. Best effort: a tab the
+    /// action closed has nothing to hide.
+    pub(crate) fn hide(self) {
         let hide = json!({"enabled": false});
-        let _ = self
-            .0
-            .send_raw_command("Emulation.setFocusEmulationEnabled", hide)
-            .await;
+        self.0
+            .queue_raw_command("Emulation.setFocusEmulationEnabled", hide);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// #305 (Chrome): a page a dialog blocks answers nothing until the
+    /// dialog closes; hiding it again does not wait for its answer (the
+    /// click opening an alert on a background tab answered after 10 s),
+    /// and the command is sent, for Chrome to run once the dialog closes.
+    #[tokio::test]
+    async fn hiding_a_blocked_page_does_not_wait() {
+        use cdp_browser_lite::test_support::mock_devtools::{MockDevTools, MockWsBehavior};
+        // Given a page shown for an action that opened a dialog: it
+        // answers the hide only after 3 s
+        let start = || MockDevTools::start(MockWsBehavior::StayOpen);
+        let mock = crate::handler::cdp_domains::tests::on_own_runtime(start);
+        mock.respond_with("Emulation.setFocusEmulationEnabled", |params| {
+            if params["enabled"] == false {
+                std::thread::sleep(Duration::from_secs(3));
+            }
+            json!({"result": {}})
+        });
+        let handler = crate::handler::cdp_domains::tests::mock_handler(mock.http_port);
+        let target = handler.session(None).await.unwrap().target(None).await;
+        let shown = Shown(target.unwrap());
+        // When it is hidden again
+        let started = std::time::Instant::now();
+        shown.hide();
+        // Then the call returns at once, and Chrome got the command
+        assert!(started.elapsed() < Duration::from_millis(500));
+        let sent =
+            mock.wait_for_command("Emulation.setFocusEmulationEnabled", Duration::from_secs(2));
+        assert_eq!(sent.await.unwrap().params, json!({"enabled": false}));
     }
 }

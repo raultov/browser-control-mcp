@@ -8,6 +8,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 `browser-control-mcp` is the successor of `chrome-debug-mcp` 1.5.6 and starts
 from a copy of its code: entries describe the differences from that release.
 
+## [Unreleased]
+
+### Fixed
+
+- `click_element`, `press_key` and the other input actions on a Chrome tab
+  in the background (#305): an action whose handler opened a dialog (an
+  `alert`) answered after 10 s, noting the dialog, where on the tab in
+  front it answers at once. The page, shown to itself while the action
+  runs (#298), was hidden again with a command the dialog kept Chrome from
+  answering until the command timeout. That command is now sent without
+  waiting for its answer, and Chrome runs it once the dialog closes: the
+  click answers in about 20 ms and the page is hidden again after
+  `handle_dialog`.
+
 ## [1.6.0] - 2026-12-10
 
 The issues filed against 1.5.0 (#298 to #304). Input actions on a tab in

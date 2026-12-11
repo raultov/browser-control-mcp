@@ -529,7 +529,8 @@ To debug JavaScript, add `--tool-groups debug` (see [Tool groups](#tool-groups))
   `tab_id` of a tab in the background acts there and leaves it in the
   background: on Chrome, which holds a mouse move for a page until it
   draws, the page is shown to itself while the action runs (it gets
-  `visibilitychange` twice) and hidden again; on Firefox it stays hidden
+  `visibilitychange` twice) and hidden again, once a dialog the action
+  opened is closed; on Firefox it stays hidden
   and the action answers after about 1 s, its timers' wait
   (`background_matrix.py`, Chrome 158 and Firefox 162). An argument a tool does not have fails the
   call before anything runs (a `tabId` typo answers "did you mean
