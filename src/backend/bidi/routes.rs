@@ -18,7 +18,7 @@ use crate::handler::cdp_domains::fetch::mock_route::{
 };
 use crate::handler::cdp_domains::network::set_offline::{self, SetOfflineTool};
 use crate::handler::routes::{
-    AbortReason, MAX_RETIRED, MockResponse, RouteAction, RouteState, reason_phrase,
+    AbortReason, MAX_RETIRED, MockResponse, RouteAction, RouteMatch, RouteState, reason_phrase,
 };
 use crate::handler::{McpHandler, parse_args};
 use bidi_browser_lite::{BidiClient, WsResponse};
@@ -38,7 +38,7 @@ pub(crate) async fn mock_route(params: CallToolRequestParams, handler: &McpHandl
         return Err(CallToolError::from_message(NO_ERROR_REASON));
     }
     let (_, _, tab) = target(handler, &ids(&args.instance_id, &args.tab_id)).await?;
-    let added = add_route(&tab, &args.url_pattern, action.clone()).await;
+    let added = add_route(&tab, args.matching(), action.clone()).await;
     let id = added.map_err(CallToolError::from_message)?;
     let offline = tab.routes.lock().await.offline;
     Ok(noted(args.reply(&id, &action, FAILURE), offline))
@@ -124,11 +124,11 @@ fn noted(mut reply: CallToolResult, offline_with_routes: bool) -> CallToolResult
 /// answers). Errors are text: the tool error type is not `Send`.
 async fn add_route(
     tab: &FirefoxTab,
-    url_pattern: &str,
+    matching: RouteMatch,
     action: RouteAction,
 ) -> Result<String, String> {
     let mut routes = tab.routes.lock().await;
-    let id = routes.add(url_pattern, action)?;
+    let id = routes.add(matching, action)?;
     let client = tab.tab.client().clone();
     // Subscribed before the intercept: a request blocked in between would
     // otherwise wait for nobody.
@@ -256,7 +256,8 @@ async fn answer(
     blocked: &Blocked,
 ) {
     let (request, url) = (blocked.request.as_str(), blocked.url.as_str());
-    let answer = routes.lock().await.answer(url);
+    let kind = blocked.resource_type.as_deref();
+    let answer = routes.lock().await.answer(url, kind);
     let (route, response) = match answer {
         None => return settle(client, "network.continueRequest", request).await,
         Some((_, RouteAction::Abort(_))) => {
@@ -298,6 +299,9 @@ async fn settle(client: &BidiClient, method: &str, request: &str) {
 struct Blocked {
     request: String,
     url: String,
+    /// Its kind, as Chrome names it (`pump::resource_type`), read from the
+    /// event that blocked it.
+    resource_type: Option<String>,
     /// The ids of the intercepts that blocked it.
     intercepts: Vec<String>,
 }
@@ -312,9 +316,11 @@ fn blocked_request(event: &WsResponse) -> Option<Blocked> {
         return None;
     }
     let intercepts = params.get("intercepts")?.as_array()?;
+    let request = params.get("request")?;
     Some(Blocked {
-        request: params.pointer("/request/request")?.as_str()?.to_string(),
-        url: params.pointer("/request/url")?.as_str()?.to_string(),
+        request: request.get("request")?.as_str()?.to_string(),
+        url: request.get("url")?.as_str()?.to_string(),
+        resource_type: super::pump::resource_type(request),
         intercepts: intercepts
             .iter()
             .filter_map(Value::as_str)

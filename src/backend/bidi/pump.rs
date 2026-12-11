@@ -669,7 +669,7 @@ const CHROME_TYPES: &[(&str, &str)] = &[
 /// `destination` (ISSUE-78). One Firefox gives neither (an `EventSource`,
 /// a beacon, a prefetch) has none; one not known is `Other`, as Chrome
 /// calls what it does not sort.
-fn resource_type(request: &Value) -> Option<String> {
+pub(crate) fn resource_type(request: &Value) -> Option<String> {
     let non_empty = |key: &str| opt_string(request, key).filter(|value| !value.is_empty());
     let given = non_empty("destination").or_else(|| non_empty("initiatorType"))?;
     let chrome = CHROME_TYPES

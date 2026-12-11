@@ -84,6 +84,8 @@ status=$?
 # each input action whose handler opens a dialog, in front and in the
 # background, must answer within 2 s naming it, succeed when its effect
 # happened and fail saying what was not done (dialog_matrix.py),
+# a mock_route narrowed to a kind of request must take that kind alone
+# (route_type_matrix.py),
 # wait_for must see a shown text wherever it is, and no hidden one
 # (wait_text_matrix.py),
 # get_css_styles must leave unmarked the declaration whose value the
@@ -111,6 +113,7 @@ for check in "fuzz_tla.py:top-level await" "ws_matrix.py:WebSocket closes" "targ
     "dialog_matrix.py:input opening a dialog" \
     "cascade_matrix.py:cascade order" \
     "wait_text_matrix.py:wait_for text" \
+    "route_type_matrix.py:typed routes" \
     "headers.py:header redaction" "secrets.py:secret masking"; do
   for browser in chrome firefox; do
     read -r -a script <<< "${check%%:*}"

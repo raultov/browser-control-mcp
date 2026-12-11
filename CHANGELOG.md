@@ -12,6 +12,16 @@ from a copy of its code: entries describe the differences from that release.
 
 ### Added
 
+- `mock_route` takes `resource_type`, to narrow a route to one kind of
+  request besides its URL glob (#313): `Image`, `Script`, or `Fetch` /
+  `XHR`. `{url_pattern: "*", resource_type: "Image", abort: true}` blocks
+  every image without failing the document. The kind is the one the
+  browser tells as it holds the request; Chrome calls a `fetch()` it
+  holds `XHR` (measured on Chrome 158), so `Fetch` and `XHR` are one kind
+  on both browsers. A request of another kind falls through to an older
+  matching route or to the network; `list_routes` shows a route's kind.
+  The new `route_type_matrix.py` (in `make e2e`) checks it on both
+  browsers.
 - `snapshot` marks a field `[required]` also from `aria-required="true"`,
   on the roles WAI-ARIA 1.2 gives it to (a custom `combobox`, a
   `textbox`, a `searchbox`, a `checkbox`...), not only from the native

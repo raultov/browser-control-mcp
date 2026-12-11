@@ -87,6 +87,73 @@ impl AbortReason {
     }
 }
 
+/// The kind of request a route can be narrowed to (#313), as both
+/// browsers tell it as they hold the request: Chrome's `Fetch.requestPaused`
+/// `resourceType`, Firefox's `destination` or `initiatorType` named as
+/// Chrome names them (`pump::resource_type`). `Fetch` and `XHR` are one
+/// kind: Chrome calls a `fetch()` it holds `XHR` (measured on Chrome 158;
+/// only its request log tells them apart, later), so a route for either
+/// matches both, on both browsers.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    rust_mcp_sdk::macros::JsonSchema,
+)]
+pub enum ResourceType {
+    /// An image.
+    Image,
+    /// A script.
+    Script,
+    /// A `fetch()` or an `XMLHttpRequest`.
+    Fetch,
+    /// The same kind as `Fetch`.
+    #[serde(rename = "XHR")]
+    Xhr,
+}
+
+impl ResourceType {
+    /// Its name in the tools' arguments and replies, which is Chrome's.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Image => "Image",
+            Self::Script => "Script",
+            Self::Fetch => "Fetch",
+            Self::Xhr => "XHR",
+        }
+    }
+
+    /// Whether a request the browser calls `given` (Chrome's names) is of
+    /// this kind.
+    fn takes(self, given: &str) -> bool {
+        match self {
+            Self::Fetch | Self::Xhr => matches!(given, "Fetch" | "XHR"),
+            kind => given == kind.name(),
+        }
+    }
+}
+
+/// What requests a route matches: its URL glob, and its kind of request
+/// when it is narrowed to one.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct RouteMatch {
+    pub(crate) url_pattern: String,
+    pub(crate) resource_type: Option<ResourceType>,
+}
+
+impl From<&str> for RouteMatch {
+    fn from(url_pattern: &str) -> Self {
+        Self {
+            url_pattern: url_pattern.to_string(),
+            resource_type: None,
+        }
+    }
+}
+
 /// What a route does with the requests it matches.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum RouteAction {
@@ -105,7 +172,7 @@ impl From<MockResponse> for RouteAction {
 /// One mocked route.
 struct Route {
     id: String,
-    url_pattern: String,
+    matching: RouteMatch,
     action: RouteAction,
     hits: u64,
     /// Requests failed because the browser refused the route's response.
@@ -157,7 +224,7 @@ impl RouteState {
     /// Adds a route; its id (`route-N`, never reused).
     pub(crate) fn add(
         &mut self,
-        url_pattern: &str,
+        matching: impl Into<RouteMatch>,
         action: impl Into<RouteAction>,
     ) -> Result<String, String> {
         if self.routes.len() >= MAX_ROUTES {
@@ -169,7 +236,7 @@ impl RouteState {
         let id = format!("route-{}", self.counter);
         self.routes.push(Route {
             id: id.clone(),
-            url_pattern: url_pattern.to_string(),
+            matching: matching.into(),
             action: action.into(),
             hits: 0,
             errors: 0,
@@ -196,17 +263,24 @@ impl RouteState {
         }
     }
 
-    /// What to do with a request to `url`, with the id of the route that
-    /// says it: the latest route whose pattern matches it (counted as a
-    /// hit), or `None` to let it through. The URL's `#fragment` is left
-    /// out, as Chrome's paused URL leaves it out (#201: Firefox's keeps it).
-    pub(crate) fn answer(&mut self, url: &str) -> Option<(String, RouteAction)> {
+    /// What to do with a request to `url` of the kind `resource_type`
+    /// (as Chrome names it; `None` when the browser gave none), with the
+    /// id of the route that says it: the latest route whose pattern
+    /// matches it and, when narrowed to a kind, whose kind it is (counted
+    /// as a hit), or `None` to let it through. The URL's `#fragment` is
+    /// left out, as Chrome's paused URL leaves it out (#201: Firefox's
+    /// keeps it).
+    pub(crate) fn answer(
+        &mut self,
+        url: &str,
+        resource_type: Option<&str>,
+    ) -> Option<(String, RouteAction)> {
         let url = url.split_once('#').map_or(url, |(sent, _)| sent);
-        let route = self
-            .routes
-            .iter_mut()
-            .rev()
-            .find(|r| glob_matches(&r.url_pattern, url))?;
+        let route = self.routes.iter_mut().rev().find(|r| {
+            let typed = r.matching.resource_type;
+            glob_matches(&r.matching.url_pattern, url)
+                && typed.is_none_or(|kind| resource_type.is_some_and(|given| kind.takes(given)))
+        })?;
         route.hits += 1;
         Some((route.id.clone(), route.action.clone()))
     }
@@ -223,7 +297,10 @@ impl RouteState {
 
     /// The routes' URL patterns, oldest first.
     pub(crate) fn patterns(&self) -> Vec<String> {
-        self.routes.iter().map(|r| r.url_pattern.clone()).collect()
+        self.routes
+            .iter()
+            .map(|r| r.matching.url_pattern.clone())
+            .collect()
     }
 
     /// Whether the tab has no route.
@@ -231,16 +308,19 @@ impl RouteState {
         self.routes.is_empty()
     }
 
-    /// `{routes: [{route_id, url_pattern, status (or error), hits,
-    /// errors?, last_error?}]}`, oldest first; `error` names how a route
-    /// that aborts fails its requests; `errors` and `last_error` once the
-    /// browser refused a route's response.
+    /// `{routes: [{route_id, url_pattern, resource_type?, status (or
+    /// error), hits, errors?, last_error?}]}`, oldest first; `error` names
+    /// how a route that aborts fails its requests; `errors` and
+    /// `last_error` once the browser refused a route's response.
     pub(crate) fn to_json(&self) -> Value {
         let routes: Vec<Value> = self
             .routes
             .iter()
             .map(|r| {
-                let mut route = json!({"route_id": r.id, "url_pattern": r.url_pattern});
+                let mut route = json!({"route_id": r.id, "url_pattern": r.matching.url_pattern});
+                if let Some(kind) = r.matching.resource_type {
+                    route["resource_type"] = json!(kind.name());
+                }
                 match &r.action {
                     RouteAction::Respond(response) => route["status"] = json!(response.status),
                     RouteAction::Abort(reason) => route["error"] = json!(reason.name()),
@@ -418,6 +498,56 @@ mod tests {
         }
     }
 
+    /// #313: a route narrowed to a kind of request matches only that kind
+    /// (as the browser tells it), and only it gains a hit; a request of
+    /// another kind, or of none, falls through to an older route without
+    /// one, or goes through; `list_routes` names the kind. `Fetch` and
+    /// `XHR` are one kind (Chrome calls a held `fetch()` `XHR`).
+    #[test]
+    fn a_typed_route_matches_its_kind_only() {
+        // Given a broad route, then one for images
+        let mut routes = RouteState::default();
+        routes.add("*", ok("any")).unwrap();
+        let images = RouteMatch {
+            url_pattern: "*".into(),
+            resource_type: Some(ResourceType::Image),
+        };
+        let typed = routes
+            .add(images, RouteAction::Abort(AbortReason::Failed))
+            .unwrap();
+        // When an image, a fetch and an untyped request come
+        let image = routes.answer("http://a/p.png", Some("Image")).unwrap();
+        let fetched = routes.answer("http://a/p.png", Some("Fetch")).unwrap();
+        let untyped = routes.answer("http://a/p.png", None).unwrap();
+        // Then only the image is the typed route's
+        assert_eq!(
+            image,
+            (typed.clone(), RouteAction::Abort(AbortReason::Failed))
+        );
+        assert_eq!(
+            (fetched.0.as_str(), untyped.0.as_str()),
+            ("route-1", "route-1")
+        );
+        let listed = routes.to_json();
+        assert_eq!(listed["routes"][1]["resource_type"], "Image");
+        assert_eq!(listed["routes"][1]["hits"], 1);
+        assert_eq!(listed["routes"][0]["hits"], 2);
+        // And without the broad route, the others go through
+        routes.remove(Some("route-1")).unwrap();
+        assert_eq!(routes.answer("http://a/x", Some("XHR")), None);
+        assert_eq!(routes.answer("http://a/x", None), None);
+        // And a route for fetches takes what either browser calls one
+        let fetches = RouteMatch {
+            url_pattern: "*".into(),
+            resource_type: Some(ResourceType::Fetch),
+        };
+        let fetches = routes.add(fetches, ok("api")).unwrap();
+        for given in ["Fetch", "XHR"] {
+            assert_eq!(routes.answer("http://a/x", Some(given)).unwrap().0, fetches);
+        }
+        assert_eq!(routes.answer("http://a/x", Some("Script")), None);
+    }
+
     /// NET-02: the latest matching route answers and counts the hit; a
     /// request no route matches goes through.
     #[test]
@@ -428,12 +558,12 @@ mod tests {
         let narrow = routes.add("*/api/users*", ok("narrow")).unwrap();
         assert_eq!((broad.as_str(), narrow.as_str()), ("route-1", "route-2"));
         // When requests come
-        let (users_route, users) = routes.answer("http://a/api/users?id=1").unwrap();
-        let (_, other) = routes.answer("http://a/api/items").unwrap();
+        let (users_route, users) = routes.answer("http://a/api/users?id=1", None).unwrap();
+        let (_, other) = routes.answer("http://a/api/items", None).unwrap();
         assert_eq!(users_route, "route-2");
         // Then the latest matching route answers each, and others go through
         assert_eq!((users, other), (ok("narrow").into(), ok("broad").into()));
-        assert_eq!(routes.answer("http://a/index.html"), None);
+        assert_eq!(routes.answer("http://a/index.html", None), None);
         assert_eq!(routes.patterns(), vec!["*/api/*", "*/api/users*"]);
         let listed = routes.to_json();
         assert_eq!(
@@ -453,10 +583,10 @@ mod tests {
     fn fragments_are_not_matched() {
         let mut routes = RouteState::default();
         routes.add("*/frag.txt", ok("G")).unwrap();
-        assert!(routes.answer("http://a/frag.txt#part").is_some());
-        assert!(routes.answer("http://a/frag.txt?q=1#x").is_none());
+        assert!(routes.answer("http://a/frag.txt#part", None).is_some());
+        assert!(routes.answer("http://a/frag.txt?q=1#x", None).is_none());
         routes.add("*?q=1", ok("Q")).unwrap();
-        let (_, response) = routes.answer("http://a/frag.txt?q=1#x").unwrap();
+        let (_, response) = routes.answer("http://a/frag.txt?q=1#x", None).unwrap();
         assert_eq!(response, ok("Q").into());
     }
 
@@ -471,7 +601,7 @@ mod tests {
                 RouteAction::Abort(AbortReason::ConnectionRefused),
             )
             .unwrap();
-        let (_, action) = routes.answer("http://a/api/x").unwrap();
+        let (_, action) = routes.answer("http://a/api/x", None).unwrap();
         assert_eq!(action, RouteAction::Abort(AbortReason::ConnectionRefused));
         assert_eq!(
             routes.to_json(),
@@ -567,7 +697,7 @@ mod tests {
         );
         assert!(routes.is_empty());
         for n in 0..MAX_ROUTES {
-            routes.add(&format!("*/{n}"), ok("")).unwrap();
+            routes.add(format!("*/{n}").as_str(), ok("")).unwrap();
         }
         let full = routes.add("*/more", ok("")).unwrap_err();
         assert!(full.contains("50"), "{full}");

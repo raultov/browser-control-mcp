@@ -9,7 +9,8 @@ use crate::handler::McpHandler;
 use crate::handler::cdp_domains::cdp_target::CdpTarget;
 use crate::handler::cdp_domains::event_pump::{Answering, ListenerHandles, error_kind};
 use crate::handler::routes::{
-    AbortReason, MAX_BODY, MockResponse, RouteAction, RouteState, reason_phrase,
+    AbortReason, MAX_BODY, MockResponse, ResourceType, RouteAction, RouteMatch, RouteState,
+    reason_phrase,
 };
 use base64::Engine;
 use cdp_browser_lite::NoParams;
@@ -49,6 +50,8 @@ pub struct MockRouteTool {
     /// With 'abort': 'failed' (default), 'connection_refused' or
     /// 'blocked_by_client' (Chrome only).
     pub error_reason: Option<AbortReason>,
+    /// Only requests of this kind: 'Image', 'Script', or 'Fetch' / 'XHR' (one kind: fetch() and XMLHttpRequest).
+    pub resource_type: Option<ResourceType>,
 }
 
 /// One response header of `mock_route`.
@@ -146,26 +149,40 @@ impl MockRouteTool {
         })
     }
 
+    /// What requests the route matches.
+    pub(crate) fn matching(&self) -> RouteMatch {
+        RouteMatch {
+            url_pattern: self.url_pattern.clone(),
+            resource_type: self.resource_type,
+        }
+    }
+
     /// The reply once route `id` does `action`; `failure` says how the
     /// page sees a request it fails (the browser's words).
     pub(crate) fn reply(&self, id: &str, action: &RouteAction, failure: &str) -> CallToolResult {
-        let pattern = &self.url_pattern;
-        let (first, body) = match action {
+        let pattern = match self.resource_type {
+            Some(kind) => format!("{}' of type '{}", self.url_pattern, kind.name()),
+            None => self.url_pattern.clone(),
+        };
+        let (first, mut body) = match action {
             RouteAction::Respond(response) => (
                 format!(
                     "Route {id} added: requests matching '{pattern}' get {} with {} bytes, without reaching the network.",
                     response.status,
                     response.body.len()
                 ),
-                json!({"route_id": id, "url_pattern": pattern, "status": response.status}),
+                json!({"route_id": id, "url_pattern": self.url_pattern, "status": response.status}),
             ),
             RouteAction::Abort(reason) => (
                 format!(
                     "Route {id} added: requests matching '{pattern}' fail with {failure} without reaching the network."
                 ),
-                json!({"route_id": id, "url_pattern": pattern, "error": reason.name()}),
+                json!({"route_id": id, "url_pattern": self.url_pattern, "error": reason.name()}),
             ),
         };
+        if let Some(kind) = self.resource_type {
+            body["resource_type"] = json!(kind.name());
+        }
         text(&first, &body)
     }
 }
@@ -206,7 +223,7 @@ impl MockRouteTool {
         let target = session.target(args.tab_id.clone()).await?;
         let state = session.route_state(args.tab_id.clone())?;
         use_own_connection(&session, &state).await;
-        let added = add_route(&target, &state, &args.url_pattern, action.clone()).await;
+        let added = add_route(&target, &state, args.matching(), action.clone()).await;
         let id = added.map_err(CallToolError::from_message)?;
         let failure = args.error_reason.unwrap_or_default().net_error();
         Ok(args.reply(&id, &action, failure))
@@ -250,11 +267,11 @@ impl RemoveRouteTool {
 async fn add_route(
     target: &CdpTarget,
     state: &Arc<Mutex<RouteState>>,
-    url_pattern: &str,
+    matching: RouteMatch,
     action: RouteAction,
 ) -> Result<String, String> {
     let mut routes = state.lock().await;
-    let id = routes.add(url_pattern, action)?;
+    let id = routes.add(matching, action)?;
     if let Err(e) = intercept(target, state, &mut routes).await {
         let _ = routes.remove(Some(&id));
         intercept(target, state, &mut routes).await?;
@@ -440,30 +457,31 @@ async fn answer_requests(
                 break;
             }
         };
-        let Some((request, url)) = paused_request(&event) else {
+        let Some(paused) = paused_request(&event) else {
             continue;
         };
         let Some(routes) = routes.upgrade() else {
             // The routes went (the connection is being reset): let it
             // through, as with no route, rather than leave it paused.
-            let params = json!({"requestId": request});
+            let params = json!({"requestId": paused.request});
             let _ = target
                 .send_raw_command("Fetch.continueRequest", params)
                 .await;
             break;
         };
         let target = target.clone();
-        answering.spawn(async move { answer(&target, &routes, &request, &url).await });
+        answering.spawn(async move { answer(&target, &routes, &paused).await });
     }
 }
 
-/// Answers `request` to `url`, which Chrome paused: fulfilled from the
-/// latest matching route, failed as it asks (#212), or continued. A
-/// response Chrome refuses fails the request instead of leaving it paused
-/// (#194), and the route keeps Chrome's error for `list_routes` (never for
-/// the log).
-async fn answer(target: &CdpTarget, routes: &Mutex<RouteState>, request: &str, url: &str) {
-    let answer = routes.lock().await.answer(url);
+/// Answers a request Chrome `paused`: fulfilled from the latest matching
+/// route, failed as it asks (#212), or continued. A response Chrome
+/// refuses fails the request instead of leaving it paused (#194), and the
+/// route keeps Chrome's error for `list_routes` (never for the log).
+async fn answer(target: &CdpTarget, routes: &Mutex<RouteState>, paused: &Paused) {
+    let request = paused.request.as_str();
+    let kind = paused.resource_type.as_deref();
+    let answer = routes.lock().await.answer(&paused.url, kind);
     let (route, response) = match answer {
         None => {
             let params = json!({"requestId": request});
@@ -504,15 +522,26 @@ async fn settle(target: &CdpTarget, method: &str, params: Value) {
     }
 }
 
-/// The request id and URL of a `Fetch.requestPaused` event.
-fn paused_request(event: &cdp_browser_lite::WsResponse) -> Option<(String, String)> {
+/// The request a `Fetch.requestPaused` event says Chrome paused.
+fn paused_request(event: &cdp_browser_lite::WsResponse) -> Option<Paused> {
     if event.method.as_deref() != Some("Fetch.requestPaused") {
         return None;
     }
     let params = event.params.as_ref()?;
-    let request = params.get("requestId")?.as_str()?.to_string();
-    let url = params.pointer("/request/url")?.as_str()?.to_string();
-    Some((request, url))
+    let field = |pointer: &str| params.pointer(pointer).and_then(Value::as_str);
+    Some(Paused {
+        request: field("/requestId")?.to_string(),
+        url: field("/request/url")?.to_string(),
+        resource_type: field("/resourceType").map(str::to_string),
+    })
+}
+
+/// A request Chrome paused (`Fetch.requestPaused`).
+struct Paused {
+    request: String,
+    url: String,
+    /// Its `resourceType` (`Image`, `Fetch`...).
+    resource_type: Option<String>,
 }
 
 /// `Fetch.fulfillRequest`'s params for `response` (the body in base64),
@@ -535,6 +564,45 @@ mod tests {
     use crate::handler::cdp_domains::tests::{
         call, mock_handler, reply_text, spawn_recording_mock,
     };
+
+    /// #313: `resource_type` narrows a route to one of the kinds both
+    /// browsers tell as they hold a request; another kind is refused
+    /// naming them; the reply names the route's kind, and Chrome's paused
+    /// request carries its own.
+    #[test]
+    fn a_route_takes_a_kind_of_request() {
+        let tool = |args: Value| serde_json::from_value::<MockRouteTool>(args);
+        // Given a route for XHRs that fails them
+        let typed = tool(json!({"url_pattern": "*", "resource_type": "XHR", "abort": true}));
+        let typed = typed.unwrap();
+        assert_eq!(typed.matching().resource_type, Some(ResourceType::Xhr));
+        // When its reply is built, Then it names the kind
+        let action = typed.action().unwrap();
+        let text = reply_text(&typed.reply("route-1", &action, "net::ERR_FAILED"));
+        assert!(
+            text.starts_with(
+                "Route route-1 added: requests matching '*' of type 'XHR' fail with net::ERR_FAILED"
+            ),
+            "{text}"
+        );
+        assert!(text.contains("\"resource_type\": \"XHR\""), "{text}");
+        // And a kind that is not offered is refused, naming those that are
+        let refused = tool(json!({"url_pattern": "*", "resource_type": "Stylesheet"}));
+        let error = refused.unwrap_err().to_string();
+        for kind in ["Image", "Script", "Fetch", "XHR"] {
+            assert!(error.contains(kind), "{error}");
+        }
+        // And a paused request's kind is read from the event
+        let event = cdp_browser_lite::WsResponse {
+            method: Some("Fetch.requestPaused".into()),
+            params: Some(
+                json!({"requestId": "R1", "resourceType": "Image", "request": {"url": "http://a/p.png"}}),
+            ),
+            ..Default::default()
+        };
+        let paused = paused_request(&event).unwrap();
+        assert_eq!(paused.resource_type.as_deref(), Some("Image"));
+    }
 
     /// NET-04: the arguments are checked before any browser work, and
     /// content_type is the one Content-Type header.
@@ -843,7 +911,9 @@ mod tests {
             headers: Vec::new(),
             body: "m".to_string(),
         });
-        add_route(&tab, &state, "*/api/*", respond).await.unwrap();
+        add_route(&tab, &state, "*/api/*".into(), respond)
+            .await
+            .unwrap();
         // Then Fetch is enabled in two new sessions, of the tab's and the
         // frame's targets, and in none of the sessions they came with
         let attached: Vec<String> = mock
