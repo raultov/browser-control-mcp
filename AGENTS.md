@@ -143,6 +143,12 @@ implements the semantic operations with its own protocol.
   (#267, #286, #290, #291, #311). A tool that reads the tree, or a new
   place in it, adds its column or row to
   `tests/differential/tree_matrix.py` in the same commit.
+- **Firefox `get_issues` is under observation.** Firefox has no issues
+  feed: the tool reads its security and deprecation console messages as
+  issues, in a buffer of its own next to the console's, and three issues
+  came of keeping the two apart (#288, #292, #300). The next issue of
+  that family is not patched: the tool is removed on Firefox (a
+  capability error naming `get_console_logs`, the matrix row `✗`).
 - **`overridden` in `get_css_styles` is a hint.** The cascade is the
   browser's: the mark compares the declarations of one property and the
   reply says what it did not compare. An issue about what the mark does
