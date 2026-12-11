@@ -42,8 +42,9 @@ server only when a sentence of the README is broken too (see the README's
 ## get_css_styles
 
 - why an element looks as it does: the rules that match it, highest priority first (the `style` attribute as `element.style`, then the rules), each with `selector`, `origin` (`author`, `inline-style`, `user-agent`), `stylesheet` (the sheet's URL; the page's for an inline `<style>`), 0-based `line_number` and `column_number` in that stylesheet, `at_rules` (`@layer`, `@supports`, `@media`, `@container` with its container's name, in that order and the same on both browsers: an `@import`'s layer and media count, its `supports()` does not, `@scope` is not named, and a rule in `@starting-style` is not listed) and its declarations marked `important`, `invalid` or `overridden` (worked out by the server: `!important` declarations rank the layers the other way round, an earlier layer first and the unlayered rules last, the `style` attribute's first, and in one rule the later declaration wins; `cascade_matrix.py`: 10 ways of ordering two declarations, on both browsers, leave unmarked the one whose value the browser computed)
+- the mark compares the declarations of one property: a reply that lists a shorthand and one of its longhands ends with a note naming both (`'margin' and 'margin-top' are not compared with each other`) and pointing to `computed`. Measured on Chrome 158 and Firefox 162: `#t { margin: 0 }` over `div { margin-top: 40px }` leaves both unmarked, and the computed `margin-top` is `0px` (`cascade_matrix.py`: both orders of such a pair are noted, one property and custom properties are not)
 - `pseudo_elements`
-- with `include_inherited` the ancestors' rules (`distance` 1 is the parent)
+- with `include_inherited` the ancestors' rules (`distance` 1 is the parent), whose declarations are not marked
 - `computed` values of the declared properties (or of `properties`, which also limits the declarations; a shorthand matches its longhands)
 - user-agent rules only with `include_user_agent`
 - at most `max_rules` rules (30). Chrome: the `CSS` domain, in the frame the selector names. Firefox: its inspector over the debugger port (refs, open shadow roots and same-origin frames work)
@@ -334,7 +335,9 @@ and refuse a kind that is not offered, and
 in an earlier layer, in a layer over unlayered rules, in a nested or an
 anonymous layer, over the `style` attribute and in it, two declarations
 in one rule) must leave exactly one not marked `overridden` by
-`get_css_styles`: the one whose value the browser computed, and
+`get_css_styles`: the one whose value the browser computed; and a
+shorthand declared with one of its longhands must be noted as not
+compared, one property or custom properties not, and
 `dialog_matrix.py`: each input action whose handler opens a dialog
 (`click_element` by selector and by point, `hover` likewise, a click on
 an element whose hover handler opens it, `press_key`, `fill_input` on a

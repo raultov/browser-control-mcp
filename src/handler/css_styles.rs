@@ -168,6 +168,27 @@ impl CssStyles {
         left_out
     }
 
+    /// The first two properties declared for the element of which one's
+    /// name starts the other's (`margin` and `margin-top`): a shorthand
+    /// and one of its longhands, or two properties named alike. The
+    /// `overridden` mark compares the declarations of one property only
+    /// ([`mark_overridden`]): which of such a pair applies is the browser's
+    /// to say, and the reply points to `computed` (#308's family: a
+    /// `margin: 0` of higher priority left a `margin-top: 40px` unmarked).
+    fn uncompared(&self) -> Option<(&str, &str)> {
+        let declared: Vec<&str> = self
+            .matched
+            .iter()
+            .flat_map(|rule| &rule.declarations)
+            .filter(|d| !d.invalid && !d.name.starts_with("--"))
+            .map(|d| d.name.as_str())
+            .collect();
+        declared.iter().find_map(|short| {
+            let longer = |name: &&&str| name.len() > short.len() && related(name, short);
+            Some((*short, *declared.iter().find(longer)?))
+        })
+    }
+
     /// The JSON of the reply.
     pub(crate) fn to_json(&self) -> Value {
         let rules = |rules: &[CssRule]| Value::Array(rules.iter().map(CssRule::to_json).collect());
@@ -204,6 +225,11 @@ impl CssStyles {
         );
         let body = serde_json::to_string_pretty(&self.to_json()).unwrap_or_default();
         let mut text = format!("{first}\n{body}");
+        if let Some((shorthand, longhand)) = self.uncompared() {
+            text.push_str(&format!(
+                "\nNote: `overridden` compares the declarations of one property: '{shorthand}' and '{longhand}' are not compared with each other; `computed` says which applies."
+            ));
+        }
         if left_out > 0 {
             text.push_str(&format!(
                 "\nNote: {left_out} more rule(s) left out: raise max_rules, or ask for some properties."
@@ -1048,6 +1074,53 @@ mod tests {
         };
         twice.mark_overridden();
         assert_eq!(overridden(&twice.matched[0]), [true, false]);
+    }
+
+    /// #308's family: the `overridden` mark compares the declarations of
+    /// one property; a reply that lists a shorthand and one of its
+    /// longhands (`margin: 0` over `margin-top: 40px`: neither is marked,
+    /// and the computed value is the shorthand's) says they were not
+    /// compared and points to `computed`. Custom properties, whose names
+    /// mean nothing to each other, and a reply without such a pair, get no
+    /// note.
+    #[test]
+    fn a_shorthand_and_its_longhand_are_said_not_compared() {
+        let text = |styles: &CssStyles| -> String {
+            let reply = styles.reply(0);
+            reply.content[0].as_text_content().unwrap().text.clone()
+        };
+        // Given a shorthand of higher priority than one of its longhands
+        let mut styles = CssStyles {
+            matched: vec![
+                rule("#t", &[("margin", "0", false)]),
+                rule(
+                    "div",
+                    &[("margin-top", "40px", false), ("color", "red", false)],
+                ),
+            ],
+            ..Default::default()
+        };
+        styles.mark_overridden();
+        // Then neither is marked, and the reply says why
+        assert_eq!(overridden(&styles.matched[0]), [false]);
+        assert_eq!(overridden(&styles.matched[1]), [false, false]);
+        assert!(
+            text(&styles).ends_with("Note: `overridden` compares the declarations of one property: 'margin' and 'margin-top' are not compared with each other; `computed` says which applies."),
+            "{}",
+            text(&styles)
+        );
+        // And custom properties, or properties named apart, get no note
+        let plain = CssStyles {
+            matched: vec![
+                rule(
+                    "#t",
+                    &[("--gap", "1px", false), ("--gap-wide", "2px", false)],
+                ),
+                rule("div", &[("color", "red", false), ("margin", "0", false)]),
+            ],
+            ..Default::default()
+        };
+        assert!(!text(&plain).contains("Note:"), "{}", text(&plain));
     }
 
     /// ISSUE-59: `properties` keeps those declarations (a shorthand its

@@ -60,6 +60,14 @@ from a copy of its code: entries describe the differences from that release.
   gained the outline (`snapshot`) and the audits (`audit_page`,
   `lighthouse_report`). `AGENTS.md` rule 14 now keeps a fix's
   measurements out of the README.
+- `get_css_styles`: the `overridden` mark is documented as what it is, the
+  server's own reading among the declarations of one property ("Scope of
+  the convenience features"), and a reply that lists a shorthand and one
+  of its longhands now ends with a note naming both and pointing to
+  `computed`: `#t { margin: 0 }` over `div { margin-top: 40px }` left
+  both unmarked, though the computed `margin-top` is `0px`. The cascade
+  is the browser's to work out, and this is the family of #308: the mark
+  is kept as a hint, and no shorthand table was added.
 
 ### Fixed
 

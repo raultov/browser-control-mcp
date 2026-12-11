@@ -136,6 +136,11 @@ implements the semantic operations with its own protocol.
   or feature to `tests/differential/target_matrix.py` (or `ws_matrix.py`,
   or `outcome_matrix.py` for a way a request ends or a kind of request) in
   the same commit: a bug of this family is a missing cell.
+- **`overridden` in `get_css_styles` is a hint.** The cascade is the
+  browser's: the mark compares the declarations of one property and the
+  reply says what it did not compare. An issue about what the mark does
+  not read (README, "Scope of the convenience features") is answered with
+  the scope, not with more cascade logic (#308 was the last patch).
 - **A value's JSON form is the page's.** `evaluate_js` asks the page
   (`handler::evaluation::READ`) for an object's JSON form whatever its
   kind, and `evaluation::reading` is the one rule both browsers follow for

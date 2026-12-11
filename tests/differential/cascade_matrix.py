@@ -10,6 +10,11 @@ layers, nested and anonymous layers, `!important`, the `style` attribute,
 two declarations in one rule) must leave exactly one declaration of
 `color` not overridden: the one whose value the browser computed.
 
+The mark compares the declarations of one property. A shorthand and one
+of its longhands (`margin: 0` over `margin-top: 40px`) are not compared:
+the reply must say so, naming both and pointing to `computed`, and must
+not when no such pair is declared.
+
 Usage (from the repository root):
     python3 -I tests/differential/cascade_matrix.py [--browser chrome|firefox]
         [--bin target/debug/browser-control-mcp] [--only cell]
@@ -50,6 +55,17 @@ CELLS = {
 }
 
 
+# Each cell: the style sheet, the properties asked for, and the pair the
+# reply must say it did not compare (None: no note).
+NOTED = {
+    "shorthand-over-longhand": ("#t { margin: 0 } div { margin-top: 40px }", ["margin"], ("margin", "margin-top")),
+    "longhand-over-shorthand": ("#t { border-top-width: 3px } div { border: 1px solid }", ["border"],
+                                ("border", "border-top-width")),
+    "one-property": ("#t { color: %s } div { color: %s }" % (RED, BLUE), ["color"], None),
+    "custom-properties": ("#t { --gap: 1px; --gap-wide: 2px; color: var(--gap-wide) }", ["--gap", "--gap-wide"], None),
+}
+
+
 def page(sheet, attribute):
     style = ' style="%s"' % attribute if attribute else ""
     return ("<!doctype html><html><head><link rel=icon href=data:,><style>%s</style></head>"
@@ -63,7 +79,8 @@ def serve():
             pass
 
         def do_GET(self):
-            body = page(*CELLS.get(self.path.strip("/"), ("", "")))
+            cell = self.path.strip("/")
+            body = page(*CELLS[cell]) if cell in CELLS else page(NOTED.get(cell, ("",))[0], "")
             self.send_response(200)
             self.send_header("Content-Type", "text/html")
             self.send_header("Content-Length", str(len(body)))
@@ -87,6 +104,18 @@ def run_cell(server, base, cell):
     return applied == [computed], "computed %s; not overridden: %s" % (computed, applied)
 
 
+def run_noted(server, base, cell):
+    _, properties, pair = NOTED[cell]
+    server.call("navigate", {"url": "%s/%s" % (base, cell)})
+    reply = server.call("get_css_styles", {"selector": "#t", "properties": properties})
+    if reply.is_error:
+        return False, reply.short(200)
+    note = [line for line in reply.text.splitlines() if line.startswith("Note: `overridden` compares")]
+    wanted = [] if pair is None else ["'%s' and '%s' are not compared with each other" % pair]
+    ok = len(note) == len(wanted) and all(text in note[0] for text in wanted)
+    return ok, "note: %s" % (note or "none")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--browser", default="chrome", choices=["chrome", "firefox"])
@@ -101,12 +130,12 @@ def main():
     server = Server(command, timeout=120)
     failures = count = 0
     try:
-        for cell in CELLS:
+        for cell in list(CELLS) + list(NOTED):
             if args.only and args.only != cell:
                 continue
             count += 1
             try:
-                ok, detail = run_cell(server, base, cell)
+                ok, detail = (run_cell if cell in CELLS else run_noted)(server, base, cell)
             except Exception as error:  # a cell that cannot run is a failure
                 ok, detail = False, str(error)[:220]
             failures += not ok
