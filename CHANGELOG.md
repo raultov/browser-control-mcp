@@ -21,6 +21,10 @@ from a copy of its code: entries describe the differences from that release.
   waiting for its answer, and Chrome runs it once the dialog closes: the
   click answers in about 20 ms and the page is hidden again after
   `handle_dialog`.
+- README: `capture_screenshot`'s `full_page` limit is 16 384 CSS pixels
+  per side, not image pixels: at a device pixel ratio of 2 the image of a
+  page 9 050 px tall is 18 100 px tall, complete, with no note (#309). The
+  note of a cut capture says CSS px too.
 - `get_css_styles` marked the applied `!important` declaration of an
   earlier `@layer` `overridden` and a losing one applied (#308): among
   `!important` declarations the layers rank the other way round. The

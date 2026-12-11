@@ -201,7 +201,8 @@ impl CaptureScreenshotTool {
 }
 
 /// Most CSS pixels per side of a full-page capture: Chrome draws at most
-/// 16384, and a larger image floods the agent.
+/// 16384, and a larger image floods the agent. The image has that times
+/// the device pixel ratio (#309: 18 100 px for 9 050 at a ratio of 2).
 pub(crate) const FULL_PAGE_MAX: f64 = 16_384.0;
 
 /// What a full-page capture of a `width` x `height` document says when it
@@ -218,7 +219,7 @@ fn cut_note(what: &str, width: f64, height: f64) -> Option<String> {
     }
     let (shown_width, shown_height) = (width.min(FULL_PAGE_MAX), height.min(FULL_PAGE_MAX));
     Some(format!(
-        "{what} cut to {FULL_PAGE_MAX} px per side, from the top left: height {shown_height:.0} of {height:.0} px, width {shown_width:.0} of {width:.0} px. Scroll and capture the viewport for the rest."
+        "{what} cut to {FULL_PAGE_MAX} CSS px per side, from the top left: height {shown_height:.0} of {height:.0} px, width {shown_width:.0} of {width:.0} px. Scroll and capture the viewport for the rest."
     ))
 }
 
