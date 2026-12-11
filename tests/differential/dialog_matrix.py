@@ -1,0 +1,188 @@
+"""Every input action whose handler opens a dialog, on one browser.
+
+A JavaScript dialog blocks the page from the moment it opens: the command
+that caused it gets no answer until the dialog closes. ISSUE-11 made a
+click a dialog interrupted a success noting the dialog; #305 found such a
+click on a background Chrome tab answering after the 10 s command timeout
+(the page was hidden again while the dialog blocked it), and #307
+fill_input failing for a `<select>` option it had picked. Here each input
+action, on the tab in front and on a tab in the background, must answer
+within 2 s and name the dialog. An action whose effect happened (a click,
+a key, an option picked, a value set, a drop) succeeds; one the dialog
+stopped part-way (typing before the last key, a form before its last
+field) fails saying what was not done. Once the dialog is closed the page
+must have the effect, and a background page must be hidden again.
+
+Usage (from the repository root):
+    python3 -I tests/differential/dialog_matrix.py [--browser chrome|firefox]
+        [--bin target/debug/browser-control-mcp] [--only cell]
+Exits 1 when a cell fails.
+"""
+
+import argparse
+import json
+import os
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(os.path.dirname(HERE))
+sys.path.insert(0, os.path.join(ROOT, "tests", "compare"))
+
+from mcp_client import Server  # noqa: E402
+
+# Each control opens a dialog from one of its handlers; window.seen logs
+# what the controls got.
+PAGE = b"""<!doctype html><html><head><link rel=icon href=data:,><style>
+body { margin: 0 } .c { position: absolute; width: 120px; height: 30px }
+</style></head><body>
+<button class=c id=bc style="left: 10px; top: 10px" onclick="alert('click')">bc</button>
+<div class=c id=hv style="left: 10px; top: 60px; background: #ddd" onmouseover="if (!window.hovered) { window.hovered = 1; alert('hover') }">hv</div>
+<input class=c id=pk style="left: 10px; top: 110px" onkeydown="if (event.key === 'Enter') alert('key')">
+<input class=c id=tk style="left: 10px; top: 160px" onkeydown="if (event.key === 'c') alert('typing')">
+<input class=c id=tf style="left: 10px; top: 260px" oninput="if (this.value === '') alert('emptied')" value=old>
+<select class=c id=sl style="left: 200px; top: 10px" onchange="confirm('select')"><option>a</option><option>b</option></select>
+<input class=c id=dt type=date style="left: 200px; top: 60px" onchange="alert('date')">
+<input class=c id=f1 style="left: 200px; top: 110px">
+<select class=c id=f2 style="left: 200px; top: 160px" onchange="confirm('form')"><option>a</option><option>b</option></select>
+<input class=c id=f3 style="left: 200px; top: 210px">
+<div class=c id=dg draggable=true style="left: 400px; top: 10px; background: #ccc">dg</div>
+<div class=c id=dz style="left: 400px; top: 110px; background: #eee" ondrop="alert('drop')">dz</div>
+<script>window.seen = [];
+const note = e => seen.push(e.type + ':' + (e.target.id || e.target.tagName));
+for (const k of ['mouseover', 'click', 'keydown', 'change', 'drop']) addEventListener(k, note, true);
+document.getElementById('dz').addEventListener('dragover', e => e.preventDefault());
+const value = id => document.getElementById(id).value;
+</script></body></html>"""
+
+# Each cell: the tool, its arguments, whether the action completed (a
+# success) or stopped part-way (an error), and an expression true once the
+# dialog is closed (either by browser where they differ).
+CELLS = {
+    "click-selector": ("click_element", {"selector": "#bc"}, True, "seen.includes('click:bc')"),
+    "click-point": ("click_element", {"x": 40, "y": 25}, True, "seen.includes('click:bc')"),
+    "hover-selector": ("hover", {"selector": "#hv"}, True, "seen.includes('mouseover:hv')"),
+    "hover-point": ("hover", {"x": 40, "y": 75}, True, "seen.includes('mouseover:hv')"),
+    "click-hover-handler": ("click_element", {"selector": "#hv"}, False,
+                            "seen.includes('mouseover:hv') && !seen.includes('click:hv')"),
+    "press-key": ("press_key", {"selector": "#pk", "key": "Enter"}, True, "seen.includes('keydown:pk')"),
+    "fill-select": ("fill_input", {"selector": "#sl", "text": "b"}, True, "value('sl') === 'b'"),
+    "fill-date": ("fill_input", {"selector": "#dt", "text": "2026-12-11"}, True, "value('dt') === '2026-12-11'"),
+    # Firefox goes on with the keys of its command once the dialog closes;
+    # Chrome drops the input sent while it is open.
+    "fill-typing": ("fill_input", {"selector": "#tk", "text": "abcdef"}, {"chrome": False, "firefox": True},
+                    {"chrome": "value('tk') === 'abc'", "firefox": "value('tk') === 'abcdef'"}),
+    "fill-readied": ("fill_input", {"selector": "#tf", "text": "xyz"}, False, "!value('tf').includes('x')"),
+    "fill-form-last": ("fill_form", {"fields": [{"selector": "#f1", "value": "one"}, {"selector": "#f2", "value": "b"}]},
+                       True, "value('f1') === 'one' && value('f2') === 'b'"),
+    "fill-form-first": ("fill_form", {"fields": [{"selector": "#f2", "value": "b"}, {"selector": "#f3", "value": "three"}]},
+                        False, "value('f2') === 'b' && value('f3') === ''"),
+    "drag": ("drag", {"from": "#dg", "to": "#dz"}, True, "seen.includes('drop:dz')"),
+}
+
+# What a reply must say, besides naming the dialog.
+SAYS = {
+    "click-hover-handler": "nothing was clicked",
+    "fill-typing": {"chrome": "typing stopped", "firefox": "takes the rest of the keys"},
+    "fill-readied": "nothing was typed",
+    "fill-form-first": "#f3",
+}
+
+LIMIT_MS = 2000
+
+
+def serve():
+    """PAGE, at any path, on 127.0.0.1 and a free port."""
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", str(len(PAGE)))
+            self.end_headers()
+            self.wfile.write(PAGE)
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    return httpd
+
+
+def tab_of(reply):
+    return json.loads(reply.text[reply.text.index("{"):])["tab_id"]
+
+
+def evaluate(server, tab, expression):
+    reply = server.call("evaluate_js", {"tab_id": tab, "expression": expression})
+    return json.loads(reply.text).get("value")
+
+
+def by_browser(value, browser):
+    return value[browser] if isinstance(value, dict) else value
+
+
+def run_cell(server, base, browser, cell, background):
+    tool, args, completes, effect = CELLS[cell]
+    completes, effect = by_browser(completes, browser), by_browser(effect, browser)
+    says = by_browser(SAYS.get(cell, ""), browser)
+    tab = tab_of(server.call("open_tab", {"url": base + "/page.html"}))
+    front = tab_of(server.call("open_tab", {"url": base + "/page.html?front"})) if background else tab
+    try:
+        time.sleep(0.3)
+        reply = server.call(tool, dict(args, tab_id=tab), timeout=30)
+        closed = server.call("handle_dialog", {"tab_id": tab, "accept": True})
+        time.sleep(0.2)
+        done = evaluate(server, tab, effect)
+        state = evaluate(server, tab, "document.visibilityState")
+        active = json.loads(server.call("list_tabs", {}).text)["active_tab_id"]
+        said = reply.text.lower()
+        ok = (reply.is_error != completes and reply.ms < LIMIT_MS and '"dialog"' in reply.text
+              and says.lower() in said and not closed.is_error and done is True
+              and state == ("hidden" if background else "visible") and active == front)
+        detail = "%d ms, error %s: %s; dialog closed: %s; effect %s; then %s, active %s" % (
+            reply.ms, reply.is_error, reply.short(140), not closed.is_error, done, state, active)
+        return ok, detail
+    finally:
+        server.call("close_tab", {"tab_id": tab})
+        if background:
+            server.call("close_tab", {"tab_id": front})
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--browser", default="chrome", choices=["chrome", "firefox"])
+    parser.add_argument("--bin", default=os.path.join(ROOT, "target", "debug", "browser-control-mcp"))
+    parser.add_argument("--only", help="a cell")
+    parser.add_argument("--visible", action="store_true")
+    args = parser.parse_args()
+
+    command = [args.bin, "--browser", args.browser] + ([] if args.visible else ["--headless"])
+    httpd = serve()
+    base = "http://127.0.0.1:%d" % httpd.server_port
+    server = Server(command, timeout=120)
+    failures = count = 0
+    try:
+        for cell in CELLS:
+            if args.only and args.only != cell:
+                continue
+            for background in (False, True):
+                count += 1
+                name = cell + (" (background)" if background else "")
+                try:
+                    ok, detail = run_cell(server, base, args.browser, cell, background)
+                except Exception as error:  # a cell that cannot run is a failure
+                    ok, detail = False, str(error)[:220]
+                failures += not ok
+                print("%s %-30s %s" % ("PASS" if ok else "FAIL", name, "" if ok else detail), flush=True)
+    finally:
+        server.close()
+        httpd.shutdown()
+    print("Dialog matrix (%s): %d cells, %d failure(s)" % (args.browser, count, failures))
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

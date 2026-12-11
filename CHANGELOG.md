@@ -21,6 +21,30 @@ from a copy of its code: entries describe the differences from that release.
   waiting for its answer, and Chrome runs it once the dialog closes: the
   click answers in about 20 ms and the page is hidden again after
   `handle_dialog`.
+- Input actions whose handler opens a dialog (#307 and its family): the
+  new `dialog_matrix.py` (in `make e2e`) runs each input action against a
+  handler opening a dialog, on the tab in front and in the background, on
+  both browsers. 1.6.0 failed 23 of its 26 cells on Chrome and 18 on
+  Firefox; all pass on both.
+  - `fill_input` on a `<select>` or a date, time, range or colour input
+    whose `change` handler opens a dialog failed saying the call did not
+    finish, though the value was set (#307). It now succeeds, noting the
+    dialog: the option or value is set first, and the page's events are
+    sent apart. A dialog as the field is readied fails saying nothing was
+    typed. One while typing: Chrome drops the keys sent while it is open,
+    so the fill fails saying the field gets only the start of the text;
+    Firefox types the rest once it is closed, and the fill succeeds
+    noting it.
+  - `fill_form`: a field after which the page opened a dialog ends the
+    form, noted at its last field, else failing with the fields not
+    filled; it failed at that field saying the call did not finish.
+  - `hover` whose hover handler opens a dialog: Chrome failed saying the
+    call did not finish, Firefox after the 10 s command timeout. It now
+    succeeds, noting the dialog. A click on such an element fails at once
+    saying nothing was clicked (Firefox: 10 s), as do `drag` from it and
+    a `scroll` wheel on it.
+  - `drag` whose drop handler opens a dialog failed saying the call did
+    not finish; it now succeeds, noting the dialog.
 
 ## [1.6.0] - 2026-12-10
 

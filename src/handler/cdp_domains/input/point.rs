@@ -118,9 +118,11 @@ pub(crate) fn clicked_reply(
     CallToolResult::text_content(vec![text.into()])
 }
 
-/// `hover`'s reply once the mouse is at `point`.
-pub(crate) fn hovered_reply((x, y): (f64, f64)) -> CallToolResult {
-    let text = format!("Moved the mouse to the viewport point ({x}, {y}). {UNCHECKED}");
+/// `hover`'s reply once the mouse is at `point`; what blocked the page as
+/// it arrived (a dialog a hover handler opened) is noted, as for a click.
+pub(crate) fn hovered_reply((x, y): (f64, f64), blocked: Option<&Interruption>) -> CallToolResult {
+    let done = format!("Moved the mouse to the viewport point ({x}, {y}). {UNCHECKED}");
+    let text = blocked.map_or_else(|| done.clone(), |stopped| stopped.after(&done));
     CallToolResult::text_content(vec![text.into()])
 }
 
@@ -194,7 +196,7 @@ mod tests {
                 .starts_with("Clicked at the viewport point (10, 20). Nothing was checked there"),
             "{clicked}"
         );
-        let hovered = text(hovered_reply((3.0, 4.0)));
+        let hovered = text(hovered_reply((3.0, 4.0), None));
         assert!(
             hovered.starts_with("Moved the mouse to the viewport point (3, 4)."),
             "{hovered}"

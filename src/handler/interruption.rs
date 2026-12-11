@@ -27,6 +27,12 @@ pub(crate) enum Interruption {
     Closed,
 }
 
+/// A step of an input action: its outcome, or what blocked the page before
+/// the step answered. The step still runs to its end once the page runs
+/// again: a script resumes after its dialog closes, an input event is
+/// handled then.
+pub(crate) type Blockable<T> = Result<T, Interruption>;
+
 /// Why a tool does not act on a tab whose page crashed (ISSUE-102: it
 /// timed out after 10-30 s with unrelated errors).
 pub(crate) const PAGE_CRASHED: &str = "The tab's page crashed (its renderer process is gone): call reload, or navigate, to load it again.";
@@ -63,10 +69,11 @@ impl Interruption {
 
     /// `reply` (an action's reply text) with the note and JSON of this
     /// interruption, which came after the action answered: worded as
-    /// [`Self::after`] for a one-line reply, appended to a longer one.
+    /// [`Self::after`] for a one-line reply (its full stop dropped, as
+    /// `after` puts one), appended to a longer one.
     pub(crate) fn appended_to(&self, reply: &str) -> String {
         if !reply.contains('\n') {
-            return self.after(reply);
+            return self.after(reply.strip_suffix('.').unwrap_or(reply));
         }
         let body = serde_json::to_string_pretty(&self.to_json()).unwrap_or_default();
         format!("{reply}\n{}\n{body}", self.note())

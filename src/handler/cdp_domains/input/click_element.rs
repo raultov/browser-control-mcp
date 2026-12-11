@@ -137,7 +137,14 @@ async fn click_at(
 ) -> Result<CallToolResult, CallToolError> {
     let size = super::point::drawn_viewport_size(target).await?;
     let point = super::point::in_viewport(point, &size, "clicked")?;
-    move_mouse(target, point).await?;
+    if let Some(blocked) = move_mouse(target, point).await? {
+        return Err(blocked_reaching(
+            &blocked,
+            "the viewport point",
+            point,
+            "clicked",
+        ));
+    }
     let clicking = press_and_release(target, point, options);
     let interrupted = super::keys::holding(target, &options.modifiers, clicking).await?;
     Ok(super::point::clicked_reply(
@@ -147,14 +154,16 @@ async fn click_at(
     ))
 }
 
-/// Moves the mouse to the viewport point `(x, y)` on Chrome.
+/// Moves the mouse to the viewport point `(x, y)` on Chrome; what blocked
+/// the page as it arrived (a dialog a hover handler opened), if anything.
 pub(crate) async fn move_mouse(
     target: &CdpTarget,
     (x, y): (f64, f64),
-) -> Result<(), CallToolError> {
+) -> Result<Option<Interruption>, CallToolError> {
     let moved = json!({"type": "mouseMoved", "x": x, "y": y, "button": "none"});
-    crate::handler::send_or(target, "Input.dispatchMouseEvent", moved, "CDP Error").await?;
-    Ok(())
+    let method = "Input.dispatchMouseEvent";
+    let moving = crate::handler::send_unless_blocked(target, method, moved);
+    Ok(moving.await?.err())
 }
 
 /// Clicks the element `selector` names on Chrome (`click_element`, and the
@@ -164,15 +173,27 @@ pub(crate) async fn click(
     selector: &str,
     options: &ClickOptions,
 ) -> Result<CallToolResult, CallToolError> {
-    let point = checked_point(target, selector, "clicked").await?;
-    let clicking = press_and_release(target, point, options);
-    let interrupted = super::keys::holding(target, &options.modifiers, clicking).await?;
+    let (point, interrupted) = clicked(target, selector, options).await?;
     Ok(clicked_reply(
         selector,
         point,
         options,
         interrupted.as_ref(),
     ))
+}
+
+/// Clicks the element `selector` names on Chrome: where, and what blocked
+/// the page after the click (a dialog its handlers opened), if anything.
+pub(crate) async fn clicked(
+    target: &CdpTarget,
+    selector: &str,
+    options: &ClickOptions,
+) -> Result<((f64, f64), Option<Interruption>), CallToolError> {
+    let reached = checked_point(target, selector, "clicked").await?;
+    let point = reached.point(selector, "clicked")?;
+    let clicking = press_and_release(target, point, options);
+    let interrupted = super::keys::holding(target, &options.modifiers, clicking).await?;
+    Ok((point, interrupted))
 }
 
 /// Presses and releases the button at `point`, `options.count` times; what
@@ -274,8 +295,59 @@ fn is_disabled(value: &Value, action: &str) -> bool {
 pub(crate) trait PointCheck {
     /// The click check (`util::js::click_point`) of the element.
     async fn check(&self) -> Result<Value, CallToolError>;
-    /// Moves the mouse to the viewport point `at`.
-    async fn reveal(&self, at: (f64, f64)) -> Result<(), CallToolError>;
+    /// Moves the mouse to the viewport point `at`; what blocked the page as
+    /// it arrived (a dialog a hover handler opened), if anything.
+    async fn reveal(&self, at: (f64, f64)) -> Result<Option<Interruption>, CallToolError>;
+}
+
+/// The error of an action the page blocked (`blocked`) as the mouse
+/// reached `place` (`'#a' at`, `the viewport point`) at `(x, y)`, before
+/// the action: nothing was `action`.
+pub(crate) fn blocked_reaching(
+    blocked: &Interruption,
+    place: &str,
+    (x, y): (f64, f64),
+    action: &str,
+) -> CallToolError {
+    CallToolError::from_message(blocked.after(&format!(
+        "Nothing was {action}: the page blocked as the mouse reached {place} ({x}, {y})"
+    )))
+}
+
+/// Where the mouse reached an element ([`ready_point`]).
+#[derive(Debug)]
+pub(crate) enum Reached {
+    /// The element is under the mouse at this point, ready for the action.
+    At((f64, f64)),
+    /// The mouse arriving at this point made the page block (a dialog a
+    /// hover handler opened, a pause): it runs nothing more until then.
+    Blocked((f64, f64), Interruption),
+}
+
+impl Reached {
+    /// The point to `action` the element `selector` names at, or, when the
+    /// page blocked as the mouse arrived, the error saying nothing was
+    /// `action` ([`blocked_reaching`]).
+    pub(crate) fn point(self, selector: &str, action: &str) -> Result<(f64, f64), CallToolError> {
+        match self {
+            Self::At(point) => Ok(point),
+            Self::Blocked(at, blocked) => Err(blocked_reaching(
+                &blocked,
+                &format!("'{selector}' at"),
+                at,
+                action,
+            )),
+        }
+    }
+
+    /// The point, and what blocked the page as the mouse arrived there:
+    /// for `hover`, whose action the arrival is.
+    pub(crate) fn hovered(self) -> ((f64, f64), Option<Interruption>) {
+        match self {
+            Self::At(point) => (point, None),
+            Self::Blocked(point, blocked) => (point, Some(blocked)),
+        }
+    }
 }
 
 /// The point where `selector`'s element can be `action` (clicked, hovered,
@@ -290,13 +362,15 @@ pub(crate) async fn ready_point(
     page: &impl PointCheck,
     selector: &str,
     action: &str,
-) -> Result<(f64, f64), CallToolError> {
+) -> Result<Reached, CallToolError> {
     let started = tokio::time::Instant::now();
     let mut polled = false;
     loop {
         let mut point = page.check().await?;
         if let Some(at) = covered_at(&point) {
-            page.reveal(at).await?;
+            if let Some(blocked) = page.reveal(at).await? {
+                return Ok(Reached::Blocked(at, blocked));
+            }
             tokio::time::sleep(HOVER_REVEAL).await;
             point = page.check().await?;
         }
@@ -328,19 +402,22 @@ const FOLLOW_MOVES: usize = 3;
 /// what the move brought there, another element or none (#255). An
 /// element still under the mouse is used at its point; one that moved
 /// away is followed, at most [`FOLLOW_MOVES`] times; one covered once the
-/// mouse is on it fails as covered.
+/// mouse is on it fails as covered. A page that blocks as the mouse
+/// arrives (a hover handler's dialog) is not checked again.
 async fn under_mouse(
     page: &impl PointCheck,
     mut at: (f64, f64),
     selector: &str,
     action: &str,
-) -> Result<(f64, f64), CallToolError> {
+) -> Result<Reached, CallToolError> {
     for _ in 0..FOLLOW_MOVES {
-        page.reveal(at).await?;
+        if let Some(blocked) = page.reveal(at).await? {
+            return Ok(Reached::Blocked(at, blocked));
+        }
         let checked = page.check().await?;
         let now = click_point(&checked, selector, action)?;
         if still_under(&checked, now, at) {
-            return Ok(now);
+            return Ok(Reached::At(now));
         }
         at = now;
     }
@@ -378,7 +455,7 @@ pub(crate) async fn checked_point(
     target: &CdpTarget,
     selector: &str,
     action: &str,
-) -> Result<(f64, f64), CallToolError> {
+) -> Result<Reached, CallToolError> {
     let expression = crate::util::js::click_point(selector);
     ready_point(&(target, expression), selector, action).await
 }
@@ -389,7 +466,7 @@ impl PointCheck for (&CdpTarget, String) {
         crate::handler::snippet_value(self.0, &self.1).await
     }
 
-    async fn reveal(&self, at: (f64, f64)) -> Result<(), CallToolError> {
+    async fn reveal(&self, at: (f64, f64)) -> Result<Option<Interruption>, CallToolError> {
         move_mouse(self.0, at).await
     }
 }
@@ -1057,6 +1134,54 @@ mod tests {
             text.contains("(1, 2). The page paused in the debugger:"),
             "{text}"
         );
+    }
+
+    /// A page whose element is at (3, 4), and whose hover handler opens an
+    /// alert as the mouse first arrives.
+    struct HoverAlert(std::cell::Cell<usize>);
+
+    impl PointCheck for HoverAlert {
+        async fn check(&self) -> Result<Value, CallToolError> {
+            Ok(json!({"status": "ok", "x": 3, "y": 4, "width": 10, "height": 10}))
+        }
+
+        async fn reveal(&self, _: (f64, f64)) -> Result<Option<Interruption>, CallToolError> {
+            self.0.set(self.0.get() + 1);
+            let alert = json!({"type": "alert", "message": "menu"});
+            let dialog = crate::handler::dialogs::OpenDialog::from_chrome(&alert);
+            Ok(Some(Interruption::Dialog(dialog)))
+        }
+    }
+
+    /// #307's family: the mouse reaching an element whose hover handler
+    /// opens a dialog stops there, without a check of the blocked page
+    /// (on Firefox it waited for the 10 s timeout): a hover is done and
+    /// notes it, a click or a drag is not done and fails saying so.
+    #[tokio::test]
+    async fn a_dialog_as_the_mouse_arrives_ends_the_reach() {
+        // Given an element whose hover handler opens an alert
+        let page = HoverAlert(std::cell::Cell::new(0));
+        // When the mouse reaches it
+        let reached = ready_point(&page, "#m", "clicked").await.unwrap();
+        // Then the page was not checked again, and the reach says why
+        assert_eq!(page.0.get(), 1);
+        let error = reached.point("#m", "clicked").unwrap_err().to_string();
+        assert!(
+            error.starts_with("Nothing was clicked: the page blocked as the mouse reached '#m' at (3, 4). The page opened a JavaScript alert dialog (\"menu\")"),
+            "{error}"
+        );
+        let reached = ready_point(&page, "#m", "hovered").await.unwrap();
+        let (point, blocked) = reached.hovered();
+        let reply =
+            crate::handler::cdp_domains::input::hover::hovered_reply("#m", point, blocked.as_ref());
+        let text = crate::handler::cdp_domains::tests::reply_text(&reply);
+        assert!(
+            text.starts_with(
+                "Hovering over '#m' at (3, 4). The page opened a JavaScript alert dialog"
+            ),
+            "{text}"
+        );
+        assert_ne!(reply.is_error, Some(true));
     }
 
     /// ISSUE-1: a click interrupted on the press (a breakpoint in a

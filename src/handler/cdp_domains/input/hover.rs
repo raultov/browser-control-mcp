@@ -1,6 +1,7 @@
 use super::click_element::{checked_point, move_mouse};
 use super::point::{Aim, in_viewport};
 use crate::handler::McpHandler;
+use crate::handler::interruption::Interruption;
 use rust_mcp_sdk::{
     macros,
     schema::{CallToolError, CallToolRequestParams, CallToolResult},
@@ -42,25 +43,35 @@ impl HoverTool {
             crate::handler::resolve_target_at(handler, instance_id, tab_id, aim.selector()).await?;
         match aim {
             Aim::Element(selector) => {
-                let point = checked_point(&target, selector, "hovered").await?;
-                move_mouse(&target, point).await?;
-                Ok(hovered_reply(selector, point))
+                let reached = checked_point(&target, selector, "hovered").await?;
+                let (point, blocked) = reached.hovered();
+                let blocked = match blocked {
+                    Some(blocked) => Some(blocked),
+                    None => move_mouse(&target, point).await?,
+                };
+                Ok(hovered_reply(selector, point, blocked.as_ref()))
             }
             Aim::Point(point) => {
                 let size = super::point::drawn_viewport_size(&target).await?;
                 let point = in_viewport(point, &size, "hovered")?;
-                move_mouse(&target, point).await?;
-                Ok(super::point::hovered_reply(point))
+                let blocked = move_mouse(&target, point).await?;
+                Ok(super::point::hovered_reply(point, blocked.as_ref()))
             }
         }
     }
 }
 
-/// The reply once the mouse is over the element.
-pub(crate) fn hovered_reply(selector: &str, (x, y): (f64, f64)) -> CallToolResult {
-    CallToolResult::text_content(vec![
-        format!("Hovering over '{selector}' at ({x}, {y}).").into(),
-    ])
+/// The reply once the mouse is over the element; what blocked the page as
+/// it arrived (a dialog a hover handler opened) is noted, as for a click:
+/// the hover happened.
+pub(crate) fn hovered_reply(
+    selector: &str,
+    (x, y): (f64, f64),
+    blocked: Option<&Interruption>,
+) -> CallToolResult {
+    let done = format!("Hovering over '{selector}' at ({x}, {y})");
+    let text = blocked.map_or_else(|| format!("{done}."), |stopped| stopped.after(&done));
+    CallToolResult::text_content(vec![text.into()])
 }
 
 #[cfg(test)]

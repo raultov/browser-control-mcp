@@ -5,12 +5,13 @@ use super::remote_value;
 use crate::backend::error::BackendError;
 use crate::handler::cdp_domains::input::click_element::ClickOptions;
 use crate::handler::cdp_domains::input::drag::DRAG_STEP_PAUSE;
+use crate::handler::cdp_domains::input::fill_input::TypingBlocked;
 use crate::handler::cdp_domains::input::fill_input::inserted_as_text;
 use crate::handler::cdp_domains::input::keys;
 use crate::handler::cdp_domains::page::navigate::HistoryStep;
 use crate::handler::cdp_domains::page::wait_for::CheckError;
 use crate::handler::evaluation::{self, Evaluation, Reading};
-use crate::handler::interruption::Interruption;
+use crate::handler::interruption::{Blockable, Interruption};
 use crate::handler::navigation::{LOAD_TIMEOUT, NOT_LOADED_NOTE, NavigationOutcome, load_before};
 use bidi_browser_lite::bidi_lite::error::codes;
 use bidi_browser_lite::{BidiError, ReadinessState, Tab};
@@ -453,15 +454,36 @@ pub(crate) async fn moved_from(tab: &Tab, before: Option<&str>) -> String {
     }
 }
 
-/// Raw `script.evaluate` reply (`type` success or exception).
-async fn evaluate_raw(tab: &Tab, expression: &str, ownership: &str) -> Result<Value, BackendError> {
-    let params = json!({
+/// `script.evaluate`'s params for `expression` in the tab.
+fn evaluate_params(tab: &Tab, expression: &str, ownership: &str) -> Value {
+    json!({
         "expression": expression,
         "target": tab.script_target(),
         "awaitPromise": true,
         "resultOwnership": ownership,
-    });
+    })
+}
+
+/// Raw `script.evaluate` reply (`type` success or exception).
+async fn evaluate_raw(tab: &Tab, expression: &str, ownership: &str) -> Result<Value, BackendError> {
+    let params = evaluate_params(tab, expression, ownership);
     command(tab, "script.evaluate", params).await
+}
+
+/// [`run_snippet`] for a step of an input action, unless the tab opens a
+/// JavaScript dialog before it answers: then the dialog. The snippet runs
+/// to its end once the dialog closes.
+pub(crate) async fn run_snippet_unless_blocked(
+    tab: &Tab,
+    expression: &str,
+) -> Result<Blockable<Value>, BackendError> {
+    let method = "script.evaluate";
+    let send = tab.send_raw_command(method, evaluate_params(tab, expression, "none"));
+    let reply = match race_prompt(tab, send).await {
+        Ok(reply) => reply.map_err(|e| protocol_error(method, &e))?,
+        Err(blocked) => return Ok(Err(blocked)),
+    };
+    outcome(&reply.result.unwrap_or(Value::Null)).map(Ok)
 }
 
 /// Evaluates `expression`, returning its value as plain JSON; a thrown
@@ -1156,10 +1178,14 @@ fn held_moves(path: &[(f64, f64)]) -> Vec<Value> {
         .collect()
 }
 
-/// Moves the mouse to the viewport point `point` (hover).
-pub(crate) async fn hover_at(tab: &Tab, point: (f64, f64)) -> Result<(), BackendError> {
+/// Moves the mouse to the viewport point `point` (hover); the dialog the
+/// page opened as it arrived (a hover handler's), if any.
+pub(crate) async fn hover_at(
+    tab: &Tab,
+    point: (f64, f64),
+) -> Result<Option<Interruption>, BackendError> {
     let actions = json!([mouse(0, vec![viewport_move(point)])]);
-    perform(tab, actions).await.map(|_| ())
+    perform(tab, actions).await
 }
 
 /// Turns the mouse wheel by `(dx, dy)` pixels at `point` (a BiDi `wheel`
@@ -1209,22 +1235,29 @@ async fn perform_then(
         Ok(reply) => reply.map(|_| None).map_err(|e| protocol_error(method, &e)),
         Err(dialog) => Ok(Some(dialog)),
     };
-    let releasing = json!({"context": context});
     if !matches!(performed, Ok(None)) {
-        let tab = tab.clone();
-        tokio::spawn(async move {
-            let _ = tab
-                .send_raw_command("input.releaseActions", releasing)
-                .await;
-        });
+        release_later(tab);
         return performed;
     }
     if !release {
         return Ok(None);
     }
     let method = "input.releaseActions";
-    let send = tab.send_raw_command(method, releasing);
+    let send = tab.send_raw_command(method, json!({"context": context}));
     after_release(method, race_prompt(tab, send).await)
+}
+
+/// Releases the tab's input state (held keys and buttons) in the
+/// background: after actions a dialog or an error stopped, Firefox
+/// answers it once the page runs again.
+pub(crate) fn release_later(tab: &Tab) {
+    let tab = tab.clone();
+    let releasing = json!({"context": tab.context_id()});
+    tokio::spawn(async move {
+        let _ = tab
+            .send_raw_command("input.releaseActions", releasing)
+            .await;
+    });
 }
 
 /// What releasing the input state (`method`) after actions that happened
@@ -1268,32 +1301,58 @@ pub(crate) const KEYS_PER_ACTION: usize = 500;
 /// which states the rule: a tab, a newline in a one-line field). BiDi has
 /// no command that inserts text, and a key action pressed a key named
 /// `"\t"` (#216): each run of them is inserted from script
-/// ([`crate::util::js::insert_text`]), between the keys around it.
-pub(crate) async fn type_text(tab: &Tab, text: &str, multiline: bool) -> Result<(), BackendError> {
+/// ([`crate::util::js::insert_text`]), between the keys around it. What
+/// blocked the page meanwhile (a dialog a key's handler opened), if
+/// anything: Firefox goes on with the rest of the command once the dialog
+/// closes (the script inserting a run, or the keys of the batch), and the
+/// commands after it are not sent.
+pub(crate) async fn type_text(
+    tab: &Tab,
+    text: &str,
+    multiline: bool,
+) -> Result<Option<TypingBlocked>, BackendError> {
     let chars: Vec<char> = text.chars().collect();
     let inserted = |c: &char| inserted_as_text(*c, multiline);
     let mut pressed = false;
-    for run in chars.chunk_by(|a, b| inserted(a) == inserted(b)) {
+    let runs: Vec<&[char]> = chars.chunk_by(|a, b| inserted(a) == inserted(b)).collect();
+    let last_run = runs.len().saturating_sub(1);
+    let blocked = |blocked, last: bool| match last {
+        true => TypingBlocked::Sent(blocked),
+        false => TypingBlocked::Stopped(blocked),
+    };
+    for (at, run) in runs.into_iter().enumerate() {
         if run.first().is_some_and(inserted) {
             let run: String = run.iter().collect();
-            run_snippet(tab, &crate::util::js::insert_text(&run)).await?;
+            let insert = crate::util::js::insert_text(&run);
+            if let Err(stopped) = run_snippet_unless_blocked(tab, &insert).await? {
+                if pressed {
+                    release_later(tab);
+                }
+                return Ok(Some(blocked(stopped, at == last_run)));
+            }
             continue;
         }
         pressed = true;
-        for batch in run.chunks(KEYS_PER_ACTION) {
-            press_keys(tab, batch).await?;
+        let batches = run.chunks(KEYS_PER_ACTION);
+        let last_batch = batches.len().saturating_sub(1);
+        for (number, batch) in batches.enumerate() {
+            if let Some(stopped) = press_keys(tab, batch).await? {
+                let last = at == last_run && number == last_batch;
+                return Ok(Some(blocked(stopped, last)));
+            }
         }
     }
     if pressed {
         let params = json!({"context": tab.context_id()});
         command(tab, "input.releaseActions", params).await?;
     }
-    Ok(())
+    Ok(None)
 }
 
 /// One `input.performActions` pressing and releasing the key of each of
-/// `chars` in turn.
-async fn press_keys(tab: &Tab, chars: &[char]) -> Result<(), BackendError> {
+/// `chars` in turn; the dialog the page opened meanwhile, if any (the
+/// input state is then released).
+async fn press_keys(tab: &Tab, chars: &[char]) -> Result<Option<Interruption>, BackendError> {
     let keys: Vec<Value> = chars
         .iter()
         .flat_map(|c| {
@@ -1305,10 +1364,7 @@ async fn press_keys(tab: &Tab, chars: &[char]) -> Result<(), BackendError> {
         })
         .collect();
     let actions = json!([{"type": "key", "id": "keyboard", "actions": keys}]);
-    let params = json!({"context": tab.context_id(), "actions": actions});
-    command(tab, "input.performActions", params)
-        .await
-        .map(|_| ())
+    perform_then(tab, actions, false).await
 }
 
 /// What `capture_screenshot` asks for.

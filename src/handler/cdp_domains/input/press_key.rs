@@ -50,7 +50,8 @@ impl PressKeyTool {
         let selector = args.selector.as_deref();
         if let Some(selector) = selector {
             let focus = crate::util::js::focus(selector);
-            focused(&super::focusing_snippet(&target, &focus).await?, selector)?;
+            let found = super::focusing_snippet(&target, &focus).await?;
+            focused(&found.map_err(|b| nothing_pressed(&b, selector))?, selector)?;
         }
         let pressing = press(&target, &key, &held);
         let interrupted = super::keys::holding(&target, &held, pressing).await?;
@@ -85,6 +86,14 @@ pub(crate) async fn press(
         ))),
         Err(interruption) => Ok(Some(interruption)),
     }
+}
+
+/// The error of a key the page blocked before it was pressed, as
+/// `selector` took the focus (a dialog a focus handler opened).
+pub(crate) fn nothing_pressed(blocked: &Interruption, selector: &str) -> CallToolError {
+    CallToolError::from_message(blocked.after(&format!(
+        "No key was pressed: the page blocked as '{selector}' took the focus"
+    )))
 }
 
 /// Whether the focus snippet (`util::js::focus`) focused `selector`.

@@ -10,19 +10,21 @@ use crate::backend::BrowserKind;
 use crate::handler::audit::AuditPageTool;
 use crate::handler::cdp_domains::custom::get_custom_events::GetCustomEventsTool;
 use crate::handler::cdp_domains::input::click_element::{
-    ClickElementTool, ClickOptions, PointCheck, clicked_reply, ready_point,
+    ClickElementTool, ClickOptions, PointCheck, Reached, clicked_reply, ready_point,
 };
 use crate::handler::cdp_domains::input::drag::{
-    DRAG_STEP_PAUSE, DragTool, drag_path, dragged_reply,
+    DRAG_STEP_PAUSE, DragBlocked, DragTool, Dragged, drag_path, dragged_reply,
 };
 use crate::handler::cdp_domains::input::fill_form::{FillFormTool, FormOps};
 use crate::handler::cdp_domains::input::fill_input::{
-    FillInputTool, FillStart, fill_reply, fill_start,
+    FillInputTool, FillOps, Filled, TypingBlocked, fill_with,
 };
 use crate::handler::cdp_domains::input::hover::{HoverTool, hovered_reply};
 use crate::handler::cdp_domains::input::keys::{Key, Modifier};
 use crate::handler::cdp_domains::input::point::{self, Aim};
-use crate::handler::cdp_domains::input::press_key::{PressKeyTool, focused, pressed_reply};
+use crate::handler::cdp_domains::input::press_key::{
+    PressKeyTool, focused, nothing_pressed, pressed_reply,
+};
 use crate::handler::cdp_domains::input::upload_file::UploadFileTool;
 use crate::handler::cdp_domains::log::get_console_logs::GetConsoleLogsTool;
 use crate::handler::cdp_domains::network::get_network_logs::{self, GetNetworkLogsTool};
@@ -38,6 +40,7 @@ use crate::handler::cdp_domains::runtime::inspect_dom::InspectDomTool;
 use crate::handler::cdp_domains::runtime::snapshot::SnapshotTool;
 use crate::handler::chrome_instance::registry::InstanceDescriptor;
 use crate::handler::chrome_instance::{close_instance, open_instance, open_tab, switch_tab};
+use crate::handler::interruption::{Blockable, Interruption};
 use crate::handler::navigation::NavigationOutcome;
 use crate::handler::{McpHandler, NetworkRequest, TargetArgs, parse_args};
 use crate::util::js::FillMode;
@@ -622,7 +625,8 @@ pub(crate) async fn fill_input(params: CallToolRequestParams, handler: &McpHandl
     let args: FillInputTool = parse_args(params)?;
     let ids = ids(&args.instance_id, &args.tab_id);
     on_input(handler, ids, Some(&args.selector), async |on| {
-        on.fill(&args.selector, &args.text, args.mode()).await
+        let filled = on.fill(&args.selector, &args.text, args.mode()).await;
+        filled.map(Filled::reply)
     })
     .await
 }
@@ -688,12 +692,44 @@ impl FormOps for OnTab<'_> {
         Ok(page::run_snippet(self.tab, expression).await?)
     }
 
-    async fn fill(&self, selector: &str, text: &str) -> ToolResult {
+    async fn fill(&self, selector: &str, text: &str) -> Result<Filled, CallToolError> {
         OnTab::fill(self, selector, text, FillMode::Replace).await
     }
 
-    async fn click(&self, selector: &str) -> ToolResult {
-        OnTab::click(self, selector, &ClickOptions::default()).await
+    async fn click(&self, selector: &str) -> Result<Option<Interruption>, CallToolError> {
+        let (_, blocked) = self.clicked(selector, &ClickOptions::default()).await?;
+        Ok(blocked)
+    }
+}
+
+/// A Firefox tab's fill steps.
+impl FillOps for OnTab<'_> {
+    async fn prepare(&self, expression: &str) -> Result<Blockable<Value>, CallToolError> {
+        Ok(page::run_snippet_unless_blocked(self.tab, expression).await?)
+    }
+
+    async fn snippet(&self, expression: &str) -> Result<Blockable<Value>, CallToolError> {
+        Ok(page::run_snippet_unless_blocked(self.tab, expression).await?)
+    }
+
+    async fn click(&self, point: (f64, f64)) -> Result<Option<Interruption>, CallToolError> {
+        Ok(page::click_at(self.tab, point, &ClickOptions::default()).await?)
+    }
+
+    async fn press(
+        &self,
+        key: &Key,
+        held: &[Modifier],
+    ) -> Result<Option<Interruption>, CallToolError> {
+        Ok(page::press_key(self.tab, key, held).await?)
+    }
+
+    async fn type_text(
+        &self,
+        text: &str,
+        multiline: bool,
+    ) -> Result<Option<TypingBlocked>, CallToolError> {
+        Ok(page::type_text(self.tab, text, multiline).await?)
     }
 }
 
@@ -741,7 +777,7 @@ impl PointCheck for PointOnTab<'_> {
         Ok(unless_paused(self.on.session, self.on.id, self.action, checked).await?)
     }
 
-    async fn reveal(&self, at: (f64, f64)) -> Result<(), CallToolError> {
+    async fn reveal(&self, at: (f64, f64)) -> Result<Option<Interruption>, CallToolError> {
         Ok(page::hover_at(self.on.tab, at).await?)
     }
 }
@@ -764,13 +800,14 @@ impl OnTab<'_> {
     /// centre without a `selector` (ISSUE-81).
     async fn wheel_point(&self, selector: Option<&str>) -> Result<(f64, f64), CallToolError> {
         use crate::handler::cdp_domains::page::scroll::{VIEWPORT_CENTRE, centre};
+        let action = "scrolled with the wheel";
         match selector {
-            Some(selector) => self.point(selector, "scrolled with the wheel").await,
+            Some(selector) => self.point(selector, action).await?.point(selector, action),
             None => Ok(centre(&page::run_snippet(self.tab, VIEWPORT_CENTRE).await?)),
         }
     }
 
-    async fn point(&self, selector: &str, action: &str) -> Result<(f64, f64), CallToolError> {
+    async fn point(&self, selector: &str, action: &str) -> Result<Reached, CallToolError> {
         let expression = crate::util::js::click_point(selector);
         let check = PointOnTab {
             on: self,
@@ -783,19 +820,33 @@ impl OnTab<'_> {
     /// Clicks the element `selector` names as `options` say, at the point
     /// the shared snippet checked (`click_element`, `fill_form`).
     pub(crate) async fn click(&self, selector: &str, options: &ClickOptions) -> ToolResult {
-        let point = self.point(selector, "clicked").await?;
-        // The click happened even when a dialog or a pause interrupted it.
-        let clicking = page::click_at(self.tab, point, options);
-        let interrupted = match race_pause(self.session, self.id, clicking).await {
-            Ok(clicked) => clicked?,
-            Err(paused) => Some(paused),
-        };
+        let (point, interrupted) = self.clicked(selector, options).await?;
         Ok(clicked_reply(
             selector,
             point,
             options,
             interrupted.as_ref(),
         ))
+    }
+
+    /// Clicks the element `selector` names: where, and what blocked the
+    /// page after the click (a dialog its handlers opened), if anything.
+    async fn clicked(
+        &self,
+        selector: &str,
+        options: &ClickOptions,
+    ) -> Result<((f64, f64), Option<Interruption>), CallToolError> {
+        let point = self
+            .point(selector, "clicked")
+            .await?
+            .point(selector, "clicked")?;
+        // The click happened even when a dialog or a pause interrupted it.
+        let clicking = page::click_at(self.tab, point, options);
+        let interrupted = match race_pause(self.session, self.id, clicking).await {
+            Ok(clicked) => clicked?,
+            Err(paused) => Some(paused),
+        };
+        Ok((point, interrupted))
     }
 
     /// Drags `args.from` onto `args.to` (`drag`) with pointer actions. A
@@ -809,31 +860,60 @@ impl OnTab<'_> {
         let settling = page::run_snippet(self.tab, crate::util::js::ANIMATIONS_DONE);
         unless_paused(self.session, self.id, "drag", settling).await?;
         let start = self.point(&args.from, "dragged").await?;
+        let start = start.point(&args.from, "dragged")?;
         let drop = crate::util::js::drop_point(&args.to);
         let measuring = page::run_snippet(self.tab, &drop);
         let end =
             args.drop_point(&unless_paused(self.session, self.id, "drag", measuring).await?)?;
+        let dragging = self.drag_between(start, end);
+        let (dropped, blocked) = unless_paused(self.session, self.id, "drag", dragging).await?;
+        let note = dropped.map(replayed_note);
+        let note = note.as_deref();
+        dragged_reply(
+            args,
+            Dragged {
+                start,
+                end,
+                note,
+                blocked,
+            },
+        )
+    }
+
+    /// Presses at `start` and drags to `end` ([`Self::drag`]): whether a
+    /// replayed HTML5 drag was dropped (`None`: not replayed), and what
+    /// blocked the page meanwhile (a dialog a drag handler opened), if
+    /// anything. A replay a dialog blocked runs to its end, the drop
+    /// included, once the dialog closes; the button is released then.
+    async fn drag_between(
+        &self,
+        start: (f64, f64),
+        end: (f64, f64),
+    ) -> Result<(Option<bool>, Option<DragBlocked>), BackendError> {
         let path = drag_path(start, end);
         let (first, rest) = path.split_at(1);
-        let dragging = async {
-            page::run_snippet(self.tab, crate::util::js::DRAG_ARM).await?;
-            page::drag_press(self.tab, start, first).await?;
-            let replay = crate::util::js::html5_drag(rest, DRAG_STEP_PAUSE.as_millis());
-            let replayed = page::run_snippet(self.tab, &replay).await?;
-            let simulated = replayed["status"].as_str() == Some("simulated");
-            // A replayed drag only needs the button back up, at the target.
-            let release = if simulated {
-                &path[path.len() - 1..]
-            } else {
-                rest
-            };
-            page::drag_release(self.tab, release).await?;
-            Ok::<_, BackendError>(simulated.then(|| replayed["dropped"].as_bool() == Some(true)))
+        page::run_snippet(self.tab, crate::util::js::DRAG_ARM).await?;
+        if let Some(blocked) = page::drag_press(self.tab, start, first).await? {
+            return Ok((None, Some(DragBlocked::Stopped(start, blocked))));
+        }
+        let replay = crate::util::js::html5_drag(rest, DRAG_STEP_PAUSE.as_millis());
+        let replayed = match page::run_snippet_unless_blocked(self.tab, &replay).await? {
+            Ok(replayed) => replayed,
+            Err(blocked) => {
+                page::release_later(self.tab);
+                return Ok((None, Some(DragBlocked::Dropped(blocked))));
+            }
         };
-        let note = unless_paused(self.session, self.id, "drag", dragging)
-            .await?
-            .map(replayed_note);
-        Ok(dragged_reply(args, start, end, note.as_deref()))
+        let simulated = replayed["status"].as_str() == Some("simulated");
+        // A replayed drag only needs the button back up, at the target.
+        let release = if simulated {
+            &path[path.len() - 1..]
+        } else {
+            rest
+        };
+        let blocked = page::drag_release(self.tab, release).await?;
+        let dropped = simulated.then(|| replayed["dropped"].as_bool() == Some(true));
+        Ok((dropped, blocked.map(DragBlocked::Dropped)))
     }
 
     /// `point` once it is checked to be in the viewport, else why nothing
@@ -897,16 +977,22 @@ impl OnTab<'_> {
         let point = self.in_viewport(point, "hovered").await?;
         let (tab, at) = self.aimed(point, "hovered").await?;
         let moving = page::hover_at(&tab, at);
-        unless_paused(self.session, self.id, "hover", moving).await?;
-        Ok(point::hovered_reply(point))
+        let blocked = unless_paused(self.session, self.id, "hover", moving).await?;
+        Ok(point::hovered_reply(point, blocked.as_ref()))
     }
 
-    /// Moves the mouse over the element `selector` names (`hover`).
+    /// Moves the mouse over the element `selector` names (`hover`); a
+    /// dialog its hover handlers opened is noted.
     pub(crate) async fn hover(&self, selector: &str) -> ToolResult {
-        let point = self.point(selector, "hovered").await?;
-        let moving = page::hover_at(self.tab, point);
-        unless_paused(self.session, self.id, "hover", moving).await?;
-        Ok(hovered_reply(selector, point))
+        let (point, blocked) = self.point(selector, "hovered").await?.hovered();
+        let blocked = match blocked {
+            Some(blocked) => Some(blocked),
+            None => {
+                let moving = page::hover_at(self.tab, point);
+                unless_paused(self.session, self.id, "hover", moving).await?
+            }
+        };
+        Ok(hovered_reply(selector, point, blocked.as_ref()))
     }
 
     /// Presses `key` with `held` down, in the element `selector` names
@@ -919,11 +1005,9 @@ impl OnTab<'_> {
     ) -> ToolResult {
         if let Some(selector) = selector {
             let expression = crate::util::js::focus(selector);
-            let focus = page::run_snippet(self.tab, &expression);
-            focused(
-                &unless_paused(self.session, self.id, "press_key", focus).await?,
-                selector,
-            )?;
+            let focus = page::run_snippet_unless_blocked(self.tab, &expression);
+            let found = unless_paused(self.session, self.id, "press_key", focus).await?;
+            focused(&found.map_err(|b| nothing_pressed(&b, selector))?, selector)?;
         }
         let pressing = page::press_key(self.tab, key, held);
         let interrupted = match race_pause(self.session, self.id, pressing).await {
@@ -934,30 +1018,14 @@ impl OnTab<'_> {
     }
 
     /// Fills the element `selector` names with `text` by typing
-    /// (`fill_input`, each field of `fill_form`).
-    pub(crate) async fn fill(&self, selector: &str, text: &str, mode: FillMode) -> ToolResult {
-        let filling = async {
-            let prepare = crate::util::js::prepare_fill(selector, text, mode);
-            let prepared = page::run_snippet(self.tab, &prepare).await?;
-            let (click, prefix, keys, multiline) = match fill_start(&prepared, selector)? {
-                FillStart::Type {
-                    click,
-                    prefix,
-                    keys,
-                    multiline,
-                } => (click, prefix, keys, multiline),
-                FillStart::Done(reply) => return Ok(reply),
-            };
-            if let Some(point) = click {
-                page::click_at(self.tab, point, &ClickOptions::default()).await?;
-            }
-            for (key, held) in &keys {
-                page::press_key(self.tab, key, held).await?;
-            }
-            page::type_text(self.tab, &format!("{prefix}{text}"), multiline).await?;
-            let check = crate::util::js::fill_result(selector, text, mode);
-            fill_reply(&page::run_snippet(self.tab, &check).await?, selector)
-        };
+    /// (`fill_input`, each field of `fill_form`), see [`fill_with`].
+    pub(crate) async fn fill(
+        &self,
+        selector: &str,
+        text: &str,
+        mode: FillMode,
+    ) -> Result<Filled, CallToolError> {
+        let filling = fill_with(self, selector, text, mode);
         unless_paused(self.session, self.id, "fill_input", filling).await
     }
 }

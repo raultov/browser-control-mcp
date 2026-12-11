@@ -80,7 +80,7 @@ impl ScrollTool {
                     selector,
                     "scrolled with the wheel",
                 );
-                checked.await?
+                checked.await?.point(selector, "scrolled with the wheel")?
             }
             None => centre(&crate::handler::snippet_value(&target, VIEWPORT_CENTRE).await?),
         };

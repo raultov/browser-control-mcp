@@ -616,14 +616,17 @@ pub enum FillMode {
 /// removing their DOM nodes would leave behind), and an empty `text`
 /// deletes them through the editing commands; a `<select>` gets the option
 /// whose value or label is `text`, a `<select multiple>` exactly the options
-/// its lines name (none for an empty `text`); a date, time, range or colour input gets
-/// `text` as its value (typing would go into its segments, or nothing),
-/// `set` (with `matches`, and the `value` it holds when it changed it) or
-/// `rejected` (with the `format` it expects). Returns `{status}`: `missing`,
+/// its lines name (none for an empty `text`): `chosen` (with `count` on a
+/// multiple select); a date, time, range or colour input gets `text` as its
+/// value (typing would go into its segments, or nothing): `valued`, or
+/// `rejected` (with the `format` it expects). A chosen or valued element
+/// gets its events from [`fill_dispatch`]: this snippet runs no handler of
+/// the page then, so a dialog one opens (#307) blocks the page only once
+/// the value is in. Returns `{status}`: `missing`,
 /// `not_editable` (with `reason`, and `unfocused` when the focus did not
 /// land), `focus_blocked` (the frame's Permissions-Policy refuses a script
 /// focus, a Chrome 158+ Permissions-Policy), `no_option` (with `missing` and
-/// `options`), `selected` (with `count` on a multiple select)
+/// `options`), `chosen`, `valued`
 /// or `ready`. Checking focus matters: typing goes to whatever element has
 /// it, so an element that cannot take it would send the text elsewhere.
 pub fn prepare_fill(selector: &str, text: &str, mode: FillMode) -> String {
@@ -647,6 +650,22 @@ fn fill_snippet(selector: &str, text: &str, mode: FillMode, body: &str) -> Strin
         ),
     )
 }
+
+/// The events of a `<select>` or value input [`prepare_fill`] chose or
+/// valued (`input`, `change`; a value input is focused first): `selected`
+/// (with `count` on a multiple select), or `set` with `matches`, and the
+/// `value` it holds when a handler or the input changed it.
+pub fn fill_dispatch(selector: &str, text: &str) -> String {
+    fill_snippet(selector, text, FillMode::Replace, FILL_DISPATCH)
+}
+
+const FILL_DISPATCH: &str = "const W = el.ownerDocument.defaultView; \
+    const fire = () => { el.dispatchEvent(new Event('input', { bubbles: true })); el.dispatchEvent(new Event('change', { bubbles: true })); }; \
+    if (el instanceof W.HTMLSelectElement) { fire(); return { status: 'selected', count: el.multiple ? el.selectedOptions.length : null }; } \
+    const key = Symbol.for('browser-control-mcp.fill-kind'), kind = el[key]; delete el[key]; \
+    el.focus(); fire(); \
+    const matches = kind === 'color' ? el.value === text.toLowerCase() : kind === 'range' ? Number(el.value) === Number(text) : el.value === text; \
+    return { status: 'set', matches, value: matches ? null : el.value };";
 
 /// The text of a contenteditable element as typed into it: without the
 /// zero-width placeholders rich text editors insert, with non-breaking
@@ -675,9 +694,7 @@ const PREPARE_FILL: &str = "const W = el.ownerDocument.defaultView; \
         const picked = wanted.map(find), missing = wanted.find((t, i) => !picked[i]); \
         if (missing !== undefined) return { status: 'no_option', missing, options: options.slice(0, 20).map(o => o.label.trim()) }; \
         if (el.multiple) options.forEach(o => { o.selected = picked.includes(o); }); else picked[0].selected = true; \
-        el.dispatchEvent(new Event('input', { bubbles: true })); \
-        el.dispatchEvent(new Event('change', { bubbles: true })); \
-        return { status: 'selected', count: el.multiple ? el.selectedOptions.length : null }; \
+        return { status: 'chosen', count: el.multiple ? el.selectedOptions.length : null }; \
     } \
     const VALUED = { date: 'YYYY-MM-DD', time: 'HH:MM or HH:MM:SS', 'datetime-local': 'YYYY-MM-DDTHH:MM', month: 'YYYY-MM', week: 'YYYY-Www', range: 'a number', color: '#rrggbb' }; \
     const OWN = { month: /^\\d{4,}-(0[1-9]|1[0-2])$/, week: /^\\d{4,}-W(0[1-9]|[1-4]\\d|5[0-3])$/ }; \
@@ -689,14 +706,11 @@ const PREPARE_FILL: &str = "const W = el.ownerDocument.defaultView; \
         const format = VALUED[kind]; \
         const valid = kind === 'range' ? text.trim() !== '' && !isNaN(Number(text)) : kind === 'color' ? /^#[0-9a-f]{6}$/i.test(text) : kind !== el.type ? text === '' || OWN[kind].test(text) : true; \
         if (!valid) return { status: 'rejected', format }; \
-        el.focus(); \
         const before = el.value, setValue = Object.getOwnPropertyDescriptor(W.HTMLInputElement.prototype, 'value').set; \
         setValue.call(el, text); \
         if (text !== '' && el.value === '') { setValue.call(el, before); return { status: 'rejected', format }; } \
-        el.dispatchEvent(new Event('input', { bubbles: true })); \
-        el.dispatchEvent(new Event('change', { bubbles: true })); \
-        const matches = kind === 'color' ? el.value === text.toLowerCase() : kind === 'range' ? Number(el.value) === Number(text) : el.value === text; \
-        return { status: 'set', matches, value: matches ? null : el.value }; \
+        el[Symbol.for('browser-control-mcp.fill-kind')] = kind; \
+        return { status: 'valued' }; \
     } \
     const field = el instanceof W.HTMLInputElement || el instanceof W.HTMLTextAreaElement; \
     const typed = ['text', 'search', 'email', 'url', 'tel', 'password', 'number']; \
@@ -1362,14 +1376,49 @@ mod tests {
             "{prepare}"
         );
         assert!(
-            prepare
-                .contains("return { status: 'set', matches, value: matches ? null : el.value };"),
+            prepare.contains("return { status: 'valued' };"),
             "{prepare}"
         );
         assert!(
             !prepare.contains("'number', 'date'"),
             "dates are no longer typed: {prepare}"
         );
+        // #307: the events (and the focus) come from the second snippet
+        let dispatch = fill_dispatch("#d", "2026-10-31");
+        assert!(
+            dispatch
+                .contains("return { status: 'set', matches, value: matches ? null : el.value };"),
+            "{dispatch}"
+        );
+    }
+
+    /// #307: the preparation of a `<select>` or a value input runs no
+    /// handler of the page (no event, no focus): a dialog a handler opens
+    /// comes in the dispatch, once the value is in, so the fill can tell
+    /// it from one that stopped the typing of a text.
+    #[test]
+    fn a_chosen_value_gets_its_events_apart() {
+        let prepare = prepare_fill("#s", "b", FillMode::Replace);
+        let branch = |from: &str, to: &str| {
+            let start = prepare.find(from).unwrap();
+            let length = prepare[start..].find(to).unwrap();
+            prepare[start..start + length].to_string()
+        };
+        for branch in [
+            branch("if (el instanceof W.HTMLSelectElement)", "status: 'chosen'"),
+            branch("if (kind) {", "status: 'valued'"),
+        ] {
+            assert!(!branch.contains("dispatchEvent"), "{branch}");
+            assert!(!branch.contains(".focus()"), "{branch}");
+        }
+        let dispatch = fill_dispatch("#s", "b");
+        assert!(
+            dispatch.contains(
+                "if (el instanceof W.HTMLSelectElement) { fire(); return { status: 'selected'"
+            ),
+            "{dispatch}"
+        );
+        assert!(dispatch.contains("el.focus(); fire();"), "{dispatch}");
     }
 
     /// ISSUE-37: the click check says whether the control is disabled

@@ -1,6 +1,7 @@
-use super::keys::Shortcut;
+use super::keys::{Key, Modifier, Shortcut};
 use crate::handler::McpHandler;
 use crate::handler::cdp_domains::cdp_target::CdpTarget;
+use crate::handler::interruption::{Blockable, Interruption};
 use crate::util::js::FillMode;
 use rust_mcp_sdk::{
     macros,
@@ -45,6 +46,10 @@ pub(crate) enum FillStart {
     /// Nothing to type: a `<select>` option was picked, or a value set
     /// (date, time, range, colour); the reply.
     Done(CallToolResult),
+    /// A `<select>` option was picked (`chosen`), or a value set
+    /// (`valued`), without the page's events yet: the preparation's value,
+    /// for [`crate::util::js::fill_dispatch`] to send them.
+    Dispatch(Value),
 }
 
 /// Reads the preparation snippet's `{status}`; anything that must not be
@@ -64,6 +69,7 @@ pub(crate) fn fill_start(value: &Value, selector: &str) -> Result<FillStart, Cal
             selector,
         ))),
         Some("set") => Ok(FillStart::Done(set_reply(value, selector))),
+        Some("chosen" | "valued") => Ok(FillStart::Dispatch(value.clone())),
         Some("rejected") => Err(CallToolError::from_message(format!(
             "'{selector}' did not take the text: it expects {}; nothing was changed.",
             value["format"].as_str().unwrap_or("another format")
@@ -233,6 +239,198 @@ fn typing(c: char, multiline: bool) -> Vec<(&'static str, Value)> {
     ]
 }
 
+/// What a fill did: its reply, and what blocked the page once the value
+/// was in (a dialog the field's handlers opened), if anything.
+pub(crate) struct Filled {
+    pub(crate) done: CallToolResult,
+    pub(crate) blocked: Option<Interruption>,
+}
+
+impl Filled {
+    fn done(done: CallToolResult) -> Self {
+        Self {
+            done,
+            blocked: None,
+        }
+    }
+
+    /// The reply, noting what blocked the page (the fill happened), as a
+    /// click's reply does.
+    pub(crate) fn reply(self) -> CallToolResult {
+        let Some(blocked) = self.blocked else {
+            return self.done;
+        };
+        let text = self
+            .done
+            .content
+            .first()
+            .and_then(|c| c.as_text_content().ok());
+        let text = text.map(|t| t.text.as_str()).unwrap_or_default();
+        CallToolResult::text_content(vec![blocked.appended_to(text).into()])
+    }
+}
+
+/// What blocked the page while a text was typed (a dialog a key's handler
+/// opened), and whether the keys after it were sent.
+#[derive(Debug)]
+pub(crate) enum TypingBlocked {
+    /// Every key was sent: the page takes the ones after it once it runs
+    /// again (Firefox goes on with the keys of its command).
+    Sent(Interruption),
+    /// Keys were left unsent: the field gets only the start of the text.
+    /// Chrome drops the input sent while a dialog is open (measured on
+    /// Chrome 158: the keys sent after it never reached the page), so its
+    /// typing always stops there.
+    Stopped(Interruption),
+}
+
+/// What a fill needs from a browser. Each step answers what blocked the
+/// page before it answered, if anything (a dialog a handler opened): the
+/// page runs nothing more until then, and the step's effect comes then.
+pub(crate) trait FillOps {
+    /// Runs the preparation snippet ([`crate::util::js::prepare_fill`]).
+    async fn prepare(&self, expression: &str) -> Result<Blockable<Value>, CallToolError>;
+    /// Runs a `util::js` snippet, by value.
+    async fn snippet(&self, expression: &str) -> Result<Blockable<Value>, CallToolError>;
+    /// Clicks the viewport point `point` (an editor's box).
+    async fn click(&self, point: (f64, f64)) -> Result<Option<Interruption>, CallToolError>;
+    /// Presses `key` with `held` down.
+    async fn press(
+        &self,
+        key: &Key,
+        held: &[Modifier],
+    ) -> Result<Option<Interruption>, CallToolError>;
+    /// Types `text` into the focused element; what blocked the page
+    /// meanwhile, if anything.
+    async fn type_text(
+        &self,
+        text: &str,
+        multiline: bool,
+    ) -> Result<Option<TypingBlocked>, CallToolError>;
+}
+
+/// Fills the element `selector` names with `text` through `ops`
+/// (`fill_input`, and each field of `fill_form`, on every browser). A
+/// dialog a handler opens (#307) is noted when the value is in, or comes
+/// once the page runs again (an option picked, a value set, every key of
+/// the text sent), and fails the fill when it stopped it before (the field
+/// readied, or keys left unsent).
+pub(crate) async fn fill_with(
+    ops: &impl FillOps,
+    selector: &str,
+    text: &str,
+    mode: FillMode,
+) -> Result<Filled, CallToolError> {
+    let prepare = crate::util::js::prepare_fill(selector, text, mode);
+    let prepared = ops.prepare(&prepare).await?;
+    let prepared = prepared.map_err(|blocked| nothing_typed(&blocked, selector))?;
+    // A statement of its own: the tool error type is not `Send`.
+    let start = fill_start(&prepared, selector)?;
+    let (click, prefix, keys, multiline) = match start {
+        FillStart::Type {
+            click,
+            prefix,
+            keys,
+            multiline,
+        } => (click, prefix, keys, multiline),
+        FillStart::Done(reply) => return Ok(Filled::done(reply)),
+        FillStart::Dispatch(applied) => return dispatched(ops, selector, text, &applied).await,
+    };
+    readied(ops, selector, click, &keys).await?;
+    let typed = format!("{prefix}{text}");
+    // Statements of their own: the tool error type is not `Send`.
+    let typing = ops.type_text(&typed, multiline).await?;
+    let (blocked, why) = match typing {
+        Some(TypingBlocked::Stopped(blocked)) => return Err(typing_stopped(&blocked, selector)),
+        Some(TypingBlocked::Sent(blocked)) => (
+            blocked,
+            "the page blocked part-way, and takes the rest of the keys once it runs again",
+        ),
+        None => {
+            let check = crate::util::js::fill_result(selector, text, mode);
+            let checked = ops.snippet(&check).await?;
+            match checked {
+                Ok(value) => return fill_reply(&value, selector).map(Filled::done),
+                Err(blocked) => (blocked, "the page blocked"),
+            }
+        }
+    };
+    let done = match mode {
+        FillMode::Append => format!("Successfully appended text to '{selector}'"),
+        FillMode::Replace => format!("Successfully filled input '{selector}' with text"),
+    };
+    Ok(Filled {
+        done: CallToolResult::text_content(vec![format!("{done} (not read back: {why}).").into()]),
+        blocked: Some(blocked),
+    })
+}
+
+/// The click and the keys that ready an editor of its own for the text
+/// (see [`FillStart::Type`]): a dialog they open fails the fill, nothing
+/// typed.
+async fn readied(
+    ops: &impl FillOps,
+    selector: &str,
+    click: Option<(f64, f64)>,
+    keys: &[Shortcut],
+) -> Result<(), CallToolError> {
+    if let Some(point) = click
+        && let Some(blocked) = ops.click(point).await?
+    {
+        return Err(nothing_typed(&blocked, selector));
+    }
+    for (key, held) in keys {
+        if let Some(blocked) = ops.press(key, held).await? {
+            return Err(nothing_typed(&blocked, selector));
+        }
+    }
+    Ok(())
+}
+
+/// The events of an option picked or a value set (`applied`, what the
+/// preparation answered), and the reply: one a dialog of the page's
+/// handlers interrupted is noted, the value being in.
+async fn dispatched(
+    ops: &impl FillOps,
+    selector: &str,
+    text: &str,
+    applied: &Value,
+) -> Result<Filled, CallToolError> {
+    let dispatch = crate::util::js::fill_dispatch(selector, text);
+    match ops.snippet(&dispatch).await? {
+        Ok(value) => match fill_start(&value, selector)? {
+            FillStart::Done(reply) => Ok(Filled::done(reply)),
+            _ => Err(CallToolError::from_message(format!(
+                "Element '{selector}' disappeared before its events were sent (the page replaced it)."
+            ))),
+        },
+        Err(blocked) => Ok(Filled {
+            done: match applied["status"].as_str() {
+                Some("chosen") => selected_reply(applied["count"].as_u64(), selector),
+                _ => CallToolResult::text_content(vec![
+                    format!("Successfully set the value of '{selector}'.").into(),
+                ]),
+            },
+            blocked: Some(blocked),
+        }),
+    }
+}
+
+/// The error of a fill the page blocked as the field was readied, before
+/// any of the text was typed.
+fn nothing_typed(blocked: &Interruption, selector: &str) -> CallToolError {
+    CallToolError::from_message(blocked.after(&format!(
+        "Nothing was typed into '{selector}': the page blocked as the field was readied for the text (focused, and emptied unless appending)"
+    )))
+}
+
+/// The error of a fill the page blocked part-way through the text.
+fn typing_stopped(blocked: &Interruption, selector: &str) -> CallToolError {
+    CallToolError::from_message(blocked.after(&format!(
+        "Typing stopped part-way into '{selector}': the page blocked with keys of the text unsent, so the field gets only the start of the text (read it once the page runs again)"
+    )))
+}
+
 impl FillInputTool {
     /// Whether the text replaces the content or follows it.
     pub(crate) fn mode(&self) -> FillMode {
@@ -252,47 +450,51 @@ impl FillInputTool {
             Some(a.selector.clone())
         })
         .await?;
-        fill(&target, &args.selector, &args.text, args.mode()).await
+        let filled = fill_with(&target, &args.selector, &args.text, args.mode());
+        filled.await.map(Filled::reply)
     }
 }
 
-/// Fills the element `selector` names with `text` on Chrome (`fill_input`,
-/// and each field of `fill_form`).
-pub(crate) async fn fill(
-    target: &CdpTarget,
-    selector: &str,
-    text: &str,
-    mode: FillMode,
-) -> Result<CallToolResult, CallToolError> {
-    let prepare = crate::util::js::prepare_fill(selector, text, mode);
-    let prepared = super::focusing_snippet(target, &prepare).await?;
-    let (click, prefix, keys, multiline) = match fill_start(&prepared, selector)? {
-        FillStart::Type {
-            click,
-            prefix,
-            keys,
-            multiline,
-        } => (click, prefix, keys, multiline),
-        FillStart::Done(reply) => return Ok(reply),
-    };
-    if let Some(point) = click {
+/// A Chrome tab's fill steps.
+impl FillOps for CdpTarget {
+    async fn prepare(&self, expression: &str) -> Result<Blockable<Value>, CallToolError> {
+        super::focusing_snippet(self, expression).await
+    }
+
+    async fn snippet(&self, expression: &str) -> Result<Blockable<Value>, CallToolError> {
+        crate::handler::snippet_unless_blocked(self, expression).await
+    }
+
+    async fn click(&self, point: (f64, f64)) -> Result<Option<Interruption>, CallToolError> {
         let once = super::click_element::ClickOptions::default();
-        super::click_element::press_and_release(target, point, &once).await?;
+        super::click_element::press_and_release(self, point, &once).await
     }
-    for (key, held) in &keys {
-        let pressing = super::press_key::press(target, key, held);
-        super::keys::holding(target, held, pressing).await?;
+
+    async fn press(
+        &self,
+        key: &Key,
+        held: &[Modifier],
+    ) -> Result<Option<Interruption>, CallToolError> {
+        let pressing = super::press_key::press(self, key, held);
+        super::keys::holding(self, held, pressing).await
     }
-    for c in prefix.chars().chain(text.chars()) {
-        for (method, params) in typing(c, multiline) {
-            crate::handler::send_or(target, method, params, "CDP Error").await?;
+
+    /// Key by key ([`typing`]), stopping where the page blocked (a key's
+    /// handler opened a dialog): Chrome drops the input sent while the
+    /// dialog is open ([`TypingBlocked::Stopped`]).
+    async fn type_text(
+        &self,
+        text: &str,
+        multiline: bool,
+    ) -> Result<Option<TypingBlocked>, CallToolError> {
+        for (method, params) in text.chars().flat_map(|c| typing(c, multiline)) {
+            let sent = crate::handler::send_unless_blocked(self, method, params);
+            if let Err(blocked) = sent.await? {
+                return Ok(Some(TypingBlocked::Stopped(blocked)));
+            }
         }
+        Ok(None)
     }
-    let check = crate::util::js::fill_result(selector, text, mode);
-    fill_reply(
-        &crate::handler::snippet_value(target, &check).await?,
-        selector,
-    )
 }
 
 #[cfg(test)]
@@ -712,5 +914,160 @@ mod tests {
         assert_eq!(keys.len(), 12);
         assert_eq!(keys[0].params["text"], "S");
         assert_eq!(mock.commands_named("Runtime.evaluate").len(), 2);
+    }
+
+    /// How typing ends when the page blocks.
+    type Typing = fn(Interruption) -> TypingBlocked;
+
+    /// Where a page blocks a fill (a dialog a handler opens).
+    #[derive(Default)]
+    struct Blocking {
+        /// The preparation answers this (`ready` when null).
+        prepared: Value,
+        prepare: bool,
+        dispatch: bool,
+        typing: Option<Typing>,
+        steps: std::cell::RefCell<Vec<String>>,
+    }
+
+    fn confirm() -> Interruption {
+        let confirm = json!({"type": "confirm", "message": "sel?"});
+        Interruption::Dialog(crate::handler::dialogs::OpenDialog::from_chrome(&confirm))
+    }
+
+    impl FillOps for Blocking {
+        async fn prepare(&self, _: &str) -> Result<Blockable<Value>, CallToolError> {
+            self.steps.borrow_mut().push("prepare".into());
+            let prepared = match self.prepared.is_null() {
+                true => json!({"status": "ready"}),
+                false => self.prepared.clone(),
+            };
+            Ok(if self.prepare {
+                Err(confirm())
+            } else {
+                Ok(prepared)
+            })
+        }
+
+        async fn snippet(&self, expression: &str) -> Result<Blockable<Value>, CallToolError> {
+            let dispatch = expression.contains("const fire = ");
+            self.steps
+                .borrow_mut()
+                .push(if dispatch { "dispatch" } else { "check" }.into());
+            Ok(match (dispatch, self.dispatch) {
+                (true, true) => Err(confirm()),
+                (true, false) => Ok(json!({"status": "selected"})),
+                (false, _) => Ok(json!({"status": "done", "matches": true})),
+            })
+        }
+
+        async fn click(&self, _: (f64, f64)) -> Result<Option<Interruption>, CallToolError> {
+            Ok(None)
+        }
+
+        async fn press(
+            &self,
+            _: &Key,
+            _: &[Modifier],
+        ) -> Result<Option<Interruption>, CallToolError> {
+            Ok(None)
+        }
+
+        async fn type_text(
+            &self,
+            _: &str,
+            _: bool,
+        ) -> Result<Option<TypingBlocked>, CallToolError> {
+            self.steps.borrow_mut().push("type".into());
+            Ok(self.typing.map(|blocked| blocked(confirm())))
+        }
+    }
+
+    async fn filled(page: &Blocking, selector: &str) -> Result<String, String> {
+        let filled = fill_with(page, selector, "b", FillMode::Replace).await;
+        let filled = filled.map_err(|e| e.to_string())?;
+        Ok(crate::handler::cdp_domains::tests::reply_text(
+            &filled.reply(),
+        ))
+    }
+
+    /// #307: an option picked or a value set whose events open a dialog is
+    /// a success noting the dialog (the value is in: the preparation sets
+    /// it, the dispatch only sends the page its events); it failed saying
+    /// the call did not finish.
+    #[tokio::test]
+    async fn a_dialog_once_the_value_is_in_is_noted() {
+        for (prepared, done) in [
+            (
+                json!({"status": "chosen"}),
+                "Successfully selected the option matching the text in '#s'",
+            ),
+            (
+                json!({"status": "valued"}),
+                "Successfully set the value of '#s'",
+            ),
+        ] {
+            // Given a field whose change handler opens a confirm
+            let page = Blocking {
+                prepared,
+                dispatch: true,
+                ..Blocking::default()
+            };
+            // When it is filled
+            let text = filled(&page, "#s").await.unwrap();
+            // Then the reply says it was, and notes the dialog
+            assert!(
+                text.starts_with(&format!(
+                    "{done}. The page opened a JavaScript confirm dialog (\"sel?\")"
+                )),
+                "{text}"
+            );
+            assert!(text.contains("\"dialog\": {"), "{text}");
+            assert_eq!(*page.steps.borrow(), ["prepare", "dispatch"]);
+        }
+    }
+
+    /// #307: a dialog as the field is readied (focused, emptied) fails the
+    /// fill: nothing was typed, and nothing is.
+    #[tokio::test]
+    async fn a_dialog_readying_the_field_types_nothing() {
+        let page = Blocking {
+            prepare: true,
+            ..Blocking::default()
+        };
+        let error = filled(&page, "#t").await.unwrap_err();
+        assert!(
+            error.starts_with("Nothing was typed into '#t': the page blocked as the field was readied for the text (focused, and emptied unless appending). The page opened a JavaScript confirm dialog"),
+            "{error}"
+        );
+        assert_eq!(*page.steps.borrow(), ["prepare"]);
+    }
+
+    /// #307: a dialog while the text is typed fails when keys were left
+    /// unsent (Chrome drops the input sent while it is open), and is noted
+    /// when every key was sent (Firefox types the rest of its command
+    /// once it closes); the field is not read back while the page blocks.
+    #[tokio::test]
+    async fn a_dialog_while_typing_says_how_far_it_got() {
+        let stopped = Blocking {
+            typing: Some(TypingBlocked::Stopped),
+            ..Blocking::default()
+        };
+        let error = filled(&stopped, "#t").await.unwrap_err();
+        assert!(
+            error.starts_with("Typing stopped part-way into '#t'"),
+            "{error}"
+        );
+        assert!(error.contains("gets only the start of the text"), "{error}");
+        let sent = Blocking {
+            typing: Some(TypingBlocked::Sent),
+            ..Blocking::default()
+        };
+        let text = filled(&sent, "#t").await.unwrap();
+        assert!(
+            text.starts_with("Successfully filled input '#t' with text (not read back: the page blocked part-way, and takes the rest of the keys once it runs again). The page opened"),
+            "{text}"
+        );
+        assert_eq!(*sent.steps.borrow(), ["prepare", "type"]);
     }
 }

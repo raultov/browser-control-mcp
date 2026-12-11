@@ -1016,6 +1016,35 @@ pub(crate) fn cdp_failure(failure: &str, error: &cdp_browser_lite::CdpError) -> 
     }
 }
 
+/// [`send_or`] for a step of an input action, unless the page blocks
+/// before it answers (a dialog its handlers opened, a pause): then what
+/// blocked it, as the step's effect still comes once the page runs again.
+pub(crate) async fn send_unless_blocked(
+    target: &cdp_domains::cdp_target::CdpTarget,
+    method: &str,
+    params: serde_json::Value,
+) -> std::result::Result<interruption::Blockable<cdp_browser_lite::WsResponse>, CallToolError> {
+    match target.send_interruptible(method, params).await {
+        Ok(Ok(reply)) => Ok(Ok(reply)),
+        Ok(Err(e)) => Err(CallToolError::from_message(cdp_failure("CDP Error", &e))),
+        Err(blocked) => Ok(Err(blocked)),
+    }
+}
+
+/// [`snippet_value`] unless the page blocks before it answers (see
+/// [`send_unless_blocked`]): the snippet runs to its end once the page
+/// runs again.
+pub(crate) async fn snippet_unless_blocked(
+    target: &cdp_domains::cdp_target::CdpTarget,
+    expression: &str,
+) -> std::result::Result<interruption::Blockable<serde_json::Value>, CallToolError> {
+    let params = serde_json::json!({"expression": expression, "returnByValue": true});
+    match send_unless_blocked(target, "Runtime.evaluate", params).await? {
+        Ok(reply) => snippet_outcome(reply.result.unwrap_or_default()).map(Ok),
+        Err(blocked) => Ok(Err(blocked)),
+    }
+}
+
 /// The value of a `util::js` snippet (`Runtime.evaluate` by value). A
 /// thrown exception, such as the `SyntaxError` of an invalid selector, is an
 /// error with its message rather than a missing value.

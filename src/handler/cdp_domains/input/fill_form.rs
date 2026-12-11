@@ -1,5 +1,7 @@
+use super::fill_input::Filled;
 use crate::handler::McpHandler;
 use crate::handler::cdp_domains::cdp_target::CdpTarget;
+use crate::handler::interruption::Interruption;
 use rust_mcp_sdk::{
     macros,
     schema::{CallToolError, CallToolRequestParams, CallToolResult},
@@ -37,9 +39,10 @@ pub(crate) trait FormOps {
     /// Evaluates a `util::js` snippet, by value.
     async fn snippet(&self, expression: &str) -> Result<Value, CallToolError>;
     /// What `fill_input` does to `selector`.
-    async fn fill(&self, selector: &str, text: &str) -> Result<CallToolResult, CallToolError>;
-    /// What `click_element` does to `selector`.
-    async fn click(&self, selector: &str) -> Result<CallToolResult, CallToolError>;
+    async fn fill(&self, selector: &str, text: &str) -> Result<Filled, CallToolError>;
+    /// What `click_element` does to `selector`: what blocked the page
+    /// after the click (a dialog its handlers opened), if anything.
+    async fn click(&self, selector: &str) -> Result<Option<Interruption>, CallToolError>;
 }
 
 impl FormOps for CdpTarget {
@@ -47,14 +50,15 @@ impl FormOps for CdpTarget {
         crate::handler::snippet_value(self, expression).await
     }
 
-    async fn fill(&self, selector: &str, text: &str) -> Result<CallToolResult, CallToolError> {
+    async fn fill(&self, selector: &str, text: &str) -> Result<Filled, CallToolError> {
         let mode = crate::util::js::FillMode::Replace;
-        super::fill_input::fill(self, selector, text, mode).await
+        super::fill_input::fill_with(self, selector, text, mode).await
     }
 
-    async fn click(&self, selector: &str) -> Result<CallToolResult, CallToolError> {
+    async fn click(&self, selector: &str) -> Result<Option<Interruption>, CallToolError> {
         let once = super::click_element::ClickOptions::default();
-        super::click_element::click(self, selector, &once).await
+        let (_, blocked) = super::click_element::clicked(self, selector, &once).await?;
+        Ok(blocked)
     }
 }
 
@@ -71,22 +75,54 @@ impl FillFormTool {
     }
 
     /// Fills every field in order through `ops`, stopping at the first
-    /// failure (shared by every browser).
+    /// failure (shared by every browser), and at a field after which the
+    /// page blocked (a dialog its handlers opened): the reply notes it,
+    /// and fails when fields were left.
     pub(crate) async fn fill_all(
         &self,
         ops: &impl FormOps,
     ) -> Result<CallToolResult, CallToolError> {
         let mut done = Vec::new();
         for (index, field) in self.fields.iter().enumerate() {
-            match fill_one(ops, field).await {
-                Ok(outcome) => done.push(json!({"selector": field.selector, "outcome": outcome})),
+            let blocked = match fill_one(ops, field).await {
+                Ok((outcome, blocked)) => {
+                    done.push(json!({"selector": field.selector, "outcome": outcome}));
+                    blocked
+                }
                 Err(error) => return Err(self.failed(index, &error, &done)),
+            };
+            if let Some(blocked) = blocked {
+                return self.blocked_after(index, &blocked, &done);
             }
         }
-        let body = serde_json::to_string_pretty(&json!({ "fields": done })).unwrap_or_default();
-        Ok(CallToolResult::text_content(vec![
-            format!("Filled {} fields.\n{body}", done.len()).into(),
-        ]))
+        Ok(CallToolResult::text_content(vec![filled(&done).into()]))
+    }
+
+    /// The reply of a form the page blocked after field `index`: noted
+    /// when it was the last, else an error naming the fields left.
+    fn blocked_after(
+        &self,
+        index: usize,
+        blocked: &Interruption,
+        done: &[Value],
+    ) -> Result<CallToolResult, CallToolError> {
+        let left: Vec<String> = self.fields[index + 1..]
+            .iter()
+            .map(|f| format!("'{}'", f.selector))
+            .collect();
+        if left.is_empty() {
+            let text = blocked.appended_to(&filled(done));
+            return Ok(CallToolResult::text_content(vec![text.into()]));
+        }
+        let selector = &self.fields[index].selector;
+        Err(CallToolError::from_message(blocked.after(&format!(
+            "Stopped after field {} of {} ('{selector}'): the page blocked, so {} not filled ({}). Done: {}",
+            index + 1,
+            self.fields.len(),
+            if left.len() == 1 { "the field after it was" } else { "the fields after it were" },
+            left.join(", "),
+            serde_json::to_string(done).unwrap_or_default()
+        ))))
     }
 
     pub async fn handle(
@@ -108,14 +144,25 @@ impl FillFormTool {
     }
 }
 
-/// Fills one field; what happened to it.
-async fn fill_one(ops: &impl FormOps, field: &FormField) -> Result<String, CallToolError> {
+/// The reply of the fields `done`.
+fn filled(done: &[Value]) -> String {
+    let body = serde_json::to_string_pretty(&json!({ "fields": done })).unwrap_or_default();
+    format!("Filled {} fields.\n{body}", done.len())
+}
+
+/// Fills one field; what happened to it, and what blocked the page after
+/// it (a dialog its handlers opened), if anything.
+async fn fill_one(
+    ops: &impl FormOps,
+    field: &FormField,
+) -> Result<(String, Option<Interruption>), CallToolError> {
     let selector = &field.selector;
     let kind = ops.snippet(&crate::util::js::form_field(selector)).await?;
     match kind["status"].as_str() {
         Some("box") => set_box(ops, field, &kind).await,
         Some("field") => {
-            let reply = text_of(&ops.fill(selector, &field.value).await?);
+            let filled = ops.fill(selector, &field.value).await?;
+            let reply = text_of(&filled.done);
             let outcome = if reply.starts_with("Successfully selected") {
                 "selected"
             } else if reply.contains("\nNote:") {
@@ -123,7 +170,7 @@ async fn fill_one(ops: &impl FormOps, field: &FormField) -> Result<String, CallT
             } else {
                 "filled"
             };
-            Ok(outcome.into())
+            Ok((outcome.into(), filled.blocked))
         }
         _ => Err(CallToolError::from_message(format!(
             "Element not found for selector: {selector}{}",
@@ -152,14 +199,6 @@ fn text_of(reply: &CallToolResult) -> String {
         .unwrap_or_default()
 }
 
-/// What the click's reply noted (a dialog it opened), if anything.
-fn note_of(reply: &CallToolResult) -> Option<String> {
-    let text = text_of(reply);
-    let first = text.lines().next().unwrap_or_default();
-    // The click reply is "... at coordinates (x, y). <note>".
-    first.split_once("). ").map(|(_, note)| note.to_string())
-}
-
 /// Brings a checkbox or radio (`found`: what `util::js::form_field` read)
 /// to the state `field` asks for, with one click when it differs. The
 /// outcome is the state the box has once clicked, read again, never the
@@ -169,24 +208,23 @@ async fn set_box(
     ops: &impl FormOps,
     field: &FormField,
     found: &Value,
-) -> Result<String, CallToolError> {
+) -> Result<(String, Option<Interruption>), CallToolError> {
     let selector = &field.selector;
     let wanted = checked(&field.value, selector)?;
     if found["checked"].as_bool() == Some(wanted) {
-        return Ok("unchanged".into());
+        return Ok(("unchanged".into(), None));
     }
     if found["radio"] == true && !wanted {
         return Err(CallToolError::from_message(format!(
             "'{selector}' is a checked radio, which a click does not uncheck (check another radio of its group instead); it was not clicked and is still checked."
         )));
     }
-    let reply = ops.click(selector).await?;
-    if let Some(note) = note_of(&reply) {
+    if let Some(blocked) = ops.click(selector).await? {
         // What the click opened (a dialog, a pause) blocks the page.
-        return Ok(format!("clicked, state not read; {note}"));
+        return Ok(("clicked, state not read".into(), Some(blocked)));
     }
     let after = ops.snippet(&crate::util::js::form_field(selector)).await?;
-    clicked_outcome(&after, wanted, selector)
+    Ok((clicked_outcome(&after, wanted, selector)?, None))
 }
 
 /// The outcome of a clicked box from its state `after` the click: an error
@@ -273,22 +311,24 @@ mod tests {
             })
         }
 
-        async fn fill(&self, selector: &str, _: &str) -> Result<CallToolResult, CallToolError> {
+        async fn fill(&self, selector: &str, _: &str) -> Result<Filled, CallToolError> {
             self.calls.borrow_mut().push(format!("fill {selector}"));
-            Ok(CallToolResult::text_content(vec![
-                "Successfully filled".into(),
-            ]))
+            Ok(Filled {
+                done: CallToolResult::text_content(vec!["Successfully filled".into()]),
+                blocked: self.alerts.contains(&selector).then(alert),
+            })
         }
 
-        async fn click(&self, selector: &str) -> Result<CallToolResult, CallToolError> {
+        async fn click(&self, selector: &str) -> Result<Option<Interruption>, CallToolError> {
             self.calls.borrow_mut().push(format!("click {selector}"));
-            let done = "Successfully clicked on element at coordinates (1, 2)";
-            let reply = match self.alerts.contains(&selector) {
-                true => format!("{done}. The page opened a JavaScript alert dialog.\n{{}}"),
-                false => done.to_string(),
-            };
-            Ok(CallToolResult::text_content(vec![reply.into()]))
+            Ok(self.alerts.contains(&selector).then(alert))
         }
+    }
+
+    /// The alert a field's handler opens.
+    fn alert() -> Interruption {
+        let alert = json!({"type": "alert", "message": "Hi"});
+        Interruption::Dialog(crate::handler::dialogs::OpenDialog::from_chrome(&alert))
     }
 
     fn form(fields: &[(&str, &str)]) -> FillFormTool {
@@ -460,12 +500,47 @@ mod tests {
         };
         // When it is checked
         let reply = form(&[("#terms", "true")]).fill_all(&page).await.unwrap();
-        // Then the outcome is the click and its note
+        // Then the outcome is the click, and the reply notes the dialog
         let text = text_of(&reply);
         assert!(
-            text.contains("clicked, state not read; The page opened a JavaScript alert dialog."),
+            text.contains(r#""outcome": "clicked, state not read""#),
             "{text}"
         );
+        assert!(
+            text.contains("\nThe page opened a JavaScript alert dialog (\"Hi\")"),
+            "{text}"
+        );
+        assert!(text.contains(r#""dialog": {"#), "{text}");
+    }
+
+    /// #307: a field after which the page blocked (a dialog its handlers
+    /// opened) ends the form: the last one is noted, and an earlier one
+    /// fails naming the fields left, which are not touched.
+    #[tokio::test]
+    async fn a_dialog_ends_the_form() {
+        // Given a select whose change opens an alert
+        let page = Page {
+            alerts: vec!["#country"],
+            ..Page::default()
+        };
+        // When it is the last field, Then the reply notes the dialog
+        let last = form(&[("#user", "alice"), ("#country", "Malta")]);
+        let text = text_of(&last.fill_all(&page).await.unwrap());
+        assert!(text.starts_with("Filled 2 fields.\n"), "{text}");
+        assert!(
+            text.contains("The page opened a JavaScript alert dialog"),
+            "{text}"
+        );
+        // When fields come after it, Then it fails naming them, untouched
+        page.calls.borrow_mut().clear();
+        let first = form(&[("#country", "Malta"), ("#zip", "1"), ("#city", "x")]);
+        let error = first.fill_all(&page).await.unwrap_err().to_string();
+        assert!(
+            error.starts_with("Stopped after field 1 of 3 ('#country'): the page blocked, so the fields after it were not filled ('#zip', '#city')."),
+            "{error}"
+        );
+        assert!(error.contains(r#""dialog": {"#), "{error}");
+        assert_eq!(*page.calls.borrow(), ["fill #country"]);
     }
 
     /// #215: a box the click removed from the page fails, as its state
@@ -480,23 +555,5 @@ mod tests {
         assert!(kept.contains("the page kept it checked"), "{kept}");
         let gone = outcome(json!({"status": "missing"}), true).unwrap_err();
         assert!(gone.contains("'#t' disappeared after the click"), "{gone}");
-    }
-
-    /// ISSUE-5: a click's note (a dialog it opened) reaches the outcome;
-    /// #215: without a state, which a blocked page does not let read.
-    #[test]
-    fn click_notes_reach_the_outcome() {
-        let reply = CallToolResult::text_content(vec![
-            "Successfully clicked on element '#t' at coordinates (1, 2). The page opened a JavaScript alert dialog (\"Hi\"), which blocks it: call handle_dialog with accept true or false to close it.\n{}".into(),
-        ]);
-        let note = note_of(&reply).unwrap();
-        assert!(
-            note.starts_with("The page opened a JavaScript alert dialog"),
-            "{note}"
-        );
-        let plain = CallToolResult::text_content(vec![
-            "Successfully clicked on element '#t' at coordinates (1, 2)".into(),
-        ]);
-        assert_eq!(note_of(&plain), None);
     }
 }

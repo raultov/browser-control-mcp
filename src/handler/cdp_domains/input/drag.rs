@@ -1,5 +1,6 @@
 use crate::handler::McpHandler;
 use crate::handler::cdp_domains::cdp_target::CdpTarget;
+use crate::handler::interruption::Interruption;
 use rust_mcp_sdk::{
     macros,
     schema::{CallToolError, CallToolRequestParams, CallToolResult},
@@ -45,23 +46,55 @@ pub(crate) fn drag_path(start: (f64, f64), end: (f64, f64)) -> Vec<(f64, f64)> {
         .collect()
 }
 
-/// The reply once the element was dropped; `note` says how, when it was
-/// not real mouse input.
+/// What blocked the page during a drag (a dialog one of its handlers
+/// opened, a pause), and how far the drag got.
+#[derive(Debug)]
+pub(crate) enum DragBlocked {
+    /// Once the drop was sent (the release, or Firefox's replayed drop):
+    /// the drop happened, or happens once the page runs again.
+    Dropped(Interruption),
+    /// Before the drop, the mouse at this point: the rest of the drag was
+    /// not sent.
+    Stopped((f64, f64), Interruption),
+}
+
+/// How a drag went.
+pub(crate) struct Dragged<'a> {
+    pub(crate) start: (f64, f64),
+    pub(crate) end: (f64, f64),
+    /// How it was made, when it was not real mouse input.
+    pub(crate) note: Option<&'a str>,
+    /// What blocked the page meanwhile, if anything.
+    pub(crate) blocked: Option<DragBlocked>,
+}
+
+/// The reply once the element was dropped, with the drag's note, and what
+/// blocked the page noted (the drop happened). A drag the page blocked
+/// before its drop fails saying where it stopped.
 pub(crate) fn dragged_reply(
     args: &DragTool,
-    start: (f64, f64),
-    end: (f64, f64),
-    note: Option<&str>,
-) -> CallToolResult {
+    dragged: Dragged<'_>,
+) -> Result<CallToolResult, CallToolError> {
+    let (start, end) = (dragged.start, dragged.end);
     let mut text = format!(
         "Dragged '{}' onto '{}', from ({}, {}) to ({}, {}).",
         args.from, args.to, start.0, start.1, end.0, end.1
     );
-    if let Some(note) = note {
+    if let Some(note) = dragged.note {
         text.push_str("\nNote: ");
         text.push_str(note);
     }
-    CallToolResult::text_content(vec![text.into()])
+    match dragged.blocked {
+        None => {}
+        Some(DragBlocked::Dropped(blocked)) => text = blocked.appended_to(&text),
+        Some(DragBlocked::Stopped((x, y), blocked)) => {
+            return Err(CallToolError::from_message(blocked.after(&format!(
+                "The drag of '{}' stopped at ({x}, {y}), before its drop on '{}': the page blocked",
+                args.from, args.to
+            ))));
+        }
+    }
+    Ok(CallToolResult::text_content(vec![text.into()]))
 }
 
 impl DragTool {
@@ -120,36 +153,62 @@ impl DragTool {
         args.check_documents(&apart)?;
         let settled = json!({"expression": crate::util::js::ANIMATIONS_DONE, "awaitPromise": true, "returnByValue": true});
         crate::handler::send_or(&target, "Runtime.evaluate", settled, "CDP Error").await?;
-        let start = super::click_element::checked_point(&target, &args.from, "dragged").await?;
+        let reached = super::click_element::checked_point(&target, &args.from, "dragged").await?;
+        let start = reached.point(&args.from, "dragged")?;
         let expression = crate::util::js::drop_point(&args.to);
         let measured = crate::handler::snippet_value(&target, &expression).await?;
         let end = args.drop_point(&measured)?;
-        drag_between(&target, start, end).await?;
-        Ok(dragged_reply(&args, start, end, None))
+        let blocked = drag_between(&target, start, end).await?;
+        let note = None;
+        dragged_reply(
+            &args,
+            Dragged {
+                start,
+                end,
+                note,
+                blocked,
+            },
+        )
     }
 }
 
 /// Presses the left button at `start`, moves along [`drag_path`] with it
 /// held and releases it at `end`: Chrome turns these into pointer events
-/// and, over a `draggable` element, into HTML5 drag and drop.
+/// and, over a `draggable` element, into HTML5 drag and drop. What blocked
+/// the page meanwhile, if anything: the events after it are not sent
+/// (Chrome drops the input sent while a dialog is open).
 async fn drag_between(
     target: &CdpTarget,
     start: (f64, f64),
     end: (f64, f64),
-) -> Result<(), CallToolError> {
+) -> Result<Option<DragBlocked>, CallToolError> {
+    let method = "Input.dispatchMouseEvent";
     let event = |kind: &str, (x, y): (f64, f64), buttons: u8| json!({"type": kind, "x": x, "y": y, "button": "left", "buttons": buttons, "clickCount": 1});
-    let send =
-        |params| crate::handler::send_or(target, "Input.dispatchMouseEvent", params, "CDP Error");
-    send(json!({"type": "mouseMoved", "x": start.0, "y": start.1, "button": "none"})).await?;
-    send(event("mousePressed", start, 1)).await?;
-    // Every move, the first included, comes after a pause.
-    for point in drag_path(start, end) {
-        tokio::time::sleep(DRAG_STEP_PAUSE).await;
-        send(event("mouseMoved", point, 1)).await?;
+    let first = json!({"type": "mouseMoved", "x": start.0, "y": start.1, "button": "none"});
+    // Every move, the first included, comes after a pause, as the release.
+    let held = drag_path(start, end).into_iter();
+    let steps = [
+        (false, first, start),
+        (false, event("mousePressed", start, 1), start),
+    ]
+    .into_iter()
+    .chain(held.map(|point| (true, event("mouseMoved", point, 1), point)))
+    .chain([(true, event("mouseReleased", end, 0), end)]);
+    for (paused, params, at) in steps {
+        if paused {
+            tokio::time::sleep(DRAG_STEP_PAUSE).await;
+        }
+        let released = params["type"] == "mouseReleased";
+        let Err(blocked) = crate::handler::send_unless_blocked(target, method, params).await?
+        else {
+            continue;
+        };
+        return Ok(Some(match released {
+            true => DragBlocked::Dropped(blocked),
+            false => DragBlocked::Stopped(at, blocked),
+        }));
     }
-    tokio::time::sleep(DRAG_STEP_PAUSE).await;
-    send(event("mouseReleased", end, 0)).await?;
-    Ok(())
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -264,6 +323,38 @@ mod tests {
         let expression = checks[0].params["expression"].as_str().unwrap_or_default();
         assert!(expression.contains("ownerDocument !== b.ownerDocument"));
         assert!(mock.commands_named("Input.dispatchMouseEvent").is_empty());
+    }
+
+    /// #307's family: a drag whose drop opened a dialog is done and notes
+    /// it; one the page blocked before its drop (a dragstart handler's
+    /// dialog) fails saying where it stopped.
+    #[test]
+    fn a_dialog_during_a_drag_says_how_far_it_got() {
+        let args: DragTool = serde_json::from_value(json!({"from": "#a", "to": "#b"})).unwrap();
+        let alert = || {
+            let alert = json!({"type": "alert", "message": "drop"});
+            Interruption::Dialog(crate::handler::dialogs::OpenDialog::from_chrome(&alert))
+        };
+        let dragged = |blocked| Dragged {
+            start: (1.0, 2.0),
+            end: (9.0, 8.0),
+            note: None,
+            blocked: Some(blocked),
+        };
+        let reply = dragged_reply(&args, dragged(DragBlocked::Dropped(alert()))).unwrap();
+        assert!(
+            reply_text(&reply).starts_with("Dragged '#a' onto '#b', from (1, 2) to (9, 8). The page opened a JavaScript alert dialog (\"drop\")"),
+            "{}",
+            reply_text(&reply)
+        );
+        let stopped = DragBlocked::Stopped((5.0, 5.0), alert());
+        let error = dragged_reply(&args, dragged(stopped))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.starts_with("The drag of '#a' stopped at (5, 5), before its drop on '#b': the page blocked. The page opened"),
+            "{error}"
+        );
     }
 
     /// ISSUE-30: the path ends on the target, in whole pixels.
