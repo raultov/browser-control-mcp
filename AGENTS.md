@@ -61,7 +61,8 @@ implements the semantic operations with its own protocol.
 8. After every task `make check` must be green before committing, and the
    commit is conditioned on it (`make check && git add <files> && git commit`).
    User-visible change → `CHANGELOG.md` `[Unreleased]` in the same commit;
-   public behaviour change → `README.md` in the same commit. Commits:
+   a change of a tool's contract → `README.md`, a case observed →
+   `docs/BEHAVIOUR.md`, in the same commit (rule 14). Commits:
    `phaseN(FN.x): <summary>`, one per task.
 9. If a spec is wrong about a protocol, an API or a path: fix the spec first,
    then the test, then the code, and log the deviation in the roadmap.
@@ -79,11 +80,16 @@ implements the semantic operations with its own protocol.
     matrix that covers the family (`tests/differential/`): no third patch
     to the same spot. The top-level-await parser, the header allowlist and
     the target matrix each ended a family that patches had not.
-14. **README sentences of a fix.** A sentence a fix adds to the README or a
-    tool description says only what was measured (the browser and the
-    case), or comes with its cell in a matrix on both browsers: the
-    automated tester reads every sentence as a promise, and the issues
-    since #190 mostly quote one (#237 and #238 quoted sentences of rc.6).
+14. **A fix does not write in the README.** The README is the contract:
+    what each tool does for an ordinary call, and its limits. A fix adds a
+    sentence to it only when it changes that; what was measured (the
+    browser, the case, the numbers) and each edge case go to
+    `docs/BEHAVIOUR.md`, under the tool, and to the CHANGELOG. The
+    automated tester reads every README sentence as a promise: of the 43
+    bugs of #264 to #314, 27 quoted one, and 15 of the 20 sentences traced
+    had been added by an earlier fix. A limit is written as a limit
+    ("at most", "not promised"), never as "every", "never" or "on both
+    browsers" unless a matrix holds its cell on both.
 
 ## Architecture
 
@@ -204,14 +210,15 @@ top-level navigation to `data:` URLs: test pages are served on `127.0.0.1`.
    entry in the tool table with its capabilities and flag gate, and a
    description written for the model, which reads every listed tool's
    description on every turn: what the tool does, and what an agent would
-   get wrong from its name and schema alone. Bounds, formats and
-   per-browser details go to the README feature matrix; a browser
+   get wrong from its name and schema alone. Bounds and formats go to the
+   README feature matrix, per-browser details to `docs/BEHAVIOUR.md`; a browser
    difference stays only when it changes what the agent should do next. A
    Chrome-only tool's description ends with `Chrome only (not available
    on Firefox).` (TOL-03). A default tool must fit the CTX-01 budget,
    which is only lowered.
 4. Update `server_info` instructions only for a rule no single tool owns
-   (CTX-02 budgets them), the README feature matrix and CHANGELOG.
+   (CTX-02 budgets them), the README feature matrix (one short row: the
+   contract), `docs/BEHAVIOUR.md` and CHANGELOG.
 
 ## Plans
 

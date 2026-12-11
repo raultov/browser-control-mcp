@@ -27,7 +27,7 @@ from a copy of its code: entries describe the differences from that release.
   click, on Chrome and Firefox: 1 and 6 ms on a page of 100 paragraphs,
   14 and 50 ms on one of 3 000, 130 and 300 ms on one of 20 000; the
   instance's other input actions wait meanwhile. The default tool list
-  went from 19 627 to 19 622 bytes (three descriptions shortened).
+  went from 19 627 to 19 622 bytes (five texts shortened).
 - `mock_route` takes `resource_type`, to narrow a route to one kind of
   request besides its URL glob (#313): `Image`, `Script`, or `Fetch` /
   `XHR`. `{url_pattern: "*", resource_type: "Image", abort: true}` blocks
@@ -43,6 +43,23 @@ from a copy of its code: entries describe the differences from that release.
   `textbox`, a `searchbox`, a `checkbox`...), not only from the native
   `required` (#314). `aria-required="false"`, and a role without it (a
   button), are not marked; a field with both is marked once.
+
+### Changed
+
+- The README states each tool's contract (what it does for an ordinary
+  call, and its limits) and no longer the cases measured: the long notes
+  of 22 rows of the feature matrix, the paragraph on input actions, the
+  list of the checks of `make e2e` and two passages of "Usage concepts"
+  moved, whole, to the new `docs/BEHAVIOUR.md`, and each row links to its
+  notes. The README went from 132 KB to 98 KB, its feature matrix from
+  59 KB to 29 KB. Of the 43 bugs of #264 to #314, 27 quoted a sentence of
+  the README that a rare case broke, and 15 of the 20 sentences traced
+  had been written by an earlier fix. "Reporting issues" says what the
+  notes are: what was observed, on the versions they name, corrected
+  there when it no longer holds. "Scope of the convenience features"
+  gained the outline (`snapshot`) and the audits (`audit_page`,
+  `lighthouse_report`). `AGENTS.md` rule 14 now keeps a fix's
+  measurements out of the README.
 
 ### Fixed
 
