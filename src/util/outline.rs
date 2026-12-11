@@ -23,6 +23,12 @@ use super::js::{RESOLVE, string_literal};
 /// (`find_in_snapshot` searches the whole outline instead).
 pub const SNAPSHOT_MAX_CHARS: usize = 50_000;
 
+/// Most characters of outline `report_changes` compares
+/// ([`changes_read`]): ten snapshots' worth, so the change a click made
+/// on a page too long for one snapshot is still found, and two reads stay
+/// a bounded reply.
+pub const CHANGES_MAX_CHARS: usize = 500_000;
+
 /// Most characters of outline `find_in_snapshot` searches (in the page).
 pub const FIND_MAX_CHARS: usize = 2_000_000;
 
@@ -153,16 +159,17 @@ const selectorOf = el => {
 };
 const snippetOf = el => { const html = el.outerHTML || '', end = html.indexOf('>'); return cut(clean(end > 0 ? html.slice(0, end + 1) : html), 150); };"#;
 
-/// Declares `outline(root, maxDepth, maxChars, maxOptions)`: `{lines,
-/// truncated, foreign}` for `root` (the document, or an element and its
-/// subtree). A native `<select>` combobox lists its options under it, at
-/// most `maxOptions` (its options have no box while it is closed, so the
-/// walk would skip them).
+/// Declares `outline(root, maxDepth, maxChars, maxOptions, noValues)`:
+/// `{lines, truncated, foreign}` for `root` (the document, or an element
+/// and its subtree). A native `<select>` combobox lists its options under
+/// it, at most `maxOptions` (its options have no box while it is closed,
+/// so the walk would skip them). With `noValues` no field's value is read
+/// ([`changes_read`]).
 /// Elements with a role get a ref ([`ELEMENT_HELPERS`], declared before
 /// it). `foreign`
 /// lists the refs of the iframes of another origin it could not read, so
 /// the server can find each frame and outline it there (`handler::frames`).
-const OUTLINE: &str = r#"const outline = (root, maxDepth, maxChars, maxOptions) => {
+const OUTLINE: &str = r#"const outline = (root, maxDepth, maxChars, maxOptions, noValues) => {
     const lines = [], foreign = [];
     let size = 0, truncated = false, pending = '', pendingDepth = 0;
     const shadowOf = node => node.shadowRoot || (typeof __bcm_closed_roots__ !== 'undefined' && __bcm_closed_roots__.get(node));
@@ -382,7 +389,7 @@ const OUTLINE: &str = r#"const outline = (root, maxDepth, maxChars, maxOptions) 
         flush();
         const holder = role === 'clickable' && !!el.querySelector(INTERACTIVE);
         const name = nameOf(el, holder ? 'group' : role) || (MEDIA.has(el.tagName) ? mediaName(el) : '');
-        const value = valueOf(el, role, name), at = lines.length;
+        const value = noValues ? '' : valueOf(el, role, name), at = lines.length;
         const parts = [role];
         if (name) parts.push(JSON.stringify(cut(name, 100)));
         parts.push(...details(el, role, name), '[ref=' + refOf(el) + ']');
@@ -437,6 +444,24 @@ pub fn snapshot(
          if (!root) return {{ status: 'missing' }}; \
          const result = outline(root, {depth}, {max_chars}, {options}); \
          return {{ status: 'ok', url: location.href, title: document.title, text: result.lines.join('\\n'), truncated: result.truncated, foreign: result.foreign, refs: refCount() }}; }})()"
+    )
+}
+
+/// The page's outline as `click_element` and `hover` compare it before and
+/// after the action (`report_changes`, #312): `{same, lines, truncated,
+/// refs}`. The lines are the snapshot's, without the fields' values: they
+/// are never read, so a reply that lists changed lines echoes none (a
+/// page may show what was typed elsewhere). `same`: whether an earlier
+/// read marked this document, which the document a navigation loaded is
+/// not; this read marks it. New refs are numbered above `floor`, as by
+/// [`snapshot`].
+pub fn changes_read(floor: u64) -> String {
+    let helpers = element_helpers(floor);
+    format!(
+        "(() => {{ {helpers} {OUTLINE} const key = Symbol.for('browser-control-mcp.outline-read'); \
+         const same = document[key] === true; document[key] = true; \
+         const result = outline(document, {MAX_DEPTH}, {CHANGES_MAX_CHARS}, {SNAPSHOT_MAX_OPTIONS}, true); \
+         return {{ same, lines: result.lines, truncated: result.truncated, refs: refCount() }}; }})()"
     )
 }
 
@@ -630,6 +655,32 @@ mod tests {
             OUTLINE.contains("flag(draggable(el), 'draggable');"),
             "{OUTLINE}"
         );
+    }
+
+    /// #312: the outline read for `report_changes` reads no field's
+    /// value, marks the document it read, and says whether it was marked.
+    #[test]
+    fn the_changes_read_has_no_values() {
+        let read = changes_read(7);
+        assert!(read.contains("const refFloor = 7;"), "{read}");
+        assert!(
+            read.contains(
+                "const value = noValues ? '' : valueOf(el, role, name), at = lines.length;"
+            ),
+            "{read}"
+        );
+        assert!(
+            read.contains(&format!(
+                "outline(document, {MAX_DEPTH}, {CHANGES_MAX_CHARS}, {SNAPSHOT_MAX_OPTIONS}, true);"
+            )),
+            "{read}"
+        );
+        assert!(
+            read.contains("const same = document[key] === true; document[key] = true;"),
+            "{read}"
+        );
+        // The snapshot still reads them
+        assert!(snapshot(None, None, 100, 0).contains("outline(root, 1000, 100, 25);"));
     }
 
     /// #314: a field is `[required]` from the native `required`, or from

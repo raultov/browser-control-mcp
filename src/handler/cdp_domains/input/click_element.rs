@@ -31,6 +31,8 @@ pub struct ClickElementTool {
     pub click_count: Option<u8>,
     /// Keys held during the click.
     pub modifiers: Option<Vec<Modifier>>,
+    /// Also list the snapshot lines that changed.
+    pub report_changes: Option<bool>,
 }
 
 /// How a click is made: button, clicks in a row, held modifiers.

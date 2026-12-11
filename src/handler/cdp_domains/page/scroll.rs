@@ -24,7 +24,7 @@ pub struct ScrollTool {
     pub pages: Option<f64>,
     /// Element to bring into view (a ref or CSS); overrides x, y and pages.
     pub selector: Option<String>,
-    /// Send a real mouse wheel event instead (x, y as deltas in pixels; default 100 down) at 'selector' or the viewport's centre. Default: false.
+    /// A wheel event instead: x, y are its deltas in pixels (default 100 down), at 'selector' or the viewport's centre. Default: false.
     pub wheel: Option<bool>,
 }
 

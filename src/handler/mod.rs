@@ -1,6 +1,7 @@
 pub(crate) mod arguments;
 pub(crate) mod audit;
 pub mod cdp_domains;
+pub(crate) mod changes;
 pub mod chrome_instance;
 pub(crate) mod css_styles;
 pub(crate) mod debugging;
@@ -2292,7 +2293,7 @@ mod tests {
     /// The most bytes the default tool list may take as `tools/list`
     /// answers it (compact JSON). Lowered with every change that shortens
     /// it, never raised: the curve is in `docs/specs/13-roadmap.md`.
-    const DEFAULT_TOOL_LIST_BUDGET: usize = 19_627;
+    const DEFAULT_TOOL_LIST_BUDGET: usize = 19_622;
 
     /// CTX-01: the default tool list fits its budget.
     #[test]

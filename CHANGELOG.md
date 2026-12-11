@@ -12,6 +12,22 @@ from a copy of its code: entries describe the differences from that release.
 
 ### Added
 
+- `click_element` and `hover` take `report_changes: true` (#312): the
+  reply then lists the `snapshot` lines that changed while the call ran
+  (`+` a new line, with its ref; `-` one that is gone), so a menu that
+  opened or a message that appeared shows without a `snapshot` call. The
+  outline is read before the action and once the page settled, without
+  any field's value, and compared without refs; `none` when nothing
+  changed; past 20 lines or 2 000 characters it points to `snapshot`; not
+  compared when the page navigated, when a dialog or a pause blocks it, or
+  past 500 000 characters of outline. A call that does not ask pays
+  nothing. Measured on Chrome 158 and Firefox 162: a menu a handler
+  inserted, a text a style change revealed, an alert a fetch brought and
+  a tooltip a hover showed are listed on both. The two reads added to a
+  click, on Chrome and Firefox: 1 and 6 ms on a page of 100 paragraphs,
+  14 and 50 ms on one of 3 000, 130 and 300 ms on one of 20 000; the
+  instance's other input actions wait meanwhile. The default tool list
+  went from 19 627 to 19 622 bytes (three descriptions shortened).
 - `mock_route` takes `resource_type`, to narrow a route to one kind of
   request besides its URL glob (#313): `Image`, `Script`, or `Fetch` /
   `XHR`. `{url_pattern: "*", resource_type: "Image", abort: true}` blocks

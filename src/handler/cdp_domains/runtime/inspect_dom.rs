@@ -19,7 +19,7 @@ pub struct InspectDomTool {
     pub query: Option<String>,
     /// Characters before the match, at most 10000. Default: 200.
     pub before: Option<u32>,
-    /// Characters after the match, at most 10000. Default: 200.
+    /// As 'before', after it.
     pub after: Option<u32>,
 }
 

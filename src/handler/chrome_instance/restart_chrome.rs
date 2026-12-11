@@ -17,7 +17,7 @@ pub struct RestartChromeTool {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub proxy_server: Option<String>,
 
-    /// Presets for the new process: WEBGL_SOFTWARE (software WebGL, for GPU-less hosts). Default: none.
+    /// Presets, as open_instance's: WEBGL_SOFTWARE. Default: none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub features: Option<Vec<ChromeFeature>>,
 

@@ -2322,6 +2322,92 @@ mod e2e {
         ]
     }
 
+    /// A box of controls that change the page when clicked (#312): a menu
+    /// inserted, a text revealed by a style, an alert after a fetch, a
+    /// button that does nothing, one that opens a dialog, and a tip shown
+    /// on hover.
+    const CHANGES_PAGE: &str = "const d = document.createElement('div'); d.id = 'c312'; d.innerHTML = '<button id=\"m312\">C312 menu</button><button id=\"r312\">C312 reveal</button><p id=\"t312\" style=\"display:none\">C312 revealed</p><button id=\"f312\">C312 fetch</button><button id=\"n312\">C312 nothing</button><button id=\"a312\">C312 ask</button><div id=\"h312\" style=\"width:90px;height:20px\">C312 hover</div><p id=\"p312\" hidden>C312 tip</p>'; document.body.append(d); \
+        const on = (id, f) => document.getElementById(id).addEventListener('click', f); \
+        on('m312', () => { const m = document.createElement('ul'); m.setAttribute('role', 'menu'); m.innerHTML = '<li role=\"menuitem\">C312 rename</li>'; d.append(m); }); \
+        on('r312', () => { document.getElementById('t312').style.display = 'block'; }); \
+        on('f312', () => fetch(location.href).then(() => { const p = document.createElement('p'); p.setAttribute('role', 'alert'); p.textContent = 'C312 loaded'; d.append(p); })); \
+        on('a312', () => alert('C312 sure?')); \
+        document.getElementById('h312').addEventListener('mouseover', () => { document.getElementById('p312').hidden = false; }); 1";
+
+    /// An action on an element: the step, the tool, the element, and what
+    /// the reply must hold.
+    type Action = (&'static str, &'static str, &'static str, &'static str);
+
+    /// The actions of [`changes_steps`] on [`CHANGES_PAGE`].
+    const CHANGES_CASES: [Action; 6] = [
+        (
+            "#312 a menu the click inserted",
+            "click_element",
+            "#m312",
+            "- menuitem \"C312 rename\" [ref=",
+        ),
+        (
+            "#312 a text a style revealed",
+            "click_element",
+            "#r312",
+            "- text: C312 revealed",
+        ),
+        (
+            "#312 an alert a fetch brought",
+            "click_element",
+            "#f312",
+            "- text: C312 loaded",
+        ),
+        (
+            "#312 nothing changed is said",
+            "click_element",
+            "#n312",
+            "Outline changes observed during this call: none.",
+        ),
+        (
+            "#312 a hover's changes too",
+            "hover",
+            "#h312",
+            "- text: C312 tip",
+        ),
+        (
+            "#312 a dialog leaves nothing to compare",
+            "click_element",
+            "#a312",
+            "Outline changes observed during this call: not compared, the page does not answer",
+        ),
+    ];
+
+    /// #312: with `report_changes`, a click's reply lists the outline
+    /// lines that changed during the call: a menu its handler inserted, a
+    /// text a style change revealed, an alert a fetch brought; `none` when
+    /// nothing changed; a hover's too; and it says the outlines were not
+    /// compared when the click opened a dialog.
+    fn changes_steps(instance: &str) -> Vec<Step> {
+        let i = json!(instance);
+        let run = |expression: &str| json!({"instance_id": i, "expression": expression});
+        let built: Step = ("#312 a changing page", "evaluate_js", run(CHANGES_PAGE), "");
+        let acted = CHANGES_CASES
+            .into_iter()
+            .map(|(name, tool, selector, held)| {
+                let args = json!({"instance_id": i, "selector": selector, "report_changes": true});
+                (name, tool, args, held)
+            });
+        let accept = json!({"instance_id": i, "accept": true});
+        let closed: Step = (
+            "#312 close the dialog",
+            "handle_dialog",
+            accept,
+            "Dialog accepted.",
+        );
+        let gone = run("document.getElementById('c312').remove(); 1");
+        let removed: Step = ("#312 remove them", "evaluate_js", gone, "");
+        std::iter::once(built)
+            .chain(acted)
+            .chain([closed, removed])
+            .collect()
+    }
+
     /// ISSUE-5: one fill_form call fills a text field, checks a box and
     /// fills a field inside the iframe.
     fn form_steps(instance: &str) -> Vec<Step> {
@@ -5315,6 +5401,7 @@ mod e2e {
             snapshot_steps("e2e"),
             table_steps("e2e"),
             settle_steps("e2e"),
+            changes_steps("e2e"),
             rich_editor_steps("e2e"),
             label_steps("e2e"),
             clickable_steps("e2e"),
@@ -5535,6 +5622,7 @@ mod e2e {
             snapshot_steps("default"),
             table_steps("default"),
             settle_steps("default"),
+            changes_steps("default"),
             rich_editor_steps("default"),
             label_steps("default"),
             clickable_steps("default"),

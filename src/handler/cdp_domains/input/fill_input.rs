@@ -23,7 +23,7 @@ pub struct FillInputTool {
     pub selector: String,
     /// Text to type, or a `<select>` option's value or label (`<select multiple>`: one per line, exactly those selected).
     pub text: String,
-    /// Type the text at the end of the current content instead of replacing it. Default: false.
+    /// Type after the current content instead of replacing it. Default: false.
     pub append: Option<bool>,
 }
 

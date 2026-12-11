@@ -515,6 +515,20 @@ async fn dispatch(
     if !INPUT_TOOLS.contains(&params.name.as_str()) {
         return run(&entry, browser, params, handler).await;
     }
+    act(&entry, browser, params, handler).await
+}
+
+/// Runs an input tool (`entry`), holding the instance's mouse and keyboard
+/// ([`input_turn`]) until its page settled: refused while the page is
+/// paused, on a page shown to itself when it is hidden (Chrome), and
+/// answering how the page reacted ([`settled`]) and, when asked, the
+/// outline lines that changed (#312).
+async fn act(
+    entry: &ToolEntry,
+    browser: BrowserKind,
+    params: CallToolRequestParams,
+    handler: &McpHandler,
+) -> Result<CallToolResult, CallToolError> {
     let _turn = input_turn(handler, browser, &target_args(&params)).await;
     if let Some(paused) = paused_target(handler, browser, &params).await {
         return Err(CallToolError::from_message(debugging::paused_input(
@@ -524,14 +538,25 @@ async fn dispatch(
     }
     let shown = shown_while_input(handler, browser, &target_args(&params)).await;
     let before = network_before(handler, browser, target_args(&params)).await;
+    // The outline before the action, for a call that asks what changed:
+    // read with the instance's input held, as the one after.
+    let watch = super::changes::watch(handler, browser, &params).await;
     // The error as text: the tool error type is not `Send`, and the page
     // is hidden again whatever the outcome.
-    let ran = run(&entry, browser, params, handler)
+    let ran = run(entry, browser, params, handler)
         .await
         .map_err(|e| e.to_string());
     let outcome = match (ran, before) {
         (Ok(result), Some(before)) => Ok(settled(handler, before, result).await),
         (ran, _) => ran,
+    };
+    let outcome = match (outcome, watch) {
+        (Ok(mut result), Some(watch)) => {
+            let changes = watch.changes(handler, browser).await;
+            append_notes(&mut result, None, std::iter::once(changes));
+            Ok(result)
+        }
+        (outcome, _) => outcome,
     };
     if let Some(shown) = shown {
         shown.hide();
@@ -1836,6 +1861,66 @@ The page reacted (the DOM changed) and settled after ",
             };
             assert_eq!(sent, wanted, "{state}");
         }
+    }
+
+    /// What kind of evaluation a recorded command is, for the order tests.
+    fn step_of(
+        command: &cdp_browser_lite::test_support::mock_devtools::RecordedCommand,
+    ) -> Option<&'static str> {
+        let expression = command.params["expression"].to_string();
+        match command.method.as_str() {
+            "Input.dispatchMouseEvent" => Some("mouse"),
+            "Runtime.evaluate" if expression.contains("outline-read") => Some("outline"),
+            "Runtime.evaluate" if expression.contains("MutationObserver") => Some("watch"),
+            _ => None,
+        }
+    }
+
+    /// #312 (Chrome): a click that asks for the changes reads the outline
+    /// before the mouse moves and once the page settled, and its reply
+    /// lists the lines that differ after its own notes; a click that does
+    /// not ask reads no outline.
+    #[tokio::test]
+    async fn a_click_asking_for_the_changes_lists_them() {
+        use crate::handler::cdp_domains::tests::{mock_handler, reply_text, spawn_recording_mock};
+        // Given a page whose outline gains a menu between two reads
+        let mock = spawn_recording_mock().await;
+        let reads = std::sync::atomic::AtomicUsize::new(0);
+        mock.respond_with("Runtime.evaluate", move |params| {
+            if !params["expression"].to_string().contains("outline-read") {
+                return page_reacting(params, 1);
+            }
+            let read = reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut lines = vec!["- button \"Menu\" [ref=e1]"];
+            lines.extend((read % 2 == 1).then_some("- menu \"Options\" [ref=e2]"));
+            let value =
+                serde_json::json!({"same": true, "lines": lines, "truncated": false, "refs": 2});
+            serde_json::json!({"result": {"result": {"type": "object", "value": value}}})
+        });
+        let handler = mock_handler(mock.http_port);
+        // When it is clicked asking for the changes
+        let args = serde_json::json!({"selector": "#b", "report_changes": true});
+        let reply = call(&handler, params("click_element", args)).await.unwrap();
+        // Then the reply ends with the new line, after the page's reaction
+        let text = reply_text(&reply);
+        assert!(
+            text.ends_with("Outline changes observed during this call (+ new, - gone):\n+ - menu \"Options\" [ref=e2]"),
+            "{text}"
+        );
+        assert!(text.contains("The page reacted"), "{text}");
+        // And the outline was read before the mouse moved and after the watch
+        let steps: Vec<&str> = mock.commands().iter().filter_map(step_of).collect();
+        assert_eq!(steps.first(), Some(&"outline"), "{steps:?}");
+        assert_eq!(&steps[steps.len() - 2..], ["watch", "outline"], "{steps:?}");
+        // And a click that does not ask reads none
+        mock.clear_commands();
+        let plain = serde_json::json!({"selector": "#b"});
+        let reply = call(&handler, params("click_element", plain))
+            .await
+            .unwrap();
+        assert!(!reply_text(&reply).contains("Outline changes"));
+        let steps: Vec<&str> = mock.commands().iter().filter_map(step_of).collect();
+        assert!(!steps.contains(&"outline"), "{steps:?}");
     }
 
     /// ISSUE-65 (Chrome): a handler that pauses in the debugger after an

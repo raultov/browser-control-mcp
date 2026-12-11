@@ -24,6 +24,8 @@ pub struct HoverTool {
     pub x: Option<i32>,
     /// With x.
     pub y: Option<i32>,
+    /// As click_element's.
+    pub report_changes: Option<bool>,
 }
 
 impl HoverTool {

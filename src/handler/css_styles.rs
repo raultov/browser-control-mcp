@@ -748,7 +748,7 @@ pub(crate) fn sheet_lookup(element: &str, samples: &[SheetSample]) -> String {
 
 #[macros::mcp_tool(
     name = "get_css_styles",
-    description = "Explains why an element looks as it does: the CSS rules matching it, highest priority first, each with its stylesheet location and its declarations marked important, invalid or overridden, then the computed values. Options add inherited and browser rules or narrow to some properties.",
+    description = "Explains why an element looks as it does: the CSS rules matching it, highest priority first, each with its stylesheet location and its declarations marked important, invalid or overridden, then the computed values.",
     read_only_hint = true
 )]
 #[derive(Debug, ::serde::Deserialize, ::serde::Serialize, macros::JsonSchema)]
