@@ -22,6 +22,11 @@ from a copy of its code: entries describe the differences from that release.
   them. `route_type_matrix.py` adds six cells of worker loads, holding
   both browsers to what they do (`importScripts` and a worker's `fetch()`
   are taken on both).
+- `set_breakpoint`'s description said a `url` without a scheme, with no
+  such script loaded, bound on Chrome to the first such script that
+  loads; Chrome binds it to each one, as it does any `urlRegex`
+  breakpoint (#320: `/x/late.js` and then `/y/late.js` both paused). The
+  description now says so.
 
 ### Fixed
 

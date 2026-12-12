@@ -238,7 +238,7 @@ Values that cannot be handed over: An invalid `Date` has no JSON form (`"descrip
 - `condition` pauses only when the expression is truthy
 - `log` makes a logpoint (its value goes to the console as `logpoint <url>:<line>: <value>`, and it never pauses; with `condition`, only when it holds), both as the breakpoint's condition
 - a `url` without a scheme (`app.js`, `js/app.js`) names the loaded script whose URL ends with it (several: refused, naming them)
-- with none loaded, Chrome binds it to the first such script that loads (`urlRegex`) and Firefox refuses it
+- with none loaded, Chrome binds it to each such script that loads, as it does with a `urlRegex` (measured on Chrome 158: `late.js` set before any script loaded paused in `/x/late.js`, then in `/y/late.js` loaded after it, #320), and Firefox refuses it
 - Firefox: by URL only (no `script_id` / `script_hash`), and it also binds in the scripts of the tab's dedicated and service workers and pauses them (`call_stack`, `evaluate_on_call_frame`, the steps and `resume` act on the paused worker; `pause_on_exceptions` covers them too)
 - Chrome pauses no worker
 

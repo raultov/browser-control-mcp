@@ -12,7 +12,7 @@ use tokio::sync::Mutex;
 
 #[macros::mcp_tool(
     name = "set_breakpoint",
-    description = "Sets a breakpoint at a 0-based line of a script, by url (on Chrome also by script id or hash from search_scripts). A url without a scheme ('app.js') names the loaded script ending with it (several: fails naming them; none: Chrome binds to the first such script that loads, Firefox fails). 'condition' pauses only when it is truthy; 'log' makes a logpoint that writes to the console (get_console_logs, 'logpoint <url>:<line>:') instead of pausing. Returns {breakpoint_id, url, line_number, column_number, resolved}; resolved is false until a matching script loads. A line without code fails. The page's own debugger statements pause only while the tab has a breakpoint. Firefox: by url only.",
+    description = "Sets a breakpoint at a 0-based line of a script, by url (on Chrome also by script id or hash from search_scripts). A url without a scheme ('app.js') names the loaded script ending with it (several: fails naming them; none: Chrome binds to each such script that loads, Firefox fails). 'condition' pauses only when it is truthy; 'log' makes a logpoint that writes to the console (get_console_logs, 'logpoint <url>:<line>:') instead of pausing. Returns {breakpoint_id, url, line_number, column_number, resolved}; resolved is false until a matching script loads. A line without code fails. The page's own debugger statements pause only while the tab has a breakpoint. Firefox: by url only.",
     destructive_hint = false
 )]
 #[derive(Debug, ::serde::Deserialize, ::serde::Serialize, macros::JsonSchema)]
@@ -129,8 +129,9 @@ impl SetBreakpointTool {
     }
 
     /// A relative `url` made the loaded script's that ends with it; with
-    /// none loaded, the `urlRegex` that matches the first one to load
-    /// (ISSUE-87). Several are refused.
+    /// none loaded, the `urlRegex` that matches each one that loads
+    /// (ISSUE-87; Chrome binds a `urlRegex` breakpoint to every script it
+    /// matches, #320). Several are refused.
     fn resolve_url(&mut self, state: &DebuggerState) -> Result<Option<String>, CallToolError> {
         let Some(url) = self.url.clone().filter(|_| self.script_id.is_none()) else {
             return Ok(None);
