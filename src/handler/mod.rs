@@ -217,6 +217,23 @@ pub struct NetworkRequest {
     /// session (a popup's, #141) is not a redirect hop.
     #[serde(skip)]
     pub sent_at: Option<f64>,
+    /// Who made it: the page, or the browser for itself (see [`MadeBy`]).
+    #[serde(skip)]
+    pub made_by: MadeBy,
+}
+
+/// Who made a request.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MadeBy {
+    /// The page (its document, scripts, elements, workers).
+    #[default]
+    Page,
+    /// The browser, for itself: the page's favicon, which it asks for once
+    /// the page loaded, so a click right after a navigation counted it and
+    /// waited for it. Chrome calls it `Other` with an initiator `other`;
+    /// Firefox gives it the destination `image` and no `initiatorType`
+    /// (measured on Chrome 158 and Firefox 162).
+    Browser,
 }
 
 /// What Chrome's `Network.dataReceived` reported of a response's body.
@@ -883,13 +900,15 @@ impl NetworkState {
             .collect()
     }
 
-    /// The requests not in `known`: `(how many, how many still loading)`.
+    /// The requests not in `known`, the browser's own left out: `(how
+    /// many, how many still loading)`.
     pub(crate) fn new_since(&self, known: &std::collections::HashSet<String>) -> (usize, usize) {
         let new = self
             .navigations
             .iter()
             .flat_map(|bucket| bucket.requests.iter())
             .filter(|(id, _)| !known.contains(*id));
+        let new = new.filter(|(_, request)| request.made_by == MadeBy::Page);
         new.fold((0, 0), |(seen, loading), (_, request)| {
             let open = !request.finished && !request.received.arrived && request.error.is_none();
             (seen + 1, loading + usize::from(open))

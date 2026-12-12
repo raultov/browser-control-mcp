@@ -269,7 +269,13 @@ response whose body all arrived counts as finished: Chrome never says one
 the page does not read finished when it is not to be stored
 (`Cache-Control: no-store`), and only its `Content-Length` tells; one of
 those sent in chunks, without it, holds the wait to its 1 s on Chrome
-(measured on Chrome 158; Firefox 162 settles in about 130 ms).
+(measured on Chrome 158; Firefox 162 settles in about 130 ms). The
+browser's own requests are not the action's: its favicon, which it asks
+for once a page loaded (Chrome calls it `Other`, with an initiator
+`other`; Firefox gives it the destination `image` and no initiator type),
+is neither counted nor waited for, though `get_network_logs` lists it
+(on Firefox a click right after a navigation counted it in 3 of 8 tries,
+and waited 130 to 260 ms for it).
 These actions share the instance's mouse and keyboard: sent at once, they
 run one after another, in the order they came, each with its own wait. An
 action nothing reacts to costs those 50 ms and keeps its reply; otherwise

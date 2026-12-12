@@ -312,6 +312,24 @@ mod tests {
         assert!(!requests_done(&network, &known, soon).await);
     }
 
+    /// The browser's own request (its favicon, which it asks for once the
+    /// page loaded) is not the action's: it is neither counted nor waited
+    /// for (a click right after a navigation on Firefox counted it, and
+    /// waited 130 to 260 ms).
+    #[test]
+    fn the_browsers_own_requests_are_not_the_actions() {
+        // Given a favicon request that started after the action, loading
+        let mut state = NetworkState::default();
+        let known = state.known_ids();
+        let favicon = NetworkRequest {
+            made_by: crate::handler::MadeBy::Browser,
+            ..request("http://a/favicon.ico")
+        };
+        state.insert_request("fav".into(), favicon);
+        // Then the action started none
+        assert_eq!(state.new_since(&known), (0, 0));
+    }
+
     /// The page is read from the server, its own timers aside (a hidden
     /// page's wait 1 s, and a watch that waited with one made every input
     /// action on a Firefox tab in the background take 1 s): a page whose

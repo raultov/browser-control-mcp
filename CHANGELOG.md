@@ -44,6 +44,12 @@ from a copy of its code: entries describe the differences from that release.
   nothing reacts, as in front. `background_matrix.py` adds the seven
   actions one after another on a tab 3 s in the background, each within
   600 ms; 1.7.0 failed 7 on Firefox and 2 on Chrome.
+- An input action right after a navigation could count the browser's
+  favicon request among its own and wait for it: on Firefox 162, 3 clicks
+  of 8 said `The page reacted (1 request(s))` and waited 130 to 260 ms.
+  The browser's own requests (Chrome: `Other` with an initiator `other`;
+  Firefox: destination `image` without an initiator type) are no longer
+  the action's; `get_network_logs` still lists them.
 - `cookies` (#316, #317):
   - Chrome: `delete` of a Partitioned (CHIPS) cookie said it was deleted,
     but Chrome kept it and the page still sent it: `Network.deleteCookies`

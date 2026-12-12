@@ -83,6 +83,7 @@ fn on_request(st: &mut NetworkState, request_id: &str, params: &serde_json::Valu
             // Known from the request on: one never answered has its type too.
             resource_type: str_field(params, "type").map(str::to_string),
             sent_at,
+            made_by: made_by(params),
             ..Default::default()
         },
     );
@@ -105,6 +106,19 @@ fn on_response(st: &mut NetworkState, request_id: &str, params: &serde_json::Val
         req.resource_type = Some(kind.to_string());
     }
     st.apply_extra_headers(request_id);
+}
+
+/// Who made the request of a `Network.requestWillBeSent` (`params`): the
+/// browser for one it calls `Other` with an initiator `other` (the favicon).
+fn made_by(params: &serde_json::Value) -> crate::handler::MadeBy {
+    let initiator = params.pointer("/initiator/type");
+    match (
+        str_field(params, "type"),
+        initiator.and_then(serde_json::Value::as_str),
+    ) {
+        (Some("Other"), Some("other")) => crate::handler::MadeBy::Browser,
+        _ => crate::handler::MadeBy::Page,
+    }
 }
 
 /// Records a CDP `Response`'s status and headers on `req`.
@@ -385,6 +399,29 @@ mod tests {
         assert_eq!(req.url, "https://example.com/api");
         assert_eq!(req.method, "POST");
         assert_eq!(req.request_post_data.as_deref(), Some("{\"foo\": \"bar\"}"));
+    }
+
+    /// Chrome's favicon request (`Other`, initiator `other`, as Chrome 158
+    /// sends it) is the browser's own, which an input action does not
+    /// wait for; an image the page loads, or a document, is not.
+    #[tokio::test]
+    async fn the_favicon_is_the_browsers_own_request() {
+        let state = Arc::new(Mutex::new(NetworkState::default()));
+        let sent = |id: &str, url: &str, kind: &str| {
+            let request = json!({"url": url, "method": "GET", "headers": {}});
+            let params = json!({"requestId": id, "request": request, "type": kind, "initiator": {"type": "other"}});
+            make_event("Network.requestWillBeSent", params)
+        };
+        for (id, url, kind) in [
+            ("1", "http://a/favicon.ico", "Other"),
+            ("2", "http://a/img.png", "Image"),
+            ("3", "http://a/", "Document"),
+        ] {
+            process_network_event(&sent(id, url, kind), &state).await;
+        }
+        let all = state.lock().await.iter_all();
+        let own = |id: &str| all.get(id).unwrap().made_by == crate::handler::MadeBy::Browser;
+        assert_eq!((own("1"), own("2"), own("3")), (true, false, false));
     }
 
     #[tokio::test]

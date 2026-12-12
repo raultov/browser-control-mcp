@@ -679,6 +679,16 @@ pub(crate) fn resource_type(request: &Value) -> Option<String> {
     Some(chrome.to_string())
 }
 
+/// Who made `request`: the browser for an image no element of the page
+/// asked for (no `initiatorType`), its favicon.
+fn made_by(request: &Value) -> crate::handler::MadeBy {
+    let initiator = opt_string(request, "initiatorType").filter(|kind| !kind.is_empty());
+    match (opt_string(request, "destination").as_deref(), initiator) {
+        (Some("image"), None) => crate::handler::MadeBy::Browser,
+        _ => crate::handler::MadeBy::Page,
+    }
+}
+
 /// Whether a request that carries a navigation is that navigation's
 /// document. Firefox 161 also gives the request of an `<object>` or an
 /// `<embed>` the navigation of the page it is in (#247), by its
@@ -710,6 +720,7 @@ pub(crate) fn on_network(method: &str, params: &Value, network: &mut crate::hand
                 resource_type: resource_type(request),
                 request_headers: headers(request.get("headers")),
                 has_request_body: request.get("bodySize").and_then(Value::as_u64) > Some(0),
+                made_by: made_by(request),
                 ..Default::default()
             },
         );
@@ -1322,6 +1333,26 @@ mod tests {
         assert_eq!(kind("F"), (Some("Fetch".into()), true));
         assert_eq!(kind("X"), (Some("XHR".into()), false));
         assert_eq!(kind("B"), (None, true));
+    }
+
+    /// Firefox's favicon request (destination `image`, no `initiatorType`,
+    /// as Firefox 162 sends it) is the browser's own, which an input action
+    /// does not wait for; an image an element loads (`img`, `css`) is not.
+    #[test]
+    fn the_favicon_is_the_browsers_own_request() {
+        let mut network = crate::handler::NetworkState::default();
+        for (id, initiator) in [("F", Value::Null), ("I", json!("img")), ("C", json!("css"))] {
+            let request = json!({"request": id, "url": "http://a/x", "method": "GET", "headers": [], "destination": "image", "initiatorType": initiator});
+            on_network(
+                "network.beforeRequestSent",
+                &json!({"request": request}),
+                &mut network,
+            );
+        }
+        let mut own = |id: &str| {
+            network.find_request_mut(id).unwrap().made_by == crate::handler::MadeBy::Browser
+        };
+        assert_eq!((own("F"), own("I"), own("C")), (true, false, false));
     }
 
     /// A Firefox request's type is named as Chrome names the same request
