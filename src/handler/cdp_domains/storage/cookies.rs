@@ -94,6 +94,9 @@ pub(crate) struct Cookie {
     pub(crate) http_only: bool,
     pub(crate) secure: bool,
     pub(crate) same_site: Option<String>,
+    /// Chrome's `partitionKey` of a Partitioned (CHIPS) cookie, which
+    /// `Network.deleteCookies` needs to name it (#316).
+    pub(crate) partition_key: Option<Value>,
 }
 
 impl Cookie {
@@ -110,6 +113,7 @@ impl Cookie {
             http_only: raw["httpOnly"].as_bool().unwrap_or(false),
             secure: raw["secure"].as_bool().unwrap_or(false),
             same_site: raw["sameSite"].as_str().map(str::to_string),
+            partition_key: raw.get("partitionKey").filter(|k| !k.is_null()).cloned(),
         }
     }
 
@@ -139,6 +143,7 @@ impl Cookie {
             http_only: raw["httpOnly"].as_bool().unwrap_or(false),
             secure: raw["secure"].as_bool().unwrap_or(false),
             same_site,
+            partition_key: None,
         }
     }
 
@@ -262,6 +267,7 @@ impl CookiesTool {
             http_only: self.http_only.unwrap_or(false),
             secure: self.secure.unwrap_or(false),
             same_site: self.same_site.map(|s| s.name().to_string()),
+            partition_key: None,
         }
     }
 
@@ -284,8 +290,7 @@ impl CookiesTool {
             CookieAction::Delete => {
                 let found = chrome_cookies(&target, &args, &url).await?;
                 for cookie in &found {
-                    let params =
-                        json!({"name": cookie.name, "domain": cookie.domain, "path": cookie.path});
+                    let params = chrome_delete(cookie);
                     crate::handler::send_or(&target, "Network.deleteCookies", params, "CDP Error")
                         .await?;
                 }
@@ -293,6 +298,17 @@ impl CookiesTool {
             }
         }
     }
+}
+
+/// `Network.deleteCookies`' params for `cookie`: without its partition
+/// key, Chrome deletes only the unpartitioned cookie of that name, domain
+/// and path, and keeps a Partitioned one (#316).
+fn chrome_delete(cookie: &Cookie) -> Value {
+    let mut params = json!({"name": cookie.name, "domain": cookie.domain, "path": cookie.path});
+    if let Some(key) = &cookie.partition_key {
+        params["partitionKey"] = key.clone();
+    }
+    params
 }
 
 /// The cookies `args` select on Chrome: those sent to `url`
@@ -414,6 +430,7 @@ mod tests {
             http_only: true,
             secure,
             same_site: Some("Lax".into()),
+            partition_key: None,
         }
     }
 
@@ -557,6 +574,48 @@ mod tests {
         assert_eq!(
             (sent["url"].clone(), sent["path"].clone()),
             (json!("https://example.com/a"), json!("/"))
+        );
+    }
+
+    /// #316 (Chrome): delete names a Partitioned (CHIPS) cookie with the
+    /// partition key Chrome reported, which `Network.deleteCookies` needs
+    /// to remove it; an unpartitioned cookie is named without one.
+    #[tokio::test]
+    async fn chrome_deletes_a_partitioned_cookie_by_its_partition_key() {
+        // Given a page with a Partitioned cookie and an unpartitioned one
+        let mock = crate::handler::cdp_domains::tests::spawn_recording_mock().await;
+        mock.respond_with(
+            "Runtime.evaluate",
+            |_| json!({"result": {"result": {"type": "string", "value": "http://127.0.0.1:8080/"}}}),
+        );
+        let key = json!({"topLevelSite": "http://127.0.0.1", "hasCrossSiteAncestor": false});
+        let chip = json!({"name": "chip", "value": "1", "domain": "127.0.0.1", "path": "/", "secure": true, "sameSite": "None", "partitionKey": key});
+        let plain = json!({"name": "plain", "value": "2", "domain": "127.0.0.1", "path": "/"});
+        mock.respond_with(
+            "Network.getCookies",
+            move |_| json!({"cookies": [chip.clone(), plain.clone()]}),
+        );
+        mock.respond_with("Network.deleteCookies", |_| json!({}));
+        let handler = crate::handler::cdp_domains::tests::mock_handler(mock.http_port);
+        // When both are deleted
+        let call = crate::handler::cdp_domains::tests::call("cookies", json!({"action": "delete"}));
+        let reply = CookiesTool::handle(call, &handler).await.unwrap();
+        // Then the Partitioned one is named with its key, the other without
+        let sent: Vec<Value> = mock
+            .commands_named("Network.deleteCookies")
+            .into_iter()
+            .map(|c| c.params)
+            .collect();
+        assert_eq!(
+            sent,
+            vec![
+                json!({"name": "chip", "domain": "127.0.0.1", "path": "/", "partitionKey": key}),
+                json!({"name": "plain", "domain": "127.0.0.1", "path": "/"}),
+            ]
+        );
+        assert_eq!(
+            crate::handler::cdp_domains::tests::reply_text(&reply),
+            "Deleted 2 cookie(s): chip (127.0.0.1), plain (127.0.0.1)."
         );
     }
 }

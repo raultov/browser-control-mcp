@@ -145,6 +145,13 @@ server only when a sentence of the README is broken too (see the README's
 
 Values that cannot be handed over: An invalid `Date` has no JSON form (`"description": "Invalid Date"` on Chrome; Firefox cannot hand one over, returned or thrown: the call fails saying so, and to return it as text or as a number). A revoked `Proxy`, which throws on any use, cannot be returned on either browser: Chrome reads its `then` as `await` does, and Firefox's serialiser fails on it, so the call fails with that `TypeError` (Firefox's says the value could not be handed over); inside a returned object or array, `JSON.stringify` throws on it, and the value is described with what it threw.
 
+## cookies
+
+- `cookie_matrix.py`: a cookie the page's script sets, one a header sets (with a path, a `Domain`, `Max-Age`, `Secure`, `HttpOnly`, `SameSite=None`, `Partitioned`) is listed by `get`, replaced by a `set` of its name, path and attributes (the page then sends only the new value), and removed by `delete` (the page sends none): 26 cells, on Chrome 158 and Firefox 162
+- Chrome: a Partitioned (CHIPS) cookie is deleted with the partition key Chrome reports for it (`Network.deleteCookies` without it kept the cookie, #316)
+- Firefox: `set` writes to the tab's user context without the page's origin, where the page's own cookies are (`storage.setCookie` in the tab's partition, which names the origin too, added a second cookie of the same name, domain and path, and the page sent both, #317)
+- `set` makes an unpartitioned cookie on both browsers: a Partitioned cookie of the same name is another cookie, and both are sent
+
 ## get_console_logs
 
 - one line per message, oldest first (by the browser's timestamps, whichever target logged it): `[level] text @ url:line` (lines from 1), objects and arrays previewed as the console shows them (`{n: 1}`, `[1, 2, 3]`), repeats in a row folded (`[x3]`), uncaught errors marked with up to 5 stack lines indented (an unhandled rejection `Uncaught (in promise) …`; Firefox: with its debugger port), a thrown value that is not an error printed as the console prints it (`Uncaught str`, `Uncaught 42`, `Uncaught {a: 1}`; Firefox words it `uncaught exception: str`)
@@ -330,6 +337,12 @@ element of a root must not be, and
 (`Image`, `Script`, `Fetch` or `XHR`) must fail the loads of that kind
 alone, counting each, let another kind fall through to an older route,
 and refuse a kind that is not offered, and
+`cookie_matrix.py`: a cookie of each kind (set by the page's script, by
+a header, with a path, a `Domain`, `Max-Age`, `Secure`, `HttpOnly`,
+`SameSite=None`, `Partitioned`) must be listed by `cookies` `get`,
+replaced by a `set` (the page then sends only the new value) and gone
+after a `delete`, as the page's own requests show (1.7.0 failed the
+Partitioned delete on Chrome, #316, and every `set` on Firefox, #317), and
 `cascade_matrix.py`: each way the cascade orders two declarations
 (specificity, a later layer, unlayered rules over a layer, `!important`
 in an earlier layer, in a layer over unlayered rules, in a nested or an

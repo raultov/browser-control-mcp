@@ -85,7 +85,8 @@ status=$?
 # background, must answer within 2 s naming it, succeed when its effect
 # happened and fail saying what was not done (dialog_matrix.py),
 # a mock_route narrowed to a kind of request must take that kind alone
-# (route_type_matrix.py),
+# (route_type_matrix.py), cookies must list, replace and delete each kind
+# of cookie as the page's own requests show (cookie_matrix.py),
 # wait_for must see a shown text wherever it is, and no hidden one
 # (wait_text_matrix.py),
 # get_css_styles must leave unmarked the declaration whose value the
@@ -117,6 +118,7 @@ for check in "fuzz_tla.py:top-level await" "ws_matrix.py:WebSocket closes" "targ
     "tree_matrix.py:places of the tree" \
     "wait_text_matrix.py:wait_for text" \
     "route_type_matrix.py:typed routes" \
+    "cookie_matrix.py:cookie kinds" \
     "headers.py:header redaction" "secrets.py:secret masking"; do
   for browser in chrome firefox; do
     read -r -a script <<< "${check%%:*}"

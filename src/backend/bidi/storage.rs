@@ -51,6 +51,20 @@ fn partition(tab: &Tab) -> Value {
     json!({"type": "context", "context": tab.context_id()})
 }
 
+/// The partition `set` writes to: the tab's user context alone, where the
+/// page's own cookies are. A tab's partition names its origin too, and
+/// Firefox 162 sets a cookie there apart from the page's cookie of the
+/// same name, domain and path: the page then sent both (#317).
+async fn unpartitioned(tab: &Tab) -> Result<Value, CallToolError> {
+    let params = json!({"root": tab.context_id(), "maxDepth": 0});
+    let tree = page::command(tab, "browsingContext.getTree", params).await?;
+    let user_context = tree
+        .pointer("/contexts/0/userContext")
+        .and_then(Value::as_str)
+        .unwrap_or("default");
+    Ok(json!({"type": "storageKey", "userContext": user_context}))
+}
+
 /// Every cookie of the tab's partition.
 async fn all_cookies(tab: &Tab) -> Result<Vec<Cookie>, CallToolError> {
     let params = json!({"partition": partition(tab)});
@@ -77,7 +91,7 @@ async fn set_cookie(tab: &Tab, cookie: &Cookie) -> Result<(), CallToolError> {
     if let Some(expires) = cookie.expires {
         wire["expiry"] = json!(expires.max(0.0) as u64);
     }
-    let params = json!({"cookie": wire, "partition": partition(tab)});
+    let params = json!({"cookie": wire, "partition": unpartitioned(tab).await?});
     page::command(tab, "storage.setCookie", params).await?;
     Ok(())
 }
@@ -115,6 +129,9 @@ mod tests {
             .respond_with("storage.setCookie", |_| json!({"partitionKey": {}}));
         mock.bidi()
             .respond_with("storage.deleteCookies", |_| json!({"partitionKey": {}}));
+        mock.bidi().respond_with("browsingContext.getTree", |_| {
+            json!({"contexts": [{"context": "c", "url": "https://example.com/", "children": [], "userContext": "u-2"}]})
+        });
         let handler = ts::handler(&mock);
         let call = |args| ts::call("cookies", args);
         // When get, set and delete run
@@ -146,6 +163,36 @@ mod tests {
             ts::text(&deleted),
             "Deleted 1 cookie(s): sid (.example.com)."
         );
+        ts::stop(&handler).await;
+    }
+
+    /// #317 (Firefox): set writes to the tab's user context without the
+    /// page's origin, where the page's own cookies are, so a cookie of the
+    /// same name, domain and path is replaced; get and delete keep the
+    /// tab's partition, which lists both.
+    #[tokio::test]
+    async fn set_replaces_the_pages_cookie_of_the_same_name() {
+        // Given a tab in user context u-2
+        let mock = MockFirefox::start(false).await.unwrap();
+        mock.bidi().respond_with("script.evaluate", |_| {
+            evaluate_success(json!({"type": "string", "value": "http://127.0.0.1:8080/"}))
+        });
+        mock.bidi().respond_with("browsingContext.getTree", |_| {
+            json!({"contexts": [{"context": "c", "url": "http://127.0.0.1:8080/", "children": [], "userContext": "u-2"}]})
+        });
+        mock.bidi()
+            .respond_with("storage.setCookie", |_| json!({"partitionKey": {}}));
+        let handler = ts::handler(&mock);
+        // When a cookie is set
+        let set = json!({"action": "set", "name": "c1", "value": "new"});
+        cookies(ts::call("cookies", set), &handler).await.unwrap();
+        // Then it goes to the user context's partition, without an origin
+        let sent = &mock.bidi().commands_named("storage.setCookie")[0].params;
+        assert_eq!(
+            sent["partition"],
+            json!({"type": "storageKey", "userContext": "u-2"})
+        );
+        assert_eq!(sent["cookie"]["domain"], "127.0.0.1");
         ts::stop(&handler).await;
     }
 }

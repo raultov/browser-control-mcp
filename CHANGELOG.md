@@ -8,6 +8,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 `browser-control-mcp` is the successor of `chrome-debug-mcp` 1.5.6 and starts
 from a copy of its code: entries describe the differences from that release.
 
+## [Unreleased]
+
+### Fixed
+
+- `cookies` (#316, #317):
+  - Chrome: `delete` of a Partitioned (CHIPS) cookie said it was deleted,
+    but Chrome kept it and the page still sent it: `Network.deleteCookies`
+    is now given the cookie's partition key.
+  - Firefox: `set` of a cookie the page already had added a second one
+    of the same name, domain and path, and the page sent both (`c1=old;
+    c1=new`): the cookie went to the tab's partition, which names the
+    page's origin, and the page's own cookies are not there. It now goes
+    to the tab's user context, and replaces the page's cookie.
+  - The new `tests/differential/cookie_matrix.py` (in `make e2e`) checks
+    `get`, `set` and `delete` on nine kinds of cookie (set by the page's
+    script, by a header, with a path, a `Domain`, `Max-Age`, `Secure`,
+    `HttpOnly`, `SameSite=None`, `Partitioned`) against what the page's
+    requests send: 26 cells per browser, all pass; 1.7.0 failed 1 on
+    Chrome and 8 on Firefox.
+
 ## [1.7.0] - 2026-12-12
 
 The issues filed against 1.6.0 (#305 to #314), and the causes behind the
