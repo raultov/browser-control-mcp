@@ -1,0 +1,10 @@
+{
+ "number": 277,
+ "title": "evaluate_js description: \"the last statement is the value\" does not hold for a terminal if/else",
+ "family": "other",
+ "command": [
+  "repro_eval_last_statement.py"
+ ],
+ "bug_regex": "BUG: evaluate_js does not return the last statement's value",
+ "exit_on_bug": true
+}

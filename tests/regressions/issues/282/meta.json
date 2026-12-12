@@ -1,0 +1,11 @@
+{
+ "number": 282,
+ "title": "pause_on_exceptions 'uncaught' on Firefox does not pause on an unhandled promise rejection",
+ "family": "other",
+ "command": [
+  "repro_ff_poe_rejection.py",
+  "firefox"
+ ],
+ "bug_regex": "BUG: no pause on the unhandled rejection",
+ "exit_on_bug": true
+}

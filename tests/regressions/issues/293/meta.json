@@ -1,0 +1,10 @@
+{
+ "number": 293,
+ "title": "handle_dialog on Firefox: accepting a beforeunload from history back says no navigation committed",
+ "family": "other",
+ "command": [
+  "repro_bu_back_ff.py"
+ ],
+ "bug_regex": "BUG: handle_dialog did not name the URL reached",
+ "exit_on_bug": true
+}

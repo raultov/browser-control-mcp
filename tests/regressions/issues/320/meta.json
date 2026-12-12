@@ -1,0 +1,10 @@
+{
+ "number": 320,
+ "title": "set_breakpoint with a scheme-less url on Chrome pauses in every matching script that loads, not only the first",
+ "family": "other",
+ "command": [
+  "repro_suffix_bp.py"
+ ],
+ "bug_regex": "BUG: the breakpoint also paused in the second script that loaded",
+ "exit_on_bug": true
+}

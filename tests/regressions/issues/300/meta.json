@@ -1,0 +1,11 @@
+{
+ "number": 300,
+ "title": "get_issues clear on Firefox brings back console messages that get_console_logs clear removed",
+ "family": "other",
+ "command": [
+  "repro_issues_clear_console.py",
+  "firefox"
+ ],
+ "bug_regex": "after get_issues clear: [1-9]\\d* console message",
+ "exit_on_bug": true
+}

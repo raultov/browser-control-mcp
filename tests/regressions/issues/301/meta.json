@@ -1,0 +1,11 @@
+{
+ "number": 301,
+ "title": "get_network_logs request_id: on Firefox a POST's request body is gone once the page navigated, Chrome keeps it",
+ "family": "other",
+ "command": [
+  "repro_ff_postdata.py",
+  "firefox"
+ ],
+ "bug_regex": "after navigation: None",
+ "exit_on_bug": true
+}

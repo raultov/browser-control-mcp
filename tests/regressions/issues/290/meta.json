@@ -1,0 +1,11 @@
+{
+ "number": 290,
+ "title": "audit_page: slotted text on a dark background painted in the shadow root is listed as low contrast",
+ "family": "other",
+ "command": [
+  "repro_audit_slot_contrast.py",
+  "chrome"
+ ],
+ "bug_regex": "BUG: slotted white text on a black shadow layer",
+ "exit_on_bug": true
+}

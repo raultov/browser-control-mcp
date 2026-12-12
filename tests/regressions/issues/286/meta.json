@@ -1,0 +1,11 @@
+{
+ "number": 286,
+ "title": "audit_page: an image or button in the shadow root of an aria-hidden or inert host is listed as failing",
+ "family": "other",
+ "command": [
+  "repro_audit_shadow_hidden.py",
+  "chrome"
+ ],
+ "bug_regex": "shadow img under aria-hidden listed: True",
+ "exit_on_bug": true
+}

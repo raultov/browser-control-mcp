@@ -1,0 +1,11 @@
+{
+ "number": 319,
+ "title": "mock_route resource_type 'Script' on Chrome misses a Worker's script, which Firefox blocks",
+ "family": "other",
+ "command": [
+  "repro_route_worker_script.py",
+  "chrome"
+ ],
+ "bug_regex": "worker outcome: worker-ran",
+ "exit_on_bug": true
+}

@@ -1,0 +1,11 @@
+{
+ "number": 298,
+ "title": "click_element and hover on a background Chrome tab (tab_id) take 5-7 s to answer",
+ "family": "other",
+ "command": [
+  "repro_bg_click_slow.py",
+  "chrome"
+ ],
+ "bug_regex": "click on background tab tab-\\d+ took \\d{4,} ms",
+ "exit_on_bug": true
+}

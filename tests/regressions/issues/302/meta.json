@@ -1,0 +1,11 @@
+{
+ "number": 302,
+ "title": "navigate history back on Chrome from a failed first navigation moves to about:blank with a raw CDP error",
+ "family": "other",
+ "command": [
+  "repro_errpage_back.py",
+  "chrome"
+ ],
+ "bug_regex": "location.href after back: about:blank",
+ "exit_on_bug": true
+}

@@ -1,0 +1,10 @@
+{
+ "number": 304,
+ "title": "README: on an attached Chrome, get_network_logs after a first get_console_logs does not say earlier requests were missed",
+ "family": "other",
+ "command": [
+  "repro_attach_note.py"
+ ],
+ "bug_regex": "get_network_logs \\(second call\\): 0 request\\(s\\)",
+ "exit_on_bug": true
+}

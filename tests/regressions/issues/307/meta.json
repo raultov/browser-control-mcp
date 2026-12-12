@@ -1,0 +1,11 @@
+{
+ "number": 307,
+ "title": "fill_input reports an error when the field's change opens a dialog, although the value was set",
+ "family": "other",
+ "command": [
+  "repro_fill_dialog.py",
+  "chrome"
+ ],
+ "bug_regex": "BUG: fill_input reports an error for a selection that happened",
+ "exit_on_bug": true
+}

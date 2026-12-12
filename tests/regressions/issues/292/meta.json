@@ -1,0 +1,11 @@
+{
+ "number": 292,
+ "title": "get_issues on Firefox loses an issue once the page logs 1000 more console messages",
+ "family": "other",
+ "command": [
+  "repro_issues_evicted_ff.py",
+  "firefox"
+ ],
+ "bug_regex": "BUG: the CSP issue is gone",
+ "exit_on_bug": true
+}

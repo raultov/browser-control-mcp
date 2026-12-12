@@ -1,0 +1,11 @@
+{
+ "number": 317,
+ "title": "cookies set on Firefox adds a second cookie instead of replacing the page's cookie of the same name and path",
+ "family": "other",
+ "command": [
+  "repro_cookie_set_dup.py",
+  "firefox"
+ ],
+ "bug_regex": "document.cookie after set: 'c1=old; c1=new'",
+ "exit_on_bug": true
+}

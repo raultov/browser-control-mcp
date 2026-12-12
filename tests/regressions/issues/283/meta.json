@@ -1,0 +1,11 @@
+{
+ "number": 283,
+ "title": "step_out on Firefox: after 'paused: false' from the outermost frame, the next evaluate_js pauses at line 0",
+ "family": "other",
+ "command": [
+  "repro_ff_stepout.py",
+  "firefox"
+ ],
+ "bug_regex": "BUG: evaluate_js paused after step_out answered paused false",
+ "exit_on_bug": true
+}

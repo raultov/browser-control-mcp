@@ -1,0 +1,10 @@
+{
+ "number": 279,
+ "title": "README: a `var` beside a top-level const or return is said to stay global, but is gone after the call",
+ "family": "other",
+ "command": [
+  "repro_eval_var_global.py"
+ ],
+ "bug_regex": "BUG: a var declared beside a top-level const did not stay global",
+ "exit_on_bug": true
+}

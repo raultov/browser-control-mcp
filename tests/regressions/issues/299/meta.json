@@ -1,0 +1,11 @@
+{
+ "number": 299,
+ "title": "click_element on Chrome waits 1 s and says still changing for a click that fires an unread no-store fetch",
+ "family": "other",
+ "command": [
+  "repro_unread_fetch_settle.py",
+  "chrome"
+ ],
+ "bug_regex": "The page was still changing after 1\\d{3} ms",
+ "exit_on_bug": true
+}

@@ -6,7 +6,8 @@ scratch directory holding its files, `tests` and `README.md` (links to this
 repository's) and `target/release/browser-control-mcp` (a link to the binary under test),
 so its relative paths work unchanged. Its bug is back when its output
 matches the issue's regular expression, or when it exits with a code other
-than 0 and the issue says it exits with 1 while the bug is present. A
+than 0 and the issue says it exits with 1 while the bug is present; when the
+issue says both, a script that exits with 0 passes, whatever it printed. A
 reproduction that does not finish in time fails too.
 
 Usage (from the repository root):
@@ -78,6 +79,14 @@ CHANGED_BY_DESIGN = {
          "and the script wants it kept",
     282: "Firefox's debugger has no pause for a promise rejected without a throw (documented: the README, the "
          "description and the reply say so), and the script wants a pause on Promise.reject()",
+    309: "the full_page limit is 16 384 CSS pixels per side (documented: the README said image pixels), and at "
+         "a device pixel ratio of 2 the script's 18 100-pixel image of a 9 050 px page is complete, with no note",
+    310: "a listener added with addEventListener cannot be seen from the page's script on either browser "
+         "(documented as a limit; a handler set as a property gives a ref), and the script wants one",
+    319: "on Chrome a worker's own script is of no kind a route takes: Chrome's Fetch domain calls it Other "
+         "(documented as a limit; tests/differential/route_type_matrix.py holds it), and the script wants it blocked",
+    320: "on Chrome a scheme-less url with no script loaded binds to each script that ends with it, as any urlRegex "
+         "breakpoint does (documented: the description said the first), and the script wants one pause",
     257: "a revoked Proxy cannot be returned: Chrome reads its `then` as `await` does and Firefox's serialiser "
          "fails on it, so the call fails with that TypeError (documented; tests/differential/value_matrix.py "
          "skips that cell, saying why, and checks one inside an object, an array, a Map and a Set)",
@@ -137,6 +146,12 @@ def run_one(directory, info, binary, timeout):
         output = done.stdout
         matched = re.search(info["bug_regex"], output, re.M)
         failed_exit = info["exit_on_bug"] and done.returncode != 0
+        # An issue saying the script exits with 1 and prints the expression
+        # while the bug is present names both: a script that exits with 0
+        # says the bug is gone, though its output still matches an
+        # expression written loosely (#304's matches with the note too).
+        if matched and info["exit_on_bug"] and done.returncode == 0:
+            matched = None
         elapsed = time.time() - started
         if matched or failed_exit:
             why = ("matches %r" % matched.group(0)[:80]) if matched else "exit code %d" % done.returncode

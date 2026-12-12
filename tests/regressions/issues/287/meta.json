@@ -1,0 +1,11 @@
+{
+ "number": 287,
+ "title": "click_element x,y on Firefox: a point over an iframe of another origin clicks the top document, not the frame",
+ "family": "other",
+ "command": [
+  "repro_point_click_xorigin_frame.py",
+  "firefox"
+ ],
+ "bug_regex": "cross origin iframe:.*top-document click",
+ "exit_on_bug": true
+}

@@ -1,0 +1,11 @@
+{
+ "number": 310,
+ "title": "README: snapshot gives no ref to an element made clickable by a click handler set from script",
+ "family": "other",
+ "command": [
+  "repro_snapshot_handler.py",
+  "chrome"
+ ],
+ "bug_regex": "BUG: clickable elements with a working click handler have no ref",
+ "exit_on_bug": true
+}

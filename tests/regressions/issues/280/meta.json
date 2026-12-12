@@ -1,0 +1,10 @@
+{
+ "number": 280,
+ "title": "evaluate_js on Firefox: a top-level function named performance or String is reported as a navigation",
+ "family": "other",
+ "command": [
+  "repro_ff_hoist.py"
+ ],
+ "bug_regex": "BUG: false navigation reported",
+ "exit_on_bug": true
+}

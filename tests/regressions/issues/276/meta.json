@@ -1,0 +1,12 @@
+{
+ "number": 276,
+ "title": "evaluate_js (Firefox): a form submitted while the code awaits gives \"no result after 10 s\", not a navigation",
+ "family": "other",
+ "command": [
+  "repro_eval_form_nav_ff.py",
+  "--browser",
+  "firefox"
+ ],
+ "bug_regex": "BUG: a form submission while the code awaits is not reported as a navigation",
+ "exit_on_bug": true
+}

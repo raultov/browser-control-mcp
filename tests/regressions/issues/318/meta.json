@@ -1,0 +1,11 @@
+{
+ "number": 318,
+ "title": "get_css_styles: no shorthand note for border-color/border-top-color, inset/top, gap/row-gap, font/line-height",
+ "family": "other",
+ "command": [
+  "repro_css_shorthand_note.py",
+  "chrome"
+ ],
+ "bug_regex": "border-color \\+ border-top-color declared: note MISSING",
+ "exit_on_bug": true
+}

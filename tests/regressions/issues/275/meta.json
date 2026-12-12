@@ -1,0 +1,10 @@
+{
+ "number": 275,
+ "title": "evaluate_js (Chrome): a long await fails \"Could not find object with given id\" if another call runs meanwhile",
+ "family": "other",
+ "command": [
+  "repro_eval_long_await_lost.py"
+ ],
+ "bug_regex": "BUG: the long evaluate_js lost its value after a quick evaluate_js ran meanwhile",
+ "exit_on_bug": true
+}

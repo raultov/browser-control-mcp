@@ -1,0 +1,11 @@
+{
+ "number": 316,
+ "title": "cookies delete on Chrome reports a Partitioned (CHIPS) cookie deleted but the browser keeps sending it",
+ "family": "other",
+ "command": [
+  "repro_chips_delete.py",
+  "chrome"
+ ],
+ "bug_regex": "sent after delete: 'chip=1'",
+ "exit_on_bug": true
+}

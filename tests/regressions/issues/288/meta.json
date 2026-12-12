@@ -1,0 +1,11 @@
+{
+ "number": 288,
+ "title": "get_issues on Firefox: get_console_logs clear also erases the issues get_issues listed",
+ "family": "other",
+ "command": [
+  "repro_issues_console_clear.py",
+  "firefox"
+ ],
+ "bug_regex": "BUG: get_console_logs clear removed the issue",
+ "exit_on_bug": true
+}

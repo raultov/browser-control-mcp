@@ -1,0 +1,11 @@
+{
+ "number": 305,
+ "title": "click_element on a background Chrome tab answers after 10 s when the click opens an alert",
+ "family": "other",
+ "command": [
+  "repro_bg_alert.py",
+  "chrome"
+ ],
+ "bug_regex": "BUG: a click opening an alert on a background tab took \\d+ ms",
+ "exit_on_bug": true
+}

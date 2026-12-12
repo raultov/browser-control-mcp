@@ -1,0 +1,11 @@
+{
+ "number": 306,
+ "title": "emulate reset on one Chrome tab revokes the geolocation another tab was given",
+ "family": "other",
+ "command": [
+  "repro_geo_reset_other_tab.py",
+  "chrome"
+ ],
+ "bug_regex": "BUG: resetting one tab's emulation removed another tab's geolocation",
+ "exit_on_bug": true
+}

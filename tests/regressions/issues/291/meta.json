@@ -1,0 +1,11 @@
+{
+ "number": 291,
+ "title": "click_element x,y on Firefox: a frame of another origin inside a shadow root does not get the click",
+ "family": "other",
+ "command": [
+  "repro_ff_click_shadow_frame.py",
+  "firefox"
+ ],
+ "bug_regex": "BUG: the click over the frame in a shadow root",
+ "exit_on_bug": true
+}

@@ -1,0 +1,11 @@
+{
+ "number": 309,
+ "title": "README: capture_screenshot full_page is not \"at most 16 384 px per side\" at a device pixel ratio over 1",
+ "family": "other",
+ "command": [
+  "repro_fullpage_dpr2.py",
+  "chrome"
+ ],
+ "bug_regex": "BUG: full_page image is over 16 384 px on a side, with no note",
+ "exit_on_bug": true
+}

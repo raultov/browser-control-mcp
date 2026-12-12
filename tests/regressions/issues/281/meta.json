@@ -1,0 +1,11 @@
+{
+ "number": 281,
+ "title": "evaluate_js on Firefox: history.back() while the code awaits answers 'no result after 10 s', not 'navigated'",
+ "family": "other",
+ "command": [
+  "repro_ff_back.py",
+  "firefox"
+ ],
+ "bug_regex": "BUG: no navigation reported",
+ "exit_on_bug": true
+}

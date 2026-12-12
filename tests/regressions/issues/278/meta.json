@@ -1,0 +1,10 @@
+{
+ "number": 278,
+ "title": "get_network_logs: a chunked response body over 2 MB gets no response_body_omitted (Chrome fetches it)",
+ "family": "other",
+ "command": [
+  "repro_chunked_body_omitted.py"
+ ],
+ "bug_regex": "BUG: a chunked body of 2500000 bytes has no response_body_omitted",
+ "exit_on_bug": true
+}

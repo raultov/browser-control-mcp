@@ -1,0 +1,10 @@
+{
+ "number": 295,
+ "title": "reload on Chrome reports 'Page reloaded.' for a page that now asks for HTTP authentication",
+ "family": "other",
+ "command": [
+  "repro_reload_auth.py"
+ ],
+ "bug_regex": "BUG: reload onto a 401 page",
+ "exit_on_bug": true
+}

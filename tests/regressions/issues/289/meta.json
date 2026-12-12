@@ -1,0 +1,11 @@
+{
+ "number": 289,
+ "title": "step_out on Chrome: after 'paused: false', the next evaluate_js pauses while another breakpoint is set",
+ "family": "other",
+ "command": [
+  "repro_step_out_rearmed.py",
+  "chrome"
+ ],
+ "bug_regex": "BUG: after step_out answered paused: false, the next evaluate_js paused",
+ "exit_on_bug": true
+}

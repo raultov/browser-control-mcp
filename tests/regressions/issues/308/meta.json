@@ -1,0 +1,11 @@
+{
+ "number": 308,
+ "title": "get_css_styles: an !important declaration in an earlier @layer is marked overridden although it is the one applied",
+ "family": "other",
+ "command": [
+  "repro_css_layers.py",
+  "chrome"
+ ],
+ "bug_regex": "BUG: the applied declaration is marked overridden",
+ "exit_on_bug": true
+}

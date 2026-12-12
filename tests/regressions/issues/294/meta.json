@@ -1,0 +1,11 @@
+{
+ "number": 294,
+ "title": "navigate history back on Chrome fails 'Not attached to an active page' after a failed navigation",
+ "family": "other",
+ "command": [
+  "repro_back_after_failed_nav.py",
+  "chrome"
+ ],
+ "bug_regex": "BUG: navigate history back after a failed navigation",
+ "exit_on_bug": true
+}

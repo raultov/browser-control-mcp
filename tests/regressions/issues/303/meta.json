@@ -1,0 +1,11 @@
+{
+ "number": 303,
+ "title": "navigate on Chrome fails on a loaded 401 with a Bearer challenge; Firefox loads it",
+ "family": "other",
+ "command": [
+  "repro_bearer401.py",
+  "chrome"
+ ],
+ "bug_regex": "navigate isError=True: Navigation failed: the page asks for HTTP authentication \\(Bearer",
+ "exit_on_bug": true
+}

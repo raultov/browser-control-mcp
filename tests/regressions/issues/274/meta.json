@@ -1,0 +1,10 @@
+{
+ "number": 274,
+ "title": "close_tab (Chrome): close_tab calls sent at once for one tab all report success, naming the same closed tab",
+ "family": "other",
+ "command": [
+  "repro_close_tab_twice.py"
+ ],
+ "bug_regex": "BUG: two close_tab calls both report closing the same tab",
+ "exit_on_bug": true
+}

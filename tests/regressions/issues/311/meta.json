@@ -1,0 +1,11 @@
+{
+ "number": 311,
+ "title": "wait_for: text that is a direct text node of an open shadow root is never seen, the wait times out",
+ "family": "other",
+ "command": [
+  "repro_wait_shadow_text.py",
+  "chrome"
+ ],
+ "bug_regex": "BUG: wait_for does not see text",
+ "exit_on_bug": true
+}
