@@ -8,7 +8,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 `browser-control-mcp` is the successor of `chrome-debug-mcp` 1.5.6 and starts
 from a copy of its code: entries describe the differences from that release.
 
-## [Unreleased]
+## [1.7.0] - 2026-12-12
+
+The issues filed against 1.6.0 (#305 to #314), and the causes behind the
+issues filed since 1.0.0. New: `click_element` and `hover` list the
+outline lines that changed while they ran (`report_changes`),
+`mock_route` narrows a route to a kind of request (`resource_type`), and
+`snapshot` marks a field with `aria-required="true"` as `[required]`. An
+input action whose handler opens a dialog answers at once what it did,
+also on a tab in the background, and on Chrome a command the page must
+answer is no longer sent while a dialog is open. `get_css_styles` ranks
+`!important` declarations by layer and says what its `overridden` mark
+does not compare. `wait_for` sees a text node of a shadow root, and the
+snippets that read the page's tree share one walk. The README now states
+each tool's contract, and the new `docs/BEHAVIOUR.md` the cases measured.
+New test matrices: `dialog_matrix.py`, `cascade_matrix.py`,
+`wait_text_matrix.py`, `route_type_matrix.py` and `tree_matrix.py`.
 
 ### Added
 
