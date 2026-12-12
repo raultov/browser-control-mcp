@@ -4,7 +4,15 @@
 //! later (a fetch, then a DOM update), so a read right after the action saw
 //! the old state. The page is settled once its DOM stayed unchanged for
 //! [`QUIET`] and the requests the action started finished, at most [`MAX`];
-//! an action nothing reacts to costs [`QUIET`] and adds nothing to the reply.
+//! an action nothing reacts to costs about [`QUIET`] and adds nothing to the
+//! reply.
+//!
+//! The server keeps the time, not the page: a `MutationObserver` counts the
+//! DOM's changes ([`WATCH`]) and the server reads it every [`READ_EVERY`]
+//! ([`READ`]). A hidden page's timers wait 1 s (a tab in the background:
+//! Firefox 162 always, Chrome 158 unless shown to itself), and a watch that
+//! waited with the page's own timer made every input action on a tab in the
+//! background take 1 s on Firefox.
 
 use crate::handler::NetworkState;
 use crate::handler::cdp_domains::cdp_target::CdpTarget;
@@ -24,9 +32,29 @@ pub(crate) const MAX: Duration = Duration::from_millis(1000);
 /// How often the requests an action started are checked.
 const POLL: Duration = Duration::from_millis(20);
 
+/// How often the page's DOM watch is read.
+const READ_EVERY: Duration = Duration::from_millis(10);
+
 /// How many times the page may not answer the watch (its document was
 /// being replaced) before it is given up.
 const MAX_MISSES: u32 = 3;
+
+/// Starts counting the page's DOM changes (style changes, often
+/// animations, left out), in place of an earlier watch; the observer
+/// stops by itself after 5 s, when no read comes any more.
+pub(crate) const WATCH: &str = "(() => { const key = Symbol.for('browser-control-mcp.settle'); \
+    if (window[key]) window[key].observer.disconnect(); \
+    const state = { mutations: 0, last: performance.now() }; \
+    state.observer = new MutationObserver(records => { for (const r of records) if (r.attributeName !== 'style') { state.mutations++; state.last = performance.now(); } }); \
+    state.observer.observe(document, { subtree: true, childList: true, attributes: true, characterData: true }); \
+    setTimeout(() => state.observer.disconnect(), 5000); \
+    window[key] = state; return true; })()";
+
+/// What [`WATCH`] counted: `{mutations, quiet_ms}` (the changes so far, and
+/// the time since the last one or since the watch began), or `null` on a
+/// document it is not watching (the page navigated).
+pub(crate) const READ: &str = "(() => { const state = window[Symbol.for('browser-control-mcp.settle')]; \
+    return state ? { mutations: state.mutations, quiet_ms: performance.now() - state.last } : null; })()";
 
 /// The page an action ran on, to watch it settle.
 pub(crate) enum Page {
@@ -36,11 +64,11 @@ pub(crate) enum Page {
     Firefox(bidi_browser_lite::Tab),
 }
 
-/// What the page's DOM did while it was watched (the snippet's answer).
+/// What [`READ`] answered.
 #[derive(Debug, Default, PartialEq, serde::Deserialize)]
-struct Quiet {
+struct Counted {
     mutations: u64,
-    settled: bool,
+    quiet_ms: f64,
 }
 
 /// How the page reacted to an action.
@@ -80,40 +108,58 @@ impl Reaction {
     }
 }
 
-/// The snippet that watches the DOM until it stays unchanged for `quiet`
-/// (at most `max`): `{mutations, settled}`.
-fn quiet_js(quiet: Duration, max: Duration) -> String {
-    let (quiet, max) = (quiet.as_millis(), max.as_millis());
-    format!(
-        "new Promise(resolve => {{ const quiet = {quiet}, max = {max}, start = performance.now(); let last = start, mutations = 0; \
-         const observer = new MutationObserver(records => {{ for (const r of records) if (r.attributeName !== 'style') {{ mutations++; last = performance.now(); }} }}); \
-         observer.observe(document, {{ subtree: true, childList: true, attributes: true, characterData: true }}); \
-         const check = () => {{ const now = performance.now(), settled = now - last >= quiet; \
-         if (settled || now - start >= max) {{ observer.disconnect(); resolve({{ mutations, settled }}); }} \
-         else setTimeout(check, Math.min(quiet - (now - last), max - (now - start)) + 1); }}; \
-         setTimeout(check, Math.min(quiet, max)); }})"
-    )
-}
-
 impl Page {
-    /// Watches the DOM for at most `max`; `None` when the page did not
-    /// answer (it navigated away, or a dialog blocks it).
-    async fn quiet(&self, max: Duration) -> Option<Quiet> {
-        let expression = quiet_js(QUIET, max);
-        let value = match self {
+    /// The value of `expression` in the page; `None` when it did not answer
+    /// (it navigated away, or a dialog blocks it).
+    async fn value(&self, expression: &str) -> Option<serde_json::Value> {
+        match self {
             Self::Chrome(target) => {
-                let params =
-                    json!({"expression": expression, "awaitPromise": true, "returnByValue": true});
+                let params = json!({"expression": expression, "returnByValue": true});
                 let reply = target.send_raw_command("Runtime.evaluate", params).await;
                 // Errors are dropped at once: the tool error type is not `Send`.
                 let result = reply.ok()?.result.unwrap_or_default();
-                crate::handler::snippet_outcome(result).ok()?
+                crate::handler::snippet_outcome(result).ok()
             }
-            Self::Firefox(tab) => crate::backend::bidi::page::evaluate(tab, &expression)
+            Self::Firefox(tab) => crate::backend::bidi::page::evaluate(tab, expression)
                 .await
-                .ok()?,
-        };
-        serde_json::from_value(value).ok()
+                .ok(),
+        }
+    }
+
+    /// Starts counting the DOM's changes ([`WATCH`]); whether it answered.
+    async fn watch(&self) -> bool {
+        self.value(WATCH).await == Some(json!(true))
+    }
+
+    /// What the watch counted ([`READ`]); `None` when the page did not
+    /// answer, or holds no watch (a new document).
+    async fn read(&self) -> Option<Counted> {
+        serde_json::from_value(self.value(READ).await?).ok()
+    }
+}
+
+/// Reads the watch until the DOM stayed unchanged for [`QUIET`] since
+/// `since` (the round began), or `deadline` passed: whether it did. Keeps
+/// the changes counted in `mutations`; `None` when the page stopped
+/// answering. Each read waits what is left of [`QUIET`], at least
+/// [`READ_EVERY`]: a page nothing changes is read twice.
+async fn dom_quiet(
+    page: &Page,
+    since: Instant,
+    deadline: Instant,
+    mutations: &mut u64,
+) -> Option<bool> {
+    loop {
+        let counted = page.read().await?;
+        *mutations = counted.mutations;
+        let page_quiet = Duration::from_secs_f64(counted.quiet_ms.max(0.0) / 1000.0);
+        let quiet = page_quiet.min(since.elapsed());
+        let now = Instant::now();
+        if quiet >= QUIET || now >= deadline {
+            return Some(quiet >= QUIET);
+        }
+        let wait = QUIET.saturating_sub(quiet).max(READ_EVERY);
+        tokio::time::sleep(wait.min(deadline - now)).await;
     }
 }
 
@@ -128,12 +174,24 @@ pub(crate) async fn settle(
     let deadline = start + MAX;
     let mut reaction = Reaction::default();
     let mut misses = 0;
+    // The changes counted on the documents the page left, and on this one.
+    let (mut earlier, mut counted) = (0, 0);
+    let mut watching = false;
+    let mut round = start;
     // The DOM settles, then the requests the action started finish (and
     // their answers change the DOM again): rounds until a quiet one.
     loop {
-        let budget = deadline.saturating_duration_since(Instant::now());
-        let Some(quiet) = page.quiet(budget).await else {
+        if !watching {
+            round = Instant::now();
+            watching = page.watch().await;
+        }
+        let quiet = match watching {
+            true => dom_quiet(page, round, deadline, &mut counted).await,
+            false => None,
+        };
+        let Some(quiet) = quiet else {
             // A navigation replaced the document: watch the new one.
+            (watching, earlier, counted) = (false, earlier + counted, 0);
             misses += 1;
             if misses > MAX_MISSES || Instant::now() >= deadline {
                 return None;
@@ -141,16 +199,17 @@ pub(crate) async fn settle(
             tokio::time::sleep(POLL).await;
             continue;
         };
-        reaction.mutations += quiet.mutations;
+        reaction.mutations = earlier + counted;
         let before = reaction.requests;
         let (seen, loading) = network.lock().await.new_since(known);
         reaction.requests = seen;
-        reaction.settled = quiet.settled && seen == before && loading == 0;
-        let more = quiet.settled && !reaction.settled;
+        reaction.settled = quiet && seen == before && loading == 0;
+        let more = quiet && !reaction.settled;
         if !more || !requests_done(network, known, deadline).await {
             reaction.waited_ms = elapsed_ms(start);
             return Some(reaction);
         }
+        round = Instant::now();
     }
 }
 
@@ -253,12 +312,64 @@ mod tests {
         assert!(!requests_done(&network, &known, soon).await);
     }
 
-    /// ISSUE-21: the snippet ignores style changes (animations), so a
-    /// page that animates still settles.
+    /// The page is read from the server, its own timers aside (a hidden
+    /// page's wait 1 s, and a watch that waited with one made every input
+    /// action on a Firefox tab in the background take 1 s): a page whose
+    /// DOM changes for a while settles once it stayed unchanged for
+    /// [`QUIET`], and one that replaced its document is watched again, its
+    /// changes added to the first document's.
+    #[tokio::test]
+    async fn the_server_reads_the_watch_until_the_dom_is_quiet() {
+        use crate::handler::cdp_domains::tests::{mock_handler, spawn_recording_mock};
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        // Given a page whose DOM changes until the fourth read, which finds
+        // a new document, quiet from then on
+        let mock = spawn_recording_mock().await;
+        let reads = AtomicUsize::new(0);
+        mock.respond_with("Runtime.evaluate", move |params| {
+            let value = match params["expression"].as_str().unwrap_or_default() {
+                WATCH => json!(true),
+                READ => match reads.fetch_add(1, SeqCst) {
+                    0..=2 => json!({"mutations": 2, "quiet_ms": 0.0}),
+                    3 => serde_json::Value::Null,
+                    _ => json!({"mutations": 1, "quiet_ms": 500.0}),
+                },
+                _ => serde_json::Value::Null,
+            };
+            json!({"result": {"result": {"type": "object", "value": value}}})
+        });
+        let handler = mock_handler(mock.http_port);
+        let session = handler.session(None).await.unwrap();
+        let page = Page::Chrome(session.target(None).await.unwrap());
+        let network = Arc::new(Mutex::new(NetworkState::default()));
+        // When it is watched after an action
+        let started = Instant::now();
+        let reaction = settle(&page, &network, &HashSet::new()).await.unwrap();
+        // Then it settled before the limit, counting both documents' changes
+        assert!(reaction.settled && started.elapsed() < MAX, "{reaction:?}");
+        assert_eq!(reaction.mutations, 3);
+        // And each document was watched once, nothing awaited in the page
+        let evaluated = mock.commands_named("Runtime.evaluate");
+        let watched = evaluated.iter().filter(|c| c.params["expression"] == WATCH);
+        assert_eq!(watched.count(), 2);
+        assert!(
+            evaluated
+                .iter()
+                .all(|c| c.params.get("awaitPromise").is_none())
+        );
+    }
+
+    /// ISSUE-21: the watch ignores style changes (animations), so a page
+    /// that animates still settles; it replaces an earlier one and stops by
+    /// itself, and a read of a document it does not watch says so.
     #[test]
-    fn the_snippet_ignores_style_changes() {
-        let js = quiet_js(QUIET, MAX);
-        assert!(js.contains("attributeName !== 'style'"), "{js}");
-        assert!(js.contains("const quiet = 50, max = 1000"), "{js}");
+    fn the_watch_ignores_style_changes() {
+        assert!(WATCH.contains("attributeName !== 'style'"), "{WATCH}");
+        assert!(WATCH.contains("if (window[key]) window[key].observer.disconnect()"));
+        assert!(WATCH.contains("setTimeout(() => state.observer.disconnect(), 5000)"));
+        assert!(
+            READ.contains("return state ? {") && READ.contains(": null"),
+            "{READ}"
+        );
     }
 }

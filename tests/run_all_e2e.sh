@@ -80,7 +80,8 @@ status=$?
 # the frame is (frame_point_matrix.py),
 # accepting the beforeunload of a page left in any way must name the URL
 # reached (leave_matrix.py), each input action on a tab in the background
-# must act and answer within 2 s, the page left hidden (background_matrix.py),
+# must act and answer within 2 s, and within 600 ms one after another on a
+# tab 3 s there, the page left hidden (background_matrix.py),
 # each input action whose handler opens a dialog, in front and in the
 # background, must answer within 2 s naming it, succeed when its effect
 # happened and fail saying what was not done (dialog_matrix.py),

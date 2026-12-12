@@ -9,6 +9,13 @@ input action on a background tab must act (the page saw it), answer within
 replayed by script with a pause between its steps, took 10 s: a hidden
 page's timers wait 1 s).
 
+A tab some seconds in the background is slower still: its page's timers
+and frames come at 1 s wake-ups. 1.7.0 took 1 s for every action there on
+Firefox (the watch of the page settling waited with the page's timer),
+and on Chrome 1 s for a click and up to 2 s for a hover (a mouse move
+waits for the page's next frame). The `later/` cells act one after
+another on one tab 3 s in the background, each within 600 ms.
+
 Usage (from the repository root):
     python3 -I tests/differential/background_matrix.py [--browser chrome|firefox]
         [--bin target/debug/browser-control-mcp] [--only cell]
@@ -55,6 +62,13 @@ CELLS = {
 
 LIMIT_MS = 2000
 
+# A tab this long in the background, and how fast each action must answer
+# there, one after another, in this order: a hover finds the mouse away
+# from the button (the drag leaves it on #t), as a hover where the mouse
+# already is gets no `mouseover`.
+LATER_S, LATER_LIMIT_MS = 3, 600
+LATER = ["hover-selector", "click-selector", "fill-input", "press-key", "drag", "hover-point", "click-point"]
+
 
 def serve():
     """PAGE, at any path, on 127.0.0.1 and a free port."""
@@ -83,19 +97,45 @@ def evaluate(server, tab, expression):
     return json.loads(reply.text).get("value")
 
 
+def act(server, back, front, tool, args, wanted, limit):
+    """Runs one action on the tab `back`: whether it acted within `limit`
+    and left the page hidden and `front` in front."""
+    evaluate(server, back, "seen = []; 0")
+    reply = server.call(tool, dict(args, tab_id=back), timeout=30)
+    seen = evaluate(server, back, "seen.join(' ')") or ""
+    state = evaluate(server, back, "document.visibilityState")
+    active = json.loads(server.call("list_tabs", {}).text)["active_tab_id"]
+    ok = (not reply.is_error and reply.ms < limit and wanted in seen
+          and state == "hidden" and active == front)
+    detail = "%d ms, %s; saw %r; then %s, active %s" % (reply.ms, reply.short(60), seen[:80], state, active)
+    return ok, detail
+
+
 def run_cell(server, base, tool, args, wanted):
     back = tab_of(server.call("open_tab", {"url": base + "/page.html"}))
     front = tab_of(server.call("open_tab", {"url": base + "/page.html?front"}))
     try:
         time.sleep(0.3)
-        reply = server.call(tool, dict(args, tab_id=back), timeout=30)
-        seen = evaluate(server, back, "seen.join(' ')") or ""
-        state = evaluate(server, back, "document.visibilityState")
-        active = json.loads(server.call("list_tabs", {}).text)["active_tab_id"]
-        ok = (not reply.is_error and reply.ms < LIMIT_MS and wanted in seen
-              and state == "hidden" and active == front)
-        detail = "%d ms, %s; saw %r; then %s, active %s" % (reply.ms, reply.short(60), seen[:80], state, active)
-        return ok, detail
+        return act(server, back, front, tool, args, wanted, LIMIT_MS)
+    finally:
+        server.call("close_tab", {"tab_id": back})
+        server.call("close_tab", {"tab_id": front})
+
+
+def run_later(server, base, cells, report):
+    """Each of `cells` on one tab LATER_S in the background, one after
+    another; `report(cell, ok, detail)` for each."""
+    back = tab_of(server.call("open_tab", {"url": base + "/page.html"}))
+    front = tab_of(server.call("open_tab", {"url": base + "/page.html?front"}))
+    try:
+        time.sleep(LATER_S)
+        for cell in cells:
+            tool, args, wanted = CELLS[cell]
+            try:
+                ok, detail = act(server, back, front, tool, args, wanted, LATER_LIMIT_MS)
+            except Exception as error:  # a cell that cannot run is a failure
+                ok, detail = False, str(error)[:220]
+            report("later/" + cell, ok, detail)
     finally:
         server.call("close_tab", {"tab_id": back})
         server.call("close_tab", {"tab_id": front})
@@ -114,17 +154,25 @@ def main():
     base = "http://127.0.0.1:%d" % httpd.server_port
     server = Server(command, timeout=120)
     failures = count = 0
+
+    def report(cell, ok, detail):
+        nonlocal failures, count
+        count += 1
+        failures += not ok
+        print("%s %-22s %s" % ("PASS" if ok else "FAIL", cell, "" if ok else detail), flush=True)
+
     try:
         for cell, (tool, tool_args, wanted) in CELLS.items():
             if args.only and args.only != cell:
                 continue
-            count += 1
             try:
                 ok, detail = run_cell(server, base, tool, tool_args, wanted)
             except Exception as error:  # a cell that cannot run is a failure
                 ok, detail = False, str(error)[:220]
-            failures += not ok
-            print("%s %-16s %s" % ("PASS" if ok else "FAIL", cell, "" if ok else detail), flush=True)
+            report(cell, ok, detail)
+        later = [cell for cell in LATER if not args.only or args.only in (cell, "later/" + cell)]
+        if later:
+            run_later(server, base, later, report)
     finally:
         server.close()
         httpd.shutdown()

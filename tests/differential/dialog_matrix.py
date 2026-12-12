@@ -21,6 +21,11 @@ reported a drop the page never got; the action must fail naming the
 dialog (on Firefox a drag whose moves go on once the dialog is closed
 notes it instead).
 
+On a hidden Firefox page a timer waits 1 s: the drag's timer of 150 ms
+opens its dialog after the drag answered, and no reply can name a dialog
+that opens after it (1.7.0 did, as it waited 1 s for every action on a
+tab in the background). That cell is skipped, saying why.
+
 Usage (from the repository root):
     python3 -I tests/differential/dialog_matrix.py [--browser chrome|firefox]
         [--bin target/debug/browser-control-mcp] [--only cell]
@@ -108,6 +113,13 @@ SAYS = {
 
 LIMIT_MS = 2000
 
+# The cells whose dialog cannot open during the action: (browser, cell,
+# in the background) and why.
+SKIPS = {
+    ("firefox", "drag-late-dialog", True): "a hidden Firefox page's timer of 150 ms waits 1 s: its dialog opens "
+                                           "after the drag answered",
+}
+
 
 def serve():
     """PAGE, at any path, on 127.0.0.1 and a free port."""
@@ -187,6 +199,10 @@ def main():
             for background in (False, True):
                 count += 1
                 name = cell + (" (background)" if background else "")
+                skipped = SKIPS.get((args.browser, cell, background))
+                if skipped:
+                    print("SKIP %-30s %s" % (name, skipped), flush=True)
+                    continue
                 try:
                     ok, detail = run_cell(server, base, args.browser, cell, background)
                 except Exception as error:  # a cell that cannot run is a failure

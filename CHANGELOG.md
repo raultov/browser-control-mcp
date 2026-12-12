@@ -33,6 +33,17 @@ from a copy of its code: entries describe the differences from that release.
 
 ### Fixed
 
+- Input actions on a tab in the background answered after 1 s or more:
+  a hidden page's timers and frames come at 1 s wake-ups. On Firefox every
+  action took 1 s, as the watch of the page settling waited with the
+  page's own timer; it is now read from the server every 10 ms. On Chrome,
+  which holds a mouse move until the page's next frame, a tab some seconds
+  in the background took 1 s for a click, up to 2 s for a hover and 3.4 s
+  for a drag: while the action runs the page is now also drawn, by a
+  screencast of 1 by 1 pixel nothing reads. Both answer in 60 to 80 ms when
+  nothing reacts, as in front. `background_matrix.py` adds the seven
+  actions one after another on a tab 3 s in the background, each within
+  600 ms; 1.7.0 failed 7 on Firefox and 2 on Chrome.
 - `cookies` (#316, #317):
   - Chrome: `delete` of a Partitioned (CHIPS) cookie said it was deleted,
     but Chrome kept it and the page still sent it: `Network.deleteCookies`

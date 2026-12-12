@@ -1550,7 +1550,9 @@ mod tests {
     fn page_reacting(params: &serde_json::Value, mutations: u64) -> serde_json::Value {
         let expression = params["expression"].as_str().unwrap_or_default();
         let value = if expression.contains("MutationObserver") {
-            serde_json::json!({"mutations": mutations, "settled": true})
+            serde_json::json!(true)
+        } else if expression == settle::READ {
+            serde_json::json!({"mutations": mutations, "quiet_ms": 1000.0})
         } else {
             serde_json::json!({"status": "ok", "x": 10, "y": 20})
         };
@@ -1804,8 +1806,9 @@ mod tests {
     }
 
     /// ISSUE-21: after an input action the page is watched until it
-    /// settles (awaiting the snippet), and the reply says how it reacted;
-    /// an action nothing reacts to keeps its reply.
+    /// settles (the server reads the page's count of changes), and the
+    /// reply says how it reacted; an action nothing reacts to keeps its
+    /// reply.
     #[tokio::test]
     async fn input_actions_wait_for_the_page_to_settle() {
         use crate::handler::cdp_domains::tests::{mock_handler, reply_text, spawn_recording_mock};
@@ -1819,18 +1822,21 @@ mod tests {
             // When the element is clicked
             let args = serde_json::json!({"selector": "#b"});
             let reply = call(&handler, params("click_element", args)).await.unwrap();
-            // Then the page was watched, awaiting the snippet
-            let watched: Vec<_> = mock
-                .commands_named("Runtime.evaluate")
-                .into_iter()
-                .filter(|c| {
+            // Then the page was watched once, and read without awaiting
+            // anything of the page (its timers wait 1 s in the background)
+            let evaluated = mock.commands_named("Runtime.evaluate");
+            let expression =
+                |c: &&cdp_browser_lite::test_support::mock_devtools::RecordedCommand| {
                     c.params["expression"]
+                        .as_str()
+                        .unwrap_or_default()
                         .to_string()
-                        .contains("MutationObserver")
-                })
-                .collect();
-            assert_eq!(watched.len(), 1);
-            assert_eq!(watched[0].params["awaitPromise"], true);
+                };
+            let watched = evaluated.iter().filter(|c| expression(c) == settle::WATCH);
+            let read = evaluated.iter().filter(|c| expression(c) == settle::READ);
+            // (twice: at once, and once QUIET passed since the watch began)
+            assert_eq!((watched.count(), read.count()), (1, 2));
+            assert!(evaluated.iter().all(|c| c.params["awaitPromise"] != true));
             // And the reply says how the page reacted, only when it did
             let text = reply_text(&reply);
             assert!(
