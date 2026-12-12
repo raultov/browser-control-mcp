@@ -6,9 +6,11 @@ time: a navigate right after the accept cancelled it (ISSUE-76), then a
 history move, which Firefox commits without telling it (#293). Here each
 cell leaves an armed page another way (navigate to a URL, reload, a
 history move back or forward, and the page's own link, form, assignment to
-`location.href` and `history.back()`): the move must stop at the dialog
-(its reply says so, or the tab shows the dialog right after), and
-accepting it must name the URL the tab reached, the one it then shows.
+`location.href` and `history.back()`): the move must stop at the dialog,
+its reply saying so, and accepting it must name the URL the tab reached,
+the one it then shows. (Chrome 158 was seen opening the dialog of a
+click's `history.back()` after the click answered; since 1.7.0 the reply
+names it in every try, on both browsers, and the cell asks it to.)
 
 Usage (from the repository root):
     python3 -I tests/differential/leave_matrix.py [--browser chrome|firefox]
@@ -22,7 +24,6 @@ import os
 import re
 import sys
 import threading
-import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -95,18 +96,6 @@ def call(server, tool, args, tab):
     return reply
 
 
-def dialog_shown(server, tab):
-    """Whether the tab shows a dialog within 3 s: on Chrome the
-    `beforeunload` of a page's `history.back()` from a click opens once
-    the click's reply came (measured on Chrome 158)."""
-    for _ in range(30):
-        reply = server.call("evaluate_js", {"expression": "1", "tab_id": tab})
-        if reply.is_error and "beforeunload dialog" in reply.text:
-            return True
-        time.sleep(0.1)
-    return False
-
-
 def run(server, base, cell):
     """What the accept named and where the tab is, for `cell`."""
     pages, before, (tool, args), _ = CELLS[cell]
@@ -122,7 +111,7 @@ def run(server, base, cell):
         call(server, "click_element", {"selector": "#arm"}, tab)
         args = json.loads(json.dumps(args).replace("{base}", base))
         left = call(server, tool, args, tab)
-        if "beforeunload" not in left.text and not dialog_shown(server, tab):
+        if "beforeunload" not in left.text:
             raise RuntimeError("%s did not stop at the dialog: %s" % (tool, left.short(160)))
         accepted = call(server, "handle_dialog", {"accept": True}, tab)
         named = re.search(r"The tab navigated to (\S+)\.(?:\n|$)", accepted.text)

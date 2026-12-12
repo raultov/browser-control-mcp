@@ -432,7 +432,9 @@ iframe, the `<iframe>` itself, the body, the root element, a `selector`
 scope), and `leave_matrix.py`: a page with a `beforeunload` handler,
 left by `navigate`, `reload`, a `history` move back or forward, or by its
 own link, form, `location.href` or `history.back()`, must stop at the
-dialog, and `handle_dialog` accepting it must name the URL the tab
+dialog, its reply naming it (Chrome 158 was seen opening the dialog of a
+click's `history.back()` after the click answered; not since 1.7.0, in 48
+tries), and `handle_dialog` accepting it must name the URL the tab
 reached, and `contrast_matrix.py`: `audit_page` must name as a text's
 background the colour of the layer painted under it, wherever that layer
 is (an ancestor, a sibling, the shadow root the text is slotted into, a
