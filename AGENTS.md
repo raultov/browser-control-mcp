@@ -113,6 +113,14 @@ implements the semantic operations with its own protocol.
 - **Bounded state:** every observation buffer has a cap; every spawned task
   is owned by a `ListenerHandles` (abort on drop) and never holds a strong
   reference to its owner.
+- **The page's timers are not the server's clock.** A hidden page (a tab
+  in the background) gets its timers and frames at 1 s wake-ups: a wait
+  that ran in the page (a snippet's `setTimeout`) made every input action
+  on a Firefox tab in the background take 1 s, and Chrome holds a mouse
+  move until the page's next frame. A snippet starts what it watches and
+  the server reads it (`settle::WATCH`, `settle::READ`); on Chrome an
+  input action on a hidden page also has it drawn
+  (`cdp_domains::input::background`). `background_matrix.py` holds both.
 - **Held requests are answered without waiting.** A task that answers what
   a browser holds (paused or blocked requests, proxy challenges) queues
   each answer with `Answering` (`handler/cdp_domains/event_pump.rs`) and
