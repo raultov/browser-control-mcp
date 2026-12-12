@@ -12,6 +12,14 @@ alone and gain a hit for each, a request of another kind must fall
 through to an older route without a kind, and a kind that is not offered
 must be refused.
 
+Workers load scripts too: a dedicated, module or shared worker's own
+script, a classic worker's `importScripts`, a module worker's import, and
+a worker's `fetch()`. #319 found Chrome letting a worker's script past a
+`Script` route, which Firefox blocks: Chrome's Fetch domain calls it
+`Other` (its Network domain calls it `Script`). The README states that as
+a limit, and so the cells of `LIMITS`: there the route must take nothing,
+and a browser that starts telling the kind fails the cell.
+
 Usage (from the repository root):
     python3 -I tests/differential/route_type_matrix.py [--browser chrome|firefox]
         [--bin target/debug/browser-control-mcp] [--only cell]
@@ -25,6 +33,7 @@ import os
 import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlsplit
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
@@ -33,6 +42,10 @@ sys.path.insert(0, os.path.join(ROOT, "tests", "compare"))
 from mcp_client import Server  # noqa: E402
 
 PNG = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==")
+
+# A worker started by `%s`, answering what it posts, or 'failed'.
+WORKER = ("new Promise(r => { const w = %s; w.onmessage = e => r(e.data); w.onerror = () => r('failed');"
+          " setTimeout(() => r('timeout'), 3000); })")
 
 # How the page loads a URL as each kind, each answering 'ok', 'failed' or
 # the text it got.
@@ -43,7 +56,18 @@ LOADS = {
     "Fetch": "fetch(u).then(r => r.text()).then(t => t === 'MOCK' ? t : 'ok', () => 'failed')",
     "XHR": "new Promise(r => { const x = new XMLHttpRequest(); x.onload = () => r(x.responseText === 'MOCK' ? 'MOCK' : 'ok');"
            " x.onerror = () => r('failed'); x.open('GET', u); x.send(); })",
+    "Worker": WORKER % "new Worker(u)",
+    "ModuleWorker": WORKER % "new Worker(u, {type: 'module'})",
+    "SharedWorker": "new Promise(r => { const w = new SharedWorker(u); w.port.onmessage = e => r(e.data);"
+                    " w.onerror = () => r('failed'); setTimeout(() => r('timeout'), 3000); })",
+    "WorkerImport": WORKER % "new Worker('/res/importer.js?u=' + encodeURIComponent(u))",
+    "WorkerFetch": WORKER % "new Worker('/res/fetcher.js?u=' + encodeURIComponent(u))",
+    "ModuleImport": WORKER % "new Worker('/res/module.js?u=' + encodeURIComponent(u), {type: 'module'})",
 }
+
+# The kind each load is (a worker's own script is a script).
+KIND = {"Worker": "Script", "ModuleWorker": "Script", "SharedWorker": "Script", "WorkerImport": "Script",
+        "WorkerFetch": "Fetch", "ModuleImport": "Script"}
 
 # The kinds a route narrowed to a kind takes (`Fetch` and `XHR` are one).
 TAKES = {"Image": {"Image"}, "Script": {"Script"}, "Fetch": {"Fetch", "XHR"}, "XHR": {"Fetch", "XHR"}}
@@ -55,6 +79,23 @@ CELLS = {
     "fetch": ("/res/pixel.png", ["Image", "Fetch", "XHR"], "Fetch"),
     "xhr": ("/res/pixel.png", ["Image", "Fetch", "XHR"], "XHR"),
     "script": ("/res/code.js", ["Script", "Fetch"], "Script"),
+    "worker-script": ("/res/worker.js", ["Worker", "Fetch"], "Script"),
+    "module-worker-script": ("/res/worker.js", ["ModuleWorker", "Fetch"], "Script"),
+    "shared-worker-script": ("/res/shared.js", ["SharedWorker", "Fetch"], "Script"),
+    "worker-import": ("/res/code.js", ["WorkerImport", "Fetch"], "Script"),
+    "worker-fetch": ("/res/pixel.png", ["WorkerFetch", "Image"], "Fetch"),
+    "module-worker-import": ("/res/code.js", ["ModuleImport", "Fetch"], "Script"),
+}
+
+# What a browser does not tell as the kind the README names, stated there
+# as a limit: the cell holds that the route does not take the load (it
+# fails once the browser tells it, and the limit can go).
+LIMITS = {
+    ("chrome", "worker-script"): "Chrome's Fetch calls a worker's own script Other",
+    ("chrome", "module-worker-script"): "Chrome's Fetch calls a worker's own script Other",
+    ("chrome", "shared-worker-script"): "Chrome's Fetch calls a worker's own script Other",
+    ("chrome", "module-worker-import"): "Chrome's Fetch calls a module worker's imports Other",
+    ("firefox", "shared-worker-script"): "Firefox routes no request of a shared worker",
 }
 
 
@@ -66,10 +107,23 @@ def serve():
 
         def do_GET(self):
             path = self.path.split("?")[0]
+            if path == "/res/module.js":
+                imported = parse_qs(urlsplit(self.path).query)["u"][0]
+                code = "import %s; postMessage('ok')" % json.dumps(imported)
+                return self.answer("text/javascript", code.encode())
             kind, body = {
                 "/res/pixel.png": ("image/png", PNG),
-                "/res/code.js": ("text/javascript", b"window.ran = (window.ran || 0) + 1;"),
+                "/res/code.js": ("text/javascript", b"self.ran = (self.ran || 0) + 1;"),
+                "/res/worker.js": ("text/javascript", b"postMessage('ok')"),
+                "/res/shared.js": ("text/javascript", b"onconnect = e => e.ports[0].postMessage('ok')"),
+                "/res/importer.js": ("text/javascript", b"try { importScripts(new URL(location).searchParams.get('u'));"
+                                     b" postMessage('ok') } catch (e) { postMessage('failed') }"),
+                "/res/fetcher.js": ("text/javascript", b"fetch(new URL(location).searchParams.get('u'))"
+                                    b".then(r => r.text()).then(t => postMessage(t === 'MOCK' ? t : 'ok'), () => postMessage('failed'))"),
             }.get(path, ("text/html", b"<!doctype html><link rel=icon href=data:,><p>routes</p>"))
+            self.answer(kind, body)
+
+        def answer(self, kind, body):
             self.send_response(200)
             self.send_header("Content-Type", kind)
             self.send_header("Cache-Control", "no-store")
@@ -101,15 +155,18 @@ class Page:
         return json.loads(listed[listed.index("{"):])["routes"]
 
 
-def typed_cell(page, cell):
+def typed_cell(page, cell, limit=None):
+    """The loads of the route's kind fail, each a hit; past a browser's
+    limit (`limit`) none is taken, and the cell holds that it is not."""
     path, kinds, typed = CELLS[cell]
     added = page.server.call("mock_route", {"url_pattern": "*" + path + "*", "resource_type": typed, "abort": True})
     if added.is_error:
         return False, added.short(200)
     seen = page.load(path, kinds)
     routes = page.routes()
-    wanted = {kind: "failed" if kind in TAKES[typed] else "ok" for kind in kinds}
-    hits = sum(kind in TAKES[typed] for kind in kinds)
+    taken = [kind for kind in kinds if KIND.get(kind, kind) in TAKES[typed] and not limit]
+    wanted = {kind: "failed" if kind in taken else "ok" for kind in kinds}
+    hits = len(taken)
     ok = seen == wanted and [r.get("resource_type") for r in routes] == [typed] and routes[0]["hits"] == hits
     return ok, "loads %s; routes %s" % (seen, json.dumps(routes))
 
@@ -133,7 +190,7 @@ def fallback_cell(page, _cell):
 def unknown_cell(page, _cell):
     """A kind that is not offered is refused, naming the ones that are."""
     reply = page.server.call("mock_route", {"url_pattern": "*", "resource_type": "Stylesheet", "abort": True})
-    named = all(kind in reply.text for kind in LOADS)
+    named = all(kind in reply.text for kind in TAKES)
     return reply.is_error and named and page.routes() == [], reply.short(200)
 
 
@@ -151,6 +208,7 @@ def main():
     server = Server(command, timeout=120)
     page = Page(server, base)
     cells = dict({cell: typed_cell for cell in CELLS}, fallback=fallback_cell, **{"unknown-kind": unknown_cell})
+    limits = {cell: why for (browser, cell), why in LIMITS.items() if browser == args.browser}
     failures = count = 0
     try:
         for cell, run in cells.items():
@@ -159,13 +217,14 @@ def main():
             count += 1
             server.call("navigate", {"url": base + "/page.html?" + cell})
             try:
-                ok, detail = run(page, cell)
+                ok, detail = run(page, cell, limits[cell]) if cell in limits else run(page, cell)
             except Exception as error:  # a cell that cannot run is a failure
                 ok, detail = False, str(error)[:220]
             finally:
                 server.call("remove_route", {})
             failures += not ok
-            print("%s %-14s %s" % ("PASS" if ok else "FAIL", cell, "" if ok else detail), flush=True)
+            note = "(limit: %s)" % limits[cell] if ok and cell in limits else ""
+            print("%s %-22s %s" % ("PASS" if ok else "FAIL", cell, detail if not ok else note), flush=True)
     finally:
         server.close()
         httpd.shutdown()

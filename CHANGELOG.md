@@ -10,6 +10,19 @@ from a copy of its code: entries describe the differences from that release.
 
 ## [Unreleased]
 
+### Changed
+
+- `mock_route`'s `resource_type` on Chrome (#319): a worker's own script
+  (dedicated, module or shared) and a module worker's imports are of no
+  kind a route can be narrowed to, as Chrome 158's `Fetch` domain calls
+  them `Other` (its `Network` domain, which `get_network_logs` reads, calls
+  them `Script`), so a `Script` route let them through while Firefox
+  blocked them. Nothing in the paused request tells them apart, so the
+  README now states it as a limit; a route without `resource_type` takes
+  them. `route_type_matrix.py` adds six cells of worker loads, holding
+  both browsers to what they do (`importScripts` and a worker's `fetch()`
+  are taken on both).
+
 ### Fixed
 
 - `cookies` (#316, #317):

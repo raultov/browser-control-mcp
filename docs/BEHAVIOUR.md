@@ -186,6 +186,8 @@ Values that cannot be handed over: An invalid `Date` has no JSON form (`"descrip
 - the tab's requests (its frames' too, also of another origin, its dedicated workers', and on Chrome its service worker's own; Firefox reports a service worker's requests to no protocol the server reads) whose URL, without its `#fragment`, matches a glob (`*`, `?`, `\` escapes) get a mocked `status`, `body` (text, at most 1 MB), `content_type` and `headers` without reaching the network, or with `abort: true` fail with a network error as in an outage (`fetch()` rejects, an image or script fails, a navigation says `Navigation failed`; `get_network_logs` lists them `failed: <reason>`): Chrome takes an `error_reason` (`failed`, the default: `net::ERR_FAILED`; `connection_refused`; `blocked_by_client`), Firefox only `failed` (BiDi's `network.failRequest` takes no reason; it logs `NS_ERROR_ABORT`, and another reason is refused)
 - `resource_type` narrows a route to one kind of request, as the browser tells it while it holds the request: `Image`, `Script`, or `Fetch` / `XHR`, which are one kind (Chrome calls a `fetch()` it holds `XHR`), so `{url_pattern: "*", resource_type: "Image", abort: true}` blocks the images and not the document
 - a request of another kind falls through to an older matching route, or to the network (`route_type_matrix.py`, on both browsers: one URL loaded by an `<img>`, a `fetch()` and an `XMLHttpRequest`, and a script by a `<script>` and a `fetch()`)
+- in a worker: a classic worker's `importScripts` is a `Script` and a worker's `fetch()` a `Fetch` on both browsers. The worker's own script (dedicated, module or shared) and a module worker's imports are a `Script` on Firefox, and on Chrome of no kind a route can be narrowed to: Chrome 158's `Fetch` domain calls them `Other` while its `Network` domain calls them `Script` (`get_network_logs` lists `[Script]`), and its paused request carries nothing else that tells them (no `Sec-Fetch-Dest` yet). A route without `resource_type` takes them (#319; `route_type_matrix.py` holds both)
+- Firefox routes no request of a shared worker (it is no target of a tab), with or without `resource_type`; Chrome routes its script
 - the latest matching route wins
 - a response the browser refuses fails the request instead of leaving it pending, and `list_routes` shows the browser's error
 - at most 50 routes per tab, kept until `remove_route` or the tab closes (Chrome `Fetch`, not while `enable_proxy_auth` is active; Firefox a `network` intercept)
@@ -337,7 +339,11 @@ element of a root must not be, and
 `route_type_matrix.py`: a `mock_route` narrowed to a kind of request
 (`Image`, `Script`, `Fetch` or `XHR`) must fail the loads of that kind
 alone, counting each, let another kind fall through to an older route,
-and refuse a kind that is not offered, and
+and refuse a kind that is not offered; in workers too (a dedicated,
+module or shared worker's own script, `importScripts`, a module worker's
+import, a worker's `fetch()`), where the loads a browser does not tell
+as the kind (Chrome: a worker's own script and a module worker's
+imports; Firefox: a shared worker's script) must not be taken, and
 `cookie_matrix.py`: a cookie of each kind (set by the page's script, by
 a header, with a path, a `Domain`, `Max-Age`, `Secure`, `HttpOnly`,
 `SameSite=None`, `Partitioned`) must be listed by `cookies` `get`,
