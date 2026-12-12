@@ -27,7 +27,6 @@ from a copy of its code: entries describe the differences from that release.
   loads; Chrome binds it to each one, as it does any `urlRegex`
   breakpoint (#320: `/x/late.js` and then `/y/late.js` both paused). The
   description now says so.
-
 - Dependencies: `serde` 1.0.230 (1.0.229, in the lock file, was yanked),
   `rust-mcp-sdk` 1.1.1 and `psl` 2.1.276 (Dependabot's #315).
 
@@ -44,6 +43,14 @@ from a copy of its code: entries describe the differences from that release.
   nothing reacts, as in front. `background_matrix.py` adds the seven
   actions one after another on a tab 3 s in the background, each within
   600 ms; 1.7.0 failed 7 on Firefox and 2 on Chrome.
+- `fill_input` in an editor that puts its caret back with a timer once
+  focused (CodeMirror) could leave the text split on Chrome (`ch-typedri`
+  for `rich-typed`, in 4 of 20 fills on a page just loaded; 1.6.0 and
+  1.7.0 alike): a page whose window had not the focus got it with the
+  first key, and its focus handlers' timer ran between the next keys.
+  An input action on such a page now focuses it first, as one on a tab in
+  the background, and a fill lets the page run what its focus queued
+  before typing: 0 of 60.
 - An input action right after a navigation could count the browser's
   favicon request among its own and wait for it: on Firefox 162, 3 clicks
   of 8 said `The page reacted (1 request(s))` and waited 130 to 260 ms.

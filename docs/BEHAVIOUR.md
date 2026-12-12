@@ -498,7 +498,10 @@ and leaves it in the background: on Chrome, which holds a mouse move for a
 page until it draws, the page is shown to itself while the action runs (it
 gets `visibilitychange` twice) and drawn by a screencast of 1 by 1 pixel,
 then hidden again, once a dialog the action opened is closed; on Firefox
-it stays hidden. A hidden page's timers and frames come at 1 s wake-ups,
+it stays hidden. On Chrome a shown page without the focus (its window
+took none yet: a page just loaded in a headless Chrome, or after a dialog
+closed) is focused the same way while the action runs, so its `focus`
+events come before the input, not between the first keys. A hidden page's timers and frames come at 1 s wake-ups,
 so the watch of the page settling reads the page from the server rather
 than waiting with the page's own timer: an action there answers about as
 fast as in front, 60 to 80 ms when nothing reacts (`background_matrix.py`,

@@ -671,8 +671,8 @@ async fn input_turn(
     Some(input.lock_owned().await)
 }
 
-/// On Chrome, the page of the tab `ids` address shown to itself for an
-/// input action when it is hidden (#298, see
+/// On Chrome, the page of the tab `ids` address shown to itself, focused,
+/// for an input action when it is hidden or has not the focus (#298, see
 /// `cdp_domains::input::background`); Firefox delivers input to a hidden
 /// page as to a shown one.
 async fn shown_while_input(
@@ -1335,6 +1335,13 @@ async fn reaction(
     let watched = tokio::time::timeout(limit, watched);
     match unless_blocked(handler, before, page, watched).await {
         Ok(reaction) => {
+            // The watch reads the page from the server, which a paused page
+            // still answers (ISSUE-65: a handler pausing after an `await`
+            // went unnoted): a pause it ended in is the action's.
+            if let Some(Paused(at)) = paused_at(handler, before.browser, &before.ids).await {
+                let paused = crate::handler::interruption::Interruption::Paused(at);
+                return (None, Some(paused));
+            }
             let opened = before.page.dialog_since().await;
             let note = reaction.ok().flatten().and_then(|r| r.note());
             (note, opened.and_then(|dialog| untold(dialog, reply)))
@@ -1884,15 +1891,16 @@ The page reacted (the DOM changed) and settled after ",
     /// background) shows the page to itself while it runs, then hides it
     /// again: Chrome holds a mouse move until the page draws, which a
     /// hidden page never does (the move answered after 5 s). A shown page
-    /// is left as it is.
+    /// without the focus is focused the same way (its focus handlers ran
+    /// between the first keys); a focused page is left as it is.
     #[tokio::test]
     async fn input_on_a_hidden_page_shows_it_while_it_runs() {
         use crate::handler::cdp_domains::tests::{mock_handler, spawn_recording_mock};
-        for state in ["hidden", "visible"] {
+        for state in ["hidden", "unfocused", "focused"] {
             // Given a page in that state, with a button
             let mock = spawn_recording_mock().await;
             mock.respond_with("Runtime.evaluate", move |params| {
-                match params["expression"] == "document.visibilityState" {
+                match params["expression"] == cdp_domains::input::background::PAGE_STATE {
                     true => serde_json::json!({"result": {"result": {"type": "string", "value": state}}}),
                     false => page_reacting(params, 0),
                 }
@@ -1905,7 +1913,8 @@ The page reacted (the DOM changed) and settled after ",
             // hidden again once it settled (sent without waiting, #305)
             let shown = || mock.commands_named("Emulation.setFocusEmulationEnabled");
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
-            while state == "hidden" && shown().len() < 2 && tokio::time::Instant::now() < deadline {
+            while state != "focused" && shown().len() < 2 && tokio::time::Instant::now() < deadline
+            {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
             let sent: Vec<String> = mock
@@ -1928,7 +1937,7 @@ The page reacted (the DOM changed) and settled after ",
                 .collect();
             let input = ["mouseMoved", "mousePressed", "mouseReleased", "watched"];
             let wanted: Vec<&str> = match state {
-                "hidden" => ["shown true"]
+                "hidden" | "unfocused" => ["shown true"]
                     .into_iter()
                     .chain(input)
                     .chain(["shown false"])
@@ -2079,6 +2088,43 @@ The page reacted (the DOM changed) and settled after ",
         assert!(text.contains("The page paused in the debugger"), "{text}");
         assert!(text.contains("\"paused\": true"), "{text}");
         assert!(start.elapsed() < std::time::Duration::from_millis(900));
+    }
+
+    /// ISSUE-65 (Chrome): the watch reads the page from the server, and a
+    /// page paused in the debugger still answers its reads: a pause it
+    /// ended in is noted, though no pause event raced it (the click on a
+    /// handler that paused after an `await` was answered as a plain click).
+    #[tokio::test]
+    async fn a_pause_the_watch_ended_in_is_noted() {
+        use crate::handler::cdp_domains::tests::{mock_handler, reply_text, spawn_recording_mock};
+        // Given a click whose page is paused once the watch first read it
+        let mock = spawn_recording_mock().await;
+        let handler = mock_handler(mock.http_port);
+        let session = handler.session(None).await.unwrap();
+        let state = session.debugger_state(None).unwrap();
+        mock.respond_with("Runtime.evaluate", move |params| {
+            if params["expression"] == settle::READ
+                && let Ok(mut debugger) = state.try_lock()
+            {
+                debugger.paused_call_frame_id = Some("f1".into());
+                debugger.paused_at = Some(crate::handler::debugging::PauseLocation {
+                    url: Some("http://a/cart.js".into()),
+                    script_id: None,
+                    line: 3,
+                    column: 2,
+                });
+            }
+            page_reacting(params, 0)
+        });
+        // When the element is clicked
+        let args = serde_json::json!({"selector": "#b"});
+        let reply = call(&handler, params("click_element", args)).await.unwrap();
+        // Then the reply notes where the page paused
+        let text = reply_text(&reply);
+        assert!(
+            text.contains("The page paused in the debugger at http://a/cart.js line 3"),
+            "{text}"
+        );
     }
 
     /// tests/differential/leave_matrix.py (Chrome): a dialog that opens

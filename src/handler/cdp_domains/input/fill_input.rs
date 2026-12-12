@@ -440,10 +440,33 @@ impl FillInputTool {
     }
 }
 
+/// Lets the page run the tasks its focus handlers queued (a timer of 0).
+const YIELD: &str = "new Promise(done => setTimeout(done))";
+
 /// A Chrome tab's fill steps.
 impl FillOps for CdpTarget {
+    /// Focuses and readies the field; when text is to be typed, then lets
+    /// the page run what its focus queued. An editor may put its caret back
+    /// with a timer once focused (CodeMirror), and Chrome runs input before
+    /// timers: sent at once, the text met the caret moving mid-text
+    /// (`ch-typedri` for `rich-typed`, measured on Chrome 158 with a page
+    /// just loaded, whose window took the focus with the field: the timer
+    /// queued as the field was focused ran 5 ms later, after the first
+    /// keys; 1.6.0 and 1.7.0 alike). The page is shown while an input
+    /// action runs (#298), so the timer waits for no 1 s wake-up.
     async fn prepare(&self, expression: &str) -> Result<Blockable<Value>, CallToolError> {
-        super::focusing_snippet(self, expression).await
+        let prepared = super::focusing_snippet(self, expression).await?;
+        let typing = prepared
+            .as_ref()
+            .is_ok_and(|value| value["status"] == "ready");
+        if typing {
+            let params = json!({"expression": YIELD, "awaitPromise": true});
+            let yielded = crate::handler::send_unless_blocked(self, "Runtime.evaluate", params);
+            if let Err(blocked) = yielded.await? {
+                return Ok(Err(blocked));
+            }
+        }
+        Ok(prepared)
     }
 
     async fn snippet(&self, expression: &str) -> Result<Blockable<Value>, CallToolError> {
@@ -605,6 +628,23 @@ mod tests {
         assert_eq!(keys[first_a].1, 2, "Control held: {keys:?}");
         let text = &reply.content[0].as_text_content().unwrap().text;
         assert!(text.contains("could not be read back"), "{text}");
+        // And the page ran what its focus queued before the first key
+        let steps: Vec<String> = mock
+            .commands()
+            .iter()
+            .filter_map(|c| match c.method.as_str() {
+                "Runtime.evaluate" if c.params["expression"] == YIELD => {
+                    Some(format!("yield awaited {}", c.params["awaitPromise"]))
+                }
+                "Input.dispatchKeyEvent" => Some("key".to_string()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            steps.first().map(String::as_str),
+            Some("yield awaited true"),
+            "{steps:?}"
+        );
     }
 
     /// ISSUE-38: a value set directly (date, time, range, colour) types
@@ -882,7 +922,9 @@ mod tests {
         assert_eq!(inserted[0].params, json!({"text": "\n"}));
     }
 
-    /// AUD-IN-08: the happy path types the text once, then checks the field.
+    /// AUD-IN-08: the happy path types the text once, then checks the field
+    /// (three evaluations: the preparation, the page's queued tasks let run
+    /// before the keys, and the check).
     #[tokio::test]
     async fn editable_field_is_typed_and_checked() {
         let mock = page_answering(
@@ -898,7 +940,7 @@ mod tests {
         let keys = mock.commands_named("Input.dispatchKeyEvent");
         assert_eq!(keys.len(), 12);
         assert_eq!(keys[0].params["text"], "S");
-        assert_eq!(mock.commands_named("Runtime.evaluate").len(), 2);
+        assert_eq!(mock.commands_named("Runtime.evaluate").len(), 3);
     }
 
     /// Where a page blocks a fill (a dialog a handler opens).

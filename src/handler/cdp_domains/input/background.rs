@@ -13,13 +13,26 @@
 //! background held each move 0.5 to 1 s (a click 1 s, a hover 1 to 2 s).
 //! A screencast of the page, 1 by 1 pixel and never acknowledged, has
 //! Chrome draw it: each move then answers in one frame (16 ms).
+//!
+//! A page that is shown but has not the focus (its window took none yet:
+//! a page just loaded in a headless Chrome, or after a dialog closed) gets
+//! it with the action's first key or click: its `focus` events, and what
+//! their handlers queue, then run between the action's first keys. An
+//! editor that puts its caret back with a timer once focused (CodeMirror)
+//! got `ch-typedri` for `rich-typed`. Such a page is focused the same way
+//! for the action, its `focus` events coming before any input.
 
 use crate::handler::cdp_domains::cdp_target::CdpTarget;
 use serde_json::json;
 
-/// A hidden page shown while an input action runs on it, and whether a
-/// screencast draws it meanwhile.
+/// A page shown and focused while an input action runs on it, and
+/// whether a screencast draws it meanwhile (a hidden page).
 pub(crate) struct Shown(CdpTarget, bool);
+
+/// The page's state for an input action: `hidden`, `unfocused` (shown,
+/// without the focus) or `focused`. Read without awaiting a promise, so a
+/// page paused in the debugger still answers.
+pub(crate) const PAGE_STATE: &str = "document.visibilityState === 'hidden' ? 'hidden' : document.hasFocus() ? 'focused' : 'unfocused'";
 
 /// `Page.startScreencast`'s params: the smallest frame, which nothing
 /// reads (unacknowledged, Chrome sends one, and keeps drawing the page).
@@ -27,28 +40,36 @@ fn drawn() -> serde_json::Value {
     json!({"format": "jpeg", "quality": 0, "maxWidth": 1, "maxHeight": 1, "everyNthFrame": 1})
 }
 
-/// Shows the page of `target` to itself when it is hidden (its tab in the
-/// background, or its window minimized); `None` when it was shown, or
-/// could not be: there is nothing to hide again then.
+/// Shows the page of `target` to itself, focused, when it is hidden (its
+/// tab in the background, or its window minimized) or has not the focus;
+/// `None` when it was focused, or could not be: there is nothing to undo
+/// then. A page that does not answer counts as focused.
 pub(crate) async fn shown_if_hidden(target: &CdpTarget) -> Option<Shown> {
-    if !crate::handler::cdp_domains::page::capture_screenshot::hidden(target).await {
-        return None;
-    }
+    let params = json!({"expression": PAGE_STATE, "returnByValue": true});
+    let state = target.send_raw_command("Runtime.evaluate", params).await;
+    let state = state.ok()?.result?;
+    let hidden = match state["result"]["value"].as_str() {
+        Some("hidden") => true,
+        Some("unfocused") => false,
+        _ => return None,
+    };
     let show = json!({"enabled": true});
     target
         .send_raw_command("Emulation.setFocusEmulationEnabled", show)
         .await
         .ok()?;
     // Best effort: Chrome refuses it while `record_video` records the tab.
-    let drawn = target
-        .send_raw_command("Page.startScreencast", drawn())
-        .await
-        .is_ok();
+    let drawn = hidden
+        && target
+            .send_raw_command("Page.startScreencast", drawn())
+            .await
+            .is_ok();
     Some(Shown(target.clone(), drawn))
 }
 
 impl Shown {
-    /// Hides the page again, without waiting for Chrome's answer: a dialog
+    /// Hides the page again (or takes its focus back), without waiting for
+    /// Chrome's answer: a dialog
     /// the action opened blocks the page, which answers the command only
     /// once the dialog closes (#305: the click answered after the 10 s
     /// command timeout). Chrome runs it then. Best effort: a tab the
@@ -115,6 +136,8 @@ mod tests {
         let target = session.target(None).await.unwrap();
         // When it is shown for an action, then hidden again
         shown_if_hidden(&target).await.unwrap().hide();
+        let state = &mock.commands_named("Runtime.evaluate")[0].params;
+        assert_eq!(state["expression"], PAGE_STATE);
         // Then it was shown, drawn, and both undone in the other order
         let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
         let sent = || -> Vec<String> {
