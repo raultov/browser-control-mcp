@@ -8,7 +8,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 `browser-control-mcp` is the successor of `chrome-debug-mcp` 1.5.6 and starts
 from a copy of its code: entries describe the differences from that release.
 
-## [Unreleased]
+## [1.8.0] - 2026-12-12
+
+The issues filed against 1.7.0 (#316 to #320), and the findings left
+from it. `cookies` deletes a Partitioned cookie on Chrome and replaces the
+page's cookie on Firefox; `get_css_styles` takes a shorthand's longhands
+from the browser. Input actions on a tab in the background answer as fast
+as in front on both browsers, as the watch of the page settling now runs
+on the server's clock, and no longer count the browser's favicon request.
+`chrono` (unmaintained) left the dependencies, and `serde` moved off its
+yanked release. `mock_route`'s `resource_type` on a worker's script and
+`set_breakpoint`'s scheme-less url state what Chrome does. New test
+matrix: `cookie_matrix.py`; `make regressions` holds the reproductions
+of #274 to #320.
 
 ### Changed
 
