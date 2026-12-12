@@ -66,6 +66,11 @@ pub(crate) struct CssStyles {
     pub(crate) inherited: Vec<Vec<CssRule>>,
     /// Computed values, by property.
     pub(crate) computed: BTreeMap<String, String>,
+    /// The longhands each shorthand declared or asked for sets, as the
+    /// page's browser expands it ([`longhands_lookup`]): `margin` sets
+    /// `margin-top`..., `font` sets `line-height`. A property not listed
+    /// sets only itself.
+    pub(crate) longhands: BTreeMap<String, Vec<String>>,
 }
 
 impl CssStyles {
@@ -93,10 +98,11 @@ impl CssStyles {
             .map(|p| p.trim().to_ascii_lowercase())
             .collect();
         let keep_ua = args.include_user_agent == Some(true);
+        let longhands = self.longhands.clone();
         let keep = |rule: &mut CssRule| {
             if !wanted.is_empty() {
                 rule.declarations
-                    .retain(|d| wanted.iter().any(|w| related(&d.name, w)));
+                    .retain(|d| wanted.iter().any(|w| related(&longhands, &d.name, w)));
             }
             (keep_ua || rule.origin != "user-agent") && !rule.declarations.is_empty()
         };
@@ -137,12 +143,32 @@ impl CssStyles {
                 true => vec![d.clone()],
                 false => names
                     .iter()
-                    .filter(|n| related(n, d))
+                    .filter(|n| related(&self.longhands, n, d))
                     .map(|n| (*n).clone())
                     .collect(),
             })
             .collect();
         self.computed.retain(|name, _| kept.contains(name));
+    }
+
+    /// The properties whose longhands the page is asked for
+    /// ([`longhands_lookup`]): those declared for the element, its
+    /// pseudo-elements and ancestors, and those `args` asks for, without
+    /// custom properties (which set only themselves).
+    pub(crate) fn to_expand(&self, args: &GetCssStylesTool) -> Vec<String> {
+        let rules = self
+            .matched
+            .iter()
+            .chain(self.pseudo_elements.iter().flat_map(|(_, r)| r))
+            .chain(self.inherited.iter().flatten());
+        let declared = rules.flat_map(|r| r.declarations.iter().map(|d| d.name.as_str()));
+        let wanted = args.properties.iter().flatten().map(|p| p.trim());
+        let names: std::collections::BTreeSet<String> = declared
+            .chain(wanted)
+            .map(str::to_ascii_lowercase)
+            .filter(|n| !n.is_empty() && !n.starts_with("--"))
+            .collect();
+        names.into_iter().collect()
     }
 
     /// Keeps the first `max` rules (matched, then pseudo-elements', then
@@ -168,25 +194,38 @@ impl CssStyles {
         left_out
     }
 
-    /// The first two properties declared for the element of which one's
-    /// name starts the other's (`margin` and `margin-top`): a shorthand
-    /// and one of its longhands, or two properties named alike. The
+    /// Each pair of properties declared for the element that set a
+    /// longhand in common ([`related`]): a shorthand and one of its
+    /// longhands (`margin` and `margin-top`, `font` and `line-height`), or
+    /// two shorthands that overlap; the one setting more first. The
     /// `overridden` mark compares the declarations of one property only
     /// ([`mark_overridden`]): which of such a pair applies is the browser's
     /// to say, and the reply points to `computed` (#308's family: a
-    /// `margin: 0` of higher priority left a `margin-top: 40px` unmarked).
-    fn uncompared(&self) -> Option<(&str, &str)> {
-        let declared: Vec<&str> = self
-            .matched
-            .iter()
-            .flat_map(|rule| &rule.declarations)
-            .filter(|d| !d.invalid && !d.name.starts_with("--"))
-            .map(|d| d.name.as_str())
-            .collect();
-        declared.iter().find_map(|short| {
-            let longer = |name: &&&str| name.len() > short.len() && related(name, short);
-            Some((*short, *declared.iter().find(longer)?))
-        })
+    /// `margin: 0` of higher priority left a `margin-top: 40px` unmarked;
+    /// #318: the pairs were told by their names, which missed `gap` and
+    /// `row-gap`).
+    fn uncompared(&self) -> Vec<(String, String)> {
+        let mut declared: Vec<String> = Vec::new();
+        let valid = self.matched.iter().flat_map(|rule| &rule.declarations);
+        for d in valid.filter(|d| !d.invalid && !d.name.starts_with("--")) {
+            let name = d.name.to_ascii_lowercase();
+            if !declared.contains(&name) {
+                declared.push(name);
+            }
+        }
+        let width = |name: &String| self.longhands.get(name).map_or(1, Vec::len);
+        let mut pairs = Vec::new();
+        for (i, first) in declared.iter().enumerate() {
+            for second in &declared[i + 1..] {
+                if related(&self.longhands, first, second) {
+                    pairs.push(match width(second) > width(first) {
+                        true => (second.clone(), first.clone()),
+                        false => (first.clone(), second.clone()),
+                    });
+                }
+            }
+        }
+        pairs
     }
 
     /// The JSON of the reply.
@@ -225,9 +264,19 @@ impl CssStyles {
         );
         let body = serde_json::to_string_pretty(&self.to_json()).unwrap_or_default();
         let mut text = format!("{first}\n{body}");
-        if let Some((shorthand, longhand)) = self.uncompared() {
+        let pairs = self.uncompared();
+        if !pairs.is_empty() {
+            let mut named: Vec<String> = pairs
+                .iter()
+                .take(MAX_PAIRS_NAMED)
+                .map(|(a, b)| format!("'{a}' and '{b}'"))
+                .collect();
+            if pairs.len() > MAX_PAIRS_NAMED {
+                named.push(format!("{} more pair(s)", pairs.len() - MAX_PAIRS_NAMED));
+            }
             text.push_str(&format!(
-                "\nNote: `overridden` compares the declarations of one property: '{shorthand}' and '{longhand}' are not compared with each other; `computed` says which applies."
+                "\nNote: `overridden` compares the declarations of one property: {} are not compared with each other; `computed` says which applies.",
+                named.join(", ")
             ));
         }
         if left_out > 0 {
@@ -276,11 +325,49 @@ impl CssRule {
     }
 }
 
-/// Whether properties `a` and `b` are the same, or a shorthand and one of
-/// its longhands (`margin`, `margin-top`).
-fn related(a: &str, b: &str) -> bool {
+/// Whether properties `a` and `b` are the same, or set a longhand in
+/// common as `longhands` says (a shorthand and one of its longhands,
+/// `margin` and `margin-top`; two shorthands that overlap, `border` and
+/// `border-color`). A property `longhands` does not list sets itself.
+fn related(longhands: &BTreeMap<String, Vec<String>>, a: &str, b: &str) -> bool {
     let (a, b) = (a.to_ascii_lowercase(), b.to_ascii_lowercase());
-    a == b || a.starts_with(&format!("{b}-")) || b.starts_with(&format!("{a}-"))
+    let sets = |name: &String| {
+        longhands
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| vec![name.clone()])
+    };
+    let theirs = sets(&b);
+    a == b || sets(&a).iter().any(|l| theirs.contains(l))
+}
+
+/// Most pairs the note of properties not compared names.
+const MAX_PAIRS_NAMED: usize = 5;
+
+/// The page's own expansion of each of `names` (CSS property names):
+/// answers a JSON object giving, for each that sets other properties than
+/// itself (a shorthand, or an alias such as `word-wrap`), the longhands it
+/// sets. Each is set to `initial`, which every property takes, in the
+/// style of an element of no document. The browser is the table: a list
+/// of shorthands kept here would differ from it (#318).
+pub(crate) fn longhands_lookup(names: &[String]) -> String {
+    let names = serde_json::to_string(names).unwrap_or_else(|_| "[]".into());
+    format!(
+        "(() => {{ const style = document.createElementNS('http://www.w3.org/1999/xhtml', 'div').style; \
+         const out = {{}}; for (const name of {names}) {{ style.cssText = ''; style.setProperty(name, 'initial'); \
+           const set = []; for (let i = 0; i < style.length; i++) set.push(style.item(i)); \
+           if (set.length && !(set.length === 1 && set[0] === name)) out[name] = set; }} \
+         return JSON.stringify(out); }})()"
+    )
+}
+
+/// The longhands [`longhands_lookup`] answered (its JSON text); none from
+/// an answer that is not one.
+pub(crate) fn read_longhands(answer: &Value) -> BTreeMap<String, Vec<String>> {
+    let parsed = answer
+        .as_str()
+        .and_then(|text| serde_json::from_str::<BTreeMap<String, Vec<String>>>(text).ok());
+    parsed.unwrap_or_default()
 }
 
 /// Where a declaration ranks in the cascade, the lowest first: whether it
@@ -378,6 +465,7 @@ pub(crate) fn from_chrome(
             .map(|holder| chrome_rules(holder, sheets))
             .collect(),
         computed: chrome_computed(computed),
+        longhands: BTreeMap::new(),
     }
 }
 
@@ -816,7 +904,10 @@ impl GetCssStylesTool {
         let at = Some(args.selector.as_str());
         let target = crate::handler::resolve_target_at(handler, instance, tab, at).await?;
         let styles = chrome_styles(&target, &args.selector).await;
-        Ok(args.answer(styles.map_err(CallToolError::from_message)?))
+        let mut styles = styles.map_err(CallToolError::from_message)?;
+        let longhands = chrome_longhands(&target, &styles.to_expand(&args)).await;
+        styles.longhands = longhands.map_err(CallToolError::from_message)?;
+        Ok(args.answer(styles))
     }
 
     /// The reply from what the browser read (shared by every browser).
@@ -920,6 +1011,20 @@ async fn chrome_read(target: &CdpTarget, object: &str) -> Result<CssStyles, Stri
     Ok(from_chrome(&label, &matched, &computed, &sheets))
 }
 
+/// The longhands of `names` as the page expands them (see
+/// [`longhands_lookup`]); nothing is asked for none.
+async fn chrome_longhands(
+    target: &CdpTarget,
+    names: &[String],
+) -> Result<BTreeMap<String, Vec<String>>, String> {
+    if names.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let params = json!({"expression": longhands_lookup(names), "returnByValue": true});
+    let answer = command(target, "Runtime.evaluate", params).await?;
+    Ok(read_longhands(&answer["result"]["value"]))
+}
+
 /// The label of a CDP `DOM.Node` (its attributes are a flat name, value list).
 fn chrome_label(node: &Value) -> String {
     let attributes: Vec<&str> = node["attributes"]
@@ -995,6 +1100,54 @@ mod tests {
 
     fn overridden(rule: &CssRule) -> Vec<bool> {
         rule.declarations.iter().map(|d| d.overridden).collect()
+    }
+
+    /// The longhands the browsers give these shorthands (Chrome 158 and
+    /// Firefox 162, `longhands_lookup`; `font`'s other longhands left out).
+    fn expansion(shorthands: &[&str]) -> BTreeMap<String, Vec<String>> {
+        let sides = |name: &str, suffix: &str| -> Vec<String> {
+            ["top", "right", "bottom", "left"]
+                .iter()
+                .map(|side| format!("{name}-{side}{suffix}"))
+                .collect()
+        };
+        let all = [
+            ("margin", sides("margin", "")),
+            ("padding", sides("padding", "")),
+            ("border-color", sides("border", "-color")),
+            (
+                "inset",
+                sides("", "").iter().map(|s| s[1..].to_string()).collect(),
+            ),
+            ("gap", vec!["row-gap".into(), "column-gap".into()]),
+            (
+                "font",
+                vec![
+                    "font-size".into(),
+                    "line-height".into(),
+                    "font-family".into(),
+                ],
+            ),
+            (
+                "outline",
+                vec![
+                    "outline-color".into(),
+                    "outline-style".into(),
+                    "outline-width".into(),
+                ],
+            ),
+        ];
+        all.into_iter()
+            .filter(|(name, _)| shorthands.contains(name))
+            .map(|(name, set)| (name.to_string(), set))
+            .collect()
+    }
+
+    fn note_of(styles: &CssStyles) -> String {
+        let reply = styles.reply(0);
+        let text = reply.content[0].as_text_content().unwrap().text.clone();
+        let note = text.lines().find(|l| l.starts_with("Note: `overridden`"));
+        note.unwrap_or_default().to_string()
     }
 
     /// ISSUE-59: the declaration of highest priority wins; an `!important`
@@ -1098,6 +1251,7 @@ mod tests {
                     &[("margin-top", "40px", false), ("color", "red", false)],
                 ),
             ],
+            longhands: expansion(&["margin"]),
             ..Default::default()
         };
         styles.mark_overridden();
@@ -1118,9 +1272,92 @@ mod tests {
                 ),
                 rule("div", &[("color", "red", false), ("margin", "0", false)]),
             ],
+            longhands: expansion(&["margin"]),
             ..Default::default()
         };
         assert!(!text(&plain).contains("Note:"), "{}", text(&plain));
+    }
+
+    /// #318: a shorthand and a longhand are told by the longhands the
+    /// browser expands the shorthand into, not by their names: `gap` and
+    /// `row-gap`, `inset` and `top`, `font` and `line-height`,
+    /// `border-color` and `border-top-color` are noted, every pair is
+    /// named, and `outline` and `outline-offset`, named alike, are not.
+    #[test]
+    fn shorthands_are_told_by_the_longhands_they_set() {
+        let pair = |short: &str, long: &str| CssStyles {
+            matched: vec![
+                rule("#t", &[(short, "0", false)]),
+                rule("div", &[(long, "1px", false)]),
+            ],
+            longhands: expansion(&[short]),
+            ..Default::default()
+        };
+        for (short, long) in [
+            ("gap", "row-gap"),
+            ("inset", "top"),
+            ("font", "line-height"),
+            ("border-color", "border-top-color"),
+        ] {
+            // Given a shorthand whose longhand is named otherwise, either way round
+            for styles in [pair(short, long), {
+                let mut swapped = pair(short, long);
+                swapped.matched.reverse();
+                swapped
+            }] {
+                // Then the reply names them, the shorthand first
+                let wanted = format!("'{short}' and '{long}' are not compared");
+                assert!(note_of(&styles).contains(&wanted), "{}", note_of(&styles));
+            }
+        }
+        // And properties named alike that set nothing in common are not noted
+        assert_eq!(note_of(&pair("outline", "outline-offset")), "");
+        // And every pair is named
+        let two = CssStyles {
+            matched: vec![
+                rule("#t", &[("margin", "0", false), ("gap", "0", false)]),
+                rule(
+                    "div",
+                    &[("margin-top", "4px", false), ("row-gap", "5px", false)],
+                ),
+            ],
+            longhands: expansion(&["margin", "gap"]),
+            ..Default::default()
+        };
+        assert!(
+            note_of(&two).contains("'margin' and 'margin-top', 'gap' and 'row-gap' are not"),
+            "{}",
+            note_of(&two)
+        );
+    }
+
+    /// #318: the page is asked for the longhands of what is declared and
+    /// asked for (no custom property), each set to `initial` in a style of
+    /// no document, and its JSON answer is read; another answer gives none.
+    #[test]
+    fn the_page_expands_the_shorthands() {
+        let styles = CssStyles {
+            matched: vec![rule("#t", &[("Gap", "0", false), ("--x", "1", false)])],
+            inherited: vec![vec![rule("body", &[("font", "12px serif", false)])]],
+            ..Default::default()
+        };
+        let args = tool(json!({"selector": "#t", "properties": ["inset", "gap"]}));
+        assert_eq!(styles.to_expand(&args), ["font", "gap", "inset"]);
+        let snippet = longhands_lookup(&styles.to_expand(&args));
+        assert!(
+            snippet.contains(r#"for (const name of ["font","gap","inset"])"#),
+            "{snippet}"
+        );
+        assert!(snippet.contains("style.setProperty(name, 'initial')"));
+        let answer = json!(r#"{"gap": ["row-gap", "column-gap"]}"#);
+        assert_eq!(
+            read_longhands(&answer),
+            BTreeMap::from([(
+                "gap".to_string(),
+                vec!["row-gap".into(), "column-gap".into()]
+            )])
+        );
+        assert!(read_longhands(&json!({"type": "object"})).is_empty());
     }
 
     /// ISSUE-59: `properties` keeps those declarations (a shorthand its
@@ -1151,6 +1388,7 @@ mod tests {
             .into_iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect(),
+            longhands: expansion(&["margin", "padding"]),
             ..Default::default()
         };
         let mut all = styles.clone();
@@ -1396,6 +1634,12 @@ mod tests {
         for method in ["CSS.disable", "DOM.disable", "Runtime.releaseObject"] {
             assert_eq!(mock.commands_named(method).len(), 1, "{method}");
         }
+        // The page is asked for the longhands of what is declared (#318)
+        let evaluated = mock.commands_named("Runtime.evaluate");
+        let expanded = &evaluated.last().unwrap().params;
+        assert_eq!(expanded["returnByValue"], true);
+        let expression = expanded["expression"].as_str().unwrap_or_default();
+        assert!(expression.contains(r#"of ["color"]"#), "{expression}");
         let error = GetCssStylesTool::handle(
             call("get_css_styles", json!({"selector": "#nope"})),
             &handler,

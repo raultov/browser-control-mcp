@@ -42,7 +42,8 @@ server only when a sentence of the README is broken too (see the README's
 ## get_css_styles
 
 - why an element looks as it does: the rules that match it, highest priority first (the `style` attribute as `element.style`, then the rules), each with `selector`, `origin` (`author`, `inline-style`, `user-agent`), `stylesheet` (the sheet's URL; the page's for an inline `<style>`), 0-based `line_number` and `column_number` in that stylesheet, `at_rules` (`@layer`, `@supports`, `@media`, `@container` with its container's name, in that order and the same on both browsers: an `@import`'s layer and media count, its `supports()` does not, `@scope` is not named, and a rule in `@starting-style` is not listed) and its declarations marked `important`, `invalid` or `overridden` (worked out by the server: `!important` declarations rank the layers the other way round, an earlier layer first and the unlayered rules last, the `style` attribute's first, and in one rule the later declaration wins; `cascade_matrix.py`: 10 ways of ordering two declarations, on both browsers, leave unmarked the one whose value the browser computed)
-- the mark compares the declarations of one property: a reply that lists a shorthand and one of its longhands ends with a note naming both (`'margin' and 'margin-top' are not compared with each other`) and pointing to `computed`. Measured on Chrome 158 and Firefox 162: `#t { margin: 0 }` over `div { margin-top: 40px }` leaves both unmarked, and the computed `margin-top` is `0px` (`cascade_matrix.py`: both orders of such a pair are noted, one property and custom properties are not)
+- the mark compares the declarations of one property: a reply that lists a shorthand and one of its longhands ends with a note naming each such pair (`'margin' and 'margin-top', 'gap' and 'row-gap' are not compared with each other`, at most 5) and pointing to `computed`. Measured on Chrome 158 and Firefox 162: `#t { margin: 0 }` over `div { margin-top: 40px }` leaves both unmarked, and the computed `margin-top` is `0px`
+- which properties a shorthand sets is the page's browser's answer, not a list of the server's: each property declared or asked for is set to `initial` in a style of no document, and the longhands it lists are the shorthand's (`font` sets `line-height`, `inset` sets `top`; two shorthands that set a longhand in common, `border` and `border-color`, are a pair too). The same answer decides which declarations and computed values `properties` keeps. 1.7.0 told them by their names, and missed `border-color`, `inset`, `gap`, `font`, `place-items`, `columns` and `border-radius` (#318; `cascade_matrix.py`: 13 cells, both orders of a pair, two pairs, `outline` and `outline-offset` named alike and not noted, one property and custom properties not noted)
 - `pseudo_elements`
 - with `include_inherited` the ancestors' rules (`distance` 1 is the parent), whose declarations are not marked
 - `computed` values of the declared properties (or of `properties`, which also limits the declarations; a shorthand matches its longhands)
@@ -349,8 +350,13 @@ in an earlier layer, in a layer over unlayered rules, in a nested or an
 anonymous layer, over the `style` attribute and in it, two declarations
 in one rule) must leave exactly one not marked `overridden` by
 `get_css_styles`: the one whose value the browser computed; and a
-shorthand declared with one of its longhands must be noted as not
-compared, one property or custom properties not, and
+shorthand declared with one of its longhands (`margin`, `border`,
+`border-color`, `inset`, `gap`, `font`, `place-items`, `columns`,
+`border-radius`, and two pairs at once) must be noted as not compared,
+asking for the shorthand keeping the longhand and its computed value, and
+two properties named alike (`outline`, `outline-offset`), one property or
+custom properties not (1.7.0 failed 9 of these 13 cells on each browser,
+#318), and
 `tree_matrix.py`: a text, a button and an image without `alt` in each
 place of the page's tree (the document, an open shadow root, a nested
 one, a slot, a same-origin iframe, a shadow root in one, a nested

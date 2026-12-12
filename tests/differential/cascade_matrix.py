@@ -13,7 +13,12 @@ two declarations in one rule) must leave exactly one declaration of
 The mark compares the declarations of one property. A shorthand and one
 of its longhands (`margin: 0` over `margin-top: 40px`) are not compared:
 the reply must say so, naming both and pointing to `computed`, and must
-not when no such pair is declared.
+not when no such pair is declared. #318 found the pairs told by their
+names: `gap` and `row-gap`, `font` and `line-height`, `inset` and `top`
+were not noted. Here shorthands whose longhands are named otherwise must
+be noted too, asking for the shorthand must keep the longhand's
+declaration and its computed value, and two properties named alike that
+set nothing in common (`outline` and `outline-offset`) must not be noted.
 
 Usage (from the repository root):
     python3 -I tests/differential/cascade_matrix.py [--browser chrome|firefox]
@@ -55,14 +60,33 @@ CELLS = {
 }
 
 
-# Each cell: the style sheet, the properties asked for, and the pair the
-# reply must say it did not compare (None: no note).
+# Each cell: the style sheet, the properties asked for, the pairs the
+# reply must say it did not compare (none: no note), and computed values
+# the reply must give.
 NOTED = {
-    "shorthand-over-longhand": ("#t { margin: 0 } div { margin-top: 40px }", ["margin"], ("margin", "margin-top")),
+    "shorthand-over-longhand": ("#t { margin: 0 } div { margin-top: 40px }", ["margin"], [("margin", "margin-top")],
+                                ["margin-top"]),
     "longhand-over-shorthand": ("#t { border-top-width: 3px } div { border: 1px solid }", ["border"],
-                                ("border", "border-top-width")),
-    "one-property": ("#t { color: %s } div { color: %s }" % (RED, BLUE), ["color"], None),
-    "custom-properties": ("#t { --gap: 1px; --gap-wide: 2px; color: var(--gap-wide) }", ["--gap", "--gap-wide"], None),
+                                [("border", "border-top-width")], ["border-top-width"]),
+    "border-color": ("#t { border-color: blue } div { border-top-color: red }", ["border-color"],
+                     [("border-color", "border-top-color")], ["border-top-color"]),
+    "inset": ("#t { position: relative; inset: 0 } div { top: 3px }", ["inset"], [("inset", "top")], ["top"]),
+    "gap": ("#t { display: grid; gap: 0 } div { row-gap: 5px }", ["gap"], [("gap", "row-gap")], ["row-gap"]),
+    "font": ("#t { font: 12px serif } div { line-height: 30px }", ["font"], [("font", "line-height")],
+             ["line-height"]),
+    "place-items": ("#t { display: grid; place-items: center } div { align-items: end }", ["place-items"],
+                    [("place-items", "align-items")], ["align-items"]),
+    "columns": ("#t { columns: 2 } div { column-count: 3 }", ["columns"], [("columns", "column-count")],
+                ["column-count"]),
+    "border-radius": ("#t { border-radius: 2px } div { border-top-left-radius: 9px }", ["border-radius"],
+                      [("border-radius", "border-top-left-radius")], ["border-top-left-radius"]),
+    "two-pairs": ("#t { margin: 0; display: grid; gap: 0 } div { margin-top: 40px; row-gap: 5px }", ["margin", "gap"],
+                  [("margin", "margin-top"), ("gap", "row-gap")], ["margin-top", "row-gap"]),
+    "named-alike": ("#t { outline: 1px solid } div { outline-offset: 2px }", ["outline", "outline-offset"], [],
+                    ["outline-offset"]),
+    "one-property": ("#t { color: %s } div { color: %s }" % (RED, BLUE), ["color"], [], ["color"]),
+    "custom-properties": ("#t { --gap: 1px; --gap-wide: 2px; color: var(--gap-wide) }", ["--gap", "--gap-wide"], [],
+                          []),
 }
 
 
@@ -105,15 +129,17 @@ def run_cell(server, base, cell):
 
 
 def run_noted(server, base, cell):
-    _, properties, pair = NOTED[cell]
+    _, properties, pairs, computed = NOTED[cell]
     server.call("navigate", {"url": "%s/%s" % (base, cell)})
     reply = server.call("get_css_styles", {"selector": "#t", "properties": properties})
     if reply.is_error:
         return False, reply.short(200)
     note = [line for line in reply.text.splitlines() if line.startswith("Note: `overridden` compares")]
-    wanted = [] if pair is None else ["'%s' and '%s' are not compared with each other" % pair]
-    ok = len(note) == len(wanted) and all(text in note[0] for text in wanted)
-    return ok, "note: %s" % (note or "none")
+    named = ", ".join("'%s' and '%s'" % pair for pair in pairs)
+    noted = note == [] if not pairs else len(note) == 1 and (named + " are not compared with each other") in note[0]
+    styles = json.loads(reply.text[reply.text.index("{"):reply.text.rindex("}") + 1])
+    missing = [name for name in computed if name not in styles.get("computed", {})]
+    return noted and not missing, "note: %s; computed missing: %s" % (note or "none", missing)
 
 
 def main():

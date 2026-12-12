@@ -27,6 +27,17 @@ from a copy of its code: entries describe the differences from that release.
     `HttpOnly`, `SameSite=None`, `Partitioned`) against what the page's
     requests send: 26 cells per browser, all pass; 1.7.0 failed 1 on
     Chrome and 8 on Firefox.
+- `get_css_styles` told a shorthand and its longhands by their names
+  (#318): `border-color` and `border-top-color`, `inset` and `top`, `gap`
+  and `row-gap`, `font` and `line-height`, `place-items`, `columns` and
+  `border-radius` with theirs got no note that they were not compared,
+  `properties: ["gap"]` dropped a `row-gap` declaration and its computed
+  value, and `outline` with `outline-offset` was noted though they set
+  nothing in common. The page's browser now says which longhands each
+  property declared or asked for sets (each set to `initial` in a style
+  of no document); the note names every pair, at most 5.
+  `cascade_matrix.py` has 13 cells of shorthands; 1.7.0 failed 9 on each
+  browser.
 
 ## [1.7.0] - 2026-12-12
 

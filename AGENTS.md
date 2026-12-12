@@ -154,6 +154,9 @@ implements the semantic operations with its own protocol.
   reply says what it did not compare. An issue about what the mark does
   not read (README, "Scope of the convenience features") is answered with
   the scope, not with more cascade logic (#308 was the last patch).
+  Which properties a shorthand sets is the page's answer
+  (`css_styles::longhands_lookup`), never a list or a name test kept
+  here (#318: the names missed `gap` and `row-gap`).
 - **A value's JSON form is the page's.** `evaluate_js` asks the page
   (`handler::evaluation::READ`) for an object's JSON form whatever its
   kind, and `evaluation::reading` is the one rule both browsers follow for

@@ -83,11 +83,33 @@ async fn read_in(
     let computed = json!({"node": node_actor, "filter": "user"});
     let computed = request(rdp, &page_style, "getComputed", computed).await?;
     let label = node_label(&node);
+    let thread = thread_of(rdp, form);
     let sheets = css_styles::Sheets {
         page: page.to_string(),
-        by_id: sheet_urls(&thread_of(rdp, form), &args.selector, &rules).await,
+        by_id: sheet_urls(&thread, &args.selector, &rules).await,
     };
-    Ok(css_styles::from_firefox(&label, &rules, &computed, &sheets))
+    let mut styles = css_styles::from_firefox(&label, &rules, &computed, &sheets);
+    styles.longhands = longhands(&thread, &styles.to_expand(args)).await?;
+    Ok(styles)
+}
+
+/// The longhands of `names` as the page expands them (see
+/// `css_styles::longhands_lookup`); nothing is asked for none.
+async fn longhands(
+    thread: &TargetThread,
+    names: &[String],
+) -> Result<std::collections::BTreeMap<String, Vec<String>>, String> {
+    if names.is_empty() {
+        return Ok(Default::default());
+    }
+    let evaluation = thread
+        .evaluate(&css_styles::longhands_lookup(names))
+        .await
+        .map_err(|e| format!("Firefox could not expand the shorthands: {e}"))?;
+    if let Some(exception) = &evaluation.exception {
+        return Err(super::grip::thrown(&evaluation.raw, exception));
+    }
+    Ok(css_styles::read_longhands(&evaluation.result))
 }
 
 /// The URLs of the sheets the rules of `applied` come from, by their
