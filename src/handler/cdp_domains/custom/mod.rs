@@ -24,6 +24,14 @@ pub(crate) fn bounded_params(params: &serde_json::Value) -> serde_json::Value {
     serde_json::json!({"truncated": true, "characters": characters})
 }
 
+/// The current UTC time as RFC 3339 (`2026-12-12T09:30:00.123456789Z`);
+/// empty if it cannot be written, which happens only past year 9999.
+fn now_rfc3339() -> String {
+    let now = time::OffsetDateTime::now_utc();
+    now.format(&time::format_description::well_known::Rfc3339)
+        .unwrap_or_default()
+}
+
 /// Appends the event `method` with `params` (bounded) to `state`, the oldest
 /// dropped past [`MAX_CUSTOM_EVENTS`] (shared by every browser).
 pub(crate) fn push_event(state: &mut CustomState, method: &str, params: &serde_json::Value) {
@@ -33,7 +41,7 @@ pub(crate) fn push_event(state: &mut CustomState, method: &str, params: &serde_j
     state.events.push_back(CustomEvent {
         method: method.to_string(),
         params: bounded_params(params),
-        timestamp: chrono::Utc::now().to_rfc3339(),
+        timestamp: now_rfc3339(),
     });
 }
 
@@ -89,6 +97,26 @@ pub(crate) async fn clear_custom_listeners(state: &Arc<Mutex<CustomState>>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// RUSTSEC-2026-0543: an event's time is RFC 3339 in UTC, written with
+    /// `time` now that chrono, unmaintained, is gone.
+    #[test]
+    fn events_are_stamped_in_rfc_3339_utc() {
+        // Given an event pushed now
+        let mut state = CustomState::default();
+        push_event(&mut state, "Page.loadEventFired", &serde_json::json!({}));
+        // Then its time is RFC 3339 in UTC: `YYYY-MM-DDTHH:MM:SS[.fraction]Z`
+        let stamp = state.events[0].timestamp.as_bytes();
+        let digits = [0..4, 5..7, 8..10, 11..13, 14..16, 17..19];
+        let shape = digits
+            .into_iter()
+            .all(|range| stamp[range].iter().all(u8::is_ascii_digit));
+        let marks = (stamp[4], stamp[7], stamp[10], stamp[13], stamp[16]);
+        assert!(shape && marks == (b'-', b'-', b'T', b':', b':'));
+        assert_eq!(stamp.last(), Some(&b'Z'));
+        let year = time::OffsetDateTime::now_utc().year().to_string();
+        assert!(stamp.starts_with(year.as_bytes()));
+    }
 
     /// AUD-OB-13: an event's params over the limit are replaced by a note.
     #[test]

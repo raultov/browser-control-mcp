@@ -28,6 +28,9 @@ from a copy of its code: entries describe the differences from that release.
   breakpoint (#320: `/x/late.js` and then `/y/late.js` both paused). The
   description now says so.
 
+- Dependencies: `serde` 1.0.230 (1.0.229, in the lock file, was yanked),
+  `rust-mcp-sdk` 1.1.1 and `psl` 2.1.276 (Dependabot's #315).
+
 ### Fixed
 
 - `cookies` (#316, #317):
@@ -56,6 +59,14 @@ from a copy of its code: entries describe the differences from that release.
   of no document); the note names every pair, at most 5.
   `cascade_matrix.py` has 13 cells of shorthands; 1.7.0 failed 9 on each
   browser.
+
+### Security
+
+- `chrono` is no longer a dependency: it is unmaintained
+  (RUSTSEC-2026-0543, no patched version). `get_custom_events`' event
+  `timestamp` is written with `time`, which `rust-mcp-sdk` already built
+  with its formatting; it is still RFC 3339 in UTC, now ending with `Z`
+  instead of `+00:00`. Five crates left the build with it.
 
 ## [1.7.0] - 2026-12-12
 
