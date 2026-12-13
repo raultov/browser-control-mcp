@@ -109,13 +109,9 @@ impl ProfilePagePerformanceTool {
             false => None,
         };
         let raw_json_data = traced(&target, &tracing_state, &args, duration).await;
-        let unused = match recording {
-            Some(Ok(recording)) => recording.finish(&target).await,
-            Some(Err(why)) => Err(why),
-            None => Err(coverage::NEEDS_RELOAD.to_string()),
-        };
+        let unused = unused_code(&target, recording).await;
         let raw_json_data = raw_json_data.map_err(CallToolError::from_message)?;
-        let summary = Self::analyze_trace(&raw_json_data, duration);
+        let summary = page_summary(&target, &raw_json_data, duration).await;
         let extras = with_insights.then(|| TraceInsights {
             unused,
             reflows: forced_reflows(&trace_events(&raw_json_data)),
@@ -158,21 +154,25 @@ impl ProfilePagePerformanceTool {
         self.insights.unwrap_or(false) && !self.reloads()
     }
 
-    fn analyze_trace(raw_json: &str, duration_ms: u64) -> PerformanceSummary {
+    /// The summary of the trace `raw_json` for the page whose main frame
+    /// is `frame`: its load's marks, counted from the navigation of that
+    /// frame (an iframe's were the page's, #321), and the long tasks.
+    fn analyze_trace(raw_json: &str, duration_ms: u64, frame: &str) -> PerformanceSummary {
         let mut summary = PerformanceSummary {
             profile_duration_ms: duration_ms,
             ..Default::default()
         };
         let events = trace_events(raw_json);
-        // Timestamps (microseconds) are relative to the first navigationStart.
-        let base_ts = events
-            .iter()
-            .filter(|ev| ev.get("name").and_then(|v| v.as_str()) == Some("navigationStart"))
-            .find_map(|ev| ev.get("ts").and_then(|v| v.as_f64()))
-            .unwrap_or(0.0);
+        // Timestamps (microseconds) are relative to the main frame's
+        // navigation, else to the start of the trace: nothing of the page
+        // loaded then, and its marks are not read.
+        let navigation = crate::handler::lighthouse::trace::navigation_start(&events, frame);
+        let base_ts = navigation.unwrap_or_else(|| trace_start(&events));
         let mut long_tasks = Vec::new();
         for ev in &events {
-            apply_mark(&mut summary, ev, base_ts);
+            if navigation.is_some() && ev["args"]["frame"] == frame {
+                apply_mark(&mut summary, ev, base_ts);
+            }
             if let Some(task) = long_task(ev, base_ts) {
                 summary.total_blocking_time_ms += task.duration_ms - 50.0;
                 long_tasks.push(task);
@@ -188,6 +188,49 @@ impl ProfilePagePerformanceTool {
         summary.top_long_tasks = long_tasks;
         summary
     }
+}
+
+/// The unused code of the coverage `recording` of a reload, stopped here,
+/// or why there is none.
+async fn unused_code(
+    target: &Target,
+    recording: Option<Result<coverage::Recording, String>>,
+) -> Result<serde_json::Value, String> {
+    match recording {
+        Some(Ok(recording)) => recording.finish(target).await,
+        Some(Err(why)) => Err(why),
+        None => Err(coverage::NEEDS_RELOAD.to_string()),
+    }
+}
+
+/// The summary of the trace `raw` for the tab's page (its main frame).
+async fn page_summary(target: &Target, raw: &str, duration: u64) -> PerformanceSummary {
+    let frame = main_frame(target).await.unwrap_or_default();
+    ProfilePagePerformanceTool::analyze_trace(raw, duration, &frame)
+}
+
+/// The id of the tab's main frame: the frame the trace's marks of the
+/// page's own load name (`args.frame`).
+pub(crate) async fn main_frame(target: &Target) -> Option<String> {
+    let reply = target
+        .send_raw_command("Page.getFrameTree", json!({}))
+        .await
+        .ok()?;
+    let tree = reply.result?;
+    tree.pointer("/frameTree/frame/id")?
+        .as_str()
+        .map(str::to_string)
+}
+
+/// When the trace starts: its first timestamped event (µs; Chrome's
+/// metadata events carry 0).
+fn trace_start(events: &[serde_json::Value]) -> f64 {
+    events
+        .iter()
+        .map(|ev| event_f64(ev, "ts"))
+        .filter(|ts| *ts > 0.0)
+        .min_by(f64::total_cmp)
+        .unwrap_or(0.0)
 }
 
 /// The page's [`insights::CLOCK`] as profiling starts, when `args` need it
@@ -460,7 +503,9 @@ fn event_f64(ev: &serde_json::Value, key: &str) -> f64 {
     ev.get(key).and_then(|v| v.as_f64()).unwrap_or(0.0)
 }
 
-/// Web Vitals marks (`ph` R, I or O) after the navigation start.
+/// Web Vitals marks (`ph` R, I or O) after the navigation start (the
+/// caller passes the main frame's only): the first paint, and the latest
+/// LCP candidate, DCL and Load, whatever order the trace lists them in.
 fn apply_mark(summary: &mut PerformanceSummary, ev: &serde_json::Value, base_ts: f64) {
     if !matches!(event_str(ev, "ph"), "R" | "I" | "O") {
         return;
@@ -469,15 +514,17 @@ fn apply_mark(summary: &mut PerformanceSummary, ev: &serde_json::Value, base_ts:
     if ms <= 0.0 {
         return;
     }
-    let slot = match event_str(ev, "name") {
-        "firstContentfulPaint" => &mut summary.first_contentful_paint_ms,
-        // LCP can have multiple candidates, keep the latest
-        "largestContentfulPaint::Candidate" => &mut summary.largest_contentful_paint_ms,
-        "domContentLoadedEventEnd" => &mut summary.dom_content_loaded_ms,
-        "loadEventEnd" => &mut summary.load_event_ms,
+    let (slot, earliest) = match event_str(ev, "name") {
+        "firstContentfulPaint" => (&mut summary.first_contentful_paint_ms, true),
+        "largestContentfulPaint::Candidate" => (&mut summary.largest_contentful_paint_ms, false),
+        "domContentLoadedEventEnd" => (&mut summary.dom_content_loaded_ms, false),
+        "loadEventEnd" => (&mut summary.load_event_ms, false),
         _ => return,
     };
-    *slot = Some(ms);
+    let kept = slot.is_some_and(|known| (ms < known) != earliest);
+    if !kept {
+        *slot = Some(ms);
+    }
 }
 
 /// A complete event (`ph` X) longer than 50 ms that runs script.
@@ -486,11 +533,13 @@ fn long_task(ev: &serde_json::Value, base_ts: f64) -> Option<LongTask> {
     let dur_ms = event_f64(ev, "dur") / 1000.0;
     let start_ms = (event_f64(ev, "ts") - base_ts) / 1000.0;
     let is_script = matches!(name, "RunTask" | "EvaluateScript" | "FunctionCall");
-    (event_str(ev, "ph") == "X" && dur_ms > 50.0 && is_script && start_ms > 0.0).then(|| LongTask {
-        name: name.to_string(),
-        duration_ms: dur_ms,
-        start_time_ms: start_ms,
-        args: ev.get("args").cloned(),
+    (event_str(ev, "ph") == "X" && dur_ms > 50.0 && is_script && start_ms >= 0.0).then(|| {
+        LongTask {
+            name: name.to_string(),
+            duration_ms: dur_ms,
+            start_time_ms: start_ms,
+            args: ev.get("args").cloned(),
+        }
     })
 }
 
@@ -562,13 +611,14 @@ mod tests {
 
     #[test]
     fn test_analyze_trace() {
+        let main = json!({"frame": "F", "data": {"documentLoaderURL": "http://a/"}});
         let trace_data = json!({
             "traceEvents": [
-                { "name": "navigationStart", "ph": "R", "ts": 1000000 },
-                { "name": "firstContentfulPaint", "ph": "R", "ts": 1200000 },
-                { "name": "largestContentfulPaint::Candidate", "ph": "R", "ts": 1500000 },
-                { "name": "domContentLoadedEventEnd", "ph": "R", "ts": 1800000 },
-                { "name": "loadEventEnd", "ph": "R", "ts": 2000000 },
+                { "name": "navigationStart", "ph": "R", "ts": 1000000, "pid": 1, "tid": 1, "args": main },
+                { "name": "firstContentfulPaint", "ph": "R", "ts": 1200000, "args": main },
+                { "name": "largestContentfulPaint::Candidate", "ph": "R", "ts": 1500000, "args": main },
+                { "name": "domContentLoadedEventEnd", "ph": "R", "ts": 1800000, "args": main },
+                { "name": "loadEventEnd", "ph": "R", "ts": 2000000, "args": main },
                 // Long task (RunTask) - 100ms duration (dur is in micros)
                 { "name": "RunTask", "ph": "X", "ts": 1300000, "dur": 100000, "args": { "src": "test.js" } },
                 // Short task (ignored)
@@ -578,7 +628,7 @@ mod tests {
             ]
         });
 
-        let summary = ProfilePagePerformanceTool::analyze_trace(&trace_data.to_string(), 3000);
+        let summary = ProfilePagePerformanceTool::analyze_trace(&trace_data.to_string(), 3000, "F");
 
         assert_eq!(summary.first_contentful_paint_ms, Some(200.0)); // (1.2s - 1.0s) = 200ms
         assert_eq!(summary.largest_contentful_paint_ms, Some(500.0));
@@ -590,6 +640,36 @@ mod tests {
         assert_eq!(summary.top_long_tasks.len(), 2);
         assert_eq!(summary.top_long_tasks[0].duration_ms, 200.0);
         assert_eq!(summary.top_long_tasks[1].duration_ms, 100.0);
+    }
+
+    /// The main frame of the traces of `cdp/profile-trace-iframe-*.json`.
+    const IFRAME_TRACE_FRAME: &str = "7660AABEA0EBC49D250326EB9DDE8058";
+
+    /// #321: a reload of a page whose iframe loads after 700 ms gives the
+    /// main document's FCP and DCL, counted from its own navigation (the
+    /// iframe's marks, written last, were the page's), and its Load, which
+    /// waits for the iframe; a trace in which only an iframe navigated
+    /// has no load of the page, which is then read from the page.
+    #[test]
+    fn the_marks_are_the_main_frames() {
+        // Given Chrome 158's trace of the reload (marks of both frames)
+        let reload =
+            include_str!("../../../../tests/fixtures/cdp/profile-trace-iframe-reload.json");
+        // When it is read for the tab's main frame
+        let summary = ProfilePagePerformanceTool::analyze_trace(reload, 4000, IFRAME_TRACE_FRAME);
+        // Then the timings are the main document's
+        assert_eq!(summary.first_contentful_paint_ms, Some(21.344));
+        assert_eq!(summary.largest_contentful_paint_ms, Some(21.344));
+        assert_eq!(summary.dom_content_loaded_ms, Some(9.584));
+        assert_eq!(summary.load_event_ms, Some(717.564));
+        // And without a reload, the iframe added after the load is no load of the page
+        let idle = include_str!("../../../../tests/fixtures/cdp/profile-trace-iframe-idle.json");
+        let summary = ProfilePagePerformanceTool::analyze_trace(idle, 3000, IFRAME_TRACE_FRAME);
+        let summary = serde_json::to_value(&summary).unwrap();
+        assert!(nothing_loaded(&summary), "{summary}");
+        // And a frame the trace does not know reads nothing either
+        let unknown = ProfilePagePerformanceTool::analyze_trace(reload, 4000, "");
+        assert_eq!(unknown.first_contentful_paint_ms, None);
     }
 
     #[tokio::test]

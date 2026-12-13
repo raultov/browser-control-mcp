@@ -8,6 +8,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 `browser-control-mcp` is the successor of `chrome-debug-mcp` 1.5.6 and starts
 from a copy of its code: entries describe the differences from that release.
 
+## [Unreleased]
+
+### Fixed
+
+- `profile_page_performance` on Chrome (#321): on a page with an iframe
+  that finished after the main document, DCL, Load and FCP were the
+  iframe's (717 ms where the page's DCL was 8 ms), as every frame's marks
+  were read and the last won; without a reload, the iframe's navigation
+  was taken for the page's. The timings are now the main frame's, counted
+  from its own navigation in the trace (as `lighthouse_report` reads
+  them), and a trace in which only an iframe loaded reads the page's
+  timings from the Web Performance APIs.
+
 ## [1.8.0] - 2026-12-12
 
 The issues filed against 1.7.0 (#316 to #320), and the findings left

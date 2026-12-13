@@ -245,14 +245,6 @@ async fn record(
     })
 }
 
-/// The id of the tab's main frame (the frame the trace's marks name).
-async fn main_frame(target: &CdpTarget) -> Option<String> {
-    let tree = send(target, "Page.getFrameTree", json!({})).await.ok()?;
-    tree.pointer("/frameTree/frame/id")?
-        .as_str()
-        .map(str::to_string)
-}
-
 /// The performance part of the findings: the trace's metrics and the
 /// insights that explain them.
 async fn performance(
@@ -262,7 +254,7 @@ async fn performance(
     found: &mut Findings,
 ) {
     let events = profile::trace_events(raw);
-    let frame = main_frame(target).await.unwrap_or_default();
+    let frame = profile::main_frame(target).await.unwrap_or_default();
     let metrics = trace::load_metrics(&events, &frame);
     if metrics.is_none() {
         found

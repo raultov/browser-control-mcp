@@ -77,6 +77,13 @@ fn navigation(events: &[Value], frame: &str) -> Option<Navigation> {
     })
 }
 
+/// When the last navigation of `frame` with a document URL started (µs,
+/// the trace's clock): `profile_page_performance` counts the page's load
+/// from it, as the metrics here are.
+pub(crate) fn navigation_start(events: &[Value], frame: &str) -> Option<f64> {
+    navigation(events, frame).map(|navigation| navigation.ts)
+}
+
 /// The metrics of the load of `frame` (the tab's target id, which is its
 /// main frame's id) in `events`; `None` when the trace has no navigation
 /// of it.
