@@ -132,7 +132,10 @@ implements the semantic operations with its own protocol.
   a session whose handler stops gets `Fetch` disabled first.
 - **Calls sent at once.** A tool that keeps state for a tab adds a case to
   `tests/differential/pipelined_matrix.py`: calls sent at once each answer,
-  and those setting different things all hold.
+  and those setting different things all hold. The SDK runs each request
+  in a task of its own, in no set order: an order the calls must keep is
+  noted as the transport reads them (`ordered_stdio.rs`, `handler::arrivals`
+  for the input actions, #324).
 - **One event, several feeds.** A browser reports one console message or
   request over several feeds (a CDP session per frame and worker, a parent's
   copy of its worker's messages; BiDi and the RDP watcher). A buffer lists it
@@ -186,6 +189,7 @@ implements the semantic operations with its own protocol.
 src/
 ├── main.rs           thin binary: parse Args, call browser_control_mcp::run()
 ├── lib.rs            crate docs, run(): handler, stdio server, stop signals, shutdown
+├── ordered_stdio.rs  the stdio transport, stamping the input actions in the order they came
 ├── cli.rs            Args (clap): BrowserFlags, ServerFlags, ProxyArgs (redacting Debug)
 ├── server_info.rs    name, title, description, instructions
 ├── backend/          BrowserKind, Capability/Capabilities, BackendError (+ bidi/ for Firefox)

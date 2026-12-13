@@ -13,6 +13,7 @@
 pub mod backend;
 pub mod cli;
 mod handler;
+mod ordered_stdio;
 pub mod secrets;
 pub mod server_info;
 pub mod util;
@@ -26,13 +27,6 @@ use rust_mcp_sdk::{mcp_server::server_runtime, *};
 /// orphan automation session otherwise). The exit code reports failures.
 pub async fn run(args: Args) -> std::process::ExitCode {
     init_logging();
-    let transport = match StdioTransport::new(TransportOptions::default()) {
-        Ok(transport) => transport,
-        Err(e) => {
-            tracing::error!(error = %e, "cannot open the stdio transport");
-            return std::process::ExitCode::FAILURE;
-        }
-    };
     let (args, secrets) = match prepare(args) {
         Ok(prepared) => prepared,
         Err(e) => {
@@ -41,6 +35,14 @@ pub async fn run(args: Args) -> std::process::ExitCode {
         }
     };
     let handler = build_handler(args, secrets);
+    let arrivals = handler.arrivals.clone();
+    let transport = match ordered_stdio::OrderedStdio::new(TransportOptions::default(), arrivals) {
+        Ok(transport) => transport,
+        Err(e) => {
+            tracing::error!(error = %e, "cannot open the stdio transport");
+            return std::process::ExitCode::FAILURE;
+        }
+    };
     let shutdown = handler.shutdown_hook();
     let reaper = handler.idle_reaper().map(tokio::spawn);
     let server = server_runtime::create_server(mcp_server::McpServerOptions {

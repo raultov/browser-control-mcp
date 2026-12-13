@@ -39,6 +39,15 @@ from a copy of its code: entries describe the differences from that release.
   under the page, and `Nodes` the open shadow roots and the frames of the
   page's origin, walked as every other tool walks the tree; the README
   states what is left out. `tree_matrix.py` adds the column.
+- Input actions sent at once ran one after another, but not in the order
+  they came (#324, after #254): the SDK runs each request in a task of
+  its own, and the tasks reached the instance's mouse and keyboard in
+  whatever order the scheduler ran them, so ten clicks landed in a
+  different order on every run, on both browsers. The server now notes
+  each input action's place as the stdio transport reads it, and an
+  action waits for those that came before it on its instance; actions on
+  another instance do not wait. `pipelined_matrix.py` adds `input-order`
+  (clicks and keys mixed).
 
 ## [1.8.0] - 2026-12-12
 

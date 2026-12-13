@@ -286,8 +286,13 @@ is neither counted nor waited for, though `get_network_logs` lists it
 (on Firefox a click right after a navigation counted it in 3 of 8 tries,
 and waited 130 to 260 ms for it).
 These actions share the instance's mouse and keyboard: sent at once, they
-run one after another, in the order they came, each with its own wait. An
-action nothing reacts to costs those 50 ms and keeps its reply; otherwise
+run one after another, in the order they came, each with its own wait.
+The server notes that order as it reads the requests, as it runs each
+request in a task of its own (#324: ten clicks sent at once reached the
+page in a different order on every run, on both browsers; on Chrome 158
+and Firefox 162 they now come in order, and `pipelined_matrix.py` sends
+clicks and keys mixed); actions on another instance do not wait for
+them. An action nothing reacts to costs those 50 ms and keeps its reply; otherwise
 the reply adds `The page reacted (the DOM changed, 1 request(s)) and settled
 after 134 ms.`, or says the page was still changing after 1 s. A click that
 navigates waits for the new page's requests. Use `wait_for` for anything

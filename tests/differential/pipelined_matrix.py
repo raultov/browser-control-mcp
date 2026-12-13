@@ -4,10 +4,10 @@ An MCP client may pipeline its requests, and the server runs them as they
 come, side by side. Each tool that keeps state for a tab (its emulation,
 its offline switch, its routes, its tabs, its cookies) must then keep what
 every call answered it did, and the input tools, which share the mouse and
-keyboard, must each act, and an evaluation must keep what it holds while
-others end: the issues of this family were found one at a time (#195,
-#226, #231, #237, #254, #275; and state composed wrongly in #187, #190,
-#274).
+keyboard, must each act, in the order they came, and an evaluation must
+keep what it holds while others end: the issues of this family were found
+one at a time (#195, #226, #231, #237, #254, #275, #324; and state composed
+wrongly in #187, #190, #274).
 Each case sends a batch at once, then checks that every call answered,
 that calls setting different things all hold, and, for calls setting the
 same thing, that one of them holds (README, `emulate`: calls sent at once
@@ -208,6 +208,29 @@ def input_actions(server, browser, site):
         len(clicks), counted, len(keys), typed)
 
 
+def input_order(server, browser, site):
+    """Input actions sent at once run in the order they came (#324: each
+    request runs in a task of its own, and ten clicks landed in a
+    different order on every run), clicks and keys mixed."""
+    value(server, "(() => { window.pipeOrder = []; const made = [];"
+                  " for (let k = 0; k < %d; k++) { const b = document.createElement('button'); b.id = 'ord-' + k;"
+                  " b.textContent = k; b.onclick = () => window.pipeOrder.push(k); made.push(b); }"
+                  " const i = document.createElement('input'); i.id = 'ord-i';"
+                  " i.onkeydown = e => window.pipeOrder.push(e.key); document.body.prepend(...made, i); return true; })()"
+                  % (BATCH * 2))
+    calls = []
+    for k in range(BATCH * 2):
+        calls.append(("click_element", {"selector": "#ord-%d" % k}))
+        if k % 3 == 2:
+            calls.append(("press_key", {"selector": "#ord-i", "key": chr(ord("a") + k)}))
+    replies = at_once(server, calls)
+    if failed(replies):
+        return False, "; ".join(failed(replies))
+    expected = [args["key"] if tool == "press_key" else int(args["selector"].split("-")[1]) for tool, args in calls]
+    got = value(server, "window.pipeOrder")
+    return got == expected, "sent %s, the page got %s" % (expected, got)
+
+
 def evaluate_overlap(server, browser, site):
     """An evaluate_js awaiting its promise past one command's wait (10 s)
     gets its value while quick ones sent with it end (#275: on Chrome
@@ -232,6 +255,7 @@ CASES = {
     "close-same-tab": close_same_tab,
     "cookies": cookies,
     "input-actions": input_actions,
+    "input-order": input_order,
     "evaluate-overlap": evaluate_overlap,
 }
 

@@ -1,4 +1,5 @@
 pub(crate) mod arguments;
+pub(crate) mod arrivals;
 pub(crate) mod audit;
 pub mod cdp_domains;
 pub(crate) mod changes;
@@ -1925,6 +1926,9 @@ pub struct McpHandler {
     /// `--idle-timeout`: the gate every tool call holds, and the notes
     /// owed to the instances whose browser was closed for being idle.
     pub(crate) idle: Arc<idle::Idle>,
+    /// The order the input actions came in, which they run in per
+    /// instance (#324): the transport stamps each as it reads it.
+    pub(crate) arrivals: Arc<arrivals::Arrivals>,
 }
 
 /// The session of the default Chrome instance, launched in `pool`.
@@ -2143,6 +2147,7 @@ impl McpHandler {
             tool_groups: options.tools.tool_groups,
             secrets: options.secrets,
             idle: Arc::default(),
+            arrivals: Arc::default(),
         }
     }
 
@@ -2186,6 +2191,7 @@ impl McpHandler {
             tool_groups: Vec::new(),
             secrets: Default::default(),
             idle: Arc::default(),
+            arrivals: Arc::default(),
         }
     }
 }

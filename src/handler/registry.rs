@@ -155,7 +155,7 @@ macro_rules! firefox_only {
 /// Tools that act through input events. A page paused in the debugger
 /// handles those only once it resumes, so these refuse to run then rather
 /// than report a click or a text that has not happened.
-const INPUT_TOOLS: &[&str] = &[
+pub(crate) const INPUT_TOOLS: &[&str] = &[
     "click_element",
     "hover",
     "drag",
@@ -454,11 +454,17 @@ pub(crate) fn listed_tools(handler: &McpHandler) -> Vec<Tool> {
 /// `<secret:NAME>` the typing tools get becomes its value, and the secrets'
 /// values are masked in the outcome. The call holds its turn of
 /// `--idle-timeout` throughout, and gets the note owed to the instance it
-/// reaches, if any (#260).
+/// reaches, if any (#260). An input action the transport stamped first
+/// waits for those stamped before it on its instance to end
+/// (`arrivals`, #324), before it takes that turn.
 pub(crate) async fn call(
     handler: &McpHandler,
-    params: CallToolRequestParams,
+    mut params: CallToolRequestParams,
 ) -> Result<CallToolResult, CallToolError> {
+    let arrival = handler.arrivals.claim(&mut params);
+    if let Some(arrival) = &arrival {
+        arrival.wait().await;
+    }
     let _turn = handler.idle.turn().await;
     let owed = handler.idle.owes_notes();
     let reached = owed.then(|| reached_instance(&params)).flatten();
@@ -1885,6 +1891,47 @@ The page reacted (the DOM changed) and settled after ",
             .filter(|kind| kind != "mouseMoved")
             .collect();
         assert_eq!(buttons, ["mousePressed", "mouseReleased"].repeat(3));
+    }
+
+    /// #324 (Chrome): input actions sent at once run in the order the
+    /// transport read them, whatever order their calls start in (each
+    /// request runs in a task of its own), and the stamp is no argument of
+    /// the tool.
+    #[tokio::test]
+    async fn input_actions_run_in_the_order_they_were_read() {
+        use crate::handler::cdp_domains::tests::{mock_handler, spawn_recording_mock};
+        use rust_mcp_sdk::schema::{ClientJsonrpcRequest, ClientMessage};
+        // Given a page with buttons, and three clicks the transport read in order
+        let mock = spawn_recording_mock().await;
+        mock.respond_with("Runtime.evaluate", |params| page_reacting(params, 0));
+        let handler = mock_handler(mock.http_port);
+        let mut read = Vec::new();
+        for i in 0..3 {
+            let mut message: ClientMessage = serde_json::from_value(serde_json::json!({
+                "jsonrpc": "2.0", "id": i, "method": "tools/call",
+                "params": {"name": "click_element", "arguments": {"selector": format!("#b{i}")}}}))
+            .unwrap();
+            handler.arrivals.stamp(&mut message);
+            let ClientMessage::Request(ClientJsonrpcRequest::CallToolRequest(request)) = message
+            else {
+                panic!("not a tools/call");
+            };
+            read.push(request.params);
+        }
+        // When their calls start last first
+        let calls = read.into_iter().rev().map(|p| call(&handler, p));
+        let replies = futures_util::future::join_all(calls).await;
+        // Then each succeeded, and the page got them in the order they came
+        assert!(replies.iter().all(Result::is_ok), "{replies:?}");
+        let mut clicked: Vec<usize> = Vec::new();
+        for command in mock.commands_named("Runtime.evaluate") {
+            let expression = command.params["expression"].as_str().unwrap_or_default();
+            let button = (0..3).find(|i| expression.contains(&format!("#b{i}")));
+            if let Some(button) = button.filter(|b| clicked.last() != Some(b)) {
+                clicked.push(button);
+            }
+        }
+        assert_eq!(clicked, [0, 1, 2]);
     }
 
     /// #298 (Chrome): an input action on a hidden page (a tab in the
