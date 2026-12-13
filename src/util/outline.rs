@@ -59,7 +59,13 @@ const MAX_DEPTH: u32 = 1000;
 /// `labelsOf(el)`, its `<label>`s, from one map per root built once per
 /// call (`el.labels` scanned the whole document for each element:
 /// ISSUE-104); and the text helpers `clean`, `cut`, `textOf` (with the text slotted
-/// into a shadow tree, which `innerText` misses) and `idText`.
+/// into a shadow tree, which `innerText` misses), `innerName` (the first
+/// alt, aria-label, title or SVG title among an element's descendants)
+/// and `idText`, the text of the elements an attribute such as
+/// `aria-labelledby` names, each as it is named itself
+/// (`referencedText`: its aria-label, an image's alt, an input button's
+/// value, its text or its descendants', its title; #322: the alt of an
+/// image named nothing, as an image has no text).
 const ELEMENT_HELPERS: &str = concat!(
     super::js::slice_text!(),
     "\n",
@@ -88,10 +94,18 @@ const flatText = node => {
 };
 const textOf = el => clean(el.innerText !== undefined ? el.innerText : el.textContent)
     || (el.querySelector && el.querySelector('slot') ? clean(flatText(el)) : '');
+const innerName = el => Array.from(el.querySelectorAll('img[alt], [aria-label], [title], svg title'))
+    .map(n => n.tagName === 'IMG' ? n.getAttribute('alt') : n.getAttribute('aria-label') || n.getAttribute('title') || n.textContent)
+    .map(clean).find(Boolean) || '';
+const referencedText = el => clean(el.getAttribute('aria-label'))
+    || (el.tagName === 'IMG' || el.tagName === 'AREA' || (el.tagName === 'INPUT' && el.type === 'image') ? clean(el.getAttribute('alt'))
+        : el.tagName === 'INPUT' && ['button', 'submit', 'reset'].includes(el.type) ? clean(el.value)
+        : textOf(el) || innerName(el))
+    || clean(el.getAttribute('title'));
 const idText = (el, attribute) => {
     const root = el.getRootNode(), ids = el.getAttribute(attribute);
     if (!ids || !root.getElementById) return '';
-    return clean(ids.split(/\s+/).map(id => root.getElementById(id)).filter(Boolean).map(textOf).join(' '));
+    return clean(ids.split(/\s+/).map(id => root.getElementById(id)).filter(Boolean).map(referencedText).join(' '));
 };
 const ownText = el => {
     const parts = [];

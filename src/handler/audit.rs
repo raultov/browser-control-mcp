@@ -131,9 +131,7 @@ const AUDIT: &str = r#"const audit = (wanted, maxElements) => {
     const add = (category, id, title, failed, checked) => audits.push({ category, id, title, checked, count: failed.length,
         elements: failed.slice(0, maxElements).map(({ el, detail }) => Object.assign(
             el ? { ref: refOf(el), selector: selectorOf(el), snippet: snippetOf(el) } : {}, detail ? { detail } : {})) });
-    const contentName = el => nameOf(el, 'button') || Array.from(el.querySelectorAll('img[alt], [aria-label], [title], svg title'))
-        .map(n => n.tagName === 'IMG' ? n.getAttribute('alt') : n.getAttribute('aria-label') || n.getAttribute('title') || n.textContent)
-        .map(clean).find(Boolean) || '';
+    const contentName = el => nameOf(el, 'button') || innerName(el);
     const isRole = (el, roles) => roles.includes(roleAttr(el));
     if (wanted.includes('accessibility')) {
         const svgTitle = el => el.tagName.toLowerCase() === 'svg' && el.querySelector('title') ? clean(el.querySelector('title').textContent) : '';
@@ -689,8 +687,37 @@ mod tests {
             "{AUDIT}"
         );
         assert!(
-            AUDIT.contains("querySelectorAll('img[alt], [aria-label], [title], svg title')"),
+            AUDIT.contains("const contentName = el => nameOf(el, 'button') || innerName(el);"),
             "{AUDIT}"
+        );
+        assert!(
+            element_helpers(0)
+                .contains("querySelectorAll('img[alt], [aria-label], [title], svg title')"),
+            "the audit's snippet declares it"
+        );
+    }
+
+    /// #322: a button whose aria-labelledby names an image is named by the
+    /// image's alt, as the browser names it: each element aria-labelledby
+    /// names gives its own name (its aria-label, alt, an input button's
+    /// value, its text or its descendants'), not only its text, which an
+    /// image has none of.
+    #[test]
+    fn aria_labelledby_names_by_each_targets_own_name() {
+        let helpers = element_helpers(0);
+        assert!(
+            helpers.contains(".filter(Boolean).map(referencedText).join(' ')"),
+            "{helpers}"
+        );
+        assert!(
+            helpers.contains(
+                "(el.tagName === 'INPUT' && el.type === 'image') ? clean(el.getAttribute('alt'))"
+            ),
+            "{helpers}"
+        );
+        assert!(
+            helpers.contains(": textOf(el) || innerName(el))"),
+            "{helpers}"
         );
     }
 

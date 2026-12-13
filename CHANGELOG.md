@@ -25,6 +25,13 @@ from a copy of its code: entries describe the differences from that release.
   document before a reload, as the console keeps the tab's messages
   across them. It now counts the current document's errors only, on both
   browsers; `get_console_logs` still lists them all.
+- A name from `aria-labelledby` took only the text of the elements it
+  names (#322): a button labelled by an `<img alt="Download">` had no
+  name, and `audit_page` listed it under `button-name` though the
+  browser names it. Each element named now gives its own name (its
+  `aria-label`, an image's `alt`, an input button's value, its text or its
+  descendants'), in `snapshot` and `find_in_snapshot` too, and so does
+  `aria-describedby`.
 
 ## [1.8.0] - 2026-12-12
 
