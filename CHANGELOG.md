@@ -8,7 +8,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 `browser-control-mcp` is the successor of `chrome-debug-mcp` 1.5.6 and starts
 from a copy of its code: entries describe the differences from that release.
 
-## [Unreleased]
+## [1.9.0] - 2026-12-13
+
+The issues filed against 1.8.0 (#321 to #325). Input actions sent at
+once run in the order they came: the stdio transport now notes each
+one's place as it reads it, as the SDK runs every request in a task of
+its own. `profile_page_performance` reads the main frame's timings on
+Chrome, not an iframe's; `audit_page` counts the current document's
+console errors only, and names a button labelled by an image as the
+browser does, as `snapshot` now does too; Firefox's
+`get_performance_metrics` counts every frame and the open shadow roots.
+`pipelined_matrix.py` adds `input-order` and `tree_matrix.py` a column
+for `get_performance_metrics`.
 
 ### Fixed
 
