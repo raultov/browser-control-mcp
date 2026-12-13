@@ -203,6 +203,12 @@ Values that cannot be handed over: An invalid `Date` has no JSON form (`"descrip
 - Chrome still answers mocked routes and serves what its HTTP cache holds, as an offline browser does
 - Firefox fails every request, mocked ones too (it accepts the mocked response, then fails the request), and `set_offline` and `mock_route` say so when both are on
 
+## get_performance_metrics
+
+- `perf` group
+- Chrome's `Nodes` and `Documents` are the live ones its renderer holds (`Memory.getDOMCounters`), detached ones included until they are collected: `collect_garbage: true` collects them first
+- Firefox reads them from the page: `Nodes` counts the nodes of the page's document and of its open shadow roots (each root too), and the same in each frame of its origin; `Frames` the page and every frame under it, at any depth, also in a shadow root or under a frame of another origin. Closed shadow roots and the content of a frame of another origin are not counted (#325: only the top document's tree and its direct child frames were, so a nested frame and 500 nodes in a shadow root changed nothing; `tree_matrix.py` holds both browsers to the nodes and frames added in each place of the tree)
+
 ## profile_page_performance
 
 - `perf` group

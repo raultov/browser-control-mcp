@@ -985,18 +985,39 @@ pub const DOCUMENT_SIZE: &str = "(() => { const root = document.documentElement,
 
 /// The page metrics JavaScript can read without injection (Firefox's
 /// `get_performance_metrics`), named like Chrome's `Performance.getMetrics`
-/// where they mean the same: `Nodes` (nodes of the document tree), `Frames`
-/// (the page and its iframes), `Resources` (resource timing entries) and
+/// where they mean the same: `Nodes` (the nodes of the page's documents and
+/// of their open shadow roots, the roots included, in the frames it can
+/// read: the page's and those of its origin), `Frames` (the page and every
+/// frame under it, at any depth, also in a shadow root or in a frame of
+/// another origin), `Resources` (resource timing entries) and
 /// `TransferSize` (bytes over the network for the document and its
-/// resources, from resource timing).
-pub const PAGE_METRICS: &str = "(() => { \
-    let nodes = 1; const walker = document.createTreeWalker(document, NodeFilter.SHOW_ALL); \
-    while (walker.nextNode()) nodes++; \
+/// resources, from resource timing). Only the top document's direct
+/// children were counted, and no shadow root (#325): Chrome counts both.
+pub fn page_metrics() -> String {
+    format!(
+        "(() => {{ {COMPOSED} \
+    let nodes = 0, frames = 0; \
+    const visit = win => {{ \
+        frames++; \
+        let doc = null; try {{ doc = win.document; }} catch (e) {{}} \
+        if (!doc) {{ for (let i = 0; i < win.length; i++) visit(win[i]); return; }} \
+        for (const scope of [doc, ...openRoots(doc)]) {{ \
+            nodes++; \
+            const walker = doc.createTreeWalker(scope, NodeFilter.SHOW_ALL); \
+            for (let node = walker.nextNode(); node; node = walker.nextNode()) {{ \
+                nodes++; \
+                if ((node.localName === 'iframe' || node.localName === 'frame') && node.contentWindow) visit(node.contentWindow); \
+            }} \
+        }} \
+    }}; \
+    visit(window); \
     const resources = performance.getEntriesByType('resource'); \
     const timed = resources.concat(performance.getEntriesByType('navigation')); \
     const transfer = timed.reduce((sum, e) => sum + (e.transferSize || 0), 0); \
-    return { Nodes: nodes, Frames: window.frames.length + 1, Resources: resources.length, TransferSize: transfer }; \
-})()";
+    return {{ Nodes: nodes, Frames: frames, Resources: resources.length, TransferSize: transfer }}; \
+}})()"
+    )
+}
 
 /// The page-load vitals the Web Performance APIs give (Firefox's
 /// `profile_page_performance`), in ms since the navigation started: DCL and

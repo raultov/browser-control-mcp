@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 type ToolResult = Result<CallToolResult, CallToolError>;
 
 /// What Firefox's `get_performance_metrics` cannot report.
-pub(crate) const METRICS_NOTE: &str = "Firefox gives only Nodes, Frames, Resources and TransferSize (bytes), read from the page with the Web Performance APIs; JSHeapUsedSize, JSHeapTotalSize, LayoutCount, RecalcStyleCount, ScriptDuration, TaskDuration and the other Chrome metrics need CDP's Performance domain";
+pub(crate) const METRICS_NOTE: &str = "Firefox gives only Nodes, Frames, Resources and TransferSize (bytes), read from the page with the Web Performance APIs and the DOM (Nodes leaves out closed shadow roots and the content of frames of another origin); JSHeapUsedSize, JSHeapTotalSize, LayoutCount, RecalcStyleCount, ScriptDuration, TaskDuration and the other Chrome metrics need CDP's Performance domain";
 
 /// What Firefox's `profile_page_performance` cannot report.
 pub(crate) const LONG_TASKS_NOTE: &str =
@@ -51,7 +51,7 @@ pub(crate) async fn metrics(params: CallToolRequestParams, handler: &McpHandler)
     let args: GetPerformanceMetricsTool = parse_args(params)?;
     let session = handler.firefox(args.instance_id.as_deref()).await?;
     let (_, tab) = session.tab(args.tab_id.as_deref()).await?;
-    let metrics = page::run_snippet(&tab.tab, crate::util::js::PAGE_METRICS).await?;
+    let metrics = page::run_snippet(&tab.tab, &crate::util::js::page_metrics()).await?;
     let body = serde_json::to_string_pretty(&metrics).unwrap_or_default();
     let collected = args.collects_garbage().then_some(NOT_COLLECTED_NOTE);
     let blocks = [body.as_str(), METRICS_NOTE].into_iter().chain(collected);
@@ -173,8 +173,27 @@ mod tests {
         let note = reply.content[1].as_text_content().unwrap().text.clone();
         assert!(note.contains("JSHeapUsedSize"), "{note}");
         let sent = &mock.bidi().commands_named("script.evaluate")[0].params;
-        assert_eq!(sent["expression"], crate::util::js::PAGE_METRICS);
+        assert_eq!(sent["expression"], crate::util::js::page_metrics());
         ts::stop(&handler).await;
+    }
+
+    /// #325 (Firefox): Frames counts every frame under the page (only the
+    /// top document's children were), and Nodes the nodes of the open
+    /// shadow roots (left out) and of the frames of its origin, with the
+    /// walk of the composed tree every snippet shares.
+    #[test]
+    fn metrics_count_every_frame_and_open_shadow_root() {
+        let snippet = crate::util::js::page_metrics();
+        assert!(snippet.contains(crate::util::js::COMPOSED), "{snippet}");
+        for needle in [
+            "for (const scope of [doc, ...openRoots(doc)])",
+            "&& node.contentWindow) visit(node.contentWindow);",
+            "if (!doc) { for (let i = 0; i < win.length; i++) visit(win[i]); return; }",
+            "Nodes: nodes, Frames: frames",
+        ] {
+            assert!(snippet.contains(needle), "{needle}");
+        }
+        assert!(!snippet.contains("window.frames.length + 1"), "{snippet}");
     }
 
     /// ISSUE-57 (Firefox): `collect_garbage` cannot be done over BiDi:

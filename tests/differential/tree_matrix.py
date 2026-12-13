@@ -3,11 +3,13 @@
 A page's tree is more than its document: open shadow roots, slots and
 same-origin iframes hold what the page shows. Each tool that reads it
 (wait_for, inspect_dom, snapshot, find_in_snapshot, the selectors of the
-input tools, get_css_styles, audit_page) walked it with code of its own,
-and each had its own bug there: a modal dialog in a shadow root (#267),
-an image under an inert shadow host (#286), a text slotted over a shadow
-root's background (#290), a frame in a shadow root (#291), a text node of
-a shadow root (#311). Here one button, one text and one image without
+input tools, get_css_styles, audit_page, Firefox's get_performance_metrics)
+walked it with code of its own, and each had its own bug there: a modal
+dialog in a shadow root (#267), an image under an inert shadow host (#286),
+a text slotted over a shadow root's background (#290), a frame in a shadow
+root (#291), a text node of a shadow root (#311), the nodes of a shadow
+root and a nested frame left out of the metrics (#325). Here one button,
+one text and one image without
 `alt` are put in each place of the tree, and every tool must find them
 there: the family's bug is a missing cell.
 
@@ -159,6 +161,29 @@ def audit_page(server, selector):
     return bool(failing) and failing[0].get("count") == 1, json.dumps(failing)[:160]
 
 
+# Adds 50 spans and an iframe next to the button of a place (its
+# selector, `a >>> b` through shadow roots and frames), in its document or
+# shadow root.
+GROW = ("(() => { let scope = document, el = null; for (const part of %s.split(' >>> ')) "
+        "{ el = scope.querySelector(part); scope = el && (el.shadowRoot || el.contentDocument); } "
+        "const doc = el.ownerDocument; for (let i = 0; i < 50; i++) el.parentNode.append(doc.createElement('span')); "
+        "el.parentNode.append(doc.createElement('iframe')); return 1; })()")
+
+
+def metrics(server):
+    text = server.call("get_performance_metrics", {"collect_garbage": True}).text
+    return json.JSONDecoder().raw_decode(text[text.index("{"):])[0]
+
+
+def get_performance_metrics(server, selector):
+    """#325: Nodes counts what a place holds, and Frames a frame there."""
+    before = metrics(server)
+    server.call("evaluate_js", {"expression": GROW % json.dumps(selector)})
+    after = metrics(server)
+    nodes, frames = after["Nodes"] - before["Nodes"], after["Frames"] - before["Frames"]
+    return nodes >= 50 and frames >= 1, "Nodes %+d, Frames %+d" % (nodes, frames)
+
+
 TOOLS = {
     "wait_for-text": wait_text,
     "wait_for-selector": wait_selector,
@@ -169,6 +194,7 @@ TOOLS = {
     "click-ref": click_ref,
     "get_css_styles": get_css_styles,
     "audit_page": audit_page,
+    "get_performance_metrics": get_performance_metrics,
 }
 
 

@@ -32,6 +32,13 @@ from a copy of its code: entries describe the differences from that release.
   `aria-label`, an image's `alt`, an input button's value, its text or its
   descendants'), in `snapshot` and `find_in_snapshot` too, and so does
   `aria-describedby`.
+- `get_performance_metrics` on Firefox (#325): `Frames` counted the top
+  document's direct child frames only, and `Nodes` left out shadow roots
+  and frames, so a nested iframe or 500 nodes in a shadow root changed
+  neither, where Chrome counts both. `Frames` now counts every frame
+  under the page, and `Nodes` the open shadow roots and the frames of the
+  page's origin, walked as every other tool walks the tree; the README
+  states what is left out. `tree_matrix.py` adds the column.
 
 ## [1.8.0] - 2026-12-12
 
