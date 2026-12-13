@@ -104,6 +104,7 @@ impl WorkerConsole {
             channel: Channel::Sole,
             document: None,
             uncaught: false,
+            commit: 0,
             target_type: worker
                 .service
                 .then(|| crate::handler::SERVICE_WORKER.to_string()),

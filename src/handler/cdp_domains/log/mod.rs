@@ -49,6 +49,13 @@ pub struct ConsoleMessage {
     /// says it: counted for the input actions that ran meanwhile (#210).
     #[serde(skip)]
     pub(crate) uncaught: bool,
+    /// How many top-level documents the tab had committed when its first
+    /// copy was kept: on Chrome, which reports a commit before the new
+    /// page's messages, what tells the current document's messages from
+    /// those of the documents before it (see
+    /// [`LogState::of_current_document`], #323).
+    #[serde(skip)]
+    pub(crate) commit: u64,
     /// The kind of target that logged it, when not the tab's page, its
     /// frames or dedicated workers: `service_worker` (Chrome, #211); its
     /// line says so.
@@ -142,12 +149,14 @@ fn insert_in_order(messages: &mut VecDeque<ConsoleMessage>, msg: ConsoleMessage)
 /// says so, and pairing with no later copy.
 fn merged(first: ConsoleMessage, msg: ConsoleMessage) -> ConsoleMessage {
     let uncaught = msg.uncaught || first.uncaught;
+    let commit = first.commit;
     let kept = match msg.channel {
         Channel::Watcher => msg,
         _ => first,
     };
     ConsoleMessage {
         uncaught,
+        commit,
         channel: Channel::Both,
         ..kept
     }
@@ -165,6 +174,38 @@ const CONSOLE_TEXT_MAX: usize = 10_000;
 fn bounded(mut msg: ConsoleMessage) -> ConsoleMessage {
     msg.text = crate::util::text::capped(&msg.text, CONSOLE_TEXT_MAX);
     msg
+}
+
+/// What tells the messages of a tab's current top-level document from
+/// those of the documents before it, which the buffer keeps across
+/// same-site navigations and reloads (see
+/// [`LogState::of_current_document`]).
+#[derive(Default)]
+struct CurrentDocument {
+    /// The top-level documents the tab committed so far (see
+    /// [`ConsoleMessage::commit`]).
+    commits: u64,
+    /// When its navigation started (ms since the epoch), when the browser
+    /// says (Firefox, whose two feeds can deliver the new page's first
+    /// messages before the commit).
+    since: Option<f64>,
+    /// The documents (see [`ConsoleMessage::document`]) that logged before
+    /// `since`: their later messages are not the current document's.
+    earlier: std::collections::HashSet<String>,
+}
+
+impl CurrentDocument {
+    /// Whether this document logged `msg` (see
+    /// [`LogState::of_current_document`]).
+    fn holds(&self, msg: &ConsoleMessage) -> bool {
+        match self.since {
+            Some(at) => {
+                let earlier = |document: &String| self.earlier.contains(document);
+                msg.timestamp >= at && !msg.document.as_ref().is_some_and(earlier)
+            }
+            None => msg.commit >= self.commits,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -215,6 +256,9 @@ pub(crate) struct LogState {
     pub(crate) same_document_url: Option<String>,
     /// Chrome's id of the tab's main frame, once a navigation named it.
     main_frame: Option<String>,
+    /// The tab's current top-level document: what tells its messages
+    /// from the earlier documents' (#323).
+    current: CurrentDocument,
     /// Target ids of the workers watched in their own session (Chrome, see
     /// `frame_watch`): the tab's `Log` copies of their console messages are
     /// dropped. At most `frame_watch::MAX_WATCHED` (one per watched
@@ -334,9 +378,31 @@ impl LogState {
     }
 
     /// Pushes a message whose text is already bounded.
-    fn push_bounded(&mut self, msg: ConsoleMessage) {
+    fn push_bounded(&mut self, mut msg: ConsoleMessage) {
         self.uncaught += u64::from(msg.uncaught);
+        msg.commit = self.current.commits;
         self.place(msg);
+    }
+
+    /// Whether `msg` was logged by the tab's current top-level document
+    /// (all messages are, before the server saw a commit): on Firefox,
+    /// stamped from its navigation's start by a document that had not
+    /// logged before it; else kept since its commit (#323: `audit_page`
+    /// counted an earlier page's errors).
+    pub(crate) fn of_current_document(&self, msg: &ConsoleMessage) -> bool {
+        self.current.holds(msg)
+    }
+
+    /// The documents of the messages kept (and awaited) stamped before
+    /// `at` (ms since the epoch).
+    fn documents_before(&self, at: f64) -> std::collections::HashSet<String> {
+        self.messages
+            .iter()
+            .chain(&self.issue_messages)
+            .chain(&self.awaited)
+            .filter(|m| m.timestamp < at)
+            .filter_map(|m| m.document.clone())
+            .collect()
     }
 
     /// Puts `msg` where its timestamp says ([`insert_in_order`]). The
@@ -448,29 +514,25 @@ impl LogState {
     /// that logged before it logged them; later ones stamped before it, or
     /// from such a document, are dropped.
     pub(crate) fn on_document_committed(&mut self, url: &str, at: Option<f64>) {
+        self.current = CurrentDocument {
+            commits: self.current.commits + 1,
+            since: at,
+            earlier: at.map(|at| self.documents_before(at)).unwrap_or_default(),
+        };
         let site = crate::util::url::site(url);
         if let Some(previous) = self.site.as_deref()
             && previous != site
         {
             let before = self.messages.len();
             self.old_documents = match at {
-                Some(at) => {
-                    let old: std::collections::HashSet<String> = self
-                        .messages
-                        .iter()
-                        .chain(&self.issue_messages)
-                        .chain(&self.awaited)
-                        .filter(|m| m.timestamp < at)
-                        .filter_map(|m| m.document.clone())
-                        .collect();
-                    let new = |m: &ConsoleMessage| {
-                        m.timestamp >= at && m.document.as_ref().is_none_or(|d| !old.contains(d))
-                    };
+                Some(_) => {
+                    let current = &self.current;
+                    let new = |m: &ConsoleMessage| current.holds(m);
                     self.messages.retain(new);
                     // The new page's issues stay too, as its messages.
                     self.issue_messages.retain(new);
                     self.awaited.retain(new);
-                    old
+                    current.earlier.clone()
                 }
                 None => {
                     self.messages.clear();
@@ -835,6 +897,7 @@ fn log_entry(entry: &Value) -> ConsoleMessage {
         channel: Channel::Primary,
         document: None,
         uncaught: false,
+        commit: 0,
         target_type: None,
     }
 }
@@ -944,6 +1007,7 @@ fn console_api_call(params: &Value) -> ConsoleMessage {
         channel: Channel::Primary,
         document: None,
         uncaught: false,
+        commit: 0,
         target_type: None,
     }
 }
@@ -1004,6 +1068,7 @@ fn exception(params: &Value, details: &Value) -> ConsoleMessage {
         channel: Channel::Primary,
         document: None,
         uncaught: true,
+        commit: 0,
         target_type: None,
     }
 }
@@ -1555,6 +1620,7 @@ mod tests {
             channel: Channel::Primary,
             document: None,
             uncaught: false,
+            commit: 0,
             target_type: None,
         }
     }
@@ -1981,6 +2047,67 @@ mod tests {
         state.on_navigation_started("n3", 3000.0);
         state.on_navigation_committed("https://c.test/", Some("n4"), Some(3500.0));
         assert!(state.messages.is_empty());
+    }
+
+    /// The texts of the messages `state` keeps that its current document
+    /// logged.
+    fn current_texts(state: &LogState) -> Vec<&str> {
+        let current = state
+            .messages
+            .iter()
+            .filter(|m| state.of_current_document(m));
+        current.map(|m| m.text.as_str()).collect()
+    }
+
+    /// #323 (Chrome): the buffer keeps an earlier page's messages and those
+    /// of the document before a reload, but they are not the current
+    /// document's: Chrome reports a commit before the new page's messages.
+    #[tokio::test]
+    async fn the_current_document_logged_what_came_after_its_commit() {
+        // Given a tab whose page logged before the server saw a commit
+        let state = Arc::new(Mutex::new(LogState::default()));
+        state.lock().await.push_message(message("attached"));
+        assert_eq!(current_texts(&*state.lock().await), ["attached"]);
+        // When it moves to another page of the site, which logs
+        process_log_event(&committed("https://a.test/err.html"), &state).await;
+        state.lock().await.push_message(message("err page"));
+        process_log_event(&committed("https://a.test/clean.html"), &state).await;
+        // Then the buffer keeps both, and neither is the current document's
+        assert_eq!(texts(&state).await, ["attached", "err page"]);
+        assert!(current_texts(&*state.lock().await).is_empty());
+        // And after a reload only what the reloaded document logged is
+        state.lock().await.push_message(message("before reload"));
+        process_log_event(&committed("https://a.test/clean.html"), &state).await;
+        state.lock().await.push_message(message("after reload"));
+        assert_eq!(current_texts(&*state.lock().await), ["after reload"]);
+    }
+
+    /// #323 (Firefox): the current document's messages are those stamped
+    /// from its navigation's start by a document that had not logged
+    /// before it, wherever its feeds deliver them: the new page's first
+    /// ones can come before the commit, the old page's after it.
+    #[test]
+    fn the_current_document_logged_from_its_navigation_start() {
+        let at = |text: &str, ms: f64, document: &str| ConsoleMessage {
+            timestamp: ms,
+            document: Some(document.to_string()),
+            ..message(text)
+        };
+        // Given a page "ra" of a.test that logged, and a navigation to
+        // another page of the site started at 2000
+        let mut state = LogState::default();
+        state.on_navigation_committed("https://a.test/err.html", None, Some(0.0));
+        state.push_deduplicated(at("old", 1000.0, "ra"));
+        state.on_navigation_started("n2", 2000.0);
+        state.push_deduplicated(at("old unloading", 2050.0, "ra"));
+        state.push_deduplicated(at("new before the commit", 2100.0, "rb"));
+        // When it commits, and messages arrive late
+        state.on_navigation_committed("https://a.test/clean.html", Some("n2"), Some(2300.0));
+        state.push_deduplicated(at("old late", 2250.0, "ra"));
+        state.push_deduplicated(at("new late", 2200.0, "rb"));
+        // Then the buffer keeps them all, and the new page logged its own
+        assert_eq!(state.messages.len(), 5);
+        assert_eq!(current_texts(&state), ["new before the commit", "new late"]);
     }
 
     /// CON-03 / CON-07: same-document navigations keep the buffer; sibling

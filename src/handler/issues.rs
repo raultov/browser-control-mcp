@@ -699,6 +699,7 @@ mod tests {
             channel: Channel::Watcher,
             document: None,
             uncaught: false,
+            commit: 0,
             target_type: None,
         }
     }
@@ -783,6 +784,7 @@ mod tests {
                 channel: Channel::Watcher,
                 document: None,
                 uncaught: false,
+                commit: 0,
                 target_type: None,
             });
         };

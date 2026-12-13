@@ -20,6 +20,11 @@ from a copy of its code: entries describe the differences from that release.
   from its own navigation in the trace (as `lighthouse_report` reads
   them), and a trace in which only an iframe loaded reads the page's
   timings from the Web Performance APIs.
+- `audit_page`'s `errors-in-console` (#323): the audit of a clean page
+  failed with an error an earlier page of the site logged, or the
+  document before a reload, as the console keeps the tab's messages
+  across them. It now counts the current document's errors only, on both
+  browsers; `get_console_logs` still lists them all.
 
 ## [1.8.0] - 2026-12-12
 

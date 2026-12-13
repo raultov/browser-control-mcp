@@ -406,14 +406,16 @@ impl AuditPageTool {
     }
 }
 
-/// The `errors-in-console` check: the errors the tab's console holds
-/// (those logged from `since` on, when given).
+/// The `errors-in-console` check: the errors the tab's current document
+/// logged (from `since` on, when given). The console keeps the earlier
+/// documents' messages, which are not the page's as it is now (#323).
 async fn console_audit(log: &Arc<Mutex<LogState>>, since: Option<f64>) -> Value {
     let state = log.lock().await;
     let errors: Vec<Value> = state
         .messages
         .iter()
         .filter(|m| canonical_level(&m.level) == "error")
+        .filter(|m| state.of_current_document(m))
         .filter(|m| since.is_none_or(|since| m.timestamp >= since))
         .map(|m| {
             let at = match (&m.url, m.line_number) {
@@ -624,6 +626,7 @@ mod tests {
             channel: Default::default(),
             document: None,
             uncaught: false,
+            commit: 0,
             target_type: None,
         }
     }
@@ -731,6 +734,29 @@ mod tests {
         assert_eq!(body["passed"], json!(["document-title"]));
         assert_eq!(body["not_applicable"], json!(["heading-order"]));
         assert_eq!(body["notes"][0], "the content of iframes is not audited");
+    }
+
+    /// #323: `errors-in-console` counts the errors of the page as it is
+    /// now: an earlier page's, which the console keeps, are not.
+    #[tokio::test]
+    async fn console_counts_the_current_documents_errors() {
+        // Given a tab whose page logged an error, then moved to another page that logged one
+        let log = log(vec![message("error", "boom-from-err-page")]);
+        {
+            let mut state = log.lock().await;
+            state.on_document_committed("http://a/clean.html", None);
+            state.push_message(message("error", "boom-from-clean-page"));
+        }
+        // When the page is audited
+        let found = json!({"url": "http://a/clean.html", "notes": [], "audits": []});
+        let reply = tool(json!({"categories": ["best_practices"]}))
+            .report(found, &log)
+            .await;
+        // Then only the current page's error counts
+        let text = crate::handler::cdp_domains::tests::reply_text(&reply);
+        assert!(text.contains("boom-from-clean-page"), "{text}");
+        assert!(!text.contains("boom-from-err-page"), "{text}");
+        assert_eq!(log.lock().await.messages.len(), 2);
     }
 
     /// ISSUE-55: without best practices the console is not a check.

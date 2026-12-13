@@ -469,6 +469,7 @@ pub(crate) fn console_message(params: &Value) -> ConsoleMessage {
             .and_then(Value::as_str)
             .map(str::to_string),
         uncaught: source == "exception",
+        commit: 0,
         target_type: None,
     }
 }

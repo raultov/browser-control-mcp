@@ -242,6 +242,7 @@ mod tests {
             channel: Default::default(),
             document: None,
             uncaught: false,
+            commit: 0,
             target_type: None,
         };
         assert_eq!(message_lines(&thrown, 1), "[error] uncaught exception: str");
@@ -297,6 +298,7 @@ mod tests {
             channel: Default::default(),
             document: None,
             uncaught: false,
+            commit: 0,
             target_type: None,
         };
         let lines = message_lines(&thrown, 1);
@@ -356,6 +358,7 @@ mod tests {
                 channel: Default::default(),
                 document: None,
                 uncaught: false,
+                commit: 0,
                 target_type: None,
             });
         }
@@ -394,6 +397,7 @@ mod tests {
             channel: Default::default(),
             document: None,
             uncaught: false,
+            commit: 0,
             target_type: None,
         }
     }
@@ -507,6 +511,7 @@ mod tests {
                 channel: Default::default(),
                 document: None,
                 uncaught: false,
+                commit: 0,
                 target_type: None,
             });
         }
