@@ -8,7 +8,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 `browser-control-mcp` is the successor of `chrome-debug-mcp` 1.5.6 and starts
 from a copy of its code: entries describe the differences from that release.
 
-## [Unreleased]
+## [1.10.0] - 2026-12-14
+
+The issues filed against 1.9.0 (#326 to #328), each the second of a
+family 1.9.0 had patched, so each now comes with the matrix that covers
+it. A name from `aria-labelledby` is walked as the browser's
+accessible-name computation walks it (`name_matrix.py`, 41 cells);
+`audit_page` counts the console errors of the document shown, also of a
+page restored from the back-forward cache, on both browsers, and
+`get_console_logs` lists a restored page's messages once
+(`document_matrix.py`, 15 cells); `get_performance_metrics` `Frames` on
+Chrome is the page's frames, counted in the page as on Firefox, not
+Chrome's counter of its renderer's frames (`tree_matrix.py` holds the
+exact count).
 
 ### Fixed
 
