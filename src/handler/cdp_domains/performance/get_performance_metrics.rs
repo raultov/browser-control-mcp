@@ -55,6 +55,28 @@ async fn dom_counters(target: &CdpTarget) -> Vec<(String, f64)> {
     .collect()
 }
 
+/// How long the page has to count its frames: a script can keep it busy.
+const FRAMES_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// `Frames`: the page and every frame under it, counted in the page as on
+/// Firefox (`util::js::page_frames`). Chrome's own `Frames` counts the
+/// frames of the page's renderer process: more than one for a page
+/// without frames, and 2 for a frame of another origin, where Firefox
+/// counted 1 (#328).
+/// Why the page did not count them, when it did not.
+async fn page_frames(target: &CdpTarget) -> Result<f64, String> {
+    let snippet = crate::util::js::page_frames();
+    let read = tokio::time::timeout(FRAMES_WAIT, crate::handler::snippet_value(target, &snippet));
+    match read.await {
+        Ok(Ok(value)) => value.as_f64().ok_or_else(|| format!("it gave {value}")),
+        Ok(Err(e)) => Err(e.to_string()),
+        Err(_) => Err(format!(
+            "it did not answer within {} s",
+            FRAMES_WAIT.as_secs()
+        )),
+    }
+}
+
 /// `Performance.getMetrics` as name → value.
 async fn read_metrics(target: &CdpTarget) -> Result<BTreeMap<String, f64>, CallToolError> {
     let reply = target
@@ -103,9 +125,22 @@ impl GetPerformanceMetricsTool {
             ));
         }
         metrics.extend(dom_counters(&target).await);
+        let frames_note = match page_frames(&target).await {
+            Ok(frames) => {
+                metrics.insert("Frames".to_string(), frames);
+                None
+            }
+            Err(why) => {
+                metrics.remove("Frames");
+                Some(format!(
+                    "Frames is left out: the page did not count its frames ({why})"
+                ))
+            }
+        };
         let body = serde_json::to_string_pretty(&metrics).unwrap_or_default();
         let note = args.collects_garbage().then_some(COLLECTED_NOTE);
-        let blocks = std::iter::once(body).chain(note.map(str::to_string));
+        let notes = note.map(str::to_string).into_iter().chain(frames_note);
+        let blocks = std::iter::once(body).chain(notes);
         Ok(CallToolResult::text_content(
             blocks.map(Into::into).collect(),
         ))
@@ -121,8 +156,13 @@ mod tests {
     use cdp_browser_lite::test_support::mock_devtools::MockDevTools;
     use serde_json::{Value, json};
 
-    /// Chrome's behaviour: no metrics on a session until it enabled the domain.
+    /// Chrome's behaviour: no metrics on a session until it enabled the
+    /// domain; the page counts one frame, its own.
     fn metrics_after_enable(mock: &'static MockDevTools) {
+        mock.respond_with(
+            "Runtime.evaluate",
+            |_| json!({"result": {"result": {"type": "number", "value": 1}}}),
+        );
         mock.respond_with("Performance.getMetrics", move |_| {
             let enabled = !mock.commands_named("Performance.enable").is_empty();
             let metrics = if enabled {
@@ -277,6 +317,54 @@ mod tests {
                 .unwrap();
         assert_eq!(mock.commands_named("HeapProfiler.collectGarbage").len(), 1);
         assert_eq!(reply.content.len(), 1);
+    }
+
+    /// #328 (Chrome): `Frames` is the page and every frame under it, counted
+    /// in the page as on Firefox, not Chrome's counter of its renderer's
+    /// frames (4 for a page without frames, 2 for a frame of another
+    /// origin); when the page cannot count them, the reply leaves it out
+    /// and says why.
+    #[tokio::test]
+    async fn frames_are_the_pages_as_on_firefox() {
+        // Given a page with a frame of another origin, which Chrome's
+        // counter reads as 6
+        let mock = spawn_recording_mock().await;
+        mock.respond_with("Performance.getMetrics", |_| {
+            json!({"metrics": [{"name": "Frames", "value": 6.0}, {"name": "Nodes", "value": 12.0}]})
+        });
+        mock.respond_with(
+            "Runtime.evaluate",
+            |_| json!({"result": {"result": {"type": "number", "value": 2}}}),
+        );
+        let handler = mock_handler(mock.http_port);
+        let tab_id = tab(&handler, mock, true).await;
+        // When get_performance_metrics runs
+        let args = json!({"tab_id": tab_id});
+        let reply =
+            GetPerformanceMetricsTool::handle(call("get_performance_metrics", args), &handler)
+                .await
+                .unwrap();
+        // Then Frames is the page's count, with no note
+        let metrics: Value = serde_json::from_str(&reply_text(&reply)).unwrap();
+        assert_eq!(metrics["Frames"], 2.0, "{reply:?}");
+        assert_eq!(reply.content.len(), 1);
+        let counted = mock.commands_named("Runtime.evaluate");
+        let snippet = crate::util::js::page_frames();
+        assert!(counted.iter().any(|c| c.params["expression"] == snippet));
+        // And when the page throws instead, Frames is left out, saying why
+        mock.respond_with("Runtime.evaluate", |_| {
+            json!({"result": {"result": {"type": "object"}, "exceptionDetails": {"text": "Uncaught", "exception": {"description": "Error: no"}}}})
+        });
+        let args = json!({"tab_id": tab_id});
+        let reply =
+            GetPerformanceMetricsTool::handle(call("get_performance_metrics", args), &handler)
+                .await
+                .unwrap();
+        let metrics: Value = serde_json::from_str(&reply_text(&reply)).unwrap();
+        assert!(metrics.get("Frames").is_none(), "{metrics}");
+        let note = reply.content[1].as_text_content().unwrap().text.clone();
+        assert!(note.starts_with("Frames is left out"), "{note}");
+        assert!(note.contains("Error: no"), "{note}");
     }
 
     /// PRF-03: an empty metric list is an error, never `{}`.

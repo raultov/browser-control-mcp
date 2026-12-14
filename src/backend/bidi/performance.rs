@@ -189,7 +189,8 @@ mod tests {
             "for (const scope of [doc, ...openRoots(doc)])",
             "&& node.contentWindow) visit(node.contentWindow);",
             "if (!doc) { for (let i = 0; i < win.length; i++) visit(win[i]); return; }",
-            "Nodes: nodes, Frames: frames",
+            "Nodes: nodes, Frames: frameCount(window)",
+            "if (!doc) { for (let i = 0; i < win.length; i++) count += frameCount(win[i]); return count; }",
         ] {
             assert!(snippet.contains(needle), "{needle}");
         }

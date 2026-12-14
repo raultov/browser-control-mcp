@@ -983,22 +983,43 @@ pub const DOCUMENT_SIZE: &str = "(() => { const root = document.documentElement,
      return { width: Math.max(root.scrollWidth, body ? body.scrollWidth : 0), \
      height: Math.max(root.scrollHeight, body ? body.scrollHeight : 0) }; })()";
 
+/// `frameCount(win)`: the window `win` and every frame under it, at any
+/// depth, through the iframes of its document and of its open shadow
+/// roots, and, in a frame of another origin, whose document cannot be
+/// read, through its windows (`window.frames`, without its shadow roots'
+/// frames). Declared after [`COMPOSED`] (it uses `openRoots`).
+const FRAME_COUNT: &str = "const frameCount = win => { \
+    let doc = null, count = 1; try { doc = win.document; } catch (e) {} \
+    if (!doc) { for (let i = 0; i < win.length; i++) count += frameCount(win[i]); return count; } \
+    for (const scope of [doc, ...openRoots(doc)]) for (const el of scope.querySelectorAll('iframe, frame')) \
+        if (el.contentWindow) count += frameCount(el.contentWindow); \
+    return count; };";
+
+/// The page's `Frames` metric on both browsers: the top window and every
+/// frame under it, at any depth, through the iframes of each document and
+/// of its open shadow roots, and, in a frame of another origin, whose
+/// document cannot be read, through its windows (`window.frames`, without
+/// its shadow roots' frames). Chrome's own counter counts the frames of the page's
+/// renderer process, more than one for a page without frames, and 2 for
+/// a frame of another origin (#328).
+pub fn page_frames() -> String {
+    format!("(() => {{ {COMPOSED} {FRAME_COUNT} return frameCount(window); }})()")
+}
+
 /// The page metrics JavaScript can read without injection (Firefox's
 /// `get_performance_metrics`), named like Chrome's `Performance.getMetrics`
 /// where they mean the same: `Nodes` (the nodes of the page's documents and
 /// of their open shadow roots, the roots included, in the frames it can
-/// read: the page's and those of its origin), `Frames` (the page and every
-/// frame under it, at any depth, also in a shadow root or in a frame of
-/// another origin), `Resources` (resource timing entries) and
-/// `TransferSize` (bytes over the network for the document and its
-/// resources, from resource timing). Only the top document's direct
-/// children were counted, and no shadow root (#325): Chrome counts both.
+/// read: the page's and those of its origin), `Frames` ([`page_frames`]),
+/// `Resources` (resource timing entries) and `TransferSize` (bytes over
+/// the network for the document and its resources, from resource timing).
+/// Only the top document's direct children were counted, and no shadow
+/// root (#325).
 pub fn page_metrics() -> String {
     format!(
-        "(() => {{ {COMPOSED} \
-    let nodes = 0, frames = 0; \
+        "(() => {{ {COMPOSED} {FRAME_COUNT} \
+    let nodes = 0; \
     const visit = win => {{ \
-        frames++; \
         let doc = null; try {{ doc = win.document; }} catch (e) {{}} \
         if (!doc) {{ for (let i = 0; i < win.length; i++) visit(win[i]); return; }} \
         for (const scope of [doc, ...openRoots(doc)]) {{ \
@@ -1014,7 +1035,7 @@ pub fn page_metrics() -> String {
     const resources = performance.getEntriesByType('resource'); \
     const timed = resources.concat(performance.getEntriesByType('navigation')); \
     const transfer = timed.reduce((sum, e) => sum + (e.transferSize || 0), 0); \
-    return {{ Nodes: nodes, Frames: frames, Resources: resources.length, TransferSize: transfer }}; \
+    return {{ Nodes: nodes, Frames: frameCount(window), Resources: resources.length, TransferSize: transfer }}; \
 }})()"
     )
 }

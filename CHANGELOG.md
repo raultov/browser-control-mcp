@@ -35,6 +35,15 @@ from a copy of its code: entries describe the differences from that release.
   again: `get_console_logs` listed them twice (`[x2]`), and now lists
   each once. `document_matrix.py` (new, in `make e2e`) holds 15 ways of
   getting a document on both browsers; 1.9.0 failed 5 on each.
+- `get_performance_metrics` `Frames` on Chrome (#328, after #325): it was
+  Chrome's counter of the frames of the page's renderer process, 2 to 5
+  for a page without frames, and a frame of another origin added 2 where
+  Firefox counted 1. `Frames` is now the page and every frame under it,
+  counted in the page by the same snippet on both browsers; a page that
+  does not answer within 2 s leaves it out, with a note.
+  `tree_matrix.py` holds the exact count in each place of the tree, and a
+  frame of another origin holding one: 1.9.0 failed those 7 cells on
+  Chrome.
 
 ## [1.9.0] - 2026-12-13
 

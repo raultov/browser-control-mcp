@@ -8,10 +8,12 @@ walked it with code of its own, and each had its own bug there: a modal
 dialog in a shadow root (#267), an image under an inert shadow host (#286),
 a text slotted over a shadow root's background (#290), a frame in a shadow
 root (#291), a text node of a shadow root (#311), the nodes of a shadow
-root and a nested frame left out of the metrics (#325). Here one button,
-one text and one image without
-`alt` are put in each place of the tree, and every tool must find them
-there: the family's bug is a missing cell.
+root and a nested frame left out of the metrics (#325), a frame of another
+origin counted 2 on Chrome (#328). Here one button, one text and one image
+without `alt` are put in each place of the tree, and every tool must find
+them there, and `get_performance_metrics` must count exactly one frame
+more for a frame added there, and two for a frame of another origin
+holding one: the family's bug is a missing cell.
 
 A cell a tool states it does not cover is skipped, saying why.
 
@@ -84,7 +86,7 @@ def serve():
             pass
 
         def do_GET(self):
-            body = PLACES.get(self.path.strip("/"), ("", ""))[0]
+            body = LEAF if self.path == "/leaf" else PLACES.get(self.path.strip("/"), ("", ""))[0]
             page = ("<!doctype html><html lang=en><head><title>tree</title><link rel=icon href=data:,></head>"
                     "<body>%s</body></html>" % body).encode()
             self.send_response(200)
@@ -170,8 +172,20 @@ GROW = ("(() => { let scope = document, el = null; for (const part of %s.split('
         "el.parentNode.append(doc.createElement('iframe')); return 1; })()")
 
 
-def metrics(server):
-    text = server.call("get_performance_metrics", {"collect_garbage": True}).text
+# A page of another origin (OTHER, set by main) holding a frame of its own.
+LEAF = "<p>leaf</p><iframe src=/inner></iframe>"
+OTHER = {"origin": None}
+
+# Adds a frame of another origin, which holds one, next to the button of a
+# place, and waits for both to load.
+GROW_OTHER = ("(() => { let scope = document, el = null; for (const part of %s.split(' >>> ')) "
+              "{ el = scope.querySelector(part); scope = el && (el.shadowRoot || el.contentDocument); } "
+              "const frame = el.ownerDocument.createElement('iframe'); frame.src = %s; "
+              "return new Promise(loaded => { frame.onload = () => loaded(1); el.parentNode.append(frame); }); })()")
+
+
+def metrics(server, collect=True):
+    text = server.call("get_performance_metrics", {"collect_garbage": collect}).text
     return json.JSONDecoder().raw_decode(text[text.index("{"):])[0]
 
 
@@ -181,7 +195,24 @@ def get_performance_metrics(server, selector):
     server.call("evaluate_js", {"expression": GROW % json.dumps(selector)})
     after = metrics(server)
     nodes, frames = after["Nodes"] - before["Nodes"], after["Frames"] - before["Frames"]
-    return nodes >= 50 and frames >= 1, "Nodes %+d, Frames %+d" % (nodes, frames)
+    return nodes >= 50 and frames == 1, "Nodes %+d, Frames %+d" % (nodes, frames)
+
+
+def other_origin_frames(server, selector):
+    """#328: the page and its frames are its Frames, and a frame of another
+    origin holding one is two more (read without collecting garbage, as
+    Chrome's own counter of its renderer's frames gave 4 for a page without
+    frames, and 2 for a frame of another origin)."""
+    place = next(body for body, reaching in PLACES.values() if reaching == selector)
+    server.call("reload", {})  # without the frames the cells before added
+    before = metrics(server, collect=False)["Frames"]
+    leaf = json.dumps(OTHER["origin"] + "/leaf")
+    reply = server.call("evaluate_js", {"expression": GROW_OTHER % (json.dumps(selector), leaf)})
+    if reply.is_error:
+        return False, reply.short(120)
+    added = metrics(server, collect=False)["Frames"] - before
+    ok = before == place.count("<iframe") + 1 and added == 2
+    return ok, "Frames %d, then %+d" % (before, added)
 
 
 TOOLS = {
@@ -195,6 +226,7 @@ TOOLS = {
     "get_css_styles": get_css_styles,
     "audit_page": audit_page,
     "get_performance_metrics": get_performance_metrics,
+    "get_performance_metrics-other-origin": other_origin_frames,
 }
 
 
@@ -210,6 +242,7 @@ def main():
     only_place, _, only_tool = (args.only or "").partition(":")
     httpd = serve()
     base = "http://127.0.0.1:%d" % httpd.server_port
+    OTHER["origin"] = "http://localhost:%d" % httpd.server_port
     server = Server(command, timeout=120)
     failures = count = 0
     try:
