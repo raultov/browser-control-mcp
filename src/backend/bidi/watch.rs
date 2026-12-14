@@ -58,6 +58,7 @@ pub(crate) async fn watch(
 ) -> Result<ListenerHandles, bidi_browser_lite::BidiError> {
     let mut handles = ListenerHandles::default();
     handles.push(watch_websockets(debugger, buffers.network.clone()));
+    handles.push(watch_documents(debugger, buffers.log.clone()));
     handles.push(watch_worker_console(debugger, buffers));
     let page_feeds = |kind: &&&str| ![WEBSOCKET, CONSOLE_MESSAGE].contains(*kind);
     for &kind in RESOURCE_TYPES.iter().filter(page_feeds) {
@@ -141,6 +142,32 @@ fn watch_worker_console(debugger: &Debugger, buffers: &TabBuffers) -> tokio::tas
             }
         }
     })
+}
+
+/// Tells `log` each top-level document the tab shows, by its target the
+/// watcher announces: Firefox announces one for each document, also one
+/// restored from the back-forward cache, for which BiDi reports a
+/// navigation started but no commit (#327).
+fn watch_documents(debugger: &Debugger, log: Arc<Mutex<LogState>>) -> tokio::task::JoinHandle<()> {
+    let mut targets = debugger.client().on_actor(debugger.watcher());
+    tokio::spawn(async move {
+        while let Some(packet) = targets.next().await {
+            let Ok(packet) = packet else { continue };
+            if let Some(url) = top_level_document(&packet) {
+                log.lock().await.on_document_shown(url);
+            }
+        }
+    })
+}
+
+/// The URL of the top-level document a watcher packet announces, if it
+/// announces one (a `target-available-form` of a top-level target).
+fn top_level_document(packet: &RdpPacket) -> Option<&str> {
+    let target = &packet.body["target"];
+    (packet.r#type.as_deref() == Some("target-available-form")
+        && target.get("isTopLevelTarget").and_then(Value::as_bool) == Some(true))
+    .then(|| target.get("url").and_then(Value::as_str))
+    .flatten()
 }
 
 /// Puts the console messages of a packet of `kind` resources in `log`.
@@ -845,6 +872,32 @@ mod tests {
     fn resources(fixture: &str) -> Vec<Value> {
         let packet: Value = serde_json::from_str(fixture).unwrap();
         packet["array"][0][1].as_array().unwrap().clone()
+    }
+
+    /// #327 (Firefox 162): the watcher announces the top-level document a
+    /// page restored from the back-forward cache shows, for which BiDi
+    /// reports no commit; a frame's target is no top-level document.
+    #[test]
+    fn a_restored_page_is_announced_as_a_top_level_document() {
+        // Given the target forms Firefox sent for a page restored by a move
+        // back, and for a frame of another origin
+        let forms: Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/rdp/watcher-target-forms.json"
+        ))
+        .unwrap();
+        let packet = |name: &str| RdpPacket::parse(&forms[name].to_string()).unwrap();
+        // Then the restored page's is a document at its URL, the frame's none
+        let (restored, frame) = (packet("restored"), packet("frame"));
+        assert_eq!(
+            top_level_document(&restored),
+            Some("http://127.0.0.1:8000/show.html")
+        );
+        assert_eq!(top_level_document(&frame), None);
+        // And a target that goes is none either
+        let mut destroyed = forms["restored"].clone();
+        destroyed["type"] = json!("target-destroyed-form");
+        let destroyed = RdpPacket::parse(&destroyed.to_string()).unwrap();
+        assert_eq!(top_level_document(&destroyed), None);
     }
 
     /// FWS-01: frames are recorded in both directions under their

@@ -292,7 +292,7 @@ async fn watch_frame(session: &Tab, target_id: &str, sinks: FrameSinks) -> Liste
     let target = CdpTarget::tab(frame.clone());
     let sinks = sinks.within(target_id);
     // Subscribed before the domains are enabled: nothing is missed.
-    listeners.absorb(crate::handler::cdp_domains::log::start_log_listener(
+    listeners.absorb(crate::handler::cdp_domains::log::start_frame_log_listener(
         &target,
         sinks.log.clone(),
     ));

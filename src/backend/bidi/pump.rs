@@ -387,8 +387,9 @@ async fn on_navigation(method: &str, params: &Value, state: &PumpState) {
         "browsingContext.navigationStarted" => {
             network.lock().await.split_after_navigation(None);
             let at = params.get("timestamp").and_then(Value::as_f64);
-            if let (Some(navigation), Some(at)) = (str_field(params, "navigation"), at) {
-                log.lock().await.on_navigation_started(navigation, at);
+            let (navigation, url) = (str_field(params, "navigation"), str_field(params, "url"));
+            if let (Some(navigation), Some(at), Some(url)) = (navigation, at, url) {
+                log.lock().await.on_navigation_started(navigation, at, url);
             }
         }
         // The final URL (after redirects) of a new document; fragment and

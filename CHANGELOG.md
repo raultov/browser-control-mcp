@@ -23,6 +23,18 @@ from a copy of its code: entries describe the differences from that release.
   element hidden itself. `name_matrix.py` (new, in `make e2e`) holds 41
   ways of labelling a button to the name in the browser's accessibility
   tree on both browsers; 1.9.0 failed 15 of them on each.
+- `audit_page` `errors-in-console` (#327, after #323): on Chrome, the
+  error a page restored from the back-forward cache logged in `pageshow`
+  was not counted, as Chrome reports the restore's commit after the
+  page's messages; on Firefox, which reports no commit for a restored
+  page, the page before stayed the current one, so its errors were
+  counted. A document is now the current one from when Chrome clears its
+  contexts, and on Firefox from the top-level document its debugger
+  announces; the check counts what it logged since it was shown, loaded
+  or restored. Both browsers report a restored page's earlier messages
+  again: `get_console_logs` listed them twice (`[x2]`), and now lists
+  each once. `document_matrix.py` (new, in `make e2e`) holds 15 ways of
+  getting a document on both browsers; 1.9.0 failed 5 on each.
 
 ## [1.9.0] - 2026-12-13
 

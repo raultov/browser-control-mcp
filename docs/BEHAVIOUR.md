@@ -227,7 +227,7 @@ Values that cannot be handed over: An invalid `Date` has no JSON form (`"descrip
 - the same script on both browsers
 - an element under an `aria-hidden="true"` or `inert` ancestor is not checked, also across a shadow root or a slot (measured on both browsers with images and buttons in the shadow root of such a host, and slotted into such a part of a shadow root)
 - each failing check lists its first 10 elements with a snapshot ref, a selector, its start tag and a detail (the contrast ratio, the size...), then the ids that passed or did not apply
-- `errors-in-console` counts the errors the current document logged: `get_console_logs` keeps the tab's messages across same-site navigations and reloads, and those of an earlier page or of the document before a reload are left out (#323). Chrome reports a commit before the new page's messages: those kept after it count. Firefox's feeds can deliver the new page's first messages before its commit: those stamped from its navigation's start count, unless a document that logged before it logged them (measured on Chrome 158 and Firefox 162: an error at load, after a reload, logged later, on another page and back)
+- `errors-in-console` counts the errors the current document logged since it was shown, loaded or restored from the back-forward cache: `get_console_logs` keeps the tab's messages across same-site navigations and reloads, and those of an earlier page or of the document before a reload are left out (#323), and so are those a restored page logged before it was left (`get_console_logs` lists them). Chrome reports a document shown (its contexts cleared, then its commit) before its messages: those kept after it count; a restored page logs in `pageshow` before Chrome reports its commit (#327: that error was not counted). Firefox's feeds can deliver the new page's first messages before its commit: those stamped from its navigation's start count, unless the document before logged them; a restored page commits nothing on Firefox, and is told by the top-level document its debugger announces where the navigation goes (without a debugger port, the page before stays the current one). Both browsers report a restored page's earlier messages again: each is listed once. `document_matrix.py` holds 15 ways of getting a document (a load, a reload, another page, another site, a move back or forward to a page restored or loaded again, twice, with an error logged or thrown in `pageshow`) on Chrome 158 and Firefox 162; 1.9.0 failed 5 on each
 - `categories` narrows it
 - a text's background is what is painted under its middle, a layer that is not its ancestor too, and one in an open shadow root, under slotted text or under text in a shadow root (`tests/differential/contrast_matrix.py`: 12 places of the layer, on both browsers; its ancestors' alone for text scrolled out of view or under an element that takes no pointer events)
 - not checked: text over an image, a video, a canvas, a background image or a gradient, iframes, closed shadow roots, response headers
@@ -398,6 +398,13 @@ titles, open shadow roots and slots) must be named by `snapshot` as the
 browser's accessibility tree names it, and listed by `audit_page`'s
 `button-name` exactly when that name is empty (1.9.0 failed 15 on each
 browser, #326), and
+`document_matrix.py`: each way a tab gets its document (a load, an error
+logged later, another page, a reload, a `pushState`, another site, a
+move back or forward to a page the back-forward cache restores or that
+is loaded again, twice, with an error logged or thrown in `pageshow`)
+must have `audit_page`'s `errors-in-console` count the errors that
+document logged since it was shown, and `get_console_logs` list each
+message once (1.9.0 failed 5 on each browser, #327), and
 `dialog_matrix.py`: each input action whose handler opens a dialog
 (`click_element` by selector and by point, `hover` likewise, a click on
 an element whose hover handler opens it, `press_key`, `fill_input` on a
