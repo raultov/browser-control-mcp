@@ -154,6 +154,12 @@ implements the semantic operations with its own protocol.
   (#267, #286, #290, #291, #311). A tool that reads the tree, or a new
   place in it, adds its column or row to
   `tests/differential/tree_matrix.py` in the same commit.
+- **A referenced name is the browser's.** What `aria-labelledby` and
+  `aria-describedby` name is walked as the accessible-name computation
+  walks it (`textAlternative` in `util/outline.rs`), not read from
+  `innerText` (#322, #326). A way of naming adds its cell to
+  `tests/differential/name_matrix.py`, whose oracle is the browser's
+  accessibility tree, in the same commit.
 - **Firefox `get_issues` is under observation.** Firefox has no issues
   feed: the tool reads its security and deprecation console messages as
   issues, in a buffer of its own next to the console's, and three issues

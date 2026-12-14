@@ -63,9 +63,15 @@ const MAX_DEPTH: u32 = 1000;
 /// alt, aria-label, title or SVG title among an element's descendants)
 /// and `idText`, the text of the elements an attribute such as
 /// `aria-labelledby` names, each as it is named itself
-/// (`referencedText`: its aria-label, an image's alt, an input button's
-/// value, its text or its descendants', its title; #322: the alt of an
-/// image named nothing, as an image has no text).
+/// (`referencedText`, walked as the accessible-name computation walks a
+/// node such an attribute names, `textAlternative`: each node's
+/// aria-label, an image's alt, an input button's value, a field's value
+/// or selected options, else its content with the CSS generated text,
+/// then its title; the hidden content counts when the element named is
+/// hidden itself. #322: the alt of an image named nothing, as an image
+/// has no text; #326: neither did a label hidden by `visibility: hidden`,
+/// whose `innerText` is empty, nor a text field. `name_matrix.py` holds
+/// the names to the browser's).
 const ELEMENT_HELPERS: &str = concat!(
     super::js::slice_text!(),
     "\n",
@@ -97,11 +103,41 @@ const textOf = el => clean(el.innerText !== undefined ? el.innerText : el.textCo
 const innerName = el => Array.from(el.querySelectorAll('img[alt], [aria-label], [title], svg title'))
     .map(n => n.tagName === 'IMG' ? n.getAttribute('alt') : n.getAttribute('aria-label') || n.getAttribute('title') || n.textContent)
     .map(clean).find(Boolean) || '';
-const referencedText = el => clean(el.getAttribute('aria-label'))
-    || (el.tagName === 'IMG' || el.tagName === 'AREA' || (el.tagName === 'INPUT' && el.type === 'image') ? clean(el.getAttribute('alt'))
-        : el.tagName === 'INPUT' && ['button', 'submit', 'reset'].includes(el.type) ? clean(el.value)
-        : textOf(el) || innerName(el))
-    || clean(el.getAttribute('title'));
+const TEXT_INPUTS = new Set(['text', 'search', 'email', 'tel', 'url', 'number']);
+const valueText = el => {
+    const role = (el.getAttribute('role') || '').trim().split(/\s+/)[0];
+    if (el.tagName === 'TEXTAREA' || (el.tagName === 'INPUT' && TEXT_INPUTS.has(el.type))) return el.value;
+    if (el.tagName === 'INPUT' && el.type === 'range') return el.getAttribute('aria-valuetext') || el.value;
+    if (el.tagName === 'SELECT') return Array.from(el.selectedOptions).map(o => o.label).join(' ');
+    if (role === 'listbox') return Array.from(el.querySelectorAll('[role=option][aria-selected=true]')).map(o => o.textContent).join(' ');
+    if (['slider', 'spinbutton', 'scrollbar'].includes(role)) return el.getAttribute('aria-valuetext') || el.getAttribute('aria-valuenow') || '';
+    return null;
+};
+const styleOf = (el, pseudo) => (el.ownerDocument.defaultView || window).getComputedStyle(el, pseudo);
+const pseudoText = (el, which) => {
+    const content = styleOf(el, which).content || '';
+    const shown = content.includes(' / ') ? content.slice(content.lastIndexOf(' / ')) : content;
+    return (shown.match(/"(?:[^"\\]|\\.)*"/g) || []).map(s => s.slice(1, -1).replace(/\\(.)/g, '$1')).join('');
+};
+const textAlternative = (node, root, hiddenToo) => {
+    if (node.nodeType === 3) return hiddenToo || !node.parentElement || styleOf(node.parentElement).visibility === 'visible' ? node.data : '';
+    if (node.nodeType !== 1 || ['SCRIPT', 'STYLE', 'TEMPLATE', 'NOSCRIPT'].includes(node.tagName)) return '';
+    if (node !== root && !hiddenToo && (node.getAttribute('aria-hidden') === 'true' || styleOf(node).display === 'none')) return '';
+    const label = clean(node.getAttribute('aria-label')); if (label) return label;
+    if (node.tagName === 'IMG' || node.tagName === 'AREA' || (node.tagName === 'INPUT' && node.type === 'image')) return node.getAttribute('alt') || node.getAttribute('title') || '';
+    if (node.tagName === 'INPUT' && ['button', 'submit', 'reset'].includes(node.type)) return node.value || { submit: 'Submit', reset: 'Reset' }[node.type] || '';
+    const value = valueText(node); if (value !== null) return value;
+    if (node.tagName.toLowerCase() === 'svg') { const title = Array.from(node.children).find(c => c.tagName.toLowerCase() === 'title'); return title ? title.textContent : ''; }
+    if (node.tagName === 'BR') return ' ';
+    const spaced = child => child.nodeType === 1 && !['inline', 'contents', 'none'].includes(styleOf(child).display);
+    const parts = flatChildren(node, host => host.shadowRoot)
+        .map(child => { const text = textAlternative(child, root, hiddenToo); return spaced(child) ? ' ' + text + ' ' : text; });
+    const text = hiddenToo ? parts.join('') : pseudoText(node, '::before') + parts.join('') + pseudoText(node, '::after');
+    return clean(text) ? text : node.getAttribute('title') || '';
+};
+const unrendered = el => styleOf(el).display !== 'contents'
+    && !(el.checkVisibility ? el.checkVisibility({ visibilityProperty: true }) : el.getClientRects().length > 0);
+const referencedText = el => clean(textAlternative(el, el, unrendered(el)));
 const idText = (el, attribute) => {
     const root = el.getRootNode(), ids = el.getAttribute(attribute);
     if (!ids || !root.getElementById) return '';

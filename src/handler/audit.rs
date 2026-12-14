@@ -711,12 +711,38 @@ mod tests {
         );
         assert!(
             helpers.contains(
-                "(el.tagName === 'INPUT' && el.type === 'image') ? clean(el.getAttribute('alt'))"
+                "(node.tagName === 'INPUT' && node.type === 'image')) return node.getAttribute('alt')"
             ),
             "{helpers}"
         );
         assert!(
-            helpers.contains(": textOf(el) || innerName(el))"),
+            helpers.contains("const parts = flatChildren(node, host => host.shadowRoot)"),
+            "{helpers}"
+        );
+    }
+
+    /// #326: a button whose aria-labelledby names a label hidden by
+    /// `visibility: hidden` (rendered, so its `innerText` is empty), or a
+    /// text field, is named by the label's text and the field's value, as
+    /// the browser names it: the element named is walked as the
+    /// accessible-name computation walks it, its hidden content included
+    /// when it is hidden itself.
+    #[test]
+    fn aria_labelledby_takes_a_hidden_targets_text_and_a_fields_value() {
+        let helpers = element_helpers(0);
+        assert!(
+            helpers.contains(
+                "const referencedText = el => clean(textAlternative(el, el, unrendered(el)));"
+            ),
+            "{helpers}"
+        );
+        assert!(
+            helpers.contains("el.checkVisibility({ visibilityProperty: true })"),
+            "{helpers}"
+        );
+        assert!(
+            helpers
+                .contains("(el.tagName === 'INPUT' && TEXT_INPUTS.has(el.type))) return el.value;"),
             "{helpers}"
         );
     }

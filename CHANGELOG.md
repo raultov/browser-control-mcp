@@ -8,6 +8,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 `browser-control-mcp` is the successor of `chrome-debug-mcp` 1.5.6 and starts
 from a copy of its code: entries describe the differences from that release.
 
+## [Unreleased]
+
+### Fixed
+
+- `snapshot` and `audit_page` (#326, after #322): a button labelled
+  through `aria-labelledby` by a label hidden with `visibility: hidden`
+  (rendered, so its `innerText` is empty), or by a text field, had no
+  name, and `button-name` listed it though the browser names it. Each
+  element `aria-labelledby` (or `aria-describedby`) names is now walked
+  as the browser's accessible-name computation walks it: a field's value
+  or selected options, CSS generated text, open shadow roots and slots,
+  the hidden and `aria-hidden` parts left out, and the whole text of an
+  element hidden itself. `name_matrix.py` (new, in `make e2e`) holds 41
+  ways of labelling a button to the name in the browser's accessibility
+  tree on both browsers; 1.9.0 failed 15 of them on each.
+
 ## [1.9.0] - 2026-12-13
 
 The issues filed against 1.8.0 (#321 to #325). Input actions sent at

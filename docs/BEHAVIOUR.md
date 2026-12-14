@@ -59,7 +59,7 @@ server only when a sentence of the README is broken too (see the README's
 - comboboxes, spinbuttons and sliders built with ARIA show their value (the field's text, `aria-valuetext` or `aria-valuenow`, the option a button-like combobox shows), progress bars and meters theirs (`40/100`), and a `<details>` summary `[expanded=true|false]`
 - `<video>` and `<audio>` are listed with their playback state (`[playing]`, `[paused]` or `[ended]`, `[muted]`, `[seeking]`, `[controls]`, `[buffering]`, `[stalled]`), `[time=12.3/60.0]` while paused or ended, and named by their label or their file (no query; none for `data:` and `blob:`), but a decorative video (autoplay, muted, loop, no controls, no label) is left out
 - a field's placeholder shows as `[placeholder="…"]` when it is not already its name
-- a name from `aria-labelledby` (and a description from `aria-describedby`) joins each element it names as that element is named itself: its `aria-label`, an image's `alt`, an input button's value, its text or else the first `alt`, `aria-label` or title among its descendants, then its `title`; `audit_page` names buttons and links the same way (#322: a button labelled by an `<img alt>` had no name, measured on Chrome 158 and Firefox 162)
+- a name from `aria-labelledby` (and a description from `aria-describedby`) joins each element it names, walked as the browser's accessible-name computation walks it: each node's `aria-label`, an image's `alt`, an input button's value, a field's value or selected options, else its content (open shadow roots, slots and CSS generated text included; blocks spaced; hidden and `aria-hidden` parts left out), then its `title`; an element that is hidden itself (`hidden`, `display: none`, `visibility: hidden`) gives its whole text; `audit_page` names buttons and links the same way (#322: a button labelled by an `<img alt>` had no name; #326: nor one labelled by a `visibility: hidden` label or a text field). `name_matrix.py` holds 41 ways of labelling a button to the name in the browser's accessibility tree, on Chrome 158 and Firefox 162; the browsers differ on a hidden label's blocks (Chrome `Open now`, Firefox `Opennow`), which follow Chrome's
 - a tree item is named by its own text (not its nested items'), the cells of a `grid` are `gridcell`, and elements show `[description="…"]` (`aria-describedby`, `aria-description`), `[pressed=true|false|mixed]`, `[current=page|…]` and `[live=polite|assertive]` (an `aria-live` element without a role is `generic`; `alert`, `status` and `log` are live regions)
 - a field the page rejects (`aria-invalid`) or the browser does (`:user-invalid`, once the user changed it or tried to submit) is `[invalid]`, with `[error="..."]` from its `aria-errormessage`, `aria-describedby` or the browser's validation message
 - a field is `[required]` from the native `required`, or from `aria-required="true"` on a role that takes it (`checkbox`, `combobox`, `gridcell`, `listbox`, `radiogroup`, `searchbox`, `spinbutton`, `switch`, `textbox`, `tree`, `treegrid`, `columnheader`, `rowheader`): what the page declares, not proof that its form enforces it
@@ -392,6 +392,12 @@ a click by selector and by ref, `get_css_styles`, `audit_page`): 60
 cells; the three of `audit_page` in an iframe are skipped, as it states
 it does not audit them. 1.6.0 failed three on each browser (`wait_for`
 on a text node of a shadow root, #311), and
+`name_matrix.py`: a button labelled through `aria-labelledby` in 41 ways
+(hidden, `aria-hidden` and generated parts, images, fields, a listbox,
+titles, open shadow roots and slots) must be named by `snapshot` as the
+browser's accessibility tree names it, and listed by `audit_page`'s
+`button-name` exactly when that name is empty (1.9.0 failed 15 on each
+browser, #326), and
 `dialog_matrix.py`: each input action whose handler opens a dialog
 (`click_element` by selector and by point, `hover` likewise, a click on
 an element whose hover handler opens it, `press_key`, `fill_input` on a

@@ -93,7 +93,9 @@ status=$?
 # get_css_styles must leave unmarked the declaration whose value the
 # browser computed, however the cascade orders it (cascade_matrix.py),
 # each tool that reads the page's tree must find an element wherever it is
-# in it (tree_matrix.py),
+# in it (tree_matrix.py), snapshot and audit_page must name a button
+# labelled through aria-labelledby as the browser's accessibility tree
+# does (name_matrix.py),
 # credential headers sent and answered must be hidden
 # and standard ones shown (headers.py), and a secret the page writes
 # through its encoders must show in no reply (secrets.py). One PASS or FAIL
@@ -117,6 +119,7 @@ for check in "fuzz_tla.py:top-level await" "ws_matrix.py:WebSocket closes" "targ
     "dialog_matrix.py:input opening a dialog" \
     "cascade_matrix.py:cascade order" \
     "tree_matrix.py:places of the tree" \
+    "name_matrix.py:aria-labelledby names" \
     "wait_text_matrix.py:wait_for text" \
     "route_type_matrix.py:typed routes" \
     "cookie_matrix.py:cookie kinds" \
