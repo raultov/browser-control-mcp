@@ -15,6 +15,12 @@ from a copy of its code: entries describe the differences from that release.
 - `snapshot` (#334): with `depth`, a frame of another origin at the last
   level shown had a "not readable" line under it, one level deeper than
   `depth` allows. The frame is not read below the last level.
+- `snapshot` and `find_in_snapshot` (#335): a `visibility: visible`
+  element inside a `visibility: hidden` parent was left out with the
+  whole subtree, though the browser shows it. An element hidden by its
+  `visibility` alone now gives no line, and each child is shown or not by
+  its own. `tree_matrix.py` has the place; 1.10.0 failed its snapshot
+  cells on both browsers.
 
 ## [1.10.0] - 2026-12-14
 

@@ -215,7 +215,10 @@ const snippetOf = el => { const html = el.outerHTML || '', end = html.indexOf('>
 /// so the walk would skip them). With `noValues` no field's value is read
 /// ([`changes_read`]).
 /// Elements with a role get a ref ([`ELEMENT_HELPERS`], declared before
-/// it). `foreign`
+/// it). An element hidden by its `visibility` alone gives no line and none
+/// for its text, but each of its children is shown by its own (#335: a
+/// `visibility: visible` button in a `visibility: hidden` parent was left
+/// out). `foreign`
 /// lists the refs of the iframes of another origin it could not read, so
 /// the server can find each frame and outline it there (`handler::frames`),
 /// none at the last level shown (#334: `depth: 0` showed a frame's "not
@@ -406,26 +409,26 @@ const OUTLINE: &str = r#"const outline = (root, maxDepth, maxChars, maxOptions, 
     };
     const childrenOf = node => flatChildren(node, shadowOf);
     const SKIP = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'HEAD', 'META', 'LINK', 'TITLE']);
-    const walk = (node, depth) => {
+    const walk = (node, depth, invisible) => {
         for (const child of childrenOf(node)) {
             if (truncated) return;
-            if (child.nodeType === 3) { if (!outsideModal(child)) addText(child.data, depth); }
+            if (child.nodeType === 3) { if (!invisible && !outsideModal(child)) addText(child.data, depth); }
             else if (child.nodeType === 1 && !SKIP.has(child.tagName)) visit(child, depth);
         }
     };
-    const shown = (el, contents) => contents || (el.checkVisibility ? el.checkVisibility({ visibilityProperty: true }) : el.getClientRects().length > 0);
+    const rendered = (el, contents) => contents || (el.checkVisibility ? el.checkVisibility() : el.getClientRects().length > 0);
     const visit = (el, depth) => {
         const view = el.ownerDocument.defaultView, style = view.getComputedStyle(el);
-        const contents = style.display === 'contents';
-        if (el.getAttribute('aria-hidden') === 'true' || !shown(el, contents)) return;
+        const contents = style.display === 'contents', invisible = style.visibility !== 'visible';
+        if (el.getAttribute('aria-hidden') === 'true' || !rendered(el, contents)) return;
         if (el.inert || outsideModal(el)) return;
-        let role = roleOf(el);
+        let role = invisible ? null : roleOf(el);
         const parent = el.parentElement;
-        if (!role && style.cursor === 'pointer' && parent && view.getComputedStyle(parent).cursor !== 'pointer') role = 'clickable';
+        if (!role && !invisible && style.cursor === 'pointer' && parent && view.getComputedStyle(parent).cursor !== 'pointer') role = 'clickable';
         if (!role) {
             const block = !contents && !style.display.startsWith('inline');
             if (block) flush();
-            walk(el, depth);
+            walk(el, depth, invisible);
             if (block) flush();
             return;
         }
@@ -866,7 +869,7 @@ mod tests {
             OUTLINE.contains("if (el.inert || outsideModal(el)) return;"),
             "{OUTLINE}"
         );
-        assert!(OUTLINE.contains("if (child.nodeType === 3) { if (!outsideModal(child)) addText(child.data, depth); }"), "{OUTLINE}");
+        assert!(OUTLINE.contains("if (child.nodeType === 3) { if (!invisible && !outsideModal(child)) addText(child.data, depth); }"), "{OUTLINE}");
     }
 
     /// #166: `<video>` and `<audio>` are leaves with a ref and their
@@ -1000,6 +1003,25 @@ mod tests {
         let stop = frame.find("if (depth >= maxDepth) return;").unwrap();
         assert!(stop < frame.find("foreign.push").unwrap(), "{frame}");
         assert!(stop < frame.find("(another origin: not readable)").unwrap());
+    }
+
+    /// #335: an element hidden by its `visibility` alone is walked without
+    /// its text, so a child that is `visibility: visible` gets its line;
+    /// what has no box (`display: none`, `content-visibility: hidden`) is
+    /// still left out whole.
+    #[test]
+    fn visible_children_of_an_invisible_parent_are_shown() {
+        for needle in [
+            "invisible = style.visibility !== 'visible'",
+            "!rendered(el, contents)) return;",
+            "el.checkVisibility ? el.checkVisibility() : ",
+            "let role = invisible ? null : roleOf(el);",
+            "walk(el, depth, invisible);",
+            "if (!invisible && !outsideModal(child)) addText(child.data, depth);",
+        ] {
+            assert!(OUTLINE.contains(needle), "{needle}");
+        }
+        assert!(!OUTLINE.contains("visibilityProperty"), "{OUTLINE}");
     }
 
     /// ISSUE-4: the scope and the search reach JavaScript as one literal.

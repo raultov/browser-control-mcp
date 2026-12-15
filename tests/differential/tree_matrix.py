@@ -9,9 +9,10 @@ dialog in a shadow root (#267), an image under an inert shadow host (#286),
 a text slotted over a shadow root's background (#290), a frame in a shadow
 root (#291), a text node of a shadow root (#311), the nodes of a shadow
 root and a nested frame left out of the metrics (#325), a frame of another
-origin counted 2 on Chrome (#328). Here one button, one text and one image
-without `alt` are put in each place of the tree, and every tool must find
-them there, and `get_performance_metrics` must count exactly one frame
+origin counted 2 on Chrome (#328), a visible button in a `visibility: hidden`
+parent left out of the snapshot (#335). Here one button, one text and one
+image without `alt` are put in each place of the tree, and every tool must
+find them there, and `get_performance_metrics` must count exactly one frame
 more for a frame added there, and two for a frame of another origin
 holding one: the family's bug is a missing cell.
 
@@ -69,6 +70,8 @@ PLACES = {
     "iframe": (frame(MARK), "#f >>> #m"),
     "iframe-shadow-root": (frame(shadow(MARK)), "#f >>> #h >>> #m"),
     "nested-iframe": (frame(frame(MARK, "g")), "#f >>> #g >>> #m"),
+    "visible-in-invisible": ("<div style='visibility:hidden'>hidden-text<div style='visibility:visible'>%s</div></div>"
+                             % MARK, "#m"),
 }
 
 # The cells a tool states it does not cover (README, feature matrix).

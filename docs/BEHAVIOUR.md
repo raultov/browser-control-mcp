@@ -68,6 +68,7 @@ server only when a sentence of the README is broken too (see the README's
 - an element that is only clickable (an `onclick` handler, as an attribute or set by script as `el.onclick`, or a pointer cursor), draggable (`draggable="true"`, marked `[draggable]`) or a drop zone (`ondrop`/`ondragover`, likewise) is one named line with a ref for `drag`, unless it holds links, buttons or fields, which are listed under it
 - a listener added with `addEventListener` cannot be seen from the page, so an element with only such a listener and no pointer cursor is a `text:` line without a ref (measured on both browsers): `click_element` it by a CSS selector
 - at most 50 000 characters (`selector` and `depth` narrow it); a frame at the last level `depth` shows is its `iframe` line alone, not read (#334: `depth: 0` showed its "not readable" line under it)
+- an element hidden by `visibility: hidden` (or `collapse`) gives no line, nor does its text, but a child that is `visibility: visible` is listed, as the browser shows it and its accessibility tree lists it (#335: the whole subtree was left out); what has no box (`display: none`, `hidden`, `content-visibility: hidden`) is left out whole
 - the same JavaScript on both browsers
 
 ## save_pdf
@@ -387,15 +388,17 @@ custom properties not (1.7.0 failed 9 of these 13 cells on each browser,
 `tree_matrix.py`: a text, a button and an image without `alt` in each
 place of the page's tree (the document, an open shadow root, a nested
 one, a slot, a same-origin iframe, a shadow root in one, a nested
-iframe) must be found there by each tool that reads the tree (`wait_for`
+iframe, a `visibility: visible` part of a `visibility: hidden` parent)
+must be found there by each tool that reads the tree (`wait_for`
 by text and by selector, `inspect_dom`, `snapshot`, `find_in_snapshot`,
 a click by selector and by ref, `get_css_styles`, `audit_page`,
 `get_performance_metrics`, which must also count the page's frames there
-and two more for a frame of another origin holding one): 74 cells; the
+and two more for a frame of another origin holding one): 88 cells; the
 three of `audit_page` in an iframe are skipped, as it states it does not
 audit them. 1.6.0 failed three on each browser (`wait_for` on a text node
 of a shadow root, #311), 1.9.0 the seven of a frame of another origin on
-Chrome (#328), and
+Chrome (#328), 1.10.0 the three of the snapshot of the visible part on
+both browsers (#335), and
 `name_matrix.py`: a button labelled through `aria-labelledby` in 41 ways
 (hidden, `aria-hidden` and generated parts, images, fields, a listbox,
 titles, open shadow roots and slots) must be named by `snapshot` as the
