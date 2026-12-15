@@ -59,8 +59,7 @@ const MAX_DEPTH: u32 = 1000;
 /// `labelsOf(el)`, its `<label>`s, from one map per root built once per
 /// call (`el.labels` scanned the whole document for each element:
 /// ISSUE-104); and the text helpers `clean`, `cut`, `textOf` (with the text slotted
-/// into a shadow tree, which `innerText` misses), `innerName` (the first
-/// alt, aria-label, title or SVG title among an element's descendants)
+/// into a shadow tree, which `innerText` misses)
 /// and `idText`, the text of the elements an attribute such as
 /// `aria-labelledby` names, each as it is named itself
 /// (`referencedText`, walked as the accessible-name computation walks a
@@ -70,8 +69,12 @@ const MAX_DEPTH: u32 = 1000;
 /// then its title; the hidden content counts when the element named is
 /// hidden itself. #322: the alt of an image named nothing, as an image
 /// has no text; #326: neither did a label hidden by `visibility: hidden`,
-/// whose `innerText` is empty, nor a text field. `name_matrix.py` holds
-/// the names to the browser's).
+/// whose `innerText` is empty, nor a text field). A name from an
+/// element's content or its `<label>`s is walked the same way
+/// (`contentText`, without the element named, which a label holds): #329,
+/// `innerText` has no CSS generated text and no open shadow root, so an
+/// icon button named by `::before` had no name. `name_matrix.py` holds
+/// the names to the browser's.
 const ELEMENT_HELPERS: &str = concat!(
     super::js::slice_text!(),
     "\n",
@@ -100,9 +103,6 @@ const flatText = node => {
 };
 const textOf = el => clean(el.innerText !== undefined ? el.innerText : el.textContent)
     || (el.querySelector && el.querySelector('slot') ? clean(flatText(el)) : '');
-const innerName = el => Array.from(el.querySelectorAll('img[alt], [aria-label], [title], svg title'))
-    .map(n => n.tagName === 'IMG' ? n.getAttribute('alt') : n.getAttribute('aria-label') || n.getAttribute('title') || n.textContent)
-    .map(clean).find(Boolean) || '';
 const TEXT_INPUTS = new Set(['text', 'search', 'email', 'tel', 'url', 'number']);
 const valueText = el => {
     const role = (el.getAttribute('role') || '').trim().split(/\s+/)[0];
@@ -117,11 +117,18 @@ const styleOf = (el, pseudo) => (el.ownerDocument.defaultView || window).getComp
 const pseudoText = (el, which) => {
     const content = styleOf(el, which).content || '';
     const shown = content.includes(' / ') ? content.slice(content.lastIndexOf(' / ')) : content;
-    return (shown.match(/"(?:[^"\\]|\\.)*"/g) || []).map(s => s.slice(1, -1).replace(/\\(.)/g, '$1')).join('');
+    return (shown.match(/"(?:[^"\\]|\\.)*"|attr\(\s*([\w-]+)\s*\)/g) || [])
+        .map(s => s[0] === '"' ? s.slice(1, -1).replace(/\\(.)/g, '$1') : el.getAttribute(s.slice(5, -1).trim()) || '').join('');
 };
-const textAlternative = (node, root, hiddenToo) => {
-    if (node.nodeType === 3) return hiddenToo || !node.parentElement || styleOf(node.parentElement).visibility === 'visible' ? node.data : '';
-    if (node.nodeType !== 1 || ['SCRIPT', 'STYLE', 'TEMPLATE', 'NOSCRIPT'].includes(node.tagName)) return '';
+const transformed = (text, style) => style.textTransform === 'uppercase' ? text.toUpperCase()
+    : style.textTransform === 'lowercase' ? text.toLowerCase()
+    : style.textTransform === 'capitalize' ? text.replace(/(^|\s)(\p{L})/gu, (_, space, letter) => space + letter.toUpperCase()) : text;
+const textAlternative = (node, root, hiddenToo, named) => {
+    if (node.nodeType === 3) {
+        const style = node.parentElement && styleOf(node.parentElement);
+        return !style ? node.data : hiddenToo || style.visibility === 'visible' ? transformed(node.data, style) : '';
+    }
+    if (node.nodeType !== 1 || node === named || ['SCRIPT', 'STYLE', 'TEMPLATE', 'NOSCRIPT'].includes(node.tagName)) return '';
     if (node !== root && !hiddenToo && (node.getAttribute('aria-hidden') === 'true' || styleOf(node).display === 'none')) return '';
     const label = clean(node.getAttribute('aria-label')); if (label) return label;
     if (node.tagName === 'IMG' || node.tagName === 'AREA' || (node.tagName === 'INPUT' && node.type === 'image')) return node.getAttribute('alt') || node.getAttribute('title') || '';
@@ -131,13 +138,14 @@ const textAlternative = (node, root, hiddenToo) => {
     if (node.tagName === 'BR') return ' ';
     const spaced = child => child.nodeType === 1 && !['inline', 'contents', 'none'].includes(styleOf(child).display);
     const parts = flatChildren(node, host => host.shadowRoot)
-        .map(child => { const text = textAlternative(child, root, hiddenToo); return spaced(child) ? ' ' + text + ' ' : text; });
+        .map(child => { const text = textAlternative(child, root, hiddenToo, named); return spaced(child) ? ' ' + text + ' ' : text; });
     const text = hiddenToo ? parts.join('') : pseudoText(node, '::before') + parts.join('') + pseudoText(node, '::after');
     return clean(text) ? text : node.getAttribute('title') || '';
 };
 const unrendered = el => styleOf(el).display !== 'contents'
     && !(el.checkVisibility ? el.checkVisibility({ visibilityProperty: true }) : el.getClientRects().length > 0);
 const referencedText = el => clean(textAlternative(el, el, unrendered(el)));
+const contentText = (el, named) => clean(textAlternative(el, el, false, named));
 const idText = (el, attribute) => {
     const root = el.getRootNode(), ids = el.getAttribute(attribute);
     if (!ids || !root.getElementById) return '';
@@ -173,10 +181,10 @@ const labelsOf = el => {
 const nameOf = (el, role) => {
     const named = idText(el, 'aria-labelledby'); if (named) return named;
     const label = clean(el.getAttribute('aria-label')); if (label) return label;
-    const labels = labelsOf(el); if (labels.length) { const named = clean(labels.map(textOf).join(' ')); if (named) return named; }
+    const labels = labelsOf(el); if (labels.length) { const named = clean(labels.map(label => contentText(label, el)).join(' ')); if (named) return named; }
     if (el.tagName === 'IMG' || el.tagName === 'AREA' || (el.tagName === 'INPUT' && el.type === 'image')) return clean(el.getAttribute('alt'));
     if (el.tagName === 'INPUT' && ['button', 'submit', 'reset'].includes(el.type)) return clean(el.value) || el.type;
-    if (FROM_CONTENT.has(role)) { const named = textOf(el); if (named) return named; }
+    if (FROM_CONTENT.has(role)) { const named = contentText(el); if (named) return named; }
     if (role === 'treeitem') { const own = ownText(el); if (own) return own; }
     return clean(el.getAttribute('title') || el.getAttribute('placeholder'));
 };"#
@@ -1022,6 +1030,27 @@ mod tests {
             assert!(OUTLINE.contains(needle), "{needle}");
         }
         assert!(!OUTLINE.contains("visibilityProperty"), "{OUTLINE}");
+    }
+
+    /// #329: an element named by its content, and a field by its labels,
+    /// are walked as the accessible-name computation walks them (CSS
+    /// generated text, `attr()` in it, open shadow roots, the text as
+    /// `text-transform` shows it, which `innerText` gave), not read from
+    /// `innerText`; a label leaves out the field it names.
+    #[test]
+    fn names_from_content_are_the_browsers() {
+        for needle in [
+            "if (FROM_CONTENT.has(role)) { const named = contentText(el);",
+            "labels.map(label => contentText(label, el))",
+            "const contentText = (el, named) => clean(textAlternative(el, el, false, named));",
+            "node === named",
+            "attr\\(",
+            "style.textTransform === 'uppercase' ? text.toUpperCase()",
+            "transformed(node.data, style)",
+        ] {
+            assert!(ELEMENT_HELPERS.contains(needle), "{needle}");
+        }
+        assert!(!ELEMENT_HELPERS.contains("labels.map(textOf)"));
     }
 
     /// ISSUE-4: the scope and the search reach JavaScript as one literal.

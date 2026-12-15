@@ -1,24 +1,28 @@
-"""Every way aria-labelledby names a button, on one browser.
+"""Every way a button, a link or a field is named, on one browser.
 
-snapshot names an element, and audit_page's button-name check lists a
-button without a name, by the same script on both browsers (`nameOf` in
-`src/util/outline.rs`). A name from aria-labelledby joins the text of each
-element it names, and the issues about it were found one element at a
-time: an `<img alt>` named nothing (#322), then a label hidden by
-`visibility: hidden` and a text field (#326). Here the browser is the
-oracle: the button's name in its accessibility tree (Chrome:
-`Accessibility.getFullAXTree`; Firefox: `browsingContext.locateNodes` by
-role and name, from the root that holds the button, as it does not enter
-shadow roots). Each cell labels one button through aria-labelledby and
-checks that the browser gives it the cell's name, that snapshot gives it
-the same, and that button-name lists it exactly when that name is empty.
+snapshot names an element, and audit_page's button-name, link-name and
+label checks list one without a name, by the same script on both browsers
+(`nameOf` in `src/util/outline.rs`). The issues about it were found one
+way of naming at a time: through aria-labelledby, an `<img alt>` named
+nothing (#322), then a label hidden by `visibility: hidden` and a text
+field (#326); from the content, CSS generated text and an open shadow root
+named nothing (#329). Here the browser is the oracle: the element's name
+in its accessibility tree (Chrome: `Accessibility.getFullAXTree`; Firefox:
+`browsingContext.locateNodes` by role and name, from the root that holds
+the element, as it does not enter shadow roots). Each cell names one
+element (a button through aria-labelledby or its content, a link by its
+content, a field by its `<label>`) and checks that the browser gives it
+the cell's name, that snapshot gives it the same, and that audit_page's
+check lists it exactly when that name is empty.
 
 Not compared, as the browsers name them differently (Chrome 158, Firefox
 162): the blocks of a hidden label (Chrome `Open now`, Firefox
 `Opennow`), inline parts of a label hidden by `hidden` (Chrome `Op en`),
 a visible part of a `visibility: hidden` part (Chrome leaves it out), the
 CSS generated text of a `visibility: hidden` label (Firefox keeps it), a
-default submit button (`Submit`, `Submit Query`) and a `<select multiple>`.
+default submit button (`Submit`, `Submit Query`), a `<select multiple>`,
+and the title of an empty part of a button (`<button><i title=Open>`:
+Chrome no name, Firefox `Open`), which follows Firefox's.
 
 Usage (from the repository root):
     python3 -I tests/differential/name_matrix.py [--browser chrome|firefox]
@@ -95,10 +99,61 @@ CELLS = {
     "in-shadow-root": ("<div id=h></div>", None,
                        "shadow(h, \"<span id=l style='visibility:hidden'>Open</span>\" + "
                        "\"<button id=b aria-labelledby=l></button>\")", "Open"),
+    # Named by its own content (#329), the page's body holding the element.
+    "content-text": ("<button id=b>Open</button>", None, "", "Open"),
+    "content-before": ("<style>#b::before{content:'Open'}</style><button id=b></button>", None, "", "Open"),
+    "content-after": ("<style>#b::after{content:'Open'}</style><button id=b></button>", None, "", "Open"),
+    "content-around": ("<style>#b::before{content:'Op'}#b::after{content:'now'}</style><button id=b>en </button>",
+                       None, "", "Open now"),
+    "content-attr": ("<style>#b::before{content:attr(data-label)}</style><button id=b data-label=Open></button>",
+                     None, "", "Open"),
+    "content-alt-text": ("<style>#b::before{content:'x' / 'Open'}</style><button id=b></button>", None, "", "Open"),
+    "content-part-before": ("<style>#b i::before{content:'Open'}</style><button id=b><i></i></button>", None, "", "Open"),
+    "content-shadow-root": ("<x-b id=b role=button></x-b>", None, "shadow(b, '<span>Open</span>')", "Open"),
+    "content-slotted": ("<div id=b role=button>Open</div>", None, "shadow(b, '<b><slot></slot></b>')", "Open"),
+    "content-part-shadow-root": ("<button id=b><x-l id=xl></x-l></button>", None, "shadow(xl, '<b>Open</b>')", "Open"),
+    "content-image": ("<button id=b><img alt=Open></button>", None, "", "Open"),
+    "content-svg-title": ("<button id=b><svg><title>Open</title></svg></button>", None, "", "Open"),
+    "content-uppercase": ("<button id=b style='text-transform:uppercase'>open</button>", None, "", "OPEN"),
+    "content-lowercase": ("<button id=b style='text-transform:lowercase'>OPEN</button>", None, "", "open"),
+    "content-capitalize": ("<button id=b style='text-transform:capitalize'>open now</button>", None, "", "Open Now"),
+    "label-uppercase": ("<label for=b style='text-transform:uppercase'>email</label><input id=b>", None, "", "EMAIL"),
+    "content-part-aria-label": ("<button id=b><i aria-label=Open></i></button>", None, "", "Open"),
+    "content-title": ("<button id=b title=Open></button>", None, "", "Open"),
+    "content-hidden-part": ("<button id=b>Open<span style='display:none'> secret</span></button>", None, "", "Open"),
+    "content-invisible-part": ("<button id=b>Open<span style='visibility:hidden'> secret</span></button>",
+                               None, "", "Open"),
+    "content-aria-hidden-part": ("<button id=b>Open<span aria-hidden=true> secret</span></button>", None, "", "Open"),
+    "content-blocks": ("<button id=b><div>Open</div><div>now</div></button>", None, "", "Open now"),
+    "content-line-break": ("<button id=b>Open<br>now</button>", None, "", "Open now"),
+    "content-field": ("<div id=b role=button>Size <input value=10></div>", None, "", "Size 10"),
+    "content-empty": ("<button id=b></button>", None, "", ""),
+    "content-empty-icon": ("<button id=b><i></i></button>", None, "", ""),
+    "link-text": ("<a id=b href='#x'>Docs</a>", None, "", "Docs"),
+    "link-before": ("<style>#b::before{content:'Docs'}</style><a id=b href='#x'></a>", None, "", "Docs"),
+    "link-shadow-root": ("<a id=b href='#x'><x-l id=xl></x-l></a>", None, "shadow(xl, '<b>Docs</b>')", "Docs"),
+    "link-image": ("<a id=b href='#x'><img alt=Docs></a>", None, "", "Docs"),
+    "link-empty": ("<a id=b href='#x'></a>", None, "", ""),
+    # A field named by its <label>s, walked the same way.
+    "label-text": ("<label>Email <input id=b></label>", None, "", "Email"),
+    "label-for": ("<label for=b>Email</label><input id=b>", None, "", "Email"),
+    "label-holds-field": ("<label>Email <input id=b value=me></label>", None, "", "Email"),
+    "label-before": ("<style>label::before{content:'Email'}</style><label for=b></label><input id=b>", None, "", "Email"),
+    "label-shadow-root": ("<label for=b><x-l id=xl></x-l></label><input id=b>", None, "shadow(xl, 'Email')", "Email"),
+    "label-image": ("<label for=b><img alt=Email></label><input id=b>", None, "", "Email"),
+    "label-hidden-part": ("<label for=b>Email<span style='display:none'> secret</span></label><input id=b>",
+                          None, "", "Email"),
+    "label-empty": ("<label for=b></label><input id=b>", None, "", ""),
 }
 
 # The root holding the button, where it is not the document.
 ROOTS = {"in-shadow-root": "document.getElementById('h').shadowRoot"}
+
+# The role of the element a cell names, where it is not a button, and the
+# audit_page check that lists it when it has no name.
+ROLES = {cell: "link" for cell in CELLS if cell.startswith("link-")}
+ROLES.update({cell: "textbox" for cell in CELLS if cell.startswith("label-")})
+CHECKS = {"button": "button-name", "link": "link-name", "textbox": "label"}
 
 
 def evaluate(server, expression):
@@ -115,31 +170,33 @@ def call(server, tool, args):
     return reply.text
 
 
-def snapshot_name(server):
-    """The name snapshot gives the last button."""
-    names = re.findall(r'- button(?: "((?:[^"\\]|\\.)*)")?', call(server, "snapshot", {}))
+def snapshot_name(server, role):
+    """The name snapshot gives the last element of `role`."""
+    names = re.findall(r'- %s(?: "((?:[^"\\]|\\.)*)")?' % role, call(server, "snapshot", {}))
     if not names:
-        raise RuntimeError("snapshot lists no button")
+        raise RuntimeError("snapshot lists no %s" % role)
     return json.loads('"%s"' % names[-1])
 
 
-def flagged(server):
-    """Whether audit_page's button-name lists the button."""
+def flagged(server, role):
+    """Whether audit_page's check for `role` (button-name, link-name or
+    label) lists the element."""
     text = call(server, "audit_page", {"categories": ["accessibility"]})
     audit = json.loads(text[text.index("{"):])
     return any(e.get("selector", "").endswith("#b")
-               for f in audit.get("failed", []) if f.get("id") == "button-name" for e in f.get("elements", []))
+               for f in audit.get("failed", []) if f.get("id") == CHECKS[role] for e in f.get("elements", []))
 
 
-def browser_names(server, browser, name, root):
-    """Whether the browser gives the button `name`, and if not, what it
-    says: Chrome's name of the last button of its accessibility tree;
-    Firefox's buttons of that name under `root` (each element's id)."""
+def browser_names(server, browser, name, root, role):
+    """Whether the browser gives the element `name`, and if not, what it
+    says: Chrome's name of the last element of `role` in its accessibility
+    tree; Firefox's elements of that role and name under `root` (each
+    element's id)."""
     if browser == "chrome":
         text = call(server, "send_cdp_command", {"method": "Accessibility.getFullAXTree", "params": {}})
         nodes = json.loads(text[text.index("{"):]).get("nodes", [])
         names = [n.get("name", {}).get("value", "") for n in nodes
-                 if n.get("role", {}).get("value") == "button" and not n.get("ignored")]
+                 if n.get("role", {}).get("value") == role and not n.get("ignored")]
         return bool(names) and names[-1] == name, "Chrome names it %r" % (names[-1] if names else None)
     tree = call(server, "send_bidi_command", {"method": "browsingContext.getTree", "params": {"maxDepth": 0}})
     context = re.search(r'"context":\s*"([^"]+)"', tree).group(1)
@@ -148,9 +205,9 @@ def browser_names(server, browser, name, root):
     start = re.search(r'"sharedId":\s*"([^"]+)"', held).group(1)
     text = call(server, "send_bidi_command", {"method": "browsingContext.locateNodes", "params": {
         "context": context, "startNodes": [{"sharedId": start}],
-        "locator": {"type": "accessibility", "value": {"role": "button", "name": name}}}})
+        "locator": {"type": "accessibility", "value": {"role": role, "name": name}}}})
     ids = re.findall(r'"id":\s*"([^"]*)"', text)
-    return "b" in ids, "Firefox's buttons named %r: %s" % (name, ids)
+    return "b" in ids, "Firefox's %s elements named %r: %s" % (role, name, ids)
 
 
 def main():
@@ -174,15 +231,16 @@ def main():
                 call(server, "navigate", {"url": site.url("/basic.html")})
                 page = body + (BUTTON % ids if ids else "")
                 evaluate(server, "document.body.innerHTML = %s; %s %s; 1" % (json.dumps(page), HELPERS, setup))
-                named, said = browser_names(server, args.browser, wanted, ROOTS.get(name, "document"))
-                got, listed = snapshot_name(server), flagged(server)
+                role = ROLES.get(name, "button")
+                named, said = browser_names(server, args.browser, wanted, ROOTS.get(name, "document"), role)
+                got, listed = snapshot_name(server, role), flagged(server, role)
                 problems = []
                 if not named:
                     problems.append("the browser does not name it %r (%s)" % (wanted, said))
                 if got != wanted:
                     problems.append("snapshot names it %r, the browser %r" % (got, wanted))
                 if listed != (wanted == ""):
-                    problems.append("button-name %s it" % ("lists" if listed else "does not list"))
+                    problems.append("%s %s it" % (CHECKS[role], "lists" if listed else "does not list"))
                 ok, detail = not problems, "; ".join(problems)
             except Exception as error:  # a cell that cannot run is a failure
                 ok, detail = False, str(error)[:220]

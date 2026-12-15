@@ -12,6 +12,18 @@ from a copy of its code: entries describe the differences from that release.
 
 ### Fixed
 
+- `snapshot` and `audit_page` (#329, after #322 and #326): a button,
+  link or other element named by its content, and a field named by its
+  `<label>`, took its `innerText`, which has no CSS generated text and
+  no open shadow root: an icon button named by `::before` had no name,
+  and `button-name` (or `link-name`) listed it though the browser names
+  it. The content and the labels are now walked as the browser's
+  accessible-name computation walks them, as `aria-labelledby` already
+  was (`attr()` and alt text in generated text, images, hidden and
+  `aria-hidden` parts, `text-transform`; a label without the field it
+  holds). `name_matrix.py` now also names buttons and links by their
+  content and fields by their labels: 80 cells; 1.10.0 failed 19 on
+  each browser.
 - `snapshot` (#334): with `depth`, a frame of another origin at the last
   level shown had a "not readable" line under it, one level deeper than
   `depth` allows. The frame is not read below the last level.

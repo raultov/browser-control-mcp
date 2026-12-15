@@ -131,7 +131,7 @@ const AUDIT: &str = r#"const audit = (wanted, maxElements) => {
     const add = (category, id, title, failed, checked) => audits.push({ category, id, title, checked, count: failed.length,
         elements: failed.slice(0, maxElements).map(({ el, detail }) => Object.assign(
             el ? { ref: refOf(el), selector: selectorOf(el), snippet: snippetOf(el) } : {}, detail ? { detail } : {})) });
-    const contentName = el => nameOf(el, 'button') || innerName(el);
+    const contentName = el => nameOf(el, 'button');
     const isRole = (el, roles) => roles.includes(roleAttr(el));
     if (wanted.includes('accessibility')) {
         const svgTitle = el => el.tagName.toLowerCase() === 'svg' && el.querySelector('title') ? clean(el.querySelector('title').textContent) : '';
@@ -679,7 +679,10 @@ mod tests {
     /// ISSUE-55: links in a line of text are exempt from the target size
     /// (WCAG's inline exception: up to the first block ancestor, as a
     /// citation `<sup><a>[1]</a></sup>`), and a descendant's title names
-    /// a link or button (an icon `<div title="upvote">`).
+    /// a link or button (an icon `<div title="upvote">`): #329, a button or
+    /// link is named from its content as the accessible-name computation
+    /// names it (`contentText`), which takes a descendant's title, CSS
+    /// generated text and open shadow roots.
     #[test]
     fn inline_links_and_titled_icons_pass() {
         assert!(
@@ -687,13 +690,17 @@ mod tests {
             "{AUDIT}"
         );
         assert!(
-            AUDIT.contains("const contentName = el => nameOf(el, 'button') || innerName(el);"),
+            AUDIT.contains("const contentName = el => nameOf(el, 'button');"),
             "{AUDIT}"
         );
+        let helpers = element_helpers(0);
         assert!(
-            element_helpers(0)
-                .contains("querySelectorAll('img[alt], [aria-label], [title], svg title')"),
+            helpers.contains("if (FROM_CONTENT.has(role)) { const named = contentText(el);"),
             "the audit's snippet declares it"
+        );
+        assert!(
+            helpers.contains("return clean(text) ? text : node.getAttribute('title') || '';"),
+            "{helpers}"
         );
     }
 
