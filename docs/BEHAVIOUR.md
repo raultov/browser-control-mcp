@@ -208,8 +208,8 @@ Values that cannot be handed over: An invalid `Date` has no JSON form (`"descrip
 
 - `perf` group
 - Chrome's `Nodes` and `Documents` are the live ones its renderer holds (`Memory.getDOMCounters`), detached ones included until they are collected: `collect_garbage: true` collects them first
-- `Frames` is counted in the page by the same snippet on both browsers (`util::js::page_frames`): the page and every frame under it, at any depth, also in a shadow root or under a frame of another origin (there through `window.frames`, which leaves out the frames of its shadow roots). Chrome's own `Frames` counts the frames of the page's renderer process: on Chrome 158 a page without frames read 2 to 5, and a frame of another origin added 2, one holding a frame 3, without `collect_garbage` (#328). A page that does not answer within 2 s (a script keeps it busy) leaves `Frames` out, with a note saying why
-- Firefox reads them from the page: `Nodes` counts the nodes of the page's document and of its open shadow roots (each root too), and the same in each frame of its origin. Closed shadow roots and the content of a frame of another origin are not counted (#325: only the top document's tree and its direct child frames were, so a nested frame and 500 nodes in a shadow root changed nothing). `tree_matrix.py` holds both browsers to the nodes and the one frame added in each place of the tree, to the page's frames there, and to two frames more for a frame of another origin holding one
+- `Frames` is counted in the page by the same snippet on both browsers (`util::js::page_frames`): the page and every window under it, at any depth, each once: the browser's own frames of each window (`window.frames`: its `<iframe>`, `<frame>`, `<object>` and `<embed>` documents, also under a frame of another origin), and the frames of the open shadow roots of each document the page can read, which `window.frames` leaves out. Not counted: the frames of closed shadow roots and of the shadow roots of a frame of another origin, and on Chrome an `<embed>` in a shadow root, which gives the page no window (no `contentWindow`, and `getSVGDocument()` is `null` for an HTML document; Firefox gives it). #333: the `<object>` and `<embed>` documents were left out, as the iframes and frames of each document were counted. Chrome's own `Frames` counts the frames of the page's renderer process: on Chrome 158 a page without frames read 2 to 5, and a frame of another origin added 2, one holding a frame 3, without `collect_garbage` (#328). A page that does not answer within 2 s (a script keeps it busy) leaves `Frames` out, with a note saying why
+- Firefox reads them from the page: `Nodes` counts the nodes of the page's document and of its open shadow roots (each root too), and the same in each frame of its origin. Closed shadow roots and the content of a frame of another origin are not counted (#325: only the top document's tree and its direct child frames were, so a nested frame and 500 nodes in a shadow root changed nothing); the documents counted are those of the windows `Frames` counts. `tree_matrix.py` holds both browsers to the nodes and the one frame added in each place of the tree, to the page's frames there, to two frames more for a frame of another origin holding one, and to one more for an `<object>` and for an `<embed>` document (1.10.0 counted neither)
 
 ## profile_page_performance
 
@@ -392,13 +392,15 @@ iframe, a `visibility: visible` part of a `visibility: hidden` parent)
 must be found there by each tool that reads the tree (`wait_for`
 by text and by selector, `inspect_dom`, `snapshot`, `find_in_snapshot`,
 a click by selector and by ref, `get_css_styles`, `audit_page`,
-`get_performance_metrics`, which must also count the page's frames there
-and two more for a frame of another origin holding one): 88 cells; the
+`get_performance_metrics`, which must also count the page's frames there,
+two more for a frame of another origin holding one, and one more for an
+`<object>` and for an `<embed>` document): 104 cells; the
 three of `audit_page` in an iframe are skipped, as it states it does not
-audit them. 1.6.0 failed three on each browser (`wait_for` on a text node
+audit them, and on Chrome the three of an `<embed>` in a shadow root.
+1.6.0 failed three on each browser (`wait_for` on a text node
 of a shadow root, #311), 1.9.0 the seven of a frame of another origin on
-Chrome (#328), 1.10.0 the three of the snapshot of the visible part on
-both browsers (#335), and
+Chrome (#328), 1.10.0 16 on Chrome and 19 on Firefox (the `<object>` and
+`<embed>` documents, #333, and the snapshot of the visible part, #335), and
 `name_matrix.py`: a button labelled through `aria-labelledby` in 41 ways
 (hidden, `aria-hidden` and generated parts, images, fields, a listbox,
 titles, open shadow roots and slots), a button and a link named by their

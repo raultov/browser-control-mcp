@@ -180,17 +180,20 @@ mod tests {
     /// #325 (Firefox): Frames counts every frame under the page (only the
     /// top document's children were), and Nodes the nodes of the open
     /// shadow roots (left out) and of the frames of its origin, with the
-    /// walk of the composed tree every snippet shares.
+    /// walk of the composed tree every snippet shares. #333: both walk the
+    /// page's windows (`pageWindows`): each window's own frames, its
+    /// `<object>` and `<embed>` documents too, and those of the open shadow
+    /// roots of each document read.
     #[test]
     fn metrics_count_every_frame_and_open_shadow_root() {
         let snippet = crate::util::js::page_metrics();
         assert!(snippet.contains(crate::util::js::COMPOSED), "{snippet}");
         for needle in [
             "for (const scope of [doc, ...openRoots(doc)])",
-            "&& node.contentWindow) visit(node.contentWindow);",
-            "if (!doc) { for (let i = 0; i < win.length; i++) visit(win[i]); return; }",
-            "Nodes: nodes, Frames: frameCount(window)",
-            "if (!doc) { for (let i = 0; i < win.length; i++) count += frameCount(win[i]); return count; }",
+            "const windows = pageWindows(window);",
+            "for (let i = 0; i < win.length; i++) add(win[i]);",
+            "for (const root of openRoots(doc)) for (const el of root.querySelectorAll('iframe, frame, object, embed')) add(windowOf(el));",
+            "Nodes: nodes, Frames: windows.length",
         ] {
             assert!(snippet.contains(needle), "{needle}");
         }

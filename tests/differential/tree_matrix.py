@@ -9,12 +9,13 @@ dialog in a shadow root (#267), an image under an inert shadow host (#286),
 a text slotted over a shadow root's background (#290), a frame in a shadow
 root (#291), a text node of a shadow root (#311), the nodes of a shadow
 root and a nested frame left out of the metrics (#325), a frame of another
-origin counted 2 on Chrome (#328), a visible button in a `visibility: hidden`
-parent left out of the snapshot (#335). Here one button, one text and one
-image without `alt` are put in each place of the tree, and every tool must
-find them there, and `get_performance_metrics` must count exactly one frame
-more for a frame added there, and two for a frame of another origin
-holding one: the family's bug is a missing cell.
+origin counted 2 on Chrome (#328), an `<object>` or `<embed>` document not
+counted (#333), a visible button in a `visibility: hidden` parent left out
+of the snapshot (#335). Here one button, one text and one image without
+`alt` are put in each place of the tree, and every tool must find them
+there, and `get_performance_metrics` must count exactly one frame more for
+a frame added there, an `<object>` or an `<embed>` document, and two for a
+frame of another origin holding one: the family's bug is a missing cell.
 
 A cell a tool states it does not cover is skipped, saying why.
 
@@ -74,11 +75,18 @@ PLACES = {
                              % MARK, "#m"),
 }
 
-# The cells a tool states it does not cover (README, feature matrix).
+# The cells a tool states it does not cover (README, feature matrix), on
+# both browsers or on one.
 GAPS = {
     ("iframe", "audit_page"): "audit_page does not audit the content of iframes",
     ("iframe-shadow-root", "audit_page"): "audit_page does not audit the content of iframes",
     ("nested-iframe", "audit_page"): "audit_page does not audit the content of iframes",
+}
+EMBED_IN_SHADOW = "Chrome gives an <embed> in a shadow root no window the page can reach"
+BROWSER_GAPS = {
+    ("chrome", "shadow-root", "get_performance_metrics-embed"): EMBED_IN_SHADOW,
+    ("chrome", "nested-shadow-root", "get_performance_metrics-embed"): EMBED_IN_SHADOW,
+    ("chrome", "iframe-shadow-root", "get_performance_metrics-embed"): EMBED_IN_SHADOW,
 }
 
 
@@ -218,6 +226,29 @@ def other_origin_frames(server, selector):
     return ok, "Frames %d, then %+d" % (before, added)
 
 
+# Adds an <object> or an <embed> (the tag) of an HTML document next to the
+# button of a place, and waits for it to load.
+GROW_EMBEDDED = ("(() => { let scope = document, el = null; for (const part of %s.split(' >>> ')) "
+                 "{ el = scope.querySelector(part); scope = el && (el.shadowRoot || el.contentDocument); } "
+                 "const node = el.ownerDocument.createElement(%s); node.type = 'text/html'; "
+                 "if (node.localName === 'object') node.data = '/inner'; else node.src = '/inner'; "
+                 "return new Promise(loaded => { node.onload = () => loaded(1); setTimeout(() => loaded(0), 3000); "
+                 "el.parentNode.append(node); }); })()")
+
+
+def embedded_frames(tag):
+    """#333: an <object> or an <embed> of an HTML document is a frame, as
+    the browser's own `window.length` counts it."""
+    def check(server, selector):
+        before = metrics(server, collect=False)["Frames"]
+        reply = server.call("evaluate_js", {"expression": GROW_EMBEDDED % (json.dumps(selector), json.dumps(tag))})
+        if reply.is_error:
+            return False, reply.short(120)
+        added = metrics(server, collect=False)["Frames"] - before
+        return added == 1, "Frames %+d (%s loaded: %s)" % (added, tag, json.loads(reply.text).get("value"))
+    return check
+
+
 TOOLS = {
     "wait_for-text": wait_text,
     "wait_for-selector": wait_selector,
@@ -230,6 +261,8 @@ TOOLS = {
     "audit_page": audit_page,
     "get_performance_metrics": get_performance_metrics,
     "get_performance_metrics-other-origin": other_origin_frames,
+    "get_performance_metrics-object": embedded_frames("object"),
+    "get_performance_metrics-embed": embedded_frames("embed"),
 }
 
 
@@ -257,7 +290,7 @@ def main():
                 if only_tool and only_tool != tool:
                     continue
                 name = "%s:%s" % (place, tool)
-                gap = GAPS.get((place, tool))
+                gap = GAPS.get((place, tool)) or BROWSER_GAPS.get((args.browser, place, tool))
                 if gap:
                     print("SKIP %-36s %s" % (name, gap), flush=True)
                     continue

@@ -983,59 +983,70 @@ pub const DOCUMENT_SIZE: &str = "(() => { const root = document.documentElement,
      return { width: Math.max(root.scrollWidth, body ? body.scrollWidth : 0), \
      height: Math.max(root.scrollHeight, body ? body.scrollHeight : 0) }; })()";
 
-/// `frameCount(win)`: the window `win` and every frame under it, at any
-/// depth, through the iframes of its document and of its open shadow
-/// roots, and, in a frame of another origin, whose document cannot be
-/// read, through its windows (`window.frames`, without its shadow roots'
-/// frames). Declared after [`COMPOSED`] (it uses `openRoots`).
-const FRAME_COUNT: &str = "const frameCount = win => { \
-    let doc = null, count = 1; try { doc = win.document; } catch (e) {} \
-    if (!doc) { for (let i = 0; i < win.length; i++) count += frameCount(win[i]); return count; } \
-    for (const scope of [doc, ...openRoots(doc)]) for (const el of scope.querySelectorAll('iframe, frame')) \
-        if (el.contentWindow) count += frameCount(el.contentWindow); \
-    return count; };";
+/// `pageWindows(win)`: the window `win` and every window under it, at any
+/// depth, each once: the browser's own frames of each window (`win[i]`
+/// up to `win.length`: the `<iframe>`, `<frame>`, `<object>` and `<embed>`
+/// documents of its document, readable or not), and the frames of the
+/// open shadow roots of each document it can read, which the browser
+/// leaves out of `win.length`. Not reached: the frames of closed shadow
+/// roots and of the shadow roots of a frame of another origin, and, on
+/// Chrome, an `<embed>`'s in a shadow root (no `contentWindow`, no
+/// `getSVGDocument()`). #333: the iframes and frames of each document were
+/// counted, without its `<object>` and `<embed>` documents. Declared after
+/// [`COMPOSED`] (it uses `openRoots`).
+const PAGE_WINDOWS: &str = "const pageWindows = top => { \
+    const found = [top], seen = new Set(found); \
+    const add = win => { if (win && !seen.has(win)) { seen.add(win); found.push(win); } }; \
+    const windowOf = el => { if (el.contentWindow) return el.contentWindow; \
+        try { const doc = el.getSVGDocument && el.getSVGDocument(); return doc && doc.defaultView; } catch (e) { return null; } }; \
+    for (let at = 0; at < found.length; at++) { \
+        const win = found[at]; let doc = null; \
+        for (let i = 0; i < win.length; i++) add(win[i]); \
+        try { doc = win.document; } catch (e) {} \
+        if (doc) for (const root of openRoots(doc)) for (const el of root.querySelectorAll('iframe, frame, object, embed')) add(windowOf(el)); \
+    } \
+    return found; };";
 
 /// The page's `Frames` metric on both browsers: the top window and every
-/// frame under it, at any depth, through the iframes of each document and
-/// of its open shadow roots, and, in a frame of another origin, whose
-/// document cannot be read, through its windows (`window.frames`, without
-/// its shadow roots' frames). Chrome's own counter counts the frames of the page's
-/// renderer process, more than one for a page without frames, and 2 for
-/// a frame of another origin (#328).
+/// window under it, each once: each window's own frames (`win[i]` up to
+/// `win.length`, its `<object>` and `<embed>` documents too), and those
+/// of the open shadow roots of each document the page can read, which
+/// the browser leaves out of `win.length` (not those of closed shadow
+/// roots, and on Chrome no `<embed>` in a shadow root, #333). Chrome's
+/// own counter counts the
+/// frames of the page's renderer process, more than one for a page
+/// without frames, and 2 for a frame of another origin (#328).
 pub fn page_frames() -> String {
-    format!("(() => {{ {COMPOSED} {FRAME_COUNT} return frameCount(window); }})()")
+    format!("(() => {{ {COMPOSED} {PAGE_WINDOWS} return pageWindows(window).length; }})()")
 }
 
 /// The page metrics JavaScript can read without injection (Firefox's
 /// `get_performance_metrics`), named like Chrome's `Performance.getMetrics`
-/// where they mean the same: `Nodes` (the nodes of the page's documents and
-/// of their open shadow roots, the roots included, in the frames it can
-/// read: the page's and those of its origin), `Frames` ([`page_frames`]),
+/// where they mean the same: `Nodes` (the nodes of the documents of the
+/// page's windows it can read, the page's and those of its origin, and of
+/// their open shadow roots, the roots included), `Frames` ([`page_frames`]),
 /// `Resources` (resource timing entries) and `TransferSize` (bytes over
 /// the network for the document and its resources, from resource timing).
 /// Only the top document's direct children were counted, and no shadow
 /// root (#325).
 pub fn page_metrics() -> String {
     format!(
-        "(() => {{ {COMPOSED} {FRAME_COUNT} \
+        "(() => {{ {COMPOSED} {PAGE_WINDOWS} \
     let nodes = 0; \
-    const visit = win => {{ \
+    const windows = pageWindows(window); \
+    for (const win of windows) {{ \
         let doc = null; try {{ doc = win.document; }} catch (e) {{}} \
-        if (!doc) {{ for (let i = 0; i < win.length; i++) visit(win[i]); return; }} \
+        if (!doc) continue; \
         for (const scope of [doc, ...openRoots(doc)]) {{ \
             nodes++; \
             const walker = doc.createTreeWalker(scope, NodeFilter.SHOW_ALL); \
-            for (let node = walker.nextNode(); node; node = walker.nextNode()) {{ \
-                nodes++; \
-                if ((node.localName === 'iframe' || node.localName === 'frame') && node.contentWindow) visit(node.contentWindow); \
-            }} \
+            for (let node = walker.nextNode(); node; node = walker.nextNode()) nodes++; \
         }} \
-    }}; \
-    visit(window); \
+    }} \
     const resources = performance.getEntriesByType('resource'); \
     const timed = resources.concat(performance.getEntriesByType('navigation')); \
     const transfer = timed.reduce((sum, e) => sum + (e.transferSize || 0), 0); \
-    return {{ Nodes: nodes, Frames: frameCount(window), Resources: resources.length, TransferSize: transfer }}; \
+    return {{ Nodes: nodes, Frames: windows.length, Resources: resources.length, TransferSize: transfer }}; \
 }})()"
     )
 }

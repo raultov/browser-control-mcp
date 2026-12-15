@@ -33,6 +33,14 @@ from a copy of its code: entries describe the differences from that release.
   `visibility` alone now gives no line, and each child is shown or not by
   its own. `tree_matrix.py` has the place; 1.10.0 failed its snapshot
   cells on both browsers.
+- `get_performance_metrics` `Frames` (#333, after #328): the documents of
+  `<object>` and `<embed>` elements were not counted. The page's windows
+  are now walked as the browser counts them (`window.length` and
+  `window[i]`), with the frames of open shadow roots, which it leaves
+  out; Firefox's `Nodes` counts their documents too. `tree_matrix.py` has
+  two more columns; 1.10.0 failed 13 cells on Chrome and 16 on Firefox
+  there. Closed shadow roots, and on Chrome an `<embed>` in a shadow
+  root, give the page no window to count.
 
 ## [1.10.0] - 2026-12-14
 
