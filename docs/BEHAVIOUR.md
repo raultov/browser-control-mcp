@@ -67,7 +67,7 @@ server only when a sentence of the README is broken too (see the README's
 - what the page made inert is left out: `inert` subtrees (on the body or the root element, the whole page; on an `<iframe>`, its content) and, while a modal `<dialog>` is open (marked `[modal]`, also in an open shadow root), everything of its document outside it (content slotted into it stays), for a `selector` scope too
 - an element that is only clickable (an `onclick` handler, as an attribute or set by script as `el.onclick`, or a pointer cursor), draggable (`draggable="true"`, marked `[draggable]`) or a drop zone (`ondrop`/`ondragover`, likewise) is one named line with a ref for `drag`, unless it holds links, buttons or fields, which are listed under it
 - a listener added with `addEventListener` cannot be seen from the page, so an element with only such a listener and no pointer cursor is a `text:` line without a ref (measured on both browsers): `click_element` it by a CSS selector
-- at most 50 000 characters (`selector` and `depth` narrow it)
+- at most 50 000 characters (`selector` and `depth` narrow it); a frame at the last level `depth` shows is its `iframe` line alone, not read (#334: `depth: 0` showed its "not readable" line under it)
 - the same JavaScript on both browsers
 
 ## save_pdf

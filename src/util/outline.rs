@@ -217,7 +217,9 @@ const snippetOf = el => { const html = el.outerHTML || '', end = html.indexOf('>
 /// Elements with a role get a ref ([`ELEMENT_HELPERS`], declared before
 /// it). `foreign`
 /// lists the refs of the iframes of another origin it could not read, so
-/// the server can find each frame and outline it there (`handler::frames`).
+/// the server can find each frame and outline it there (`handler::frames`),
+/// none at the last level shown (#334: `depth: 0` showed a frame's "not
+/// readable" line).
 const OUTLINE: &str = r#"const outline = (root, maxDepth, maxChars, maxOptions, noValues) => {
     const lines = [], foreign = [];
     let size = 0, truncated = false, pending = '', pendingDepth = 0;
@@ -436,12 +438,13 @@ const OUTLINE: &str = r#"const outline = (root, maxDepth, maxChars, maxOptions, 
         parts.push(...details(el, role, name), '[ref=' + refOf(el) + ']');
         push(depth, parts.join(' ') + (value ? ': ' + JSON.stringify(cut(value, 100)) : ''));
         if (role === 'iframe') {
+            if (depth >= maxDepth) return;
             let doc = null; try { doc = el.contentDocument; } catch (e) {}
             if (!doc || !doc.body) {
                 push(depth + 1, 'text: (another origin: not readable)');
                 if (!truncated) foreign.push(refOf(el));
             }
-            else if (depth < maxDepth) { walk(doc.body, depth + 1); flush(); }
+            else { walk(doc.body, depth + 1); flush(); }
             return;
         }
         if (role === 'combobox' && el.tagName === 'SELECT') {
@@ -983,6 +986,20 @@ mod tests {
             page.contains("const { lines, foreign } = outline(document"),
             "{page}"
         );
+    }
+
+    /// #334: an iframe at the last level shown is a line of its own, with no
+    /// "not readable" line under it and no frame for the server to read.
+    #[test]
+    fn frames_below_the_last_level_are_not_read() {
+        let frame = OUTLINE
+            .split("if (role === 'iframe') {")
+            .nth(1)
+            .and_then(|rest| rest.split("return;\n        }").next())
+            .unwrap();
+        let stop = frame.find("if (depth >= maxDepth) return;").unwrap();
+        assert!(stop < frame.find("foreign.push").unwrap(), "{frame}");
+        assert!(stop < frame.find("(another origin: not readable)").unwrap());
     }
 
     /// ISSUE-4: the scope and the search reach JavaScript as one literal.

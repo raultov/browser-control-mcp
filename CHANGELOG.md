@@ -8,6 +8,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 `browser-control-mcp` is the successor of `chrome-debug-mcp` 1.5.6 and starts
 from a copy of its code: entries describe the differences from that release.
 
+## [Unreleased]
+
+### Fixed
+
+- `snapshot` (#334): with `depth`, a frame of another origin at the last
+  level shown had a "not readable" line under it, one level deeper than
+  `depth` allows. The frame is not read below the last level.
+
 ## [1.10.0] - 2026-12-14
 
 The issues filed against 1.9.0 (#326 to #328), each the second of a
