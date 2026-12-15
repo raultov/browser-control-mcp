@@ -92,10 +92,13 @@ status=$?
 # (wait_text_matrix.py),
 # get_css_styles must leave unmarked the declaration whose value the
 # browser computed, however the cascade orders it (cascade_matrix.py),
+# and name each rule's sheet, however two sheets share rules
+# (sheet_matrix.py),
 # each tool that reads the page's tree must find an element wherever it is
-# in it (tree_matrix.py), snapshot and audit_page must name a button
-# labelled through aria-labelledby as the browser's accessibility tree
-# does (name_matrix.py), audit_page's errors-in-console must count the
+# in it (tree_matrix.py), snapshot and audit_page must name a button, a
+# link or a field, by aria-labelledby, its content or its label, as the
+# browser's accessibility tree does (name_matrix.py), audit_page's
+# errors-in-console must count the
 # errors the document a tab gets in each way logged since it was shown,
 # and get_console_logs list each once (document_matrix.py),
 # credential headers sent and answered must be hidden
@@ -120,8 +123,9 @@ for check in "fuzz_tla.py:top-level await" "ws_matrix.py:WebSocket closes" "targ
     "background_matrix.py:input on a background tab" \
     "dialog_matrix.py:input opening a dialog" \
     "cascade_matrix.py:cascade order" \
+    "sheet_matrix.py:rules' stylesheets" \
     "tree_matrix.py:places of the tree" \
-    "name_matrix.py:aria-labelledby names" \
+    "name_matrix.py:accessible names" \
     "document_matrix.py:current document's errors" \
     "wait_text_matrix.py:wait_for text" \
     "route_type_matrix.py:typed routes" \

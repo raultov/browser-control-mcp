@@ -113,19 +113,19 @@ async fn longhands(
 }
 
 /// The URLs of the sheets the rules of `applied` come from, by their
-/// `parentStyleSheet` id, found in the page from one rule of each (see
-/// `css_styles::sheet_lookup`, ISSUE-86). Best effort: a sheet not found
-/// is left out (its rules then name the page).
+/// `parentStyleSheet` id, found in the page from the rules of each (see
+/// `css_styles::sheet_lookup`, ISSUE-86, #332). Best effort: a sheet not
+/// found is left out (its rules then name the page).
 async fn sheet_urls(
     thread: &TargetThread,
     selector: &str,
     applied: &Value,
 ) -> std::collections::HashMap<String, String> {
-    let samples = css_styles::firefox_sheet_samples(applied);
-    if samples.is_empty() {
+    let sheets = css_styles::firefox_sheet_rules(applied);
+    if sheets.is_empty() {
         return Default::default();
     }
-    let lookup = css_styles::sheet_lookup(&crate::util::js::element(selector), &samples);
+    let lookup = css_styles::sheet_lookup(&crate::util::js::element(selector), &sheets);
     let found = thread.evaluate(&lookup).await.ok();
     let text = found.filter(|f| f.exception.is_none());
     let text = text.and_then(|f| f.result.as_str().map(str::to_string));

@@ -181,6 +181,11 @@ implements the semantic operations with its own protocol.
   Which properties a shorthand sets is the page's answer
   (`css_styles::longhands_lookup`), never a list or a name test kept
   here (#318: the names missed `gap` and `row-gap`).
+  On Firefox a rule's sheet is told by every rule of it the inspector
+  lists, one sheet per id (`css_styles::sheet_lookup`), never by one
+  sample rule (#332: a shared rule named the wrong sheet). A way two
+  sheets can hold the same rules adds its cell to
+  `tests/differential/sheet_matrix.py` in the same commit.
 - **A value's JSON form is the page's.** `evaluate_js` asks the page
   (`handler::evaluation::READ`) for an object's JSON form whatever its
   kind, and `evaluation::reading` is the one rule both browsers follow for

@@ -33,6 +33,15 @@ from a copy of its code: entries describe the differences from that release.
   `visibility` alone now gives no line, and each child is shown or not by
   its own. `tree_matrix.py` has the place; 1.10.0 failed its snapshot
   cells on both browsers.
+- `get_css_styles` (#332, after ISSUE-86): on Firefox, which names a
+  rule's sheet only by an id, two sheets holding one identical rule had
+  every rule of the second named after the first, as the page looked for
+  one rule of each sheet. It now looks for every rule of each sheet, one
+  sheet per id, and names a sheet it cannot read (another origin) when
+  it is the only one. On Chrome a constructed sheet's rules named no
+  sheet; they now name the element's document, as on Firefox.
+  `sheet_matrix.py` (new, in `make e2e`) holds 14 ways two sheets share
+  rules; 1.10.0 failed 11 on Firefox and 1 on Chrome.
 - `get_performance_metrics` `Frames` (#333, after #328): the documents of
   `<object>` and `<embed>` elements were not counted. The page's windows
   are now walked as the browser counts them (`window.length` and

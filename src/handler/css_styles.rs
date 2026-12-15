@@ -595,7 +595,7 @@ fn chrome_declarations(style: &Value) -> Vec<Declaration> {
 
 /// Where the rules of a Firefox page come from: the page's URL (an inline
 /// `<style>`'s sheet), and the URLs of the other sheets by their
-/// `parentStyleSheet` id (see [`firefox_sheet_samples`], ISSUE-86).
+/// `parentStyleSheet` id (see [`firefox_sheet_rules`], ISSUE-86).
 #[derive(Debug, Default)]
 pub(crate) struct Sheets {
     pub(crate) page: String,
@@ -793,23 +793,26 @@ fn container_conditions(conditions: &[Value]) -> String {
     each.collect::<Vec<_>>().join(", ")
 }
 
-/// A rule of one Firefox stylesheet, to find that sheet in the page.
+/// The author rules of one Firefox stylesheet a `getApplied` reply lists,
+/// to find that sheet in the page.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct SheetSample {
+pub(crate) struct SheetRules {
     /// The sheet's `parentStyleSheet` id.
     pub(crate) id: String,
-    /// The rule's selector, as the CSSOM's `selectorText`.
-    pub(crate) selector: String,
-    /// Its declarations, as the CSSOM's `style.cssText`.
-    pub(crate) css_text: String,
+    /// Each rule's selector, as the CSSOM's `selectorText`, and its
+    /// declarations, as the CSSOM's `style.cssText`, each once.
+    pub(crate) rules: Vec<(String, String)>,
 }
 
-/// One rule of each sheet the author rules of a `getApplied` reply come
-/// from, in order: Firefox 159 names a rule's sheet only by an id of its
-/// stylesheet resources, which `get_css_styles`' own target cannot list,
-/// so the page finds the sheet holding that rule (ISSUE-86).
-pub(crate) fn firefox_sheet_samples(applied: &Value) -> Vec<SheetSample> {
-    let mut samples: Vec<SheetSample> = Vec::new();
+/// The sheets the author rules of a `getApplied` reply come from, each
+/// with every rule of it the reply lists, in the order of their first
+/// rule (the highest priority first). Firefox 159 names a rule's sheet
+/// only by an id of its stylesheet resources, which `get_css_styles`' own
+/// target cannot list, so the page finds the sheet holding those rules
+/// ([`sheet_lookup`]; ISSUE-86). #332: one rule of each sheet was looked
+/// for, and a sheet sharing it with an earlier one took that one's URL.
+pub(crate) fn firefox_sheet_rules(applied: &Value) -> Vec<SheetRules> {
+    let mut sheets: Vec<SheetRules> = Vec::new();
     for entry in applied["entries"].as_array().into_iter().flatten() {
         let rule = &entry["rule"];
         let Some(id) = rule["parentStyleSheet"].as_str() else {
@@ -818,44 +821,61 @@ pub(crate) fn firefox_sheet_samples(applied: &Value) -> Vec<SheetSample> {
         let selectors = rule["selectors"].as_array().into_iter().flatten();
         let selectors: Vec<&str> = selectors.filter_map(Value::as_str).collect();
         let css_text = rule["cssText"].as_str();
-        if selectors.is_empty() || samples.iter().any(|s| s.id == id) {
+        let (Some(css_text), false) = (css_text, selectors.is_empty()) else {
+            continue;
+        };
+        if rule["origin"] == "user-agent" {
             continue;
         }
-        if let Some(css_text) = css_text {
-            samples.push(SheetSample {
+        let held = (selectors.join(", "), css_text.to_string());
+        match sheets.iter_mut().find(|s| s.id == id) {
+            Some(sheet) if sheet.rules.contains(&held) => {}
+            Some(sheet) => sheet.rules.push(held),
+            None => sheets.push(SheetRules {
                 id: id.to_string(),
-                selector: selectors.join(", "),
-                css_text: css_text.to_string(),
-            });
+                rules: vec![held],
+            }),
         }
     }
-    samples
+    sheets
 }
 
-/// Finds, in the page, the sheet of each of `samples`: the first sheet of
-/// the root of the element `element` (a JavaScript expression) or of its
-/// document, adopted ones and `@import`ed ones included, with a rule (at
-/// any depth: grouping and nested rules) of the same selector and
-/// declarations. Answers a JSON object of URLs by id: the sheet's, or
-/// for one without a URL (an inline `<style>`, a constructed sheet) the
-/// element's document's.
-pub(crate) fn sheet_lookup(element: &str, samples: &[SheetSample]) -> String {
-    let wanted: Vec<[&str; 3]> = samples
-        .iter()
-        .map(|s| [s.id.as_str(), s.selector.as_str(), s.css_text.as_str()])
-        .collect();
-    let wanted = serde_json::to_string(&wanted).unwrap_or_else(|_| "[]".into());
+/// Finds, in the page, the sheet of each of `sheets`: among the sheets of
+/// the root of the element `element` (a JavaScript expression) and of its
+/// document, adopted ones and `@import`ed ones included, one holding every
+/// rule of it (at any depth: grouping and nested rules). An id is one
+/// sheet, so a sheet goes to one id: an id that only one sheet left can
+/// hold takes it first, then the others take, from the lowest priority up,
+/// the first sheet left that holds their rules (of two sheets holding the
+/// same rules, the later one's win: its id comes first in the reply). A
+/// sheet the page cannot read (another origin) is named for the one id no
+/// sheet holds when it is the only such sheet. Answers a JSON object of
+/// URLs by id: the sheet's, or for one without a URL (an inline `<style>`,
+/// a constructed sheet) the element's document's.
+pub(crate) fn sheet_lookup(element: &str, sheets: &[SheetRules]) -> String {
+    let wanted: Vec<Value> = sheets.iter().map(|s| json!([s.id, s.rules])).collect();
+    let wanted = Value::Array(wanted).to_string();
     format!(
         "(() => {{ const el = {element}; if (!el) return null; const doc = el.ownerDocument, root = el.getRootNode(); \
-         const sheets = [root, doc].flatMap(r => [...(r.styleSheets || []), ...(r.adoptedStyleSheets || [])]); \
-         const holds = (rules, sel, text, depth) => {{ for (const r of rules) {{ \
-           if (r.selectorText === sel && r.style && r.style.cssText === text) return true; \
-           if (depth < 8 && r.cssRules && holds(r.cssRules, sel, text, depth + 1)) return true; }} return false; }}; \
-         const find = (sheet, sel, text, depth) => {{ let rules; try {{ rules = sheet.cssRules; }} catch (e) {{ return null; }} \
-           if (holds(rules, sel, text, 0)) return sheet; \
-           for (const r of rules) {{ if (depth < 4 && r.styleSheet) {{ const s = find(r.styleSheet, sel, text, depth + 1); if (s) return s; }} }} return null; }}; \
-         const out = {{}}; for (const [id, sel, text] of {wanted}) {{ \
-           for (const sheet of sheets) {{ const s = find(sheet, sel, text, 0); if (s) {{ out[id] = s.href || doc.URL; break; }} }} }} \
+         const wanted = {wanted}, selectors = new Set(wanted.flatMap(([, rules]) => rules.map(([sel]) => sel))); \
+         const keysOf = rules => {{ const keys = new Set(); const walk = (list, depth) => {{ for (const r of list) {{ \
+           if (r.style && selectors.has(r.selectorText)) keys.add(r.selectorText + '\\n' + r.style.cssText); \
+           if (depth < 8 && r.cssRules) walk(r.cssRules, depth + 1); }} }}; walk(rules, 0); return keys; }}; \
+         const sheets = [], seen = new Set(); \
+         const add = (sheet, depth) => {{ if (!sheet || seen.has(sheet)) return; seen.add(sheet); \
+           let rules = null; try {{ rules = sheet.cssRules; }} catch (e) {{}} \
+           if (rules && depth < 4) for (const r of rules) if (r.styleSheet) add(r.styleSheet, depth + 1); \
+           sheets.push({{ sheet, keys: rules ? keysOf(rules) : null }}); }}; \
+         for (const r of root === doc ? [doc] : [root, doc]) for (const s of [...(r.styleSheets || []), ...(r.adoptedStyleSheets || [])]) add(s, 0); \
+         const holding = new Map(wanted.map(([id, rules]) => [id, sheets.filter(s => s.keys && rules.every(([sel, text]) => s.keys.has(sel + '\\n' + text)))])); \
+         const out = {{}}, taken = new Set(); \
+         const give = (id, s) => {{ out[id] = s.sheet.href || doc.URL; taken.add(s); }}; \
+         for (let given = true; given; ) {{ given = false; for (const [id] of wanted) {{ if (id in out) continue; \
+           const left = holding.get(id).filter(s => !taken.has(s)); if (left.length === 1) {{ give(id, left[0]); given = true; }} }} }} \
+         for (const [id] of wanted.slice().reverse()) {{ if (id in out) continue; \
+           const all = holding.get(id), left = all.filter(s => !taken.has(s)); if (all.length) give(id, left[0] || all[0]); }} \
+         const unread = sheets.filter(s => !s.keys && s.sheet.href), lost = wanted.filter(([id]) => !(id in out)); \
+         if (unread.length === 1 && lost.length === 1) out[lost[0][0]] = unread[0].sheet.href; \
          return JSON.stringify(out); }})()"
     )
 }
@@ -1005,7 +1025,12 @@ async fn chrome_read(target: &CdpTarget, object: &str) -> Result<CssStyles, Stri
     // Subscribed first: CSS.enable announces the stylesheets loaded.
     let mut events = target.on_domain("CSS");
     command(target, "CSS.enable", json!({})).await?;
-    let sheets = stylesheet_urls(&mut events).await;
+    let (mut sheets, constructed) = stylesheet_urls(&mut events).await;
+    if !constructed.is_empty()
+        && let Some(url) = document_url(target, object).await
+    {
+        sheets.extend(constructed.into_iter().map(|id| (id, url.clone())));
+    }
     let matched = command(target, "CSS.getMatchedStylesForNode", node.clone()).await?;
     let computed = command(target, "CSS.getComputedStyleForNode", node).await?;
     Ok(from_chrome(&label, &matched, &computed, &sheets))
@@ -1043,11 +1068,15 @@ fn chrome_label(node: &Value) -> String {
     element_label(name, attribute("id"), attribute("class"))
 }
 
-/// The URLs of the stylesheets `CSS.styleSheetAdded` announces, by id.
-async fn stylesheet_urls(events: &mut cdp_browser_lite::EventFilter) -> HashMap<String, String> {
+/// The stylesheets `CSS.styleSheetAdded` announces: the URL of each by
+/// id, and the ids of the constructed ones, which have none (Chrome gives
+/// an inline `<style>` its document's URL).
+async fn stylesheet_urls(
+    events: &mut cdp_browser_lite::EventFilter,
+) -> (HashMap<String, String>, Vec<String>) {
     use tokio_stream::StreamExt;
     let deadline = tokio::time::Instant::now() + SHEETS_MAX;
-    let mut sheets = HashMap::new();
+    let (mut sheets, mut constructed) = (HashMap::new(), Vec::new());
     while tokio::time::Instant::now() < deadline {
         let Ok(Some(event)) = tokio::time::timeout(SHEETS_QUIET, events.next()).await else {
             break;
@@ -1057,12 +1086,31 @@ async fn stylesheet_urls(events: &mut cdp_browser_lite::EventFilter) -> HashMap<
             continue;
         }
         let header = event.params.as_ref().map_or(&Value::Null, |p| &p["header"]);
+        let Some(id) = header["styleSheetId"].as_str() else {
+            continue;
+        };
         let url = header["sourceURL"].as_str().filter(|url| !url.is_empty());
-        if let (Some(id), Some(url)) = (header["styleSheetId"].as_str(), url) {
-            sheets.insert(id.to_string(), url.to_string());
+        match url {
+            Some(url) => {
+                sheets.insert(id.to_string(), url.to_string());
+            }
+            None if header["isConstructed"] == true => constructed.push(id.to_string()),
+            None => {}
         }
     }
-    sheets
+    (sheets, constructed)
+}
+
+/// The URL of the document of the element `object`: a constructed
+/// sheet's rules name it, as an inline `<style>`'s name theirs, and as on
+/// Firefox (#332, `sheet_matrix.py`: Chrome named no sheet).
+async fn document_url(target: &CdpTarget, object: &str) -> Option<String> {
+    let params = json!({"objectId": object, "returnByValue": true,
+        "functionDeclaration": "function () { return this.ownerDocument.URL; }"});
+    let answer = command(target, "Runtime.callFunctionOn", params)
+        .await
+        .ok()?;
+    answer["result"]["value"].as_str().map(str::to_string)
 }
 
 /// `method`'s result, or why Chrome refused it.
@@ -1597,6 +1645,42 @@ mod tests {
         });
     }
 
+    /// #332 (Chrome): a rule of a constructed sheet, which Chrome announces
+    /// without a URL, names the element's document, as an inline `<style>`
+    /// does.
+    #[tokio::test]
+    async fn chrome_constructed_sheets_name_the_document() {
+        use crate::handler::cdp_domains::tests::{
+            call, fire_events_after, mock_handler, reply_text, spawn_recording_mock,
+        };
+        // Given a rule of a constructed sheet
+        let mock = spawn_recording_mock().await;
+        css_page(mock);
+        let sheet =
+            json!({"header": {"styleSheetId": "s1", "sourceURL": "", "isConstructed": true}});
+        fire_events_after(mock, "CSS.enable", vec![("CSS.styleSheetAdded", sheet)]);
+        mock.respond_with(
+            "Runtime.callFunctionOn",
+            |_| json!({"result": {"result": {"type": "string", "value": "http://a/page.html"}}}),
+        );
+        let handler = mock_handler(mock.http_port);
+        // When get_css_styles reads the element
+        let reply = GetCssStylesTool::handle(
+            call("get_css_styles", json!({"selector": "#inner"})),
+            &handler,
+        )
+        .await
+        .unwrap();
+        // Then the rule names the element's document
+        let text = reply_text(&reply);
+        assert!(
+            text.contains("\"stylesheet\": \"http://a/page.html\""),
+            "{text}"
+        );
+        let asked = &mock.commands_named("Runtime.callFunctionOn")[0].params;
+        assert_eq!(asked["objectId"], "o1");
+    }
+
     /// ISSUE-59 (Chrome): the element is found by the shared snippet, read
     /// with the CSS domain (its stylesheets' URLs from the sheets announced
     /// on CSS.enable), and DOM and CSS are disabled again; a selector that
@@ -1665,11 +1749,14 @@ mod tests {
     }
 
     /// ISSUE-86 (Firefox 159, captured): each sheet the rules come from
-    /// gives one sample rule (selector and declarations), in order.
+    /// gives its rules (selector and declarations), in the order of its
+    /// first rule. #332: every rule of it, so the page tells apart two
+    /// sheets that share one; each once, and none of the browser's own.
     #[test]
-    fn firefox_sheets_are_sampled() {
-        let samples = firefox_sheet_samples(&captured_applied());
-        let ids: Vec<&str> = samples.iter().map(|s| s.id.as_str()).collect();
+    fn firefox_sheets_give_their_rules() {
+        let mut applied = captured_applied();
+        let sheets = firefox_sheet_rules(&applied);
+        let ids: Vec<&str> = sheets.iter().map(|s| s.id.as_str()).collect();
         assert_eq!(
             ids,
             [
@@ -1677,10 +1764,35 @@ mod tests {
                 "server1.conn1.child25/windowGlobalTarget2:stylesheet:1"
             ]
         );
-        assert_eq!(
-            (samples[1].selector.as_str(), samples[1].css_text.as_str()),
-            (".card .btn", "color: blue !important;")
+        let held = |sheet: &SheetRules| {
+            sheet
+                .rules
+                .iter()
+                .map(|(s, _)| s.clone())
+                .collect::<Vec<_>>()
+        };
+        assert!(held(&sheets[1]).len() > 1, "{sheets:?}");
+        assert!(
+            sheets[1]
+                .rules
+                .contains(&(".card .btn".into(), "color: blue !important;".into())),
+            "{sheets:?}"
         );
+        // Given a rule listed twice, and one marked as the browser's own
+        let entries = applied["entries"].as_array_mut().unwrap();
+        let first = entries
+            .iter()
+            .position(|e| e["rule"]["parentStyleSheet"].is_string())
+            .unwrap();
+        let twice = entries[first].clone();
+        entries.push(twice);
+        let mut own = entries[first].clone();
+        own["rule"]["parentStyleSheet"] = json!("ua:stylesheet:9");
+        own["rule"]["origin"] = json!("user-agent");
+        entries.push(own);
+        // Then each rule is given once, and the browser's sheet not at all
+        let again = firefox_sheet_rules(&applied);
+        assert_eq!(again, sheets);
     }
 
     /// ISSUE-86 (Firefox 159, captured): a rule names its sheet only by
@@ -1691,13 +1803,13 @@ mod tests {
     #[test]
     fn firefox_rules_name_their_stylesheet() {
         let applied = captured_applied();
-        // Given the sheets of the samples found in the page
-        let samples = firefox_sheet_samples(&applied);
+        // Given the sheets of the rules found in the page
+        let sheets = firefox_sheet_rules(&applied);
         let page = "http://127.0.0.1:8766/r9-css.html";
         let sheet = "http://127.0.0.1:8766/r9-css.css";
         let by_id = HashMap::from([
-            (samples[0].id.clone(), page.to_string()),
-            (samples[1].id.clone(), sheet.to_string()),
+            (sheets[0].id.clone(), page.to_string()),
+            (sheets[1].id.clone(), sheet.to_string()),
         ]);
         let styles = from_firefox(
             "button#go.btn",
@@ -1752,25 +1864,44 @@ mod tests {
         );
     }
 
-    /// ISSUE-86: the page snippet looks for each sample in the element's
-    /// sheets (its root's, adopted ones, imported and nested rules) and
-    /// answers their URLs by id.
+    /// ISSUE-86: the page snippet looks for each sheet's rules in the
+    /// element's sheets (its root's, adopted ones, imported and nested
+    /// rules) and answers their URLs by id. #332: a sheet holding every
+    /// rule of an id, one sheet per id, those only one sheet can hold
+    /// first, then from the lowest priority up; an unreadable sheet for
+    /// the one id no sheet holds.
     #[test]
-    fn the_sheet_lookup_names_each_sample() {
-        let samples = vec![SheetSample {
-            id: "S:1".into(),
-            selector: ".card .btn".into(),
-            css_text: "color: blue !important;".into(),
-        }];
-        let snippet = sheet_lookup("document.querySelector('#go')", &samples);
+    fn the_sheet_lookup_names_each_sheet() {
+        let sheets = vec![
+            SheetRules {
+                id: "S:1".into(),
+                rules: vec![(".card .btn".into(), "color: blue !important;".into())],
+            },
+            SheetRules {
+                id: "S:2".into(),
+                rules: vec![
+                    (".card .btn".into(), "color: blue !important;".into()),
+                    ("div".into(), "margin: 0px;".into()),
+                ],
+            },
+        ];
+        let snippet = sheet_lookup("document.querySelector('#go')", &sheets);
         assert!(
             snippet.contains("document.querySelector('#go')"),
             "{snippet}"
         );
         assert!(
-            snippet.contains(r#"["S:1",".card .btn","color: blue !important;"]"#),
+            snippet.contains(r#"const wanted = [["S:1",[[".card .btn","color: blue !important;"]]],["S:2",[[".card .btn","color: blue !important;"],["div","margin: 0px;"]]]]"#),
             "{snippet}"
         );
+        for part in [
+            "rules.every(([sel, text]) => s.keys.has(sel + '\\n' + text))",
+            "if (left.length === 1) { give(id, left[0]); given = true; }",
+            "for (const [id] of wanted.slice().reverse())",
+            "if (unread.length === 1 && lost.length === 1)",
+        ] {
+            assert!(snippet.contains(part), "{part}");
+        }
         for part in [
             "adoptedStyleSheets",
             "styleSheet",
