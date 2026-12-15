@@ -8,7 +8,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 `browser-control-mcp` is the successor of `chrome-debug-mcp` 1.5.6 and starts
 from a copy of its code: entries describe the differences from that release.
 
-## [Unreleased]
+## [1.11.0] - 2026-12-15
+
+The issues filed against 1.10.0 (#329 to #335), most of them the next of
+a family 1.10.0 had covered with a matrix, so each matrix grows with the
+cells that missed them, and one new one covers the sheets
+`get_css_styles` names. A name from an element's content or its label is
+walked as the browser's accessible-name computation walks it, so
+`snapshot` names change on some pages (an icon button named by `::before`,
+a link holding only an image, `text-transform`) (`name_matrix.py`, 80
+cells); `snapshot` lists a visible child of a `visibility: hidden` parent
+and keeps to `depth` at a frame of another origin; `get_performance_metrics`
+`Frames` counts `<object>` and `<embed>` documents (`tree_matrix.py`, 104
+cells); Firefox's `get_css_styles` tells a rule's sheet by every rule of
+it (`sheet_matrix.py`, new, 14 cells); and `get_console_logs` lists
+nothing twice, nor anything a `clear` removed, after a back-forward-cache
+restore (`document_matrix.py`, 19 cells).
 
 ### Fixed
 
