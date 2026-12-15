@@ -11,10 +11,13 @@ way at a time: an earlier page's errors counted (#323), then the error a
 page restored from the back-forward cache logged in `pageshow` missed, on
 Chrome, which reports the restore after the page's messages, and its
 load error listed twice, as Chrome reports a restored page's messages
-again (#327). Here each way of getting a document must count exactly the
-errors that document logged since it was shown (a page restored counts
-what it logged on its restore, not on its first load), and
-`get_console_logs` must list each message once.
+again (#327); then a worker's message listed twice on Chrome, as `[log]`
+and `[info]`, after a restore (#330), and on Firefox a message a `clear`
+removed listed again after a restore (#331). Here each way of getting a
+document must count exactly the errors that document logged since it was
+shown (a page restored counts what it logged on its restore, not on its
+first load), and `get_console_logs` must list each message once (whatever
+its level), and none a `clear` removed.
 
 Usage (from the repository root):
     python3 -I tests/differential/document_matrix.py [--browser chrome|firefox]
@@ -25,8 +28,10 @@ Exits 1 when a cell fails.
 import argparse
 import json
 import os
+import re
 import sys
 import threading
+from collections import Counter
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -62,6 +67,13 @@ PAGES = {
     # last one failed, by a time of its own.
     "/kept-out.html": page("KEPT-OUT-LOAD", "console.error('KEPT-OUT-RESTORED ' + Math.random())",
                            "<script>window.socket = new WebSocket('ws://' + location.host + '/no-socket')</script>"),
+    # A dedicated worker, a same-origin frame and a frame of another origin
+    # that log as they load.
+    "/worker.html": page(extra="<script>new Worker('/worker.js')</script>"),
+    "/worker.js": "console.log('WORKER-LOG ' + Math.random())",
+    "/frames.html": page(extra="<iframe srcdoc=\"<script>console.log('SRCDOC-LOG ' + Math.random())</script>\"></iframe>"
+                               "<iframe src='OTHER-ORIGIN/frame-log.html'></iframe>"),
+    "/frame-log.html": "<!doctype html><script>console.log('FRAME-LOG ' + Math.random())</script>",
 }
 
 
@@ -70,11 +82,14 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
-        body = PAGES.get(self.path.split("?")[0].split("#")[0], "").encode()
+        path = self.path.split("?")[0].split("#")[0]
+        other_origin = "http://localhost:%d" % self.server.server_address[1]
+        body = PAGES.get(path, "").replace("OTHER-ORIGIN", other_origin).encode()
         self.send_response(200 if body else 404)
         if self.path.startswith("/kept-out.html"):
             self.send_header("Cache-Control", "no-store")
-        self.send_header("Content-Type", "text/html; charset=utf-8")
+        kind = "text/javascript" if path.endswith(".js") else "text/html; charset=utf-8"
+        self.send_header("Content-Type", kind)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -92,6 +107,9 @@ def error(text):
     return ("evaluate_js", {"expression": "console.error('%s ' + Math.random()); 1" % text})
 
 
+# Returns the messages and removes them; leaves the page time to log.
+CLEAR = ("get_console_logs", {"clear": True})
+SETTLE = ("evaluate_js", {"expression": "new Promise(r => setTimeout(r, 500)).then(() => 1)"})
 BACK = ("navigate", {"history": "back"})
 FORWARD = ("navigate", {"history": "forward"})
 RELOAD = ("reload", {})
@@ -125,6 +143,10 @@ WAYS = {
                       shown("KEPT-OUT-RESTORED", "KEPT-OUT-LOAD")),
     "other-site": ([to("/load.html"), other("/clean.html")], []),
     "back-from-other-site": ([to("/show.html"), other("/clean.html"), BACK], shown("SHOW-RESTORED", "SHOW-LOAD")),
+    "back-worker": ([to("/worker.html"), SETTLE, to("/clean.html"), BACK], []),
+    "back-frames": ([to("/frames.html"), SETTLE, to("/clean.html"), BACK], []),
+    "clear-then-back": ([to("/show.html"), CLEAR, to("/clean.html"), BACK], shown("SHOW-RESTORED", "SHOW-LOAD")),
+    "clear-then-back-worker": ([to("/worker.html"), SETTLE, CLEAR, to("/clean.html"), BACK], []),
 }
 
 TOKENS = ["LOAD-ERROR", "LATER", "SHOW-LOAD", "SHOW-RESTORED", "THROWN-RESTORED", "KEPT-OUT-LOAD",
@@ -143,10 +165,15 @@ def counted(server):
     return sorted(next((t for t in TOKENS if t in d), d[:60]) for d in details if "ws://" not in d)
 
 
+# A message the pages log: its token and its random number.
+LOGGED = re.compile(r"\b([A-Z]+(?:-[A-Z]+)+) (0\.\d+)")
+
+
 def run(server, base, other_base, steps):
-    """Runs `steps` in a new tab; whether its document was restored, and
-    the console's lines."""
+    """Runs `steps` in a new tab; whether its document was restored, the
+    console's lines, and the messages a `clear` removed."""
     server.call("open_tab", {"url": "about:blank"})
+    cleared = set()
     for tool, args in steps:
         if tool == "navigate" and isinstance(args.get("url"), tuple):
             args = {"url": other_base + args["url"][1]}
@@ -155,11 +182,13 @@ def run(server, base, other_base, steps):
         reply = server.call(tool, args, timeout=60)
         if reply.is_error:
             raise RuntimeError("%s: %s" % (tool, reply.short(160)))
+        if tool == "get_console_logs":
+            cleared.update(LOGGED.findall(reply.text))
     # A restore's late error (a timer of `pageshow`) is in by then.
     server.call("evaluate_js", {"expression": "new Promise(r => setTimeout(r, 300)).then(() => 1)"})
     restored = json.loads(server.call("evaluate_js", {"expression": "!!window.restored"}).text)["value"]
     logs = server.call("get_console_logs", {}).text
-    return restored, logs
+    return restored, logs, cleared
 
 
 def main():
@@ -184,14 +213,19 @@ def main():
                 continue
             count += 1
             try:
-                restored, logs = run(server, base, other_base, steps)
+                restored, logs, cleared = run(server, base, other_base, steps)
                 wanted = sorted(wanted(restored) if callable(wanted) else wanted)
                 got = counted(server)
                 repeated = [line for line in logs.splitlines() if "[x" in line and "ws://" not in line]
-                ok = got == wanted and not repeated
+                listed = Counter(LOGGED.findall(logs))
+                repeated += ["%s %s (%d times)" % (t, n, c) for (t, n), c in listed.items() if c > 1]
+                back = ["%s %s" % m for m in listed if m in cleared]
+                ok = got == wanted and not repeated and not back
                 detail = "counted %s, wanted %s (%s)" % (got, wanted, "restored" if restored else "loaded")
                 if repeated:
                     detail += "; get_console_logs repeats %s" % repeated
+                if back:
+                    detail += "; get_console_logs lists again what clear removed: %s" % back
             except Exception as failure:  # a cell that cannot run is a failure
                 ok, detail = False, str(failure)[:220]
             finally:

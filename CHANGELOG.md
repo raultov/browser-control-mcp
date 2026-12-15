@@ -42,6 +42,18 @@ from a copy of its code: entries describe the differences from that release.
   sheet; they now name the element's document, as on Firefox.
   `sheet_matrix.py` (new, in `make e2e`) holds 14 ways two sheets share
   rules; 1.10.0 failed 11 on Firefox and 1 on Chrome.
+- `get_console_logs` (#330, #331, after #327): a page restored from the
+  back-forward cache reports again what it logged before it was left. On
+  Chrome, a dedicated worker's message came back as the tab's `[info]`
+  copy, and a frame of another origin's, which Chrome reports again after
+  the restore's commit, was listed twice; on Firefox, a message a `clear`
+  had removed came back, as the replay was told only from what the
+  console still held. A message is now told from what the tab reported
+  (its stamp, level and first line), whatever a `clear` or the bound
+  removed since, and the tab's copy of a watched worker's message counts
+  as reported. `document_matrix.py` has 4 more ways (a worker, frames, a
+  `clear` before leaving) and lists a message once whatever its level;
+  1.10.0 failed 3 on Chrome and 1 on Firefox.
 - `get_performance_metrics` `Frames` (#333, after #328): the documents of
   `<object>` and `<embed>` elements were not counted. The page's windows
   are now walked as the browser counts them (`window.length` and

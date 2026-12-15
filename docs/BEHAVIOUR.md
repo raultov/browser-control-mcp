@@ -162,6 +162,7 @@ Values that cannot be handed over: An invalid `Date` has no JSON form (`"descrip
 - the tab's frames', workers' (those a worker starts too, each listing its own errors: on Chrome a worker that started workers does not list its own `throw null`, which Chrome reports as it reports their errors passing through it) and its service worker's messages (marked `(service worker)` after the location, `target_type: "service_worker"` in the details, its install-time messages included, and those after the browser stopped it and started it again; a service worker serves every tab of its scope, each of which lists them; Firefox: its console calls, not its uncaught errors, which Firefox reports to no protocol)
 - Firefox reads the workers' console from their own targets with its debugger port, and a Firefox the server launches has the preference that keeps it there (`dom.worker.console.dispatch_events_to_main_thread` set to `false`): attached to a Firefox without it, the dedicated workers' console comes from WebDriver BiDi and the service worker's is not listed
 - a Firefox worker's object argument lists its properties by name
+- a page restored from the back-forward cache reports again, with their first stamps, the messages it logged before it was left: the page's own (both browsers), its frames' of another origin (Chrome, as the server watches them anew, after the restore's commit) and the tab's copies of its workers' (Chrome, `[info]`, which the worker's own session had reported as `[log]`). A message of the stamp, level and first line of one the tab reported, stamped before the restored page was shown, is not listed again, whether `get_console_logs` still holds it or a `clear` removed it (#330: a worker's message listed twice on Chrome; #331: one a `clear` removed listed again on Firefox). `document_matrix.py` holds a worker, a same-origin frame and a frame of another origin, and a `clear` before leaving the page, on both browsers
 - `include_details: true` gives the JSON with every field
 - a message keeps at most 10 000 characters
 - Firefox: page errors, CSS warnings and platform messages need the debugger port
@@ -416,10 +417,13 @@ browser's accessibility tree names it, and listed by `audit_page`'s
 `document_matrix.py`: each way a tab gets its document (a load, an error
 logged later, another page, a reload, a `pushState`, another site, a
 move back or forward to a page the back-forward cache restores or that
-is loaded again, twice, with an error logged or thrown in `pageshow`)
+is loaded again, twice, with an error logged or thrown in `pageshow`, a
+worker, frames, a `clear` before leaving: 19 ways)
 must have `audit_page`'s `errors-in-console` count the errors that
 document logged since it was shown, and `get_console_logs` list each
-message once (1.9.0 failed 5 on each browser, #327), and
+message once, whatever its level, and none a `clear` removed (1.9.0
+failed 5 on each browser, #327; 1.10.0 3 on Chrome and 1 on Firefox,
+#330, #331), and
 `dialog_matrix.py`: each input action whose handler opens a dialog
 (`click_element` by selector and by point, `hover` likewise, a click on
 an element whose hover handler opens it, `press_key`, `fill_input` on a

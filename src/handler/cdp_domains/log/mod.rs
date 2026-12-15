@@ -12,7 +12,9 @@
 //!    one of its workers threw carries no thrown value ([`is_relayed`]);
 //!    Firefox's two copies of a page error carry the same millisecond and
 //!    first line, and are paired oldest first, each once
-//!    ([`LogState::push_deduplicated`]).
+//!    ([`LogState::push_deduplicated`]); a page restored from the
+//!    back-forward cache reports again what it logged, with its first
+//!    stamp, level and first line ([`LogState::reported`]).
 //! 2. **In order.** The buffer is sorted by the browser's timestamp,
 //!    whatever order the feeds deliver in ([`LogState::place`]).
 //! 3. **As thrown.** An uncaught error's text is the thrown value printed
@@ -166,6 +168,15 @@ fn merged(first: ConsoleMessage, msg: ConsoleMessage) -> ConsoleMessage {
 /// and the issues keep together.
 const MAX_AWAITED: usize = MAX_CONSOLE_MESSAGES + crate::handler::issues::MAX_ISSUES;
 
+/// A message's level and first line ([`twin_key`]), hashed: with its
+/// stamp, what [`LogState::reported`] keeps of it.
+fn report_key(msg: &ConsoleMessage) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::hash::DefaultHasher::new();
+    (msg.level.as_str(), twin_key(&msg.text)).hash(&mut hasher);
+    hasher.finish()
+}
+
 /// Most characters kept of a console message's text: a page can log
 /// megabytes, which `get_console_logs` would return whole.
 const CONSOLE_TEXT_MAX: usize = 10_000;
@@ -243,11 +254,28 @@ pub(crate) struct LogState {
     /// second report of it (#327, see [`LogState::is_replay`]).
     shown: Option<(String, f64)>,
     /// Chrome: while the tab shows a document whose commit has not come
-    /// yet, the stamp of the newest message kept before (see
+    /// yet, the stamp of the newest message reported before (see
     /// [`LogState::on_contexts_cleared`]).
     restoring: Option<f64>,
-    /// The stamp of the newest message kept (ms since the epoch).
+    /// Chrome: the stamp of the newest message reported before the tab
+    /// showed its current document: a message stamped no later that the
+    /// tab reported already ([`Self::reported`]) is a restored page's
+    /// second report of it, also once the commit came (#330: a frame of
+    /// another origin reports its messages again as the server watches it
+    /// anew, after the commit).
+    shown_after: Option<f64>,
+    /// The stamp of the newest message the tab reported (ms since the
+    /// epoch).
     newest: f64,
+    /// The stamp and the level and first line (hashed, [`report_key`]) of
+    /// each message the tab reported, kept or dropped as the tab's copy of
+    /// a watched worker's message, oldest first, at most [`MAX_AWAITED`],
+    /// whatever a `clear` or the bound removed since: what tells a
+    /// restored page's second report of a message, which carries its first
+    /// stamp (see [`LogState::is_replay`]; #330: a worker's listed twice on
+    /// Chrome, as `[log]` and `[info]`; #331: one a `clear` had removed
+    /// came back on Firefox).
+    reported: VecDeque<(f64, u64)>,
     /// The problems Chrome diagnosed in the tab (`Audits`, ISSUE-60).
     pub(crate) issues: crate::handler::issues::IssueBuffer,
     /// Firefox: by issue code, the time up to which `get_issues` with
@@ -359,9 +387,9 @@ impl LogState {
     }
 
     pub(crate) fn push_message(&mut self, msg: ConsoleMessage) {
-        if self
-            .restoring
-            .is_some_and(|newest| msg.timestamp > 0.0 && msg.timestamp <= newest)
+        let stamped = |at: &f64| msg.timestamp > 0.0 && msg.timestamp <= *at;
+        if self.restoring.as_ref().is_some_and(stamped)
+            || (self.shown_after.as_ref().is_some_and(stamped) && self.was_reported(&msg))
         {
             return;
         }
@@ -381,6 +409,7 @@ impl LogState {
     pub(crate) fn on_contexts_cleared(&mut self) {
         if self.restoring.is_none() {
             self.restoring = Some(self.newest);
+            self.shown_after = Some(self.newest);
             self.current = CurrentDocument {
                 commits: self.current.commits + 1,
                 ..CurrentDocument::default()
@@ -390,22 +419,36 @@ impl LogState {
 
     /// Whether Firefox reports `msg` again: a page restored from the
     /// back-forward cache reports what it logged before it was left, with
-    /// their stamps, as the navigation to it starts. Told by the stamp and
-    /// the first line of a message the buffer keeps, from before the start
-    /// of the navigation under way or of the one whose document the tab
-    /// showed without a commit (#327).
+    /// their stamps, as the navigation to it starts. Told by the stamp,
+    /// the level and the first line of a message kept before
+    /// ([`Self::reported`], whether the buffer still holds it or not), from
+    /// before the start of the navigation under way or of the one whose
+    /// document the tab showed without a commit (#327, #331).
     fn is_replay(&self, msg: &ConsoleMessage) -> bool {
         let start = self
             .started
             .as_ref()
             .map(|s| s.at)
             .or(self.shown.as_ref().map(|s| s.1));
-        let kept = |m: &ConsoleMessage| {
-            m.level == msg.level
-                && same_instant(m.timestamp, msg.timestamp)
-                && twin_key(&m.text) == twin_key(&msg.text)
-        };
-        start.is_some_and(|at| msg.timestamp < at) && self.messages.iter().any(kept)
+        start.is_some_and(|at| msg.timestamp < at) && self.was_reported(msg)
+    }
+
+    /// Whether the tab reported `msg` before ([`Self::reported`]): a
+    /// message of its stamp (Firefox's two feeds cut it to the
+    /// millisecond, [`same_instant`]), level and first line.
+    fn was_reported(&self, msg: &ConsoleMessage) -> bool {
+        let key = report_key(msg);
+        let same = |(stamp, k): &(f64, u64)| *k == key && same_instant(*stamp, msg.timestamp);
+        self.reported.iter().any(same)
+    }
+
+    /// Notes `msg`, which the tab reported, among [`Self::reported`].
+    fn note_reported(&mut self, msg: &ConsoleMessage) {
+        self.newest = self.newest.max(msg.timestamp);
+        self.reported.push_back((msg.timestamp, report_key(msg)));
+        if self.reported.len() > MAX_AWAITED {
+            self.reported.pop_front();
+        }
     }
 
     /// Notes `msg`, a first copy, as awaiting the other feed's copy
@@ -448,7 +491,7 @@ impl LogState {
     fn push_bounded(&mut self, mut msg: ConsoleMessage) {
         self.uncaught += u64::from(msg.uncaught);
         msg.commit = self.current.commits;
-        self.newest = self.newest.max(msg.timestamp);
+        self.note_reported(&msg);
         self.place(msg);
     }
 
@@ -912,6 +955,8 @@ async fn process_event(
             state.push_message(message);
             return lookup;
         }
+        // A restored page reports it again, told by its own stamp (#330).
+        state.note_reported(&message);
     }
     None
 }
@@ -2350,6 +2395,70 @@ mod tests {
         let texts: Vec<&str> = state.messages.iter().map(|m| m.text.as_str()).collect();
         assert_eq!(texts, ["show load", "show restored"]);
         assert_eq!(current_texts(&state), ["show restored"]);
+    }
+
+    /// #330 (Chrome): what a restored page reports again after its commit
+    /// (a frame of another origin watched anew), and the tab's copy of a
+    /// watched worker's message (dropped, never kept), are told by their
+    /// own stamp: not kept again. A message the tab never reported,
+    /// stamped before the document was shown, is kept.
+    #[tokio::test]
+    async fn a_restored_page_reports_nothing_twice_after_its_commit() {
+        // Given a tab on a.html, whose frame and watched worker W1 logged
+        // (the tab's Log copy of the worker's message 0.02 ms after it)
+        let state = Arc::new(Mutex::new(LogState::default()));
+        process_log_event(&committed("https://a.test/a.html"), &state).await;
+        state.lock().await.watch_worker("W1");
+        state.lock().await.push_message(stamped("frame", 1000.0));
+        state.lock().await.push_message(stamped("worker", 1010.0));
+        let copy = event(
+            "Log.entryAdded",
+            json!({"entry": {"source": "worker", "level": "info", "text": "worker",
+                "timestamp": 1010.02, "workerId": "W1"}}),
+        );
+        process_log_event(&copy, &state).await;
+        // When it leaves for b.html and comes back to a.html, restored
+        let cleared = event("Runtime.executionContextsCleared", json!({}));
+        process_log_event(&cleared, &state).await;
+        process_log_event(&committed("https://a.test/b.html"), &state).await;
+        process_log_event(&cleared, &state).await;
+        process_log_event(&committed("https://a.test/a.html"), &state).await;
+        // And the worker's copy, unwatched now, and the frame's message are
+        // reported again, then a late message of b.html never reported
+        state.lock().await.forget_worker("W1");
+        process_log_event(&copy, &state).await;
+        state.lock().await.push_message(stamped("frame", 1000.0));
+        state.lock().await.push_message(stamped("b late", 1500.0));
+        // Then each is listed once
+        assert_eq!(texts(&state).await, ["frame", "worker", "b late"]);
+    }
+
+    /// #331 (Firefox): what a restored page reports again is told from what
+    /// the tab reported before, whatever a `clear` or the bound removed
+    /// since: a message `get_console_logs` removed does not come back.
+    #[test]
+    fn a_restored_page_brings_back_nothing_cleared() {
+        let at = |text: &str, ms: f64| ConsoleMessage {
+            timestamp: ms,
+            document: Some("r1".to_string()),
+            ..message(text)
+        };
+        // Given a tab whose a.html logged, read with clear
+        let mut state = LogState::default();
+        state.on_navigation_started("n1", 1000.0, "https://a.test/a.html");
+        state.push_deduplicated(at("a load", 1010.0));
+        state.on_navigation_committed("https://a.test/a.html", Some("n1"), Some(1020.0));
+        state.clear_returned(&[0]);
+        // When it leaves for b.html and a.html is restored, reporting its
+        // message again
+        state.on_navigation_started("n2", 2000.0, "https://a.test/b.html");
+        state.on_navigation_committed("https://a.test/b.html", Some("n2"), Some(2020.0));
+        state.on_navigation_started("n3", 3000.0, "https://a.test/a.html");
+        state.push_deduplicated(at("a load", 1010.0));
+        state.on_document_shown("https://a.test/a.html");
+        state.push_deduplicated(at("a load", 1010.0));
+        // Then it is not listed again
+        assert!(state.messages.is_empty(), "{:?}", state.messages);
     }
 
     /// #327 (Firefox): a document shown before its commit is the current
