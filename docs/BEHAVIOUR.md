@@ -404,8 +404,12 @@ of a shadow root, #311), 1.9.0 the seven of a frame of another origin on
 Chrome (#328), 1.10.0 16 on Chrome and 19 on Firefox (the `<object>` and
 `<embed>` documents, #333, and the snapshot of the visible part, #335), and
 `sheet_matrix.py`: each way two sheets can hold the same rules (14) must
-have every rule `get_css_styles` lists named by the sheet holding it
-(1.10.0 failed 11 on Firefox and 1 on Chrome, #332), and
+have every rule `get_css_styles` lists named by the sheet holding it, and
+each rule placed where it is written, or not at all when it is written
+nowhere (10 more cells: rules a script inserted, deleted or set, in a
+`<link>`ed sheet, a group rule, an inline `<style>` and a constructed
+sheet) (1.10.0 failed 11 on Firefox and 1 on Chrome, #332; 1.11.0 3 on
+Chrome and 10 on Firefox, #336), and
 `name_matrix.py`: a button labelled through `aria-labelledby` in 41 ways
 (hidden, `aria-hidden` and generated parts, images, fields, a listbox,
 titles, open shadow roots and slots), a button and a link named by their

@@ -92,8 +92,8 @@ status=$?
 # (wait_text_matrix.py),
 # get_css_styles must leave unmarked the declaration whose value the
 # browser computed, however the cascade orders it (cascade_matrix.py),
-# and name each rule's sheet, however two sheets share rules
-# (sheet_matrix.py),
+# and name each rule's sheet, however two sheets share rules, and place it
+# where it is written, or nowhere for a rule a script made (sheet_matrix.py),
 # each tool that reads the page's tree must find an element wherever it is
 # in it (tree_matrix.py), snapshot and audit_page must name a button, a
 # link or a field, by aria-labelledby, its content or its label, as the
