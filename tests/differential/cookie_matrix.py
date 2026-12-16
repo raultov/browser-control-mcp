@@ -54,8 +54,10 @@ CELLS = ["%s/%s" % (kind, action) for kind in KINDS for action in ACTIONS
 
 
 def serve():
-    """The page (setting the cookie the query names) and /echo, which
-    answers the Cookie header it got, under / and /app/."""
+    """The page (setting the cookie of the query's cell number, c<n>) and
+    /echo, which answers the Cookie header it got, under / and /app/. The
+    name is built here, never read from the query: a query's line break
+    would have split the Set-Cookie header (CodeQL #10, #11)."""
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass
@@ -63,17 +65,19 @@ def serve():
         def do_GET(self):
             url = urlsplit(self.path)
             query = {k: v[0] for k, v in parse_qs(url.query).items()}
+            number = query.get("n", "")
+            name = "c%d" % int(number) if number.isdecimal() else "c"
             if url.path.endswith("/echo"):
                 body, kind = (self.headers.get("Cookie") or "").encode(), "text/plain"
             else:
-                name, attributes = query.get("name", ""), KINDS.get(query.get("kind", ""), (None, None))[1]
+                attributes = KINDS.get(query.get("kind", ""), (None, None))[1]
                 script = "" if attributes else "<script>document.cookie = %s</script>" % json.dumps(name + "=old; path=/")
                 body, kind = ("<!doctype html><link rel=icon href=data:,><p>cookies</p>" + script).encode(), "text/html"
             self.send_response(200)
             self.send_header("Content-Type", kind)
             self.send_header("Cache-Control", "no-store")
             if not url.path.endswith("/echo") and query.get("kind") in KINDS and KINDS[query["kind"]][1]:
-                self.send_header("Set-Cookie", "%s=old; %s" % (query["name"], KINDS[query["kind"]][1]))
+                self.send_header("Set-Cookie", "%s=old; %s" % (name, KINDS[query["kind"]][1]))
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
@@ -101,7 +105,7 @@ def run_cell(server, base, cell, number):
     kind, action = cell.split("/")
     path, _, same = KINDS[kind]
     name = "c%d" % number
-    server.call("navigate", {"url": "%s%spage.html?kind=%s&name=%s" % (base, path, kind, name)})
+    server.call("navigate", {"url": "%s%spage.html?kind=%s&n=%d" % (base, path, kind, number)})
     before = sent(server, name)
     if before != ["old"]:
         return False, "the page sends %s before the call" % before
