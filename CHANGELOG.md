@@ -8,7 +8,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 `browser-control-mcp` is the successor of `chrome-debug-mcp` 1.5.6 and starts
 from a copy of its code: entries describe the differences from that release.
 
-## [Unreleased]
+## [1.12.0] - 2026-12-16
+
+The issues filed against 1.11.0 (#336 to #340): two fixes and three
+features, each with the matrix that covers its family. `get_css_styles`
+gives no position to a rule written in no source (`sheet_matrix.py`, 24
+cells), and a `get_network_logs` clear removes what it returns and
+nothing else, whatever the filters (`clear_matrix.py`, new, 21 cells).
+`snapshot` gives a section's `<header>` and `<footer>` the browser's
+`sectionheader` and `sectionfooter` roles (`role_matrix.py`, new), and a
+heading the level the browser computes with `headingoffset`, which
+`heading-order` compares (`heading_matrix.py`, new). `open_tab` takes
+`background: true` to open a tab behind the one shown.
 
 ### Added
 
