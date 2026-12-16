@@ -157,7 +157,7 @@ const AUDIT: &str = r#"const audit = (wanted, maxElements) => {
         const headings = elements.filter(el => (/^H[1-6]$/.test(el.tagName) && !roleAttr(el) || roleAttr(el) === 'heading') && exposed(el));
         const skipped = []; let previous = 0;
         for (const h of headings) {
-            const level = Number(h.getAttribute('aria-level')) || (/^H[1-6]$/.test(h.tagName) ? Number(h.tagName[1]) : 2);
+            const level = Number(h.getAttribute('aria-level')) || (/^H[1-6]$/.test(h.tagName) ? headingLevel(h) : 2);
             if (previous && level > previous + 1) skipped.push({ el: h, detail: 'level ' + level + ' after level ' + previous });
             previous = level;
         }
@@ -576,6 +576,21 @@ mod tests {
         );
         assert!(AUDIT.contains("const stack = rect ? stackAt("), "{AUDIT}");
         assert!(!AUDIT.contains("el.getRootNode() !== doc"), "{AUDIT}");
+    }
+
+    /// #339: `heading-order` reads a native heading's level as snapshot
+    /// does (the browser's, which `headingoffset` changes, where it has
+    /// `:heading()`), after `aria-level`.
+    #[test]
+    fn heading_order_reads_the_browsers_levels() {
+        assert!(
+            AUDIT.contains("Number(h.getAttribute('aria-level')) || (/^H[1-6]$/.test(h.tagName) ? headingLevel(h) : 2)"),
+            "{AUDIT}"
+        );
+        assert!(
+            element_helpers(0).contains("const headingLevel = el => {"),
+            "the audit's snippet declares it"
+        );
     }
 
     /// #286: an element under an aria-hidden, inert or aria-disabled

@@ -74,7 +74,12 @@ const MAX_DEPTH: u32 = 1000;
 /// (`contentText`, without the element named, which a label holds): #329,
 /// `innerText` has no CSS generated text and no open shadow root, so an
 /// icon button named by `::before` had no name. `name_matrix.py` holds
-/// the names to the browser's.
+/// the names to the browser's. `headingLevel(el)`: a native heading's
+/// level as the browser computes it where it has `:heading()`, which
+/// `headingoffset` and `headingreset` change (up to 9), else its tag's
+/// (#339: an `<h1>` in a `<section headingoffset=1>` is a level 2 heading
+/// on Firefox 162, and `heading-order` listed a level skipped that was
+/// not; `heading_matrix.py`).
 const ELEMENT_HELPERS: &str = concat!(
     super::js::slice_text!(),
     "\n",
@@ -94,6 +99,16 @@ const refOf = el => {
 };
 const clean = text => (text || '').replace(/\s+/g, ' ').trim();
 const cut = (text, max) => text.length > max ? bcmSlice(text, 0, max - 1) + '…' : text;
+const headingSelector = (() => { try { return CSS.supports('selector(:heading(1))'); } catch (e) { return false; } })();
+const headingLevel = el => {
+    const tag = Number(el.tagName[1]);
+    if (!headingSelector) return tag;
+    try {
+        if (el.matches(':heading(' + tag + ')')) return tag;
+        for (let n = 1; n <= 9; n++) if (el.matches(':heading(' + n + ')')) return n;
+    } catch (e) {}
+    return tag;
+};
 const FROM_CONTENT = new Set(['button', 'link', 'heading', 'tab', 'menuitem', 'menuitemcheckbox', 'menuitemradio',
     'option', 'switch', 'clickable', 'checkbox', 'radio']);
 const flatText = node => {
@@ -383,7 +398,7 @@ const OUTLINE: &str = r#"const outline = (root, maxDepth, maxChars, maxOptions, 
         if (expanded) out.push('[expanded=' + expanded + ']');
         flag(role === 'dialog' && el.matches(':modal'), 'modal');
         if (MEDIA.has(el.tagName)) out.push(...mediaStates(el));
-        if (role === 'heading') out.push('[level=' + (el.getAttribute('aria-level') || (/^H[1-6]$/.test(el.tagName) ? el.tagName[1] : '2')) + ']');
+        if (role === 'heading') out.push('[level=' + (el.getAttribute('aria-level') || (/^H[1-6]$/.test(el.tagName) ? headingLevel(el) : '2')) + ']');
         if (role === 'link') out.push('[href=' + cut(el.getAttribute('href') || '', 120) + ']');
         const field = el.tagName === 'INPUT' || el.tagName === 'TEXTAREA';
         const placeholder = field ? clean(el.getAttribute('placeholder')) : '';
@@ -1015,6 +1030,26 @@ mod tests {
         let stop = frame.find("if (depth >= maxDepth) return;").unwrap();
         assert!(stop < frame.find("foreign.push").unwrap(), "{frame}");
         assert!(stop < frame.find("(another origin: not readable)").unwrap());
+    }
+
+    /// #339: a native heading's level is the browser's where it has
+    /// `:heading()` (which `headingoffset` and `headingreset` change), its
+    /// tag's elsewhere; `aria-level` comes first; snapshot and audit_page
+    /// read it alike.
+    #[test]
+    fn heading_levels_are_the_browsers() {
+        for needle in [
+            "CSS.supports('selector(:heading(1))')",
+            "if (!headingSelector) return tag;",
+            "for (let n = 1; n <= 9; n++) if (el.matches(':heading(' + n + ')')) return n;",
+            "el.getAttribute('aria-level') || (/^H[1-6]$/.test(el.tagName) ? headingLevel(el) : '2')",
+        ] {
+            assert!(
+                element_helpers(0).contains(needle) || OUTLINE.contains(needle),
+                "{needle}"
+            );
+        }
+        assert!(!OUTLINE.contains("el.tagName[1] : '2'"), "{OUTLINE}");
     }
 
     /// #338: a `<header>` or `<footer>` in an `<article>`, `<aside>`,

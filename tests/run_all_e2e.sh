@@ -100,7 +100,8 @@ status=$?
 # in it (tree_matrix.py), snapshot and audit_page must name a button, a
 # link or a field, by aria-labelledby, its content or its label, as the
 # browser's accessibility tree does (name_matrix.py), and give a header
-# or a footer its role there (role_matrix.py), audit_page's
+# or a footer its role there (role_matrix.py), and a heading its level,
+# which heading-order compares (heading_matrix.py), audit_page's
 # errors-in-console must count the
 # errors the document a tab gets in each way logged since it was shown,
 # and get_console_logs list each once (document_matrix.py),
@@ -131,6 +132,7 @@ for check in "fuzz_tla.py:top-level await" "ws_matrix.py:WebSocket closes" "targ
     "tree_matrix.py:places of the tree" \
     "name_matrix.py:accessible names" \
     "role_matrix.py:header and footer roles" \
+    "heading_matrix.py:heading levels" \
     "document_matrix.py:current document's errors" \
     "wait_text_matrix.py:wait_for text" \
     "route_type_matrix.py:typed routes" \

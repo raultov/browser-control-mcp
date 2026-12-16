@@ -21,6 +21,17 @@ from a copy of its code: entries describe the differences from that release.
   `make e2e`) checks the role of a header or footer in 22 places against
   the browser's accessibility tree, and a page of articles; 1.11.0 failed
   13 on Chrome and 12 on Firefox.
+- `snapshot`, `audit_page` and `lighthouse_report` (#339): a heading's
+  level is the browser's where it has `:heading()`, which `headingoffset`
+  and `headingreset` change (Firefox 162: an `<h1>` in a
+  `<section headingoffset=1>` is level 2, up to level 9), else its tag's
+  as before (Chrome 158 has neither); `aria-level` still comes first.
+  `heading-order` compares those levels: on Firefox it listed a card's
+  heading under an offset as skipping a level, and missed a skip an
+  offset made. `heading_matrix.py` (new, in `make e2e`): 8 pages checked
+  against Chrome's accessibility tree and Firefox's levels, for
+  `snapshot`, `heading-order` and `lighthouse_report`; 1.11.0 failed 5
+  on Firefox.
 
 ### Fixed
 

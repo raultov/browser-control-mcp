@@ -71,6 +71,7 @@ server only when a sentence of the README is broken too (see the README's
 - at most 50 000 characters (`selector` and `depth` narrow it); a frame at the last level `depth` shows is its `iframe` line alone, not read (#334: `depth: 0` showed its "not readable" line under it)
 - an element hidden by `visibility: hidden` (or `collapse`) gives no line, nor does its text, but a child that is `visibility: visible` is listed, as the browser shows it and its accessibility tree lists it (#335: the whole subtree was left out); what has no box (`display: none`, `hidden`, `content-visibility: hidden`) is left out whole
 - a `<header>` or `<footer>` inside an `<article>`, `<aside>`, `<main>`, `<nav>` or `<section>` (an ancestor element, in the flat tree: a slot it is assigned to, a shadow root's host; not across a frame) is `sectionheader` or `sectionfooter`, the section's, and the page's own are `banner` and `contentinfo`, as both browsers' accessibility trees give them (#338: each card of a page of articles was a `banner`). Where the browsers disagree the snapshot follows one (Chrome 158, Firefox 162): the element counts, not its role, as on Firefox: an ancestor with only an ARIA section role (`role=main`, `article`, `navigation`, `complementary`) does not count, and an `<article role=none>` does (Chrome the other way round); a `<blockquote>` or a `<td>` is no section, and an article that is a shadow root's host, or holds the slot a header is assigned to, counts, as on Chrome (Firefox the other way round). `role_matrix.py`: 22 places and a page of articles; 1.11.0 failed 13 on Chrome and 12 on Firefox
+- a heading's `[level=N]` is its `aria-level`, else for `<h1>`…`<h6>` the level the browser computes where it has `:heading()`, which `headingoffset` and `headingreset` change (Firefox 162: an `<h1>` in a `<section headingoffset=1>` is level 2, and an offset goes up to level 9), else its tag's (Chrome 158, which has neither and whose accessibility tree gives the tag's), else 2; `audit_page`'s `heading-order`, and so `lighthouse_report`'s accessibility score, compares the same levels (#339: on Firefox, a card's `<h1>` under `headingoffset` was listed as skipping a level it did not). `heading_matrix.py`: 8 pages (offsets, nested ones, a reset, a level above 6, `aria-level`, invalid offsets) checked against Chrome's accessibility tree and Firefox's levels; 1.11.0 failed 5 on Firefox
 - the same JavaScript on both browsers
 
 ## save_pdf
@@ -228,7 +229,7 @@ Values that cannot be handed over: An invalid `Date` has no JSON form (`"descrip
 ## audit_page
 
 - `perf` group
-- accessibility (images without alt, fields, buttons and links without a name, `html lang`, heading order, duplicate ids, broken `aria-labelledby`/`aria-describedby`, `tabindex` > 0, targets under 24×24 px too close to another, text contrast under WCAG AA), SEO (title, meta description, viewport, vague link text, uncrawlable links, canonical, `noindex`) and best practices (doctype and quirks mode, HTTPS, mixed content, distorted images, console errors)
+- accessibility (images without alt, fields, buttons and links without a name, `html lang`, heading order (by the levels `snapshot` gives), duplicate ids, broken `aria-labelledby`/`aria-describedby`, `tabindex` > 0, targets under 24×24 px too close to another, text contrast under WCAG AA), SEO (title, meta description, viewport, vague link text, uncrawlable links, canonical, `noindex`) and best practices (doctype and quirks mode, HTTPS, mixed content, distorted images, console errors)
 - the same script on both browsers
 - an element under an `aria-hidden="true"` or `inert` ancestor is not checked, also across a shadow root or a slot (measured on both browsers with images and buttons in the shadow root of such a host, and slotted into such a part of a shadow root)
 - each failing check lists its first 10 elements with a snapshot ref, a selector, its start tag and a detail (the contrast ratio, the size...), then the ids that passed or did not apply
@@ -437,6 +438,13 @@ tree gives it (7 places where the browsers disagree are skipped on one),
 and a page of articles must list one `banner` and one `contentinfo`, for
 `find_in_snapshot` too, and click a button of an article's header by its
 ref (1.11.0 failed 13 on Chrome and 12 on Firefox, #338), and
+`heading_matrix.py`: 8 pages of headings (`headingoffset`, nested
+offsets, `headingreset`, a level above 6, `aria-level`, invalid offsets)
+must have `snapshot` give each heading the browser's level (Chrome's
+accessibility tree, Firefox's computed level), `audit_page`'s
+`heading-order` list exactly the headings that skip one by those levels,
+and `lighthouse_report` fail it exactly then (1.11.0 failed 5 on
+Firefox, #339), and
 `clear_matrix.py`: `get_network_logs` with `clear` and each filter, and
 two clears one after the other (21 cells, on a page of two navigations,
 scripts, a fetch, a socket it closes and one it leaves open), must have
