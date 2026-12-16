@@ -70,6 +70,7 @@ server only when a sentence of the README is broken too (see the README's
 - a listener added with `addEventListener` cannot be seen from the page, so an element with only such a listener and no pointer cursor is a `text:` line without a ref (measured on both browsers): `click_element` it by a CSS selector
 - at most 50 000 characters (`selector` and `depth` narrow it); a frame at the last level `depth` shows is its `iframe` line alone, not read (#334: `depth: 0` showed its "not readable" line under it)
 - an element hidden by `visibility: hidden` (or `collapse`) gives no line, nor does its text, but a child that is `visibility: visible` is listed, as the browser shows it and its accessibility tree lists it (#335: the whole subtree was left out); what has no box (`display: none`, `hidden`, `content-visibility: hidden`) is left out whole
+- a `<header>` or `<footer>` inside an `<article>`, `<aside>`, `<main>`, `<nav>` or `<section>` (an ancestor element, in the flat tree: a slot it is assigned to, a shadow root's host; not across a frame) is `sectionheader` or `sectionfooter`, the section's, and the page's own are `banner` and `contentinfo`, as both browsers' accessibility trees give them (#338: each card of a page of articles was a `banner`). Where the browsers disagree the snapshot follows one (Chrome 158, Firefox 162): the element counts, not its role, as on Firefox: an ancestor with only an ARIA section role (`role=main`, `article`, `navigation`, `complementary`) does not count, and an `<article role=none>` does (Chrome the other way round); a `<blockquote>` or a `<td>` is no section, and an article that is a shadow root's host, or holds the slot a header is assigned to, counts, as on Chrome (Firefox the other way round). `role_matrix.py`: 22 places and a page of articles; 1.11.0 failed 13 on Chrome and 12 on Firefox
 - the same JavaScript on both browsers
 
 ## save_pdf
@@ -429,6 +430,13 @@ document logged since it was shown, and `get_console_logs` list each
 message once, whatever its level, and none a `clear` removed (1.9.0
 failed 5 on each browser, #327; 1.10.0 3 on Chrome and 1 on Firefox,
 #330, #331), and
+`role_matrix.py`: a `<header>` or `<footer>` in 22 places (the page, each
+kind of section, deep in one, an ARIA role, a named region, a shadow root,
+a slot) must have the role in `snapshot` that the browser's accessibility
+tree gives it (7 places where the browsers disagree are skipped on one),
+and a page of articles must list one `banner` and one `contentinfo`, for
+`find_in_snapshot` too, and click a button of an article's header by its
+ref (1.11.0 failed 13 on Chrome and 12 on Firefox, #338), and
 `clear_matrix.py`: `get_network_logs` with `clear` and each filter, and
 two clears one after the other (21 cells, on a page of two navigations,
 scripts, a fetch, a socket it closes and one it leaves open), must have

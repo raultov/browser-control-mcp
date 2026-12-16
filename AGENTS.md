@@ -165,7 +165,9 @@ implements the semantic operations with its own protocol.
   walks it (`textAlternative` in `util/outline.rs`), not read from
   `innerText` (#322, #326). A way of naming adds its cell to
   `tests/differential/name_matrix.py`, whose oracle is the browser's
-  accessibility tree, in the same commit.
+  accessibility tree, in the same commit; a role told by where the
+  element is (a `<header>` in a section, #338) adds its cell to
+  `tests/differential/role_matrix.py`, whose oracle is the same.
 - **The current document is the one shown.** `audit_page` counts the
   errors a document logged since it was shown: on Chrome from when its
   contexts are cleared (a restored page logs before its commit), on

@@ -10,6 +10,18 @@ from a copy of its code: entries describe the differences from that release.
 
 ## [Unreleased]
 
+### Changed
+
+- `snapshot` (#338): a `<header>` or `<footer>` inside an `<article>`,
+  `<aside>`, `<main>`, `<nav>` or `<section>` is `sectionheader` or
+  `sectionfooter`, as both browsers' accessibility trees give it, instead
+  of `banner` or `contentinfo`: a page of articles listed each card's
+  header as a banner of the page. Firefox 162 gives these roles too
+  (bug 1893684), and Chrome 158 does. `role_matrix.py` (new, in
+  `make e2e`) checks the role of a header or footer in 22 places against
+  the browser's accessibility tree, and a page of articles; 1.11.0 failed
+  13 on Chrome and 12 on Firefox.
+
 ### Fixed
 
 - `get_css_styles` (#336, after #332): a rule the page's script added

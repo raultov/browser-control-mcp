@@ -274,6 +274,9 @@ const OUTLINE: &str = r#"const outline = (root, maxDepth, maxChars, maxOptions, 
         TD: 'cell', TH: 'columnheader', OPTION: 'option', IFRAME: 'iframe', FRAME: 'iframe',
         HEADER: 'banner', FOOTER: 'contentinfo', ASIDE: 'complementary', VIDEO: 'video', AUDIO: 'audio' };
     const firstRole = el => (el.getAttribute('role') || '').trim().split(/\s+/)[0];
+    const SECTIONING = new Set(['ARTICLE', 'ASIDE', 'MAIN', 'NAV', 'SECTION']);
+    const sectioned = el => { for (let n = flatParent(el); n; n = flatParent(n)) if (SECTIONING.has(n.tagName)) return true; return false; };
+    const SCOPED = { HEADER: 'sectionheader', FOOTER: 'sectionfooter' };
     const layoutTables = new Map();
     const layoutTable = table => {
         if (!table) return false;
@@ -322,6 +325,7 @@ const OUTLINE: &str = r#"const outline = (root, maxDepth, maxChars, maxOptions, 
         if (tag === 'IMG') return el.getAttribute('alt') === '' ? null : 'img';
         if (tag === 'VIDEO' && decorative(el)) return null;
         if (tag === 'TD' && gridOf(el)) return 'gridcell';
+        if (SCOPED[tag] && sectioned(el)) return SCOPED[tag];
         if (TAGS[tag]) return TAGS[tag];
         if (el.isContentEditable && !(el.parentElement && el.parentElement.isContentEditable)) return 'textbox';
         if (live(el)) return 'generic';
@@ -1011,6 +1015,26 @@ mod tests {
         let stop = frame.find("if (depth >= maxDepth) return;").unwrap();
         assert!(stop < frame.find("foreign.push").unwrap(), "{frame}");
         assert!(stop < frame.find("(another origin: not readable)").unwrap());
+    }
+
+    /// #338: a `<header>` or `<footer>` in an `<article>`, `<aside>`,
+    /// `<main>`, `<nav>` or `<section>` (an ancestor in the flat tree, in
+    /// its own document) is the section's, not the page's banner or
+    /// contentinfo; an explicit role comes first.
+    #[test]
+    fn headers_of_a_section_are_not_the_pages() {
+        let role_of = OUTLINE.split("const roleOf").nth(1).unwrap();
+        let scoped = role_of.find("if (SCOPED[tag] && sectioned(el)) return SCOPED[tag];");
+        let scoped = scoped.unwrap();
+        assert!(scoped < role_of.find("if (TAGS[tag]) return TAGS[tag];").unwrap());
+        assert!(role_of.find("if (explicit) return explicit;").unwrap() < scoped);
+        for needle in [
+            "SECTIONING = new Set(['ARTICLE', 'ASIDE', 'MAIN', 'NAV', 'SECTION'])",
+            "for (let n = flatParent(el); n; n = flatParent(n))",
+            "SCOPED = { HEADER: 'sectionheader', FOOTER: 'sectionfooter' }",
+        ] {
+            assert!(OUTLINE.contains(needle), "{needle}");
+        }
     }
 
     /// #335: an element hidden by its `visibility` alone is walked without
