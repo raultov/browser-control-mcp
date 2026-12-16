@@ -11,6 +11,16 @@ same rules (a shared rule, in either order, identical sheets, an inline
 three) must have every rule named by the sheet that holds it, with the
 URL of the page for a sheet that has none.
 
+Each rule's `line_number` and `column_number` must also be where it is
+written in its sheet's source (the file, or the `<style>` element's text),
+and be left out for a rule that is written nowhere: #336 found Firefox
+giving a rule the page added with `insertRule` the position of the
+sheet's first rule. A rule the page added, moved or changed through the
+CSSOM (`insertRule`, `deleteRule`, its `style`) has none, and neither does
+a constructed sheet's; Firefox does not tell which rules of a sheet the
+page changed are still those of its source, so it gives none for any rule
+of such a sheet (`{"chrome": ..., "firefox": None}`).
+
 Usage (from the repository root):
     python3 -I tests/differential/sheet_matrix.py [--browser chrome|firefox]
         [--bin target/debug/browser-control-mcp] [--only cell]
@@ -33,47 +43,86 @@ from mcp_client import Server  # noqa: E402
 
 RED = ".card { color: red; }"
 DIV = "div { margin: 0px; }"
+MARGIN = ".card { margin: 0px; }"
 ADOPT = ("<script>const sheet = new CSSStyleSheet(); sheet.replaceSync(%s); "
          "document.adoptedStyleSheets = [sheet];</script>" % json.dumps(RED))
+# A sheet whose second rule matches, and a script that changes it
+TWO = ".x { top: 0px; }\n" + MARGIN
+INSERT = "document.styleSheets[0].insertRule(%s, %d)"
+# The position of a rule of a sheet the page changed: Firefox gives none
+CHANGED = {"chrome": (1, 0), "firefox": None}
 
-# Each cell: its sheets (path: text), the page's head, and the rules that
-# match `#t`, each (selector, the path of its sheet, or "page").
+
+def cell(sheets, head, rules, script=""):
+    """A cell: its sheets (path: text), the page's head, the rules that
+    match `#t`, each (selector, the path of its sheet or "page", its
+    position (line, column) or None), and a script the body runs."""
+    return sheets, head, rules, script
+
+
 CELLS = {
-    "one-sheet": ({"/a.css": RED}, "<link rel=stylesheet href=/a.css>", [(".card", "/a.css")]),
-    "two-sheets": ({"/a.css": RED, "/b.css": DIV}, "<link rel=stylesheet href=/a.css><link rel=stylesheet href=/b.css>",
-                   [(".card", "/a.css"), ("div", "/b.css")]),
-    "shared-rule": ({"/a.css": RED, "/b.css": RED + "\n" + DIV},
-                    "<link rel=stylesheet href=/a.css><link rel=stylesheet href=/b.css>",
-                    [(".card", "/a.css"), (".card", "/b.css"), ("div", "/b.css")]),
-    "shared-rule-reversed": ({"/a.css": RED, "/b.css": RED + "\n" + DIV},
-                             "<link rel=stylesheet href=/b.css><link rel=stylesheet href=/a.css>",
-                             [(".card", "/a.css"), (".card", "/b.css"), ("div", "/b.css")]),
-    "identical-sheets": ({"/a.css": RED, "/c.css": RED},
-                         "<link rel=stylesheet href=/a.css><link rel=stylesheet href=/c.css>",
-                         [(".card", "/a.css"), (".card", "/c.css")]),
-    "identical-matches": ({"/a.css": RED + "\n.x { top: 0px; }", "/c.css": RED + "\n.y { top: 0px; }"},
-                          "<link rel=stylesheet href=/c.css><link rel=stylesheet href=/a.css>",
-                          [(".card", "/a.css"), (".card", "/c.css")]),
-    "inline-and-link": ({"/b.css": RED + "\n" + DIV}, "<style>%s</style><link rel=stylesheet href=/b.css>" % RED,
-                        [(".card", "page"), (".card", "/b.css"), ("div", "/b.css")]),
-    "link-and-inline": ({"/a.css": RED}, "<link rel=stylesheet href=/a.css><style>%s\n%s</style>" % (RED, DIV),
-                        [(".card", "/a.css"), (".card", "page"), ("div", "page")]),
-    "import": ({"/a.css": "@import '/i.css';\n" + RED, "/i.css": RED + "\n" + DIV},
-               "<link rel=stylesheet href=/a.css>", [(".card", "/a.css"), (".card", "/i.css"), ("div", "/i.css")]),
-    "constructed": ({"/b.css": RED + "\n" + DIV}, "<link rel=stylesheet href=/b.css>" + ADOPT,
-                    [(".card", "page"), (".card", "/b.css"), ("div", "/b.css")]),
-    "media": ({"/a.css": "@media screen { %s }" % RED, "/b.css": RED + "\n" + DIV},
-              "<link rel=stylesheet href=/a.css><link rel=stylesheet href=/b.css>",
-              [(".card", "/a.css"), (".card", "/b.css"), ("div", "/b.css")]),
-    "same-sheet-twice": ({"/a.css": RED + "\n" + RED}, "<link rel=stylesheet href=/a.css>",
-                         [(".card", "/a.css"), (".card", "/a.css")]),
-    "chain": ({"/a.css": RED, "/b.css": RED + "\n" + DIV, "/c.css": DIV + "\n#t { top: 0px; }"},
-              "<link rel=stylesheet href=/a.css><link rel=stylesheet href=/b.css><link rel=stylesheet href=/c.css>",
-              [(".card", "/a.css"), (".card", "/b.css"), ("div", "/b.css"), ("div", "/c.css"), ("#t", "/c.css")]),
+    "one-sheet": cell({"/a.css": RED}, "<link rel=stylesheet href=/a.css>", [(".card", "/a.css", (0, 0))]),
+    "two-sheets": cell({"/a.css": RED, "/b.css": DIV}, "<link rel=stylesheet href=/a.css><link rel=stylesheet href=/b.css>",
+                       [(".card", "/a.css", (0, 0)), ("div", "/b.css", (0, 0))]),
+    "shared-rule": cell({"/a.css": RED, "/b.css": RED + "\n" + DIV},
+                        "<link rel=stylesheet href=/a.css><link rel=stylesheet href=/b.css>",
+                        [(".card", "/a.css", (0, 0)), (".card", "/b.css", (0, 0)), ("div", "/b.css", (1, 0))]),
+    "shared-rule-reversed": cell({"/a.css": RED, "/b.css": RED + "\n" + DIV},
+                                 "<link rel=stylesheet href=/b.css><link rel=stylesheet href=/a.css>",
+                                 [(".card", "/a.css", (0, 0)), (".card", "/b.css", (0, 0)), ("div", "/b.css", (1, 0))]),
+    "identical-sheets": cell({"/a.css": RED, "/c.css": RED},
+                             "<link rel=stylesheet href=/a.css><link rel=stylesheet href=/c.css>",
+                             [(".card", "/a.css", (0, 0)), (".card", "/c.css", (0, 0))]),
+    "identical-matches": cell({"/a.css": RED + "\n.x { top: 0px; }", "/c.css": RED + "\n.y { top: 0px; }"},
+                              "<link rel=stylesheet href=/c.css><link rel=stylesheet href=/a.css>",
+                              [(".card", "/a.css", (0, 0)), (".card", "/c.css", (0, 0))]),
+    "inline-and-link": cell({"/b.css": RED + "\n" + DIV}, "<style>%s</style><link rel=stylesheet href=/b.css>" % RED,
+                            [(".card", "page", (0, 0)), (".card", "/b.css", (0, 0)), ("div", "/b.css", (1, 0))]),
+    "link-and-inline": cell({"/a.css": RED}, "<link rel=stylesheet href=/a.css><style>%s\n%s</style>" % (RED, DIV),
+                            [(".card", "/a.css", (0, 0)), (".card", "page", (0, 0)), ("div", "page", (1, 0))]),
+    "import": cell({"/a.css": "@import '/i.css';\n" + RED, "/i.css": RED + "\n" + DIV},
+                   "<link rel=stylesheet href=/a.css>",
+                   [(".card", "/a.css", (1, 0)), (".card", "/i.css", (0, 0)), ("div", "/i.css", (1, 0))]),
+    "constructed": cell({"/b.css": RED + "\n" + DIV}, "<link rel=stylesheet href=/b.css>" + ADOPT,
+                        [(".card", "page", None), (".card", "/b.css", (0, 0)), ("div", "/b.css", (1, 0))]),
+    "media": cell({"/a.css": "@media screen { %s }" % RED, "/b.css": RED + "\n" + DIV},
+                  "<link rel=stylesheet href=/a.css><link rel=stylesheet href=/b.css>",
+                  [(".card", "/a.css", (0, 16)), (".card", "/b.css", (0, 0)), ("div", "/b.css", (1, 0))]),
+    "same-sheet-twice": cell({"/a.css": RED + "\n" + RED}, "<link rel=stylesheet href=/a.css>",
+                             [(".card", "/a.css", (0, 0)), (".card", "/a.css", (1, 0))]),
+    "chain": cell({"/a.css": RED, "/b.css": RED + "\n" + DIV, "/c.css": DIV + "\n#t { top: 0px; }"},
+                  "<link rel=stylesheet href=/a.css><link rel=stylesheet href=/b.css><link rel=stylesheet href=/c.css>",
+                  [(".card", "/a.css", (0, 0)), (".card", "/b.css", (0, 0)), ("div", "/b.css", (1, 0)),
+                   ("div", "/c.css", (0, 0)), ("#t", "/c.css", (1, 0))]),
     # A sheet of another origin, which the page cannot read, next to one it can
-    "other-origin": ({"/a.css": RED, "/x.css": RED + "\n" + DIV},
-                     "<link rel=stylesheet href=/a.css><link rel=stylesheet href=OTHER/x.css>",
-                     [(".card", "/a.css"), (".card", "other/x.css"), ("div", "other/x.css")]),
+    "other-origin": cell({"/a.css": RED, "/x.css": RED + "\n" + DIV},
+                         "<link rel=stylesheet href=/a.css><link rel=stylesheet href=OTHER/x.css>",
+                         [(".card", "/a.css", (0, 0)), (".card", "other/x.css", (0, 0)), ("div", "other/x.css", (1, 0))]),
+    # Rules the page's script adds or changes (#336)
+    "inserted": cell({"/a.css": TWO}, "<link rel=stylesheet href=/a.css>",
+                     [(".card", "/a.css", None), (".card", "/a.css", CHANGED)], INSERT % (json.dumps(RED), 0)),
+    "inserted-last": cell({"/a.css": TWO}, "<link rel=stylesheet href=/a.css>",
+                          [(".card", "/a.css", None), (".card", "/a.css", CHANGED)], INSERT % (json.dumps(RED), 2)),
+    "inserted-lines": cell({"/a.css": TWO}, "<link rel=stylesheet href=/a.css>",
+                           [(".card", "/a.css", None), (".card", "/a.css", CHANGED)],
+                           INSERT % (json.dumps("\n\n  .card {\n  color: red; }"), 0)),
+    "inserted-media": cell({"/a.css": TWO}, "<link rel=stylesheet href=/a.css>",
+                           [(".card", "/a.css", None), (".card", "/a.css", CHANGED)],
+                           INSERT % (json.dumps("@media all { %s }" % RED), 0)),
+    "inserted-in-group": cell({"/a.css": ".x { top: 0px; }\n@media screen { %s }" % MARGIN}, "<link rel=stylesheet href=/a.css>",
+                              [(".card", "/a.css", None), (".card", "/a.css", {"chrome": (1, 16), "firefox": None})],
+                              "document.styleSheets[0].cssRules[1].insertRule(%s, 0)" % json.dumps(RED)),
+    "deleted": cell({"/a.css": TWO}, "<link rel=stylesheet href=/a.css>", [(".card", "/a.css", CHANGED)],
+                    "document.styleSheets[0].deleteRule(0)"),
+    "declaration-set": cell({"/a.css": TWO}, "<link rel=stylesheet href=/a.css>", [(".card", "/a.css", None)],
+                            "document.styleSheets[0].cssRules[1].style.color = 'red'"),
+    "inline-inserted": cell({}, "<style>\n%s</style>" % MARGIN, [(".card", "page", None), (".card", "page", None)],
+                            INSERT % (json.dumps(RED), 0)),
+    "inline-text-set": cell({}, "<style>.x { top: 0px; }</style>", [(".card", "page", (1, 0))],
+                            "document.querySelector('style').textContent = %s" % json.dumps("\n" + RED)),
+    "constructed-inserted": cell({}, "", [(".card", "page", None), (".card", "page", None)],
+                                 "const sheet = new CSSStyleSheet(); sheet.replaceSync(%s); sheet.insertRule(%s, 0); "
+                                 "document.adoptedStyleSheets = [sheet];" % (json.dumps("\n" + MARGIN), json.dumps(RED))),
 }
 
 
@@ -89,14 +138,15 @@ def serve():
 
         def do_GET(self):
             cell, _, path = self.path.lstrip("/").partition("/")
-            sheets, head, _ = CELLS.get(cell, ({}, "", []))
+            sheets, head, _, script = CELLS.get(cell, ({}, "", [], ""))
             # Each cell's sheets are under its own path
             if path:
                 body, kind = sheets.get("/" + path), "text/css"
                 body = body and body.replace("@import '/", "@import '/%s/" % cell)
             else:
                 head = head.replace("href=/", "href=/%s/" % cell).replace("href=OTHER/", "href=%s/%s/" % (OTHER["origin"], cell))
-                body, kind = "<!doctype html><html><head>%s</head><body><div id=t class=card>x</div></body></html>" % head, "text/html"
+                body, kind = ("<!doctype html><html><head>%s</head><body><div id=t class=card>x</div><script>%s</script></body></html>"
+                              % (head, script)), "text/html"
             if body is None:
                 self.send_response(404)
                 self.end_headers()
@@ -113,16 +163,17 @@ def serve():
     return httpd
 
 
-def run_cell(server, base, cell):
-    wanted = CELLS[cell][2]
+def run_cell(server, base, cell, browser):
+    wanted = [(selector, sheet, position.get(browser) if isinstance(position, dict) else position)
+              for selector, sheet, position in CELLS[cell][2]]
     page = "%s/%s" % (base, cell)
     server.call("navigate", {"url": page})
     reply = server.call("get_css_styles", {"selector": "#t"})
     if reply.is_error:
         return False, reply.short(160)
     styles = json.loads(reply.text[reply.text.index("{"):])
-    named = [(r.get("selector"), r.get("stylesheet", "")) for r in styles.get("matched", [])
-             if r.get("origin") not in ("user-agent", "inline")]
+    named = [(r.get("selector"), r.get("stylesheet", ""), r.get("line_number"), r.get("column_number"))
+             for r in styles.get("matched", []) if r.get("origin") not in ("user-agent", "inline-style")]
     other = "%s/%s/" % (OTHER["origin"], cell)
 
     def short(url):
@@ -132,9 +183,12 @@ def run_cell(server, base, cell):
             return url[len(page):]
         return "other/" + url[len(other):] if url.startswith(other) else url
 
-    shown = Counter((selector, short(url)) for selector, url in named)
+    def position(line, column):
+        return None if line is None and column is None else (line, column)
+
+    shown = Counter((selector, short(url), position(line, column)) for selector, url, line, column in named)
     ok = shown == Counter(wanted)
-    return ok, "named %s" % sorted(shown.elements())
+    return ok, "named %s, wanted %s" % (sorted(shown.elements(), key=str), sorted(wanted, key=str))
 
 
 def main():
@@ -157,7 +211,7 @@ def main():
                 continue
             count += 1
             try:
-                ok, detail = run_cell(server, base, cell)
+                ok, detail = run_cell(server, base, cell, args.browser)
             except Exception as error:  # a cell that cannot run is a failure
                 ok, detail = False, str(error)[:220]
             failures += not ok

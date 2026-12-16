@@ -8,6 +8,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 `browser-control-mcp` is the successor of `chrome-debug-mcp` 1.5.6 and starts
 from a copy of its code: entries describe the differences from that release.
 
+## [Unreleased]
+
+### Fixed
+
+- `get_css_styles` (#336, after #332): a rule the page's script added
+  with `insertRule` had, on Firefox, the position of where its own text
+  was parsed (`line_number: 0, column_number: 0`, where the sheet's first
+  rule is written), and Chrome placed a constructed sheet's rules, and
+  those of an inline `<style>` the page changed, in a text of its own. A
+  rule written in no source now has no position on either browser. As
+  Firefox does not say which rules of a sheet the page changed are still
+  those of its source, it gives none to any rule of such a sheet.
+  `sheet_matrix.py` checks each rule's position too and has 10 more cells
+  (rules inserted, deleted and set, in a `<link>`ed sheet, a group rule,
+  an inline `<style>` and a constructed sheet): 24 cells; 1.11.0 failed 3
+  on Chrome and 10 on Firefox.
+
 ## [1.11.0] - 2026-12-15
 
 The issues filed against 1.10.0 (#329 to #335), most of them the next of

@@ -13,7 +13,7 @@ use rust_mcp_sdk::{
     schema::{CallToolError, CallToolRequestParams, CallToolResult},
 };
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// Rules listed by default (matched, pseudo-element and inherited ones).
 pub(crate) const DEFAULT_MAX_RULES: usize = 30;
@@ -45,7 +45,8 @@ pub(crate) struct CssRule {
     pub(crate) origin: String,
     /// The stylesheet's URL (the page's for an inline `<style>`).
     pub(crate) stylesheet: Option<String>,
-    /// 0-based, in its stylesheet (for an inline `<style>`, from its text).
+    /// 0-based, where it is written in its stylesheet (for an inline
+    /// `<style>`, in its text); none for a rule written nowhere (#336).
     pub(crate) line: Option<u32>,
     pub(crate) column: Option<u32>,
     /// The at-rules around it (`@media (min-width: 100px)`...).
@@ -447,14 +448,29 @@ fn bounded(value: &str) -> String {
     crate::util::text::capped(value, VALUE_MAX_CHARS)
 }
 
+/// The stylesheets of a Chrome page, by id, as `CSS.styleSheetAdded`
+/// announces them.
+#[derive(Debug, Default)]
+pub(crate) struct ChromeSheets {
+    /// The URL of each sheet.
+    pub(crate) urls: HashMap<String, String>,
+    /// The sheets whose rules Chrome places in a text of its own rather
+    /// than their source: a constructed sheet (its rules serialized), and
+    /// an inline `<style>` the page changed through the CSSOM (its text
+    /// with the change made in it), whose rules then have no position
+    /// (#336, `sheet_matrix.py`). A `<link>`ed sheet keeps its source,
+    /// and Chrome gives no range to the rules the page added or changed.
+    pub(crate) unsourced: HashSet<String>,
+}
+
 /// The styles of a Chrome `CSS.getMatchedStylesForNode` reply (`matched`)
-/// and `CSS.getComputedStyleForNode` reply (`computed`), the stylesheets'
-/// URLs by id from `CSS.styleSheetAdded` (`sheets`).
+/// and `CSS.getComputedStyleForNode` reply (`computed`), the stylesheets
+/// from `CSS.styleSheetAdded` (`sheets`).
 pub(crate) fn from_chrome(
     element: &str,
     matched: &Value,
     computed: &Value,
-    sheets: &HashMap<String, String>,
+    sheets: &ChromeSheets,
 ) -> CssStyles {
     let inherited = matched["inherited"].as_array().into_iter().flatten();
     CssStyles {
@@ -472,7 +488,7 @@ pub(crate) fn from_chrome(
 /// The rules of `holder` (the element, or an ancestor), highest priority
 /// first: its `style` attribute, then its matched rules from the last
 /// (Chrome lists them by ascending priority).
-fn chrome_rules(holder: &Value, sheets: &HashMap<String, String>) -> Vec<CssRule> {
+fn chrome_rules(holder: &Value, sheets: &ChromeSheets) -> Vec<CssRule> {
     let inline = holder.get("inlineStyle").and_then(chrome_inline);
     let matches = holder["matchedCSSRules"].as_array().into_iter().flatten();
     let matched = matches
@@ -482,10 +498,7 @@ fn chrome_rules(holder: &Value, sheets: &HashMap<String, String>) -> Vec<CssRule
 }
 
 /// The rules of each pseudo-element (`::before`...), highest priority first.
-fn chrome_pseudo_elements(
-    matched: &Value,
-    sheets: &HashMap<String, String>,
-) -> Vec<(String, Vec<CssRule>)> {
+fn chrome_pseudo_elements(matched: &Value, sheets: &ChromeSheets) -> Vec<(String, Vec<CssRule>)> {
     let pseudo = matched["pseudoElements"].as_array().into_iter().flatten();
     pseudo
         .map(|p| {
@@ -522,10 +535,15 @@ fn chrome_inline(style: &Value) -> Option<CssRule> {
 }
 
 /// A Chrome `CSSRule`.
-fn chrome_rule(rule: &Value, sheets: &HashMap<String, String>) -> Option<CssRule> {
+fn chrome_rule(rule: &Value, sheets: &ChromeSheets) -> Option<CssRule> {
     let selector = rule["selectorList"]["text"].as_str()?.to_string();
+    let id = rule["styleSheetId"].as_str();
+    let sourced = id.is_none_or(|id| !sheets.unsourced.contains(id));
     let range = &rule["selectorList"]["selectors"][0]["range"];
-    let number = |key: &str| range[key].as_u64().and_then(|n| u32::try_from(n).ok());
+    let number = |key: &str| {
+        let at = range[key].as_u64().filter(|_| sourced);
+        at.and_then(|n| u32::try_from(n).ok())
+    };
     let origin = match rule["origin"].as_str().unwrap_or_default() {
         "regular" => "author",
         other => other,
@@ -547,10 +565,7 @@ fn chrome_rule(rule: &Value, sheets: &HashMap<String, String>) -> Option<CssRule
             })
         }));
     }
-    let sheet = rule["styleSheetId"]
-        .as_str()
-        .and_then(|id| sheets.get(id))
-        .cloned();
+    let sheet = id.and_then(|id| sheets.urls.get(id)).cloned();
     Some(CssRule {
         selector,
         origin: origin.to_string(),
@@ -663,10 +678,15 @@ fn firefox_rule(rule: &Value, sheets: &Sheets) -> Option<CssRule> {
         return None;
     }
     let declarations = firefox_declarations(rule)?;
+    // A rule the page added through the CSSOM has the position of where
+    // its own text was parsed: Firefox does not say which rules of a sheet
+    // the page changed are still those of its source, but says the sheet
+    // was changed (its rules' text cannot be set), as a constructed one
+    // (#336, `sheet_matrix.py`).
+    let sourced = rule["traits"]["canSetRuleText"].as_bool() != Some(false);
     let number = |key: &str| {
-        rule[key]
-            .as_u64()
-            .and_then(|n| u32::try_from(n).ok())
+        let at = rule[key].as_u64().filter(|_| sourced);
+        at.and_then(|n| u32::try_from(n).ok())
             .map(|n| n.saturating_sub(1))
     };
     let element_style = rule["type"].as_u64() == Some(100);
@@ -1029,7 +1049,8 @@ async fn chrome_read(target: &CdpTarget, object: &str) -> Result<CssStyles, Stri
     if !constructed.is_empty()
         && let Some(url) = document_url(target, object).await
     {
-        sheets.extend(constructed.into_iter().map(|id| (id, url.clone())));
+        let named = constructed.into_iter().map(|id| (id, url.clone()));
+        sheets.urls.extend(named);
     }
     let matched = command(target, "CSS.getMatchedStylesForNode", node.clone()).await?;
     let computed = command(target, "CSS.getComputedStyleForNode", node).await?;
@@ -1069,14 +1090,15 @@ fn chrome_label(node: &Value) -> String {
 }
 
 /// The stylesheets `CSS.styleSheetAdded` announces: the URL of each by
-/// id, and the ids of the constructed ones, which have none (Chrome gives
-/// an inline `<style>` its document's URL).
+/// id (Chrome gives an inline `<style>` its document's URL), those placed
+/// in no source (see [`ChromeSheets`]), and the ids of the constructed
+/// ones, which have no URL.
 async fn stylesheet_urls(
     events: &mut cdp_browser_lite::EventFilter,
-) -> (HashMap<String, String>, Vec<String>) {
+) -> (ChromeSheets, Vec<String>) {
     use tokio_stream::StreamExt;
     let deadline = tokio::time::Instant::now() + SHEETS_MAX;
-    let (mut sheets, mut constructed) = (HashMap::new(), Vec::new());
+    let (mut sheets, mut constructed) = (ChromeSheets::default(), Vec::new());
     while tokio::time::Instant::now() < deadline {
         let Ok(Some(event)) = tokio::time::timeout(SHEETS_QUIET, events.next()).await else {
             break;
@@ -1089,10 +1111,15 @@ async fn stylesheet_urls(
         let Some(id) = header["styleSheetId"].as_str() else {
             continue;
         };
+        if header["isConstructed"] == true
+            || (header["isInline"] == true && header["isMutable"] == true)
+        {
+            sheets.unsourced.insert(id.to_string());
+        }
         let url = header["sourceURL"].as_str().filter(|url| !url.is_empty());
         match url {
             Some(url) => {
-                sheets.insert(id.to_string(), url.to_string());
+                sheets.urls.insert(id.to_string(), url.to_string());
             }
             None if header["isConstructed"] == true => constructed.push(id.to_string()),
             None => {}
@@ -1544,6 +1571,79 @@ mod tests {
         })
     }
 
+    /// The sheet `s1` of `http://a/page.html`, and the `unsourced` ids.
+    fn chrome_sheets(unsourced: &[&str]) -> ChromeSheets {
+        ChromeSheets {
+            urls: HashMap::from([("s1".to_string(), "http://a/page.html".to_string())]),
+            unsourced: unsourced.iter().map(|id| id.to_string()).collect(),
+        }
+    }
+
+    /// #336 (Chrome): the rules of a sheet Chrome places in a text of its
+    /// own (a constructed sheet, an inline `<style>` the page changed) have
+    /// no position, and keep their sheet.
+    #[test]
+    fn chrome_rules_of_an_unsourced_sheet_have_no_position() {
+        // Given the rules of the sheet s1, placed in no source
+        let sheets = chrome_sheets(&["s1"]);
+        // When they are read
+        let styles = from_chrome("p#inner", &chrome_matched(), &json!({}), &sheets);
+        // Then none has a position, and each names its sheet
+        let media = &styles.matched[1];
+        assert_eq!((media.line, media.column), (None, None));
+        assert_eq!(media.stylesheet.as_deref(), Some("http://a/page.html"));
+        assert!(styles.matched.iter().all(|r| r.line.is_none()));
+    }
+
+    /// #336 (Chrome): `CSS.styleSheetAdded` tells the sheets placed in no
+    /// source: a constructed one, and an inline `<style>` once mutable (the
+    /// page changed it through the CSSOM); not an inline one unchanged,
+    /// nor a `<link>`ed one, changed or not.
+    #[tokio::test]
+    async fn chrome_sheets_in_no_source_are_told_by_their_header() {
+        // Given a sheet of each kind announced
+        let header = |id: &str, extra: Value| {
+            let mut header = json!({"styleSheetId": id, "sourceURL": "http://a/x.css"});
+            for (key, value) in extra.as_object().into_iter().flatten() {
+                header[key] = value.clone();
+            }
+            json!({"header": header})
+        };
+        let announced = vec![
+            header(
+                "constructed",
+                json!({"isConstructed": true, "isMutable": true, "sourceURL": ""}),
+            ),
+            header(
+                "inline-changed",
+                json!({"isInline": true, "isMutable": true}),
+            ),
+            header("inline", json!({"isInline": true, "isMutable": false})),
+            header(
+                "link-changed",
+                json!({"isInline": false, "isMutable": true}),
+            ),
+        ];
+        let (sender, receiver) = tokio::sync::broadcast::channel(8);
+        let mut events = cdp_browser_lite::EventFilter::new(receiver, "CSS");
+        for params in announced {
+            let event = cdp_browser_lite::WsResponse {
+                method: Some("CSS.styleSheetAdded".into()),
+                params: Some(params),
+                ..Default::default()
+            };
+            sender.send(event).unwrap();
+        }
+        // When they are read
+        let (sheets, constructed) = stylesheet_urls(&mut events).await;
+        // Then the constructed one and the changed inline one are in no source
+        let mut unsourced: Vec<&String> = sheets.unsourced.iter().collect();
+        unsourced.sort();
+        assert_eq!(unsourced, ["constructed", "inline-changed"]);
+        assert_eq!(constructed, ["constructed"]);
+        assert_eq!(sheets.urls.len(), 3);
+    }
+
     /// ISSUE-59 (Chrome): rules in priority order (the `style` attribute,
     /// then the matched rules from the last), only the declared
     /// properties (not Chrome's longhands), their stylesheet's URL and
@@ -1552,8 +1652,7 @@ mod tests {
     fn chrome_styles_are_read() {
         let matched = chrome_matched();
         let computed = json!({"computedStyle": [{"name": "color", "value": "rgb(0, 128, 0)"}]});
-        let sheets = HashMap::from([("s1".to_string(), "http://a/page.html".to_string())]);
-        let styles = from_chrome("p#inner", &matched, &computed, &sheets);
+        let styles = from_chrome("p#inner", &matched, &computed, &chrome_sheets(&[]));
         let selectors: Vec<&str> = styles.matched.iter().map(|r| r.selector.as_str()).collect();
         assert_eq!(
             selectors,
@@ -1582,8 +1681,7 @@ mod tests {
     #[test]
     fn chrome_declarations_are_marked() {
         let computed = json!({"computedStyle": [{"name": "color", "value": "rgb(0, 128, 0)"}]});
-        let sheets = HashMap::from([("s1".to_string(), "http://a/page.html".to_string())]);
-        let styles = from_chrome("p#inner", &chrome_matched(), &computed, &sheets);
+        let styles = from_chrome("p#inner", &chrome_matched(), &computed, &chrome_sheets(&[]));
         assert!(styles.matched[2].declarations[0].invalid);
         let important = &styles.matched[3].declarations[0];
         assert_eq!(
@@ -1854,7 +1952,7 @@ mod tests {
         let rule = json!({"selectorList": {"text": ".btn", "selectors": [{"text": ".btn"}]}, "origin": "regular",
             "containerQueries": [{"text": "(min-width: 100px)", "name": "box"}, {"text": "(width > 1px)"}],
             "style": {"cssProperties": []}});
-        let rule = chrome_rule(&rule, &HashMap::new()).unwrap();
+        let rule = chrome_rule(&rule, &ChromeSheets::default()).unwrap();
         assert_eq!(
             rule.at_rules,
             [
@@ -1990,6 +2088,34 @@ mod tests {
         assert_eq!(scoped, Some(vec!["@media print".to_string()]));
         assert_eq!(nested, Some(Vec::new()));
         assert_eq!(starting, None);
+    }
+
+    /// #336 (Firefox): a rule of a sheet the page changed through the CSSOM
+    /// (its text cannot be set: Firefox gives a rule the page added the
+    /// position of where its own text was parsed) has no position; one of
+    /// a sheet unchanged, or of a Firefox that does not say, keeps it.
+    #[test]
+    fn firefox_rules_of_a_changed_sheet_have_no_position() {
+        // Given a rule whose sheet was changed, one whose was not, and one
+        // without the trait
+        let rule = |traits: Value| {
+            json!({"type": 1, "selectors": [".card"], "line": 2, "column": 3, "href": null,
+                "ancestorData": [], "declarations": [], "traits": traits})
+        };
+        let sheets = page_sheets("http://a/");
+        let position = |traits: Value| {
+            let read = firefox_rule(&rule(traits), &sheets).unwrap();
+            (read.line, read.column, read.stylesheet)
+        };
+        // When they are read
+        let changed = position(json!({"canSetRuleText": false}));
+        let unchanged = position(json!({"canSetRuleText": true}));
+        let unsaid = position(Value::Null);
+        // Then only the changed sheet's rule has no position
+        let page = Some("http://a/".to_string());
+        assert_eq!(changed, (None, None, page.clone()));
+        assert_eq!(unchanged, (Some(1), Some(2), page.clone()));
+        assert_eq!(unsaid, (Some(1), Some(2), page));
     }
 
     /// ISSUE-59 (Firefox): the entries of `getApplied` in their order, the
