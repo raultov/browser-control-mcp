@@ -8,6 +8,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 `browser-control-mcp` is the successor of `chrome-debug-mcp` 1.5.6 and starts
 from a copy of its code: entries describe the differences from that release.
 
+## [1.12.1] - 2026-12-16
+
+1.12.0's code, released with the fix for the repository's two code
+scanning alerts, which were in a test script. No change in behaviour from
+1.12.0.
+
+### Development
+
+- The page server of `tests/differential/cookie_matrix.py` names the
+  cookie itself (`c<n>`, from the cell's number in the URL) instead of
+  writing the query's `name` into the `Set-Cookie` header, where a line
+  break split the header (CodeQL `py/http-response-splitting` and
+  `py/cookie-injection`). The server listens on `127.0.0.1` only while
+  the matrix runs, and is not part of the crate.
+
 ## [1.12.0] - 2026-12-16
 
 The issues filed against 1.11.0 (#336 to #340): two fixes and three
