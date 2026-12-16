@@ -10,6 +10,21 @@ from a copy of its code: entries describe the differences from that release.
 
 ## [Unreleased]
 
+### Added
+
+- `open_tab` `background: true` (#340): opens a tab behind the one shown,
+  and leaves the tab the tools act on and the one the browser shows as
+  they were (an agent opening a page to compare used to call `switch_tab`
+  after, and Chrome had hidden its tab meanwhile). The reply's `active`
+  says whether the new tab is the active one: it is when no tab was. On
+  Chrome its page is hidden, as any tab in the background.
+  `background_matrix.py` runs each input action on a tab opened so and
+  checks the tabs active and shown, the page's visibility, the history,
+  and a session with no tab; `pipelined_matrix.py` opens such tabs at
+  once. To keep the default tool list within its budget (now 19 593
+  bytes), `close_tab`'s, `switch_tab`'s and `get_network_logs`'
+  descriptions leave to their parameters what those already say.
+
 ### Changed
 
 - `snapshot` (#338): a `<header>` or `<footer>` inside an `<article>`,

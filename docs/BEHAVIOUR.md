@@ -579,7 +579,23 @@ so the watch of the page settling reads the page from the server rather
 than waiting with the page's own timer: an action there answers about as
 fast as in front, 60 to 80 ms when nothing reacts (`background_matrix.py`,
 Chrome 158 and Firefox 162: each action on a new tab in the background,
-and one after another on a tab 3 s there, within 600 ms; 1.7.0 took 1 s
+also one `open_tab` opened there, and one after another on a tab 3 s
+there, within 600 ms; 1.7.0 took 1 s
 for each on Firefox, and on Chrome 1 s for a click, up to 2 s for a hover
 and 3.4 s for a drag).
+
+`open_tab` with `background: true` opens a tab behind the one shown
+(Chrome `Target.createTarget`, Firefox `browsingContext.create`, each with
+`background`) and leaves alone both the tab the tools act on and the one
+the browser shows, also when they differ (`switch_tab` with `activate:
+false`): the page shown gets no `visibilitychange`, and the new page
+loads hidden, which the reply's `active: false` says (#340). It is never
+the instance's start tab, which is the one shown. With no tab active (the
+last one closed), the new tab is the active one, `active: true`. Its
+history holds its page alone, as for a tab in front: measured on Chrome
+158 and Firefox 162, `history.length` is 1, 'back' finds no page before
+it, and an entry the page pushed while it loaded goes back to its first
+page. `background_matrix.py` runs each input action on a tab opened so
+(`behind/`) and holds these (`open/`), and `pipelined_matrix.py` tabs
+opened so at once: on both browsers.
 

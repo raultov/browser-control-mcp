@@ -6,7 +6,7 @@ use rust_mcp_sdk::{
 
 #[macros::mcp_tool(
     name = "switch_tab",
-    description = "Makes a tab the target of the tools that omit tab_id, and brings it to the foreground unless 'activate' is false.",
+    description = "Makes a tab the target of the tools that omit tab_id, and brings it to the foreground.",
     destructive_hint = false
 )]
 #[derive(Debug, ::serde::Deserialize, ::serde::Serialize, macros::JsonSchema)]

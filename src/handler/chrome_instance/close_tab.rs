@@ -6,7 +6,7 @@ use rust_mcp_sdk::{
 
 #[macros::mcp_tool(
     name = "close_tab",
-    description = "Closes a tab (default: the active one); the most recently active tab becomes the active one."
+    description = "Closes a tab; the most recently active tab becomes the active one."
 )]
 #[derive(Debug, ::serde::Deserialize, ::serde::Serialize, macros::JsonSchema)]
 pub struct CloseTabTool {

@@ -162,6 +162,22 @@ def tabs(server, browser, site):
     return gone and back, "left %s, active %s" % (left, after["active_tab_id"])
 
 
+def tabs_background(server, browser, site):
+    """Tabs opened at once in the background are distinct and listed, and
+    the tab active before stays active (#340)."""
+    active = json.loads(server.call("list_tabs", {}).text)["active_tab_id"]
+    opened = at_once(server, [("open_tab", {"url": site.url("/basic.html"), "background": True})
+                              for _ in range(BATCH - 1)])
+    if failed(opened):
+        return False, "; ".join(failed(opened))
+    ids = [json.loads(r.text[r.text.index("{"):])["tab_id"] for r in opened]
+    listed = json.loads(server.call("list_tabs", {}).text)
+    tabs_listed = [t["tab_id"] for t in listed["tabs"]]
+    at_once(server, [("close_tab", {"tab_id": i}) for i in ids])
+    ok = len(set(ids)) == len(ids) and set(ids) <= set(tabs_listed) and listed["active_tab_id"] == active
+    return ok, "opened %s, listed %s, active %s (was %s)" % (ids, tabs_listed, listed["active_tab_id"], active)
+
+
 def close_same_tab(server, browser, site):
     """close_tab calls sent at once for one tab close it once: one says
     so, the others fail (#274: on Chrome two or three reported closing it,
@@ -252,6 +268,7 @@ CASES = {
     "offline-throttling": offline_and_throttling,
     "routes": routes,
     "tabs": tabs,
+    "tabs-background": tabs_background,
     "close-same-tab": close_same_tab,
     "cookies": cookies,
     "input-actions": input_actions,

@@ -1236,27 +1236,7 @@ pub(crate) async fn open_tab(params: CallToolRequestParams, handler: &McpHandler
     crate::handler::navigation::checked_url(&url).map_err(CallToolError::from_message)?;
     check_local(handler, &url)?;
     let session = handler.firefox(args.instance_id.as_deref()).await?;
-    let browser = session.browser().await?;
-    // Checked before creating the page; a page that still fails to
-    // register is closed, so none is left open without a tab id.
-    read(&session.tabs)
-        .check_new(args.label.as_deref())
-        .map_err(CallToolError::from_message)?;
-    // Created blank and registered before navigating (as on Chrome), so the
-    // page's first events reach its buffers.
-    let tab = blank_tab(&session, &browser).await?;
-    let context = tab.context_id().to_string();
-    let registered = write(&session.tabs).register(tab.clone(), args.label.clone(), &url);
-    let tab_id = match registered {
-        Ok(id) => id,
-        Err(e) => {
-            let _ = tab.close().await;
-            return Err(CallToolError::from_message(e));
-        }
-    };
-    // The browser shows the new tab: it becomes the tab the tools act on.
-    write(&session.tabs).activate(&tab_id);
-    super::session::front_active(&session.tabs).await;
+    let (tab_id, tab) = registered_tab(&session, &args, &url).await?;
     // Watched before it loads anything, so the first WebSocket frames count.
     if let Ok((_, entry)) = session.tab(Some(&tab_id)).await {
         super::debugger::watch_session_tab(&session, &tab_id, &entry).await;
@@ -1277,8 +1257,71 @@ pub(crate) async fn open_tab(params: CallToolRequestParams, handler: &McpHandler
                 .url
         }
     };
-    let reply = json!({"tab_id": tab_id, "target_id": context, "url": url, "label": args.label});
+    let active = read(&session.tabs).active.as_deref() == Some(tab_id.as_str());
+    let reply = args.reply((&tab_id, tab.context_id()), &url, active);
     Ok(text(reply.to_string()))
+}
+
+/// The blank tab `open_tab` loads `url` in, registered (its id and tab):
+/// created blank and registered before navigating (as on Chrome), so the
+/// page's first events reach its buffers; made the active tab, in front,
+/// unless asked for in the background while a tab is active, behind it
+/// (#340). The label is checked before the page is created, and a page
+/// that still fails to register is closed, so none is left open without a
+/// tab id.
+async fn registered_tab(
+    session: &FirefoxSession,
+    args: &open_tab::OpenTabTool,
+    url: &str,
+) -> Result<(String, bidi_browser_lite::Tab), CallToolError> {
+    let browser = session.browser().await?;
+    read(&session.tabs)
+        .check_new(args.label.as_deref())
+        .map_err(CallToolError::from_message)?;
+    let behind = args.background == Some(true) && read(&session.tabs).active.is_some();
+    let tab = match behind {
+        true => background_tab(&browser).await?,
+        false => blank_tab(session, &browser).await?,
+    };
+    let registered = write(&session.tabs).register(tab.clone(), args.label.clone(), url);
+    let tab_id = match registered {
+        Ok(id) => id,
+        Err(e) => {
+            let _ = tab.close().await;
+            return Err(CallToolError::from_message(e));
+        }
+    };
+    // The browser shows the new tab: it becomes the tab the tools act on.
+    if !behind {
+        write(&session.tabs).activate(&tab_id);
+        super::session::front_active(&session.tabs).await;
+    }
+    Ok((tab_id, tab))
+}
+
+/// A blank tab Firefox opens behind the one it shows
+/// (`browsingContext.create` with `background`, which the lifecycle
+/// crate's `new_tab` does not send) (#340).
+async fn background_tab(
+    browser: &bidi_browser_lite::Browser,
+) -> Result<bidi_browser_lite::Tab, CallToolError> {
+    let client = browser
+        .client()
+        .await
+        .map_err(|e| CallToolError::from(super::lifecycle_error(e)))?;
+    let create = json!({"type": "tab", "background": true});
+    let created = client
+        .send_raw_command("browsingContext.create", create)
+        .await
+        .map_err(|e| CallToolError::from_message(format!("Firefox could not open a tab: {e}")))?;
+    let context = created.result.as_ref().and_then(|r| r["context"].as_str());
+    let context = context.ok_or_else(|| {
+        CallToolError::from_message("Firefox opened a tab without naming its context")
+    })?;
+    browser
+        .attach_tab(context)
+        .await
+        .map_err(|e| super::lifecycle_error(e).into())
 }
 
 /// The instance's start tab, if still untouched: the only tab, open when
@@ -2063,6 +2106,38 @@ mod tests {
         );
         assert_eq!(reply["tab_id"], "tab-2");
         assert_eq!(mock.bidi().count("browsingContext.create"), 1);
+        ts::stop(&handler).await;
+    }
+
+    /// #340 (Firefox): a tab asked for in the background is created behind
+    /// the one shown (`browsingContext.create` with `background`), never
+    /// the start tab, and neither made active nor brought to the front.
+    #[tokio::test]
+    async fn open_tab_in_the_background_leaves_the_active_tab() {
+        // Given a Firefox whose start tab is the active one
+        let mock = MockFirefox::start(false).await.unwrap();
+        mock.bidi().respond_with(
+            "browsingContext.getTree",
+            |_| json!({"contexts": [{"context": "ctx-0", "url": "about:blank", "children": null}]}),
+        );
+        let handler = ts::handler(&mock);
+        let session = handler.firefox(None).await.unwrap();
+        session.browser().await.unwrap();
+        let activated = mock.bidi().count("browsingContext.activate");
+        // When open_tab opens a tab in the background
+        let args = json!({"background": true});
+        let reply = ts::json_of(&open_tab(call("open_tab", args), &handler).await.unwrap());
+        // Then a tab is created in the background, the start tab stays
+        // active, nothing is brought to the front, and the reply says so
+        let created = mock.bidi().commands_named("browsingContext.create");
+        assert_eq!(
+            created[0].params,
+            json!({"type": "tab", "background": true})
+        );
+        assert_eq!(reply["tab_id"], "tab-2");
+        assert_eq!(reply["active"], false);
+        assert_eq!(read(&session.tabs).active.as_deref(), Some("tab-1"));
+        assert_eq!(mock.bidi().count("browsingContext.activate"), activated);
         ts::stop(&handler).await;
     }
 

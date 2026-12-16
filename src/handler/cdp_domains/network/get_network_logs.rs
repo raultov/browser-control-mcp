@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 #[macros::mcp_tool(
     name = "get_network_logs",
-    description = "Lists the tab's requests over its last 3 navigations, oldest first, one line each (id, method, URL, status, type), and its WebSocket frames and closes. request_id gives one request's headers and bodies. Request bodies and credential headers are redacted unless include_sensitive_headers."
+    description = "Lists the tab's requests over its last 3 navigations, oldest first, one line each (id, method, URL, status, type), and its WebSocket frames and closes. request_id gives one request's headers and bodies."
 )]
 #[derive(Debug, ::serde::Deserialize, ::serde::Serialize, macros::JsonSchema)]
 pub struct GetNetworkLogsTool {
@@ -37,7 +37,7 @@ pub struct GetNetworkLogsTool {
     #[serde(default)]
     pub ws_content_filter: Option<String>,
 
-    /// Every request's headers and bodies, as JSON. Default: false (one line each).
+    /// Every request's headers and bodies, as JSON. Default: false.
     #[serde(default)]
     pub include_details: Option<bool>,
 

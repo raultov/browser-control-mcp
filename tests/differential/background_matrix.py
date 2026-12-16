@@ -16,6 +16,16 @@ and on Chrome 1 s for a click and up to 2 s for a hover (a mouse move
 waits for the page's next frame). The `later/` cells act one after
 another on one tab 3 s in the background, each within 600 ms.
 
+`open_tab` with `background: true` opens a tab behind the shown one
+(#340): the `behind/` cells run each action on a tab opened so, and the
+`open/` cells check that the tab active before stays active and shown
+(its page sees no visibility change) while the new one loads hidden and
+answers by its tab_id, also when the active tab is not the one shown
+(`switch_tab` with `activate: false`); that with no tab left the new tab
+is the active one; and that its history holds its page alone ('back'
+finds no page before it, and reaches an entry the page pushed while it
+loaded, #116).
+
 Usage (from the repository root):
     python3 -I tests/differential/background_matrix.py [--browser chrome|firefox]
         [--bin target/debug/browser-control-mcp] [--only cell]
@@ -47,6 +57,9 @@ body { margin: 0 } #b, #s, #t { position: absolute; width: 100px; height: 40px }
 const note = e => seen.push(e.type + ':' + (e.target.id || e.target.tagName));
 for (const k of ['mouseover', 'click', 'keydown', 'input', 'dragstart', 'drop', 'mouseup']) addEventListener(k, note, true);
 document.getElementById('t').addEventListener('dragover', e => e.preventDefault());
+window.shown = [];
+document.addEventListener('visibilitychange', () => shown.push(document.visibilityState));
+if (location.search === '?push') history.pushState({}, '', '?pushed');
 </script></body></html>"""
 
 # Each cell: the tool, its arguments, and what the page must have seen.
@@ -111,9 +124,13 @@ def act(server, back, front, tool, args, wanted, limit):
     return ok, detail
 
 
-def run_cell(server, base, tool, args, wanted):
-    back = tab_of(server.call("open_tab", {"url": base + "/page.html"}))
-    front = tab_of(server.call("open_tab", {"url": base + "/page.html?front"}))
+def run_cell(server, base, tool, args, wanted, behind=False):
+    if behind:
+        front = tab_of(server.call("open_tab", {"url": base + "/page.html?front"}))
+        back = tab_of(server.call("open_tab", {"url": base + "/page.html", "background": True}))
+    else:
+        back = tab_of(server.call("open_tab", {"url": base + "/page.html"}))
+        front = tab_of(server.call("open_tab", {"url": base + "/page.html?front"}))
     try:
         time.sleep(0.3)
         return act(server, back, front, tool, args, wanted, LIMIT_MS)
@@ -139,6 +156,78 @@ def run_later(server, base, cells, report):
     finally:
         server.call("close_tab", {"tab_id": back})
         server.call("close_tab", {"tab_id": front})
+
+
+def active_tab(server):
+    return json.loads(server.call("list_tabs", {}).text)["active_tab_id"]
+
+
+def opened_behind(server, url, front, shown):
+    """Opens `url` in the background: whether the tab `front` stayed the
+    active one, `shown` stayed visible with no visibility change, and the
+    new tab loaded hidden, answering by its tab_id."""
+    reply = server.call("open_tab", {"url": url, "background": True})
+    body = json.loads(reply.text[reply.text.index("{"):]) if not reply.is_error else {}
+    back = body.get("tab_id")
+    problems = []
+    if reply.is_error or body.get("active") is not False:
+        problems.append("open_tab answered %s" % reply.short(120))
+    if active_tab(server) != front:
+        problems.append("the active tab is %s, not %s" % (active_tab(server), front))
+    seen = (evaluate(server, shown, "document.visibilityState"), evaluate(server, shown, "shown.join(' ')"))
+    if seen != ("visible", ""):
+        problems.append("the shown tab is %s after %r" % seen)
+    state = evaluate(server, back, "document.visibilityState") if back else None
+    if state != "hidden" or evaluate(server, back, "location.href") != url.replace("?push", "?pushed"):
+        problems.append("the new tab is %s at %s" % (state, back and evaluate(server, back, "location.href")))
+    return back, problems
+
+
+def run_open(server, base, cell):
+    """One `open/` cell: whether it holds, and what failed."""
+    page = base + "/page.html"
+    tabs = []
+    try:
+        if cell == "open/stays-active":
+            tabs.append(tab_of(server.call("open_tab", {"url": page + "?front"})))
+            back, problems = opened_behind(server, page, tabs[0], tabs[0])
+            tabs.append(back)
+        elif cell == "open/active-not-shown":
+            tabs.append(tab_of(server.call("open_tab", {"url": page + "?a"})))
+            tabs.append(tab_of(server.call("open_tab", {"url": page + "?shown"})))
+            server.call("switch_tab", {"tab_id": tabs[0], "activate": False})
+            back, problems = opened_behind(server, page + "?c", tabs[0], tabs[1])
+            tabs.append(back)
+        elif cell == "open/no-tab":
+            for tab in json.loads(server.call("list_tabs", {}).text)["tabs"]:
+                server.call("close_tab", {"tab_id": tab["tab_id"]})
+            reply = server.call("open_tab", {"url": page, "background": True})
+            body = json.loads(reply.text[reply.text.index("{"):]) if not reply.is_error else {}
+            tabs.append(body.get("tab_id"))
+            problems = []
+            if body.get("active") is not True or active_tab(server) != tabs[0]:
+                problems.append("open_tab answered %s, active %s" % (reply.short(120), active_tab(server)))
+        else:
+            tabs.append(tab_of(server.call("open_tab", {"url": page + "?front"})))
+            url = page + ("?push" if cell == "open/history-pushed" else "?b")
+            back, problems = opened_behind(server, url, tabs[0], tabs[0])
+            tabs.append(back)
+            if back and cell == "open/history-pushed":
+                server.call("navigate", {"tab_id": back, "history": "back"})
+                if evaluate(server, back, "location.href") != page + "?push":
+                    problems.append("'back' reached %s" % evaluate(server, back, "location.href"))
+            if back:
+                reply = server.call("navigate", {"tab_id": back, "history": "back"})
+                if "no previous page" not in reply.text:
+                    problems.append("'back' from its first page answered %s" % reply.short(120))
+        return not problems, "; ".join(problems)
+    finally:
+        for tab in tabs:
+            if tab:
+                server.call("close_tab", {"tab_id": tab})
+
+
+OPEN = ["open/stays-active", "open/active-not-shown", "open/history", "open/history-pushed", "open/no-tab"]
 
 
 def main():
@@ -167,6 +256,22 @@ def main():
                 continue
             try:
                 ok, detail = run_cell(server, base, tool, tool_args, wanted)
+            except Exception as error:  # a cell that cannot run is a failure
+                ok, detail = False, str(error)[:220]
+            report(cell, ok, detail)
+        for cell, (tool, tool_args, wanted) in CELLS.items():
+            if args.only and args.only != "behind/" + cell:
+                continue
+            try:
+                ok, detail = run_cell(server, base, tool, tool_args, wanted, behind=True)
+            except Exception as error:  # a cell that cannot run is a failure
+                ok, detail = False, str(error)[:220]
+            report("behind/" + cell, ok, detail)
+        for cell in OPEN:
+            if args.only and args.only != cell:
+                continue
+            try:
+                ok, detail = run_open(server, base, cell)
             except Exception as error:  # a cell that cannot run is a failure
                 ok, detail = False, str(error)[:220]
             report(cell, ok, detail)
