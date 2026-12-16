@@ -130,6 +130,12 @@ implements the semantic operations with its own protocol.
   `Fetch` also runs in sessions of its own over a second browser
   connection (`mock_route::fetch_session`), whose events are only its own;
   a session whose handler stops gets `Fetch` disabled first.
+- **A clear removes what it returned.** Whatever the filters, the next
+  `get_network_logs` lists what the one before a `clear` listed, less
+  what the `clear` returned (#337: a socket's close returned with
+  `ws_direction_filter` was listed again). A filter, or a kind of entry
+  the tool lists, adds its cell to `tests/differential/clear_matrix.py`
+  in the same commit.
 - **Calls sent at once.** A tool that keeps state for a tab adds a case to
   `tests/differential/pipelined_matrix.py`: calls sent at once each answer,
   and those setting different things all hold. The SDK runs each request

@@ -175,8 +175,11 @@ impl GetNetworkLogsTool {
 
     /// Copies the tab's buffers and applies the type, URL, direction and
     /// content filters; with `clear`, removes from the buffers exactly what
-    /// is returned (live connections keep their URL; a closed one returned
-    /// with no frame left is forgotten). Shared by every browser.
+    /// is returned: a close returned is not listed again, a connection
+    /// keeps its URL while it has frames or is open, and a closed one is
+    /// forgotten once its close is returned and no frame is left (#337: a
+    /// close returned with frames of the other direction left was listed
+    /// again). Shared by every browser.
     pub(crate) async fn collect(
         &self,
         network_state: &std::sync::Arc<tokio::sync::Mutex<crate::handler::NetworkState>>,
@@ -195,7 +198,7 @@ impl GetNetworkLogsTool {
             closes: st
                 .ws_connections
                 .iter()
-                .filter(|(_, connection)| connection.ended())
+                .filter(|(_, connection)| connection.close_listed())
                 .map(|(id, connection)| (id.clone(), connection.clone()))
                 .collect(),
             current_ids: st.current_ids(),
@@ -210,10 +213,13 @@ impl GetNetworkLogsTool {
                 }
             }
             for id in snapshot.closes.keys() {
-                if st.ws_frames.get(id).is_none_or(VecDeque::is_empty) {
-                    st.ws_frames.remove(id);
-                    st.ws_connections.remove(id);
+                if let Some(connection) = st.ws_connections.get_mut(id) {
+                    connection.close_cleared = true;
                 }
+            }
+            let returned = snapshot.frames.keys().chain(snapshot.closes.keys());
+            for id in returned {
+                st.forget_cleared_ws_connection(id);
             }
         }
         snapshot
@@ -984,6 +990,45 @@ mod tests {
         // And clear forgets the ended connections with no frame left
         let args = json!({"type_filter": "websocket", "clear": true});
         read(args).await.unwrap();
+        let st = handler.default_session.network_state.lock().await;
+        assert!(st.ws_connections.is_empty(), "{:?}", st.ws_connections);
+        assert!(st.ws_frames.is_empty());
+    }
+
+    /// #337: a close a clear returned is not listed again, though frames
+    /// of the other direction are left; the connection is forgotten once
+    /// a clear returns them too.
+    #[tokio::test]
+    async fn a_close_returned_by_a_clear_is_not_listed_again() {
+        // Given a closed connection with a sent and a received frame
+        let handler = McpHandler::new_test_with_port(spawn_mock_chrome_server().await);
+        setup_closed_connections(&handler).await;
+        let read = |args: serde_json::Value| async {
+            let params = crate::handler::cdp_domains::tests::call("get_network_logs", args);
+            let reply = GetNetworkLogsTool::handle(params, &handler).await.unwrap();
+            reply.content[0].as_text().unwrap().to_string()
+        };
+        let ended = |text: &str| {
+            let words = text
+                .lines()
+                .map(|l| l.split(' ').nth(1).unwrap_or_default());
+            words.filter(|w| *w == "closed" || *w == "failed").count()
+        };
+        // When a clear returns the sent frames and the closes
+        let sent =
+            json!({"type_filter": "websocket", "ws_direction_filter": "sent", "clear": true});
+        let returned = read(sent).await;
+        // Then the next call lists the received frame without the closes
+        let next = read(json!({"type_filter": "websocket"})).await;
+        assert_eq!(ended(&returned), 2, "{returned}");
+        assert_eq!(ended(&next), 0, "{next}");
+        assert!(next.contains("ws-1 received"), "{next}");
+        // And a clear of the received frames returns no close again, and
+        // forgets the connection
+        let received =
+            json!({"type_filter": "websocket", "ws_direction_filter": "received", "clear": true});
+        let again = read(received).await;
+        assert_eq!(ended(&again), 0, "{again}");
         let st = handler.default_session.network_state.lock().await;
         assert!(st.ws_connections.is_empty(), "{:?}", st.ws_connections);
         assert!(st.ws_frames.is_empty());

@@ -24,6 +24,15 @@ from a copy of its code: entries describe the differences from that release.
   (rules inserted, deleted and set, in a `<link>`ed sheet, a group rule,
   an inline `<style>` and a constructed sheet): 24 cells; 1.11.0 failed 3
   on Chrome and 10 on Firefox.
+- `get_network_logs` (#337): a `clear` with `ws_direction_filter` returned
+  a closed socket's `closed` line but kept it while frames of the other
+  direction were left, so the next call listed it, and the next clear
+  returned it, again. A close a `clear` returned is no longer listed; the
+  connection is forgotten once none of its frames is left.
+  `clear_matrix.py` (new, in `make e2e`) runs `clear` with each filter,
+  and two clears one after the other, and wants the next call to list
+  what the call before listed less what the clear returned: 21 cells;
+  1.11.0 failed 7 on each browser.
 
 ## [1.11.0] - 2026-12-15
 

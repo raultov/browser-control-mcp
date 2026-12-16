@@ -323,6 +323,11 @@ pub struct WsConnection {
     /// On Firefox, its closing handshake as its close frames tell it.
     #[serde(skip)]
     pub(crate) closing: WsClosing,
+    /// Whether a clearing `get_network_logs` returned its close: it is
+    /// not listed again, and the connection is kept for its frames left
+    /// only (#337).
+    #[serde(skip)]
+    pub(crate) close_cleared: bool,
 }
 
 /// The code and reason a WebSocket close frame carries (each optional).
@@ -346,6 +351,12 @@ impl WsConnection {
     /// Whether the connection closed or failed.
     pub(crate) fn ended(&self) -> bool {
         self.closed_at.is_some() || self.error.is_some()
+    }
+
+    /// Whether `get_network_logs` lists its close: it ended, and no
+    /// clearing call returned the close yet.
+    pub(crate) fn close_listed(&self) -> bool {
+        self.ended() && !self.close_cleared
     }
 
     /// How the connection closed, if it did.
@@ -837,6 +848,21 @@ impl NetworkState {
                 connection.closed_at = Some(at);
                 connection.close_reason = Some(reason.to_string());
             }
+        }
+    }
+
+    /// Forgets the WebSocket connection `id` once a clear returned its close
+    /// and none of its frames is left (#337).
+    pub(crate) fn forget_cleared_ws_connection(&mut self, id: &str) {
+        let id = id.to_string();
+        let cleared = self
+            .ws_connections
+            .get(&id)
+            .is_some_and(|c| c.close_cleared);
+        let frames = self.ws_frames.get(&id);
+        if cleared && frames.is_none_or(std::collections::VecDeque::is_empty) {
+            self.ws_frames.remove(&id);
+            self.ws_connections.remove(&id);
         }
     }
 

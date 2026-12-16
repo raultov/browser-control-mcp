@@ -85,6 +85,8 @@ status=$?
 # each input action whose handler opens a dialog, in front and in the
 # background, must answer within 2 s naming it, succeed when its effect
 # happened and fail saying what was not done (dialog_matrix.py),
+# get_network_logs clear must remove what it returns and nothing else,
+# whatever the filters (clear_matrix.py),
 # a mock_route narrowed to a kind of request must take that kind alone
 # (route_type_matrix.py), cookies must list, replace and delete each kind
 # of cookie as the page's own requests show (cookie_matrix.py),
@@ -123,6 +125,7 @@ for check in "fuzz_tla.py:top-level await" "ws_matrix.py:WebSocket closes" "targ
     "background_matrix.py:input on a background tab" \
     "dialog_matrix.py:input opening a dialog" \
     "cascade_matrix.py:cascade order" \
+    "clear_matrix.py:get_network_logs clear" \
     "sheet_matrix.py:rules' stylesheets" \
     "tree_matrix.py:places of the tree" \
     "name_matrix.py:accessible names" \
