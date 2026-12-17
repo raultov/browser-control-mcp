@@ -774,13 +774,19 @@ pub(crate) async fn set_breakpoint(
     };
     let session = handler.firefox(args.instance_id.as_deref()).await?;
     let set = with_debugger(&session, args.tab_id.as_deref(), async |entry| {
-        let url = source_url(&entry.debugger, &url).await?;
+        // One list of the loaded scripts gives the URL, the column and
+        // whether the breakpoint binds: the watcher can announce a script
+        // after its thread lists it (#343: right after `navigate`, one
+        // loaded was said not to be).
+        let sources = every_source(&entry.debugger).await;
+        let url = source_url(&sources, &url)?;
         let target = BreakpointTarget {
             url: &url,
             line,
             agent_line: args.line_number,
         };
-        let column = bound_column(&entry.debugger, &target, args.column_number).await?;
+        let column = bound_column(&entry.debugger, &sources, &target, args.column_number).await?;
+        let loaded = sources.iter().any(|s| s.url.as_deref() == Some(&*url));
         let location = BreakpointLocation {
             source_url: url.clone(),
             line,
@@ -800,7 +806,7 @@ pub(crate) async fn set_breakpoint(
             url: Some(url.clone()),
             line: args.line_number,
             column: bound.location.column,
-            resolved: bound.resolved,
+            resolved: bound.resolved || loaded,
             condition: args.condition.clone(),
             log: args.log.clone(),
         })
@@ -812,9 +818,8 @@ pub(crate) async fn set_breakpoint(
 /// The URL of the loaded source a breakpoint `url` names: itself when
 /// absolute, else the one source whose URL ends with it (ISSUE-87).
 /// Firefox binds by exact URL, so a relative one no source ends with is
-/// refused.
-async fn source_url(debugger: &Debugger, url: &str) -> Result<String, BackendError> {
-    let sources = every_source(debugger).await;
+/// refused. `sources` are the loaded ones ([`every_source`]).
+fn source_url(sources: &[SourceInfo], url: &str) -> Result<String, BackendError> {
     let loaded = sources.iter().filter_map(|source| source.url.as_deref());
     match debugging::resolve_script_url(url, loaded) {
         Ok(Some(found)) => Ok(found),
@@ -856,15 +861,18 @@ struct BreakpointTarget<'a> {
 /// the column is the first breakable one at or after the asked one (as
 /// Chrome does), or the first of the line when none is asked. Without a
 /// loaded script a given column is kept (it binds when the script loads).
+/// `sources` are the loaded ones ([`every_source`]).
 async fn bound_column(
     debugger: &Debugger,
+    sources: &[SourceInfo],
     target: &BreakpointTarget<'_>,
     asked: Option<u32>,
 ) -> Result<u32, BackendError> {
     let BreakpointTarget {
         url, agent_line, ..
     } = *target;
-    match (breakable_columns(debugger, url, target.line).await?, asked) {
+    let columns = breakable_columns(debugger, sources, url, target.line).await?;
+    match (columns, asked) {
         (None, Some(asked)) => Ok(asked),
         (None, None) => Err(BackendError::InvalidArgument(format!(
             "no loaded script has the URL {url}: give column_number, or set the breakpoint once the script is loaded"
@@ -886,17 +894,17 @@ async fn bound_column(
     }
 }
 
-/// The breakable columns of `line` (1-based) in every loaded source with
-/// `url` (a page has one source per inline script), or `None` when none is
-/// loaded.
+/// The breakable columns of `line` (1-based) in every source of `loaded`
+/// with `url` (a page has one source per inline script), or `None` when
+/// none has it.
 async fn breakable_columns(
     debugger: &Debugger,
+    loaded: &[SourceInfo],
     url: &str,
     line: u32,
 ) -> Result<Option<Vec<u32>>, BackendError> {
-    let sources: Vec<_> = every_source(debugger)
-        .await
-        .into_iter()
+    let sources: Vec<_> = loaded
+        .iter()
         .filter(|source| source.url.as_deref() == Some(url))
         .collect();
     if sources.is_empty() {
@@ -1833,6 +1841,43 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(ts::json_of(&reply)["resolved"], false);
+        ts::stop(&handler).await;
+    }
+
+    /// #343 (Firefox): a script its thread lists binds the breakpoint
+    /// before the watcher announces it (right after `navigate`, the reply
+    /// said it was not loaded, and it paused).
+    #[tokio::test]
+    async fn a_script_listed_before_its_announcement_binds() {
+        // Given the tab's debugger attached, its thread known
+        let mock = ts::firefox_with_debugger().await;
+        let rdp = mock.rdp().unwrap();
+        let handler = ts::handler(&mock);
+        let first = json!({"url": SCRIPT, "line_number": 6});
+        set_breakpoint(ts::call("set_breakpoint", first), &handler)
+            .await
+            .unwrap();
+        let listing = rdp.wait_for_request("sources", WAIT).await.unwrap();
+        // And a script the thread lists, not announced yet
+        let url = "http://127.0.0.1:8/p.js";
+        let source = json!({"actor": "server1.conn1.listed_source1", "url": url});
+        rdp.emit_before_reply("sources", json!({"from": listing.to, "sources": [source]}));
+        // When a breakpoint is set in it
+        let args = json!({"url": url, "line_number": 0});
+        let reply = set_breakpoint(ts::call("set_breakpoint", args), &handler)
+            .await
+            .unwrap();
+        // Then it is bound, at the script's breakable column
+        let body = ts::json_of(&reply);
+        assert_eq!(
+            (body["resolved"].as_bool(), body["column_number"].as_u64()),
+            (Some(true), Some(10))
+        );
+        assert!(
+            ts::text(&reply).starts_with("Breakpoint set."),
+            "{}",
+            ts::text(&reply)
+        );
         ts::stop(&handler).await;
     }
 

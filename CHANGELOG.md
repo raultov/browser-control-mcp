@@ -19,6 +19,13 @@ from a copy of its code: entries describe the differences from that release.
   so frame 60 of an 83-frame stack is evaluated as on Firefox. Past the
   stack, the error on both browsers names its size and, past 50, says
   `call_stack` lists the innermost 50.
+- `set_breakpoint` (#343): on Firefox, right after `navigate`, about half
+  the replies said a loaded script was not loaded (`resolved: false`, "not
+  bound yet... check the URL"), and the breakpoint then paused. The
+  watcher can announce a script after its thread lists it: the column
+  came from the threads' lists, `resolved` from the announcements alone.
+  One list of the loaded scripts now gives the URL, the column and
+  `resolved`.
 
 ## [1.12.1] - 2026-12-16
 
