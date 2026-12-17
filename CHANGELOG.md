@@ -8,7 +8,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 `browser-control-mcp` is the successor of `chrome-debug-mcp` 1.5.6 and starts
 from a copy of its code: entries describe the differences from that release.
 
-## [Unreleased]
+## [1.12.2] - 2026-12-17
+
+The issues filed against 1.12.1 (#341 to #343): three fixes.
+`evaluate_on_call_frame` reaches on Chrome a frame past the 50
+`call_stack` lists, as Firefox does; on Firefox `set_breakpoint` says a
+breakpoint is bound when the script is loaded, also right after
+`navigate`; and a tab `open_tab` opened in the background that ends up
+the active one is brought to the front (`pipelined_matrix.py`
+`background-close-active`).
 
 ### Fixed
 
