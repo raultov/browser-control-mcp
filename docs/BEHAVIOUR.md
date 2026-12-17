@@ -257,6 +257,13 @@ Values that cannot be handed over: An invalid `Date` has no JSON form (`"descrip
 - Firefox: by URL only (no `script_id` / `script_hash`), and it also binds in the scripts of the tab's dedicated and service workers and pauses them (`call_stack`, `evaluate_on_call_frame`, the steps and `resume` act on the paused worker; `pause_on_exceptions` covers them too)
 - Chrome pauses no worker
 
+## evaluate_on_call_frame
+
+- `debug` group
+- `frame_index` reaches every frame of the paused stack, also past the 50 `call_stack` lists: frame 60 of an 83-frame stack on Chrome 158 and Firefox 162 (Chrome refused it, naming 50 as the stack's size, #341)
+- past the stack the error names its size, and past 50 says `call_stack` lists the innermost 50
+- Chrome keeps the frame ids of the innermost 20 000 frames of a pause, more than its stack holds (a function without arguments recursed 17 066 deep on Chrome 158); Firefox asks its debugger for the frame
+
 ## pause_on_exceptions
 
 - `debug` group

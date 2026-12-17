@@ -75,11 +75,53 @@ pub(crate) fn scope_number(
     Ok(Some(scope))
 }
 
-/// The error of a `frame_index` past the paused stack's `count` frames.
+/// The error of a `frame_index` past the paused stack's `count` frames,
+/// of which `call_stack` lists at most [`debugging::MAX_STACK_FRAMES`].
 pub(crate) fn no_such_frame(index: usize, count: usize) -> String {
-    format!(
-        "frame_index {index} is past the paused stack, which has {count} frame(s): call_stack lists them"
-    )
+    let listed = match count > debugging::MAX_STACK_FRAMES {
+        true => format!(
+            "call_stack lists the innermost {}",
+            debugging::MAX_STACK_FRAMES
+        ),
+        false => "call_stack lists them".to_string(),
+    };
+    format!("frame_index {index} is past the paused stack, which has {count} frame(s): {listed}")
+}
+
+/// The error of a `frame_index` past the frames of a Chrome pause whose
+/// ids were kept (`count`): past the paused stack, or, at
+/// [`debugging::MAX_FRAME_IDS`], past the most kept.
+fn past_kept_frames(index: usize, count: usize) -> String {
+    match count >= debugging::MAX_FRAME_IDS {
+        true => format!(
+            "frame_index {index} is past the {count} innermost frames of the paused stack, the most evaluate_on_call_frame reaches on Chrome"
+        ),
+        false => no_such_frame(index, count),
+    }
+}
+
+/// The call frame id and the scope chain of frame `index` of the pause
+/// `state` keeps; an error when the tab is not paused or the stack has
+/// no such frame.
+fn paused_frame(
+    state: &crate::handler::DebuggerState,
+    index: usize,
+) -> Result<(String, Vec<debugging::Scope>), CallToolError> {
+    let top = state
+        .paused_call_frame_id
+        .clone()
+        .ok_or_else(|| CallToolError::from_message(debugging::NOT_PAUSED))?;
+    let id = match index {
+        0 => top,
+        index => {
+            let ids = &state.paused_frame_ids;
+            let past = || CallToolError::from_message(past_kept_frames(index, ids.len()));
+            ids.get(index).cloned().ok_or_else(past)?
+        }
+    };
+    let stack = state.paused_stack.as_ref();
+    let frame = stack.and_then(|stack| stack.frames.get(index));
+    Ok((id, frame.map(|f| f.scopes.clone()).unwrap_or_default()))
 }
 
 impl EvaluateOnCallFrameTool {
@@ -95,24 +137,7 @@ impl EvaluateOnCallFrameTool {
 
         // Validation: check if we have a paused call frame ID FIRST. Reading
         // the per-tab state needs no connection, so this stays cheap.
-        let (call_frame_id, scopes) = {
-            let state = debugger_state.lock().await;
-            let top = state
-                .paused_call_frame_id
-                .clone()
-                .ok_or_else(|| CallToolError::from_message(debugging::NOT_PAUSED))?;
-            let id = match args.index() {
-                0 => top,
-                index => {
-                    let ids = &state.paused_frame_ids;
-                    let id = ids.get(index).cloned();
-                    id.ok_or_else(|| CallToolError::from_message(no_such_frame(index, ids.len())))?
-                }
-            };
-            let stack = state.paused_stack.as_ref();
-            let frame = stack.and_then(|stack| stack.frames.get(args.index()));
-            (id, frame.map(|f| f.scopes.clone()).unwrap_or_default())
-        };
+        let (call_frame_id, scopes) = paused_frame(&*debugger_state.lock().await, args.index())?;
 
         // Connected first: the browser's version is read on connecting.
         let target = session.target(args.tab_id.clone()).await?;
@@ -269,6 +294,53 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert_eq!(error, no_such_frame(5, 2));
+    }
+
+    /// #341 (Chrome): a frame past the 50 call_stack lists is evaluated in
+    /// (it was refused, naming 50 as the stack's size); past the stack the
+    /// error names its size and says call_stack lists the innermost 50.
+    #[tokio::test]
+    async fn frame_index_reaches_past_the_frames_call_stack_lists() {
+        use crate::handler::cdp_domains::tests::{call, mock_handler, spawn_recording_mock};
+        // Given a pause 83 frames deep
+        let mock = spawn_recording_mock().await;
+        let handler = mock_handler(mock.http_port);
+        let session = handler.session(None).await.unwrap();
+        {
+            let state = session.debugger_state(None).unwrap();
+            let mut state = state.lock().await;
+            state.paused_call_frame_id = Some("f0".into());
+            state.paused_frame_ids = (0..83).map(|n| format!("f{n}")).collect();
+        }
+        // When frame 60 is asked for, Then its id is sent
+        let args = json!({"expression": "n", "frame_index": 60});
+        let _ =
+            EvaluateOnCallFrameTool::handle(call("evaluate_on_call_frame", args), &handler).await;
+        let sent = mock.commands_named("Debugger.evaluateOnCallFrame");
+        assert_eq!(sent[0].params["callFrameId"], "f60");
+        // And one past the stack fails naming its size
+        let args = json!({"expression": "n", "frame_index": 90});
+        let error = EvaluateOnCallFrameTool::handle(call("evaluate_on_call_frame", args), &handler)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            error,
+            "frame_index 90 is past the paused stack, which has 83 frame(s): call_stack lists the innermost 50"
+        );
+    }
+
+    /// #341: past the most frames kept, the error says so rather than
+    /// naming them as the stack's size.
+    #[test]
+    fn past_the_most_frames_kept_says_so() {
+        let most = debugging::MAX_FRAME_IDS;
+        let error = past_kept_frames(most + 5, most);
+        assert!(
+            error.contains(&format!("past the {most} innermost frames")),
+            "{error}"
+        );
+        assert_eq!(past_kept_frames(9, 2), no_such_frame(9, 2));
     }
 
     /// ISSUE-100: the scope asked for is checked against the frame's chain

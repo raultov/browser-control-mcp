@@ -8,6 +8,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 `browser-control-mcp` is the successor of `chrome-debug-mcp` 1.5.6 and starts
 from a copy of its code: entries describe the differences from that release.
 
+## [Unreleased]
+
+### Fixed
+
+- `evaluate_on_call_frame` (#341): on Chrome a `frame_index` past the 50
+  frames `call_stack` lists was refused, the error naming 50 as the
+  stack's size; the pause kept the ids of those 50 only. It now keeps
+  those of the innermost 20 000 frames, more than Chrome's stack holds,
+  so frame 60 of an 83-frame stack is evaluated as on Firefox. Past the
+  stack, the error on both browsers names its size and, past 50, says
+  `call_stack` lists the innermost 50.
+
 ## [1.12.1] - 2026-12-16
 
 1.12.0's code, released with the fix for the repository's two code

@@ -306,6 +306,13 @@ pub(crate) fn stepped(step: Step, location: Option<&PauseLocation>) -> CallToolR
 /// Most frames `call_stack` lists (the innermost), async callers included.
 pub(crate) const MAX_STACK_FRAMES: usize = 50;
 
+/// Most frames of a Chrome pause whose ids are kept for
+/// `evaluate_on_call_frame`'s `frame_index`: more than V8's stack holds
+/// (a function without arguments recursed 17 066 deep on Chrome 158), so
+/// a frame past the ones `call_stack` lists is reached as on Firefox
+/// (#341: the ids were cut at [`MAX_STACK_FRAMES`]).
+pub(crate) const MAX_FRAME_IDS: usize = 20_000;
+
 /// Most async callers (`setTimeout`, a promise...) `call_stack` lists.
 pub(crate) const MAX_ASYNC_CALLERS: usize = 5;
 
