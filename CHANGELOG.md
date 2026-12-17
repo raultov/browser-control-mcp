@@ -26,6 +26,12 @@ from a copy of its code: entries describe the differences from that release.
   came from the threads' lists, `resolved` from the announcements alone.
   One list of the loaded scripts now gives the URL, the column and
   `resolved`.
+- `open_tab` (#342): on Firefox a tab opened with `background: true`
+  while a `close_tab` sent with it closed the active tab became the
+  active one (`active: true`, `list_tabs`) but stayed hidden, so no tab
+  was shown. A tab that open_tab leaves active is now brought to the
+  front, also one opened behind. `pipelined_matrix.py` has the case
+  (`background-close-active`); 1.12.1 failed it on Firefox.
 
 ## [1.12.1] - 2026-12-16
 

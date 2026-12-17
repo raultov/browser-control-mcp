@@ -599,7 +599,10 @@ the browser shows, also when they differ (`switch_tab` with `activate:
 false`): the page shown gets no `visibilitychange`, and the new page
 loads hidden, which the reply's `active: false` says (#340). It is never
 the instance's start tab, which is the one shown. With no tab active (the
-last one closed), the new tab is the active one, `active: true`. Its
+last one closed), the new tab is the active one, `active: true`, also
+when the active tab closes while it opens (a `close_tab` sent with it),
+and it is then brought to the front: Firefox 162 left it hidden, no tab
+shown (#342, `pipelined_matrix.py` `background-close-active`). Its
 history holds its page alone, as for a tab in front: measured on Chrome
 158 and Firefox 162, `history.length` is 1, 'back' finds no page before
 it, and an entry the page pushed while it loaded goes back to its first

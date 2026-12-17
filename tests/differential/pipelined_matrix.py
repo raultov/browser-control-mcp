@@ -7,7 +7,7 @@ every call answered it did, and the input tools, which share the mouse and
 keyboard, must each act, in the order they came, and an evaluation must
 keep what it holds while others end: the issues of this family were found
 one at a time (#195, #226, #231, #237, #254, #275, #324; and state composed
-wrongly in #187, #190, #274).
+wrongly in #187, #190, #274, #342).
 Each case sends a batch at once, then checks that every call answered,
 that calls setting different things all hold, and, for calls setting the
 same thing, that one of them holds (README, `emulate`: calls sent at once
@@ -178,6 +178,24 @@ def tabs_background(server, browser, site):
     return ok, "opened %s, listed %s, active %s (was %s)" % (ids, tabs_listed, listed["active_tab_id"], active)
 
 
+def background_close_active(server, browser, site):
+    """Tabs opened in the background sent with a close_tab of the active
+    tab: the tab active afterwards is the one shown (#342: on Firefox the
+    first of them became active but stayed hidden, no tab shown)."""
+    opens = [("open_tab", {"url": site.url("/basic.html"), "background": True}) for _ in range(BATCH - 3)]
+    replies = at_once(server, opens + [("close_tab", {})])
+    if failed(replies):
+        return False, "; ".join(failed(replies))
+    listed = json.loads(server.call("list_tabs", {}).text)
+    active = listed["active_tab_id"]
+    shown = value(server, "document.visibilityState")
+    for tab in listed["tabs"]:
+        if tab["tab_id"] != active:
+            server.call("close_tab", {"tab_id": tab["tab_id"]})
+    return shown == "visible", "active %s reads %r, tabs %s" % (
+        active, shown, [t["tab_id"] for t in listed["tabs"]])
+
+
 def close_same_tab(server, browser, site):
     """close_tab calls sent at once for one tab close it once: one says
     so, the others fail (#274: on Chrome two or three reported closing it,
@@ -269,6 +287,7 @@ CASES = {
     "routes": routes,
     "tabs": tabs,
     "tabs-background": tabs_background,
+    "background-close-active": background_close_active,
     "close-same-tab": close_same_tab,
     "cookies": cookies,
     "input-actions": input_actions,

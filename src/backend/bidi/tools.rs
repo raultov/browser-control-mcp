@@ -1294,6 +1294,11 @@ async fn registered_tab(
     // The browser shows the new tab: it becomes the tab the tools act on.
     if !behind {
         write(&session.tabs).activate(&tab_id);
+    }
+    // Also one opened behind once no tab is active any more, which the
+    // registry made the active one (#342: a close_tab of the active tab
+    // sent with it left it active but hidden).
+    if read(&session.tabs).active.as_deref() == Some(tab_id.as_str()) {
         super::session::front_active(&session.tabs).await;
     }
     Ok((tab_id, tab))
@@ -2138,6 +2143,43 @@ mod tests {
         assert_eq!(reply["active"], false);
         assert_eq!(read(&session.tabs).active.as_deref(), Some("tab-1"));
         assert_eq!(mock.bidi().count("browsingContext.activate"), activated);
+        ts::stop(&handler).await;
+    }
+
+    /// #342 (Firefox): a tab opened in the background while the active
+    /// tab closes (a close_tab sent with it) becomes the active tab, and
+    /// is brought to the front: it was left hidden, no tab shown.
+    #[tokio::test]
+    async fn a_background_tab_made_active_meanwhile_is_shown() {
+        // Given a Firefox whose start tab is the active one
+        let mock = MockFirefox::start(false).await.unwrap();
+        mock.bidi().respond_with(
+            "browsingContext.getTree",
+            |_| json!({"contexts": [{"context": "ctx-0", "url": "about:blank", "children": null}]}),
+        );
+        let handler = ts::handler(&mock);
+        let session = handler.firefox(None).await.unwrap();
+        session.browser().await.unwrap();
+        // And the active tab closing while the background tab is created
+        let closing = session.clone();
+        mock.bidi()
+            .respond_with("browsingContext.create", move |_| {
+                write(&closing.tabs).remove("tab-1");
+                json!({"context": "ctx-9"})
+            });
+        // When open_tab opens a tab in the background
+        let args = json!({"background": true});
+        let reply = ts::json_of(&open_tab(call("open_tab", args), &handler).await.unwrap());
+        // Then it is the active tab, brought to the front
+        assert_eq!(
+            (reply["tab_id"].as_str(), reply["active"].as_bool()),
+            (Some("tab-2"), Some(true))
+        );
+        let fronted = mock.bidi().commands_named("browsingContext.activate");
+        assert_eq!(
+            fronted.last().map(|c| c.params["context"].clone()),
+            Some(json!("ctx-9"))
+        );
         ts::stop(&handler).await;
     }
 
