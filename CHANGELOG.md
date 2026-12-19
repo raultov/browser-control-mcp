@@ -16,6 +16,10 @@ from a copy of its code: entries describe the differences from that release.
   as a value without a JSON form, though `JSON.stringify(-0)` is `"0"`. Its
   value is now `0`, with the description `-0`, on both browsers.
   `value_matrix.py` has the cell, and one for `-Infinity`.
+- `fill_input` and `fill_form` (#346): a value no option of a `<select>`
+  has failed repeating it ("has the value or label 'x'"), though both
+  promise never to echo the text. The error now lists the options without
+  it; on a `<select multiple>` it names the line by its number.
 
 ## [1.12.2] - 2026-12-17
 

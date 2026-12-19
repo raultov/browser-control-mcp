@@ -114,6 +114,7 @@ server only when a sentence of the README is broken too (see the README's
 ## fill_input
 
 - picks `<select>` options (on a `<select multiple>`, exactly the ones named one per line; an unknown one changes nothing)
+- a value no option has fails listing the first 20 options, without repeating the value: on a `<select multiple>` the error names the line by its number (#346: the value was repeated, in `fill_form` too; measured on Chrome 158 and Firefox 162)
 - sets `date`, `time`, `datetime-local`, `month`, `week`, `range` and `color` inputs to the text in their own format (`2026-10-31`, `13:45`, `72`, `#ff0000`), firing `input` and `change`, noting a value the input adjusted (a range snaps to its step) and failing, without changing it, on a malformed one
 - fails without typing on elements that cannot take the text
 - `append: true` types after the content instead of replacing it (a number or email field, which has no caret, is retyped whole)

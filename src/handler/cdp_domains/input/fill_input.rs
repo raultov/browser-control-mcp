@@ -87,12 +87,14 @@ pub(crate) fn fill_start(value: &Value, selector: &str) -> Result<FillStart, Cal
                 .as_array()
                 .map(|o| o.iter().filter_map(Value::as_str).collect())
                 .unwrap_or_default();
-            let which = value["missing"].as_str().map_or_else(
+            // The text is the agent's, never repeated (#346): a line of a
+            // multiple select's is named by its number.
+            let which = value["line"].as_u64().map_or_else(
                 || "that value or label".to_string(),
-                |missing| format!("the value or label '{missing}'; nothing was changed"),
+                |line| format!("the value or label of line {line} of the text"),
             );
             Err(CallToolError::from_message(format!(
-                "No option of '{selector}' has {which}. Options: {}.",
+                "No option of '{selector}' has {which}; nothing was changed. Options: {}.",
                 options.join(", ")
             )))
         }
@@ -812,15 +814,19 @@ mod tests {
     }
 
     /// AUD-IN-09: a <select> without a matching option fails listing them.
+    /// #346: without repeating the text it was asked for.
     #[tokio::test]
     async fn select_without_matching_option_fails() {
-        let options = json!({"status": "no_option", "options": ["Red", "Blue"]});
+        // (a page that names the text it was given is not repeated either)
+        let options =
+            json!({"status": "no_option", "missing": "SECRET", "options": ["Red", "Blue"]});
         let mock = page_answering(options, json!(null)).await;
         let error = fill(mock, "#s").await.unwrap_err().to_string();
         assert_eq!(
             error,
-            "No option of '#s' has that value or label. Options: Red, Blue."
+            "No option of '#s' has that value or label; nothing was changed. Options: Red, Blue."
         );
+        assert!(!error.contains("SECRET"), "{error}");
     }
 
     /// ISSUE-47: a `<select multiple>` gets exactly the options named one
@@ -840,17 +846,17 @@ mod tests {
         let prepare = &mock.commands_named("Runtime.evaluate")[0].params;
         let expression = prepare["expression"].as_str().unwrap();
         assert!(
-            expression.contains("const wanted = el.multiple ? text.split(/\\r?\\n/)"),
+            expression.contains("const lines = el.multiple ? text.split(/\\r?\\n/)"),
             "{expression}"
         );
-        // And a line no option matches is named
-        let missing =
-            json!({"status": "no_option", "missing": "Olives", "options": ["Cheese", "Ham"]});
+        // And a line no option matches is named by its number (#346: by
+        // its text, which the reply never repeats)
+        let missing = json!({"status": "no_option", "line": 2, "options": ["Cheese", "Ham"]});
         let mock = page_answering(missing, json!(null)).await;
         let error = fill(mock, "#m").await.unwrap_err().to_string();
         assert_eq!(
             error,
-            "No option of '#m' has the value or label 'Olives'; nothing was changed. Options: Cheese, Ham."
+            "No option of '#m' has the value or label of line 2 of the text; nothing was changed. Options: Cheese, Ham."
         );
     }
 

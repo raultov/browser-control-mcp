@@ -652,8 +652,9 @@ pub enum FillMode {
 /// the value is in. Returns `{status}`: `missing`,
 /// `not_editable` (with `reason`, and `unfocused` when the focus did not
 /// land), `focus_blocked` (the frame's Permissions-Policy refuses a script
-/// focus, a Chrome 158+ Permissions-Policy), `no_option` (with `missing` and
-/// `options`), `chosen`, `valued`
+/// focus, a Chrome 158+ Permissions-Policy), `no_option` (with `options`,
+/// and on a multiple select the 1-based `line` of the text no option
+/// matches, never the text: #346), `chosen`, `valued`
 /// or `ready`. Checking focus matters: typing goes to whatever element has
 /// it, so an element that cannot take it would send the text elsewhere.
 pub fn prepare_fill(selector: &str, text: &str, mode: FillMode) -> String {
@@ -717,9 +718,9 @@ const PREPARE_FILL: &str = "const W = el.ownerDocument.defaultView; \
         if (el.matches(':disabled')) return { status: 'not_editable', reason: 'disabled' }; \
         const options = Array.from(el.options); \
         const find = t => options.find(o => o.value === t) || options.find(o => o.label.trim() === t.trim()); \
-        const wanted = el.multiple ? text.split(/\\r?\\n/).filter(t => t.trim() !== '') : [text]; \
-        const picked = wanted.map(find), missing = wanted.find((t, i) => !picked[i]); \
-        if (missing !== undefined) return { status: 'no_option', missing, options: options.slice(0, 20).map(o => o.label.trim()) }; \
+        const lines = el.multiple ? text.split(/\\r?\\n/) : [text], wanted = el.multiple ? lines.filter(t => t.trim() !== '') : lines; \
+        const picked = wanted.map(find), missing = wanted.findIndex((t, i) => !picked[i]); \
+        if (missing >= 0) return { status: 'no_option', line: el.multiple ? lines.indexOf(wanted[missing]) + 1 : null, options: options.slice(0, 20).map(o => o.label.trim()) }; \
         if (el.multiple) options.forEach(o => { o.selected = picked.includes(o); }); else picked[0].selected = true; \
         return { status: 'chosen', count: el.multiple ? el.selectedOptions.length : null }; \
     } \
