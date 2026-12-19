@@ -101,8 +101,9 @@ fn past_kept_frames(index: usize, count: usize) -> String {
 }
 
 /// The call frame id and the scope chain of frame `index` of the pause
-/// `state` keeps; an error when the tab is not paused or the stack has
-/// no such frame.
+/// `state` keeps (#345: of any frame kept, not only those `call_stack`
+/// lists); an error when the tab is not paused or the stack has no such
+/// frame.
 fn paused_frame(
     state: &crate::handler::DebuggerState,
     index: usize,
@@ -111,17 +112,22 @@ fn paused_frame(
         .paused_call_frame_id
         .clone()
         .ok_or_else(|| CallToolError::from_message(debugging::NOT_PAUSED))?;
-    let id = match index {
-        0 => top,
-        index => {
-            let ids = &state.paused_frame_ids;
-            let past = || CallToolError::from_message(past_kept_frames(index, ids.len()));
-            ids.get(index).cloned().ok_or_else(past)?
+    let frames = &state.paused_frames;
+    let kept = frames.get(index);
+    let id = match (index, kept) {
+        (0, _) => top,
+        (_, Some(frame)) => frame.id.clone(),
+        (index, None) => {
+            let past = past_kept_frames(index, frames.len());
+            return Err(CallToolError::from_message(past));
         }
     };
-    let stack = state.paused_stack.as_ref();
-    let frame = stack.and_then(|stack| stack.frames.get(index));
-    Ok((id, frame.map(|f| f.scopes.clone()).unwrap_or_default()))
+    let listed = || {
+        let stack = state.paused_stack.as_ref()?;
+        stack.frames.get(index).map(|f| f.scopes.clone())
+    };
+    let scopes = kept.map(|f| f.scopes.clone()).or_else(listed);
+    Ok((id, scopes.unwrap_or_default()))
 }
 
 impl EvaluateOnCallFrameTool {
@@ -266,6 +272,23 @@ mod tests {
         );
     }
 
+    /// `count` kept frames `f0`, `f1`..., each with a chain of `kinds`.
+    fn kept_frames(count: usize, kinds: &[&str]) -> Vec<debugging::PausedFrame> {
+        let scopes: Vec<debugging::Scope> = kinds
+            .iter()
+            .map(|kind| debugging::Scope {
+                kind: (*kind).into(),
+                name: None,
+            })
+            .collect();
+        (0..count)
+            .map(|n| debugging::PausedFrame {
+                id: format!("f{n}"),
+                scopes: scopes.clone(),
+            })
+            .collect()
+    }
+
     /// ISSUE-67 (Chrome): `frame_index` evaluates in a caller's frame (its
     /// call frame id from the pause); one past the stack fails naming it.
     #[tokio::test]
@@ -279,7 +302,7 @@ mod tests {
             let state = session.debugger_state(None).unwrap();
             let mut state = state.lock().await;
             state.paused_call_frame_id = Some("f0".into());
-            state.paused_frame_ids = vec!["f0".into(), "f1".into()];
+            state.paused_frames = kept_frames(2, &[]);
         }
         // When the caller's frame is asked for, Then its id is sent
         let args = json!({"expression": "cart", "frame_index": 1});
@@ -310,7 +333,7 @@ mod tests {
             let state = session.debugger_state(None).unwrap();
             let mut state = state.lock().await;
             state.paused_call_frame_id = Some("f0".into());
-            state.paused_frame_ids = (0..83).map(|n| format!("f{n}")).collect();
+            state.paused_frames = kept_frames(83, &[]);
         }
         // When frame 60 is asked for, Then its id is sent
         let args = json!({"expression": "n", "frame_index": 60});
@@ -327,6 +350,45 @@ mod tests {
         assert_eq!(
             error,
             "frame_index 90 is past the paused stack, which has 83 frame(s): call_stack lists the innermost 50"
+        );
+    }
+
+    /// #345 (Chrome): a scope past the chain of a frame past the 50
+    /// call_stack lists fails naming the frame's scopes, as for a listed
+    /// frame (Chrome's own error came back), and nothing is sent.
+    #[tokio::test]
+    async fn a_scope_past_the_chain_of_a_deep_frame_names_its_scopes() {
+        use crate::handler::cdp_domains::tests::{call, mock_handler, spawn_recording_mock};
+        // Given a pause 83 frames deep, of a Chrome that takes `scope`
+        let mock = spawn_recording_mock().await;
+        let handler = mock_handler(mock.http_port);
+        let session = handler.session(None).await.unwrap();
+        {
+            let state = session.debugger_state(None).unwrap();
+            let mut state = state.lock().await;
+            state.paused_call_frame_id = Some("f0".into());
+            state.paused_frames = kept_frames(83, &["local", "global"]);
+        }
+        session.target(None).await.unwrap();
+        let version = crate::handler::BrowserVersion {
+            product: Some("Chrome/158.0.8127.107".into()),
+            ..Default::default()
+        };
+        *session.browser_version.lock().await = Some(version);
+        // When scope 9 of frame 60 is asked for
+        let args = json!({"expression": "1", "frame_index": 60, "scope": 9});
+        let error = EvaluateOnCallFrameTool::handle(call("evaluate_on_call_frame", args), &handler)
+            .await
+            .unwrap_err()
+            .to_string();
+        // Then the error names frame 60's scopes, and nothing was sent
+        assert_eq!(
+            error,
+            "scope 9 is past the frame's chain, which has 2 scopes (0 local, 1 global)"
+        );
+        assert!(
+            mock.commands_named("Debugger.evaluateOnCallFrame")
+                .is_empty()
         );
     }
 

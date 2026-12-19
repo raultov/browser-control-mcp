@@ -329,6 +329,17 @@ pub(crate) struct Scope {
     pub(crate) name: Option<String>,
 }
 
+/// A frame of a Chrome pause that `evaluate_on_call_frame` reaches: its
+/// call frame id and its scope chain, which `scope` is checked against
+/// (#345: the chain was kept for the frames `call_stack` lists only, so
+/// past them Chrome's own error came back).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct PausedFrame {
+    pub(crate) id: String,
+    /// Innermost first, at most [`MAX_SCOPES`].
+    pub(crate) scopes: Vec<Scope>,
+}
+
 /// One frame of a paused thread's stack.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct StackFrame {

@@ -189,27 +189,32 @@ fn on_paused(params: &Option<serde_json::Value>, st: &mut DebuggerState, frame: 
         st.paused_at = params.as_ref().and_then(pause_location);
         st.paused_frame = frame.map(str::to_string);
         if let Some(params) = params {
-            let (ids, mut stack) = call_stack(params);
+            let (frames, mut stack) = call_stack(params);
             // Stopped at pause_on_load's own `debugger;` (ISSUE-84).
             let injected = st.paused_at.as_ref().and_then(|at| at.script_id.as_ref());
             if injected.is_some_and(|id| st.pause_on_load_sources.contains(id)) {
                 stack.reason = "pause_on_load".to_string();
             }
-            st.paused_frame_ids = ids;
+            st.paused_frames = frames;
             st.paused_stack = Some(stack);
         }
     }
 }
 
-/// The ids of the frames of a `Debugger.paused` (at most
+/// The ids and scope chains of the frames of a `Debugger.paused` (at most
 /// `debugging::MAX_FRAME_IDS`) and its stack (ISSUE-67), at most
 /// `debugging::MAX_STACK_FRAMES` frames, async callers included.
-fn call_stack(params: &serde_json::Value) -> (Vec<String>, debugging::CallStack) {
+fn call_stack(params: &serde_json::Value) -> (Vec<debugging::PausedFrame>, debugging::CallStack) {
     let frames = params["callFrames"].as_array().cloned().unwrap_or_default();
     let ids = frames
         .iter()
         .take(debugging::MAX_FRAME_IDS)
-        .filter_map(|f| f["callFrameId"].as_str().map(str::to_string))
+        .filter_map(|f| {
+            Some(debugging::PausedFrame {
+                id: f["callFrameId"].as_str()?.to_string(),
+                scopes: scope_chain(f),
+            })
+        })
         .collect();
     let mut room = debugging::MAX_STACK_FRAMES;
     let own = stack_frames(&frames, &mut room, true);
@@ -552,7 +557,8 @@ pub(crate) mod tests {
             "asyncStackTrace": {"description": "setTimeout", "callFrames": [{"functionName": "onclick", "scriptId": "9", "url": "http://a/", "lineNumber": 0, "columnNumber": 0}]}});
         process_debugger_event(&make_event("Debugger.paused", paused), &state).await;
         let st = state.lock().await;
-        assert_eq!(st.paused_frame_ids, ["f0", "f1"]);
+        let ids: Vec<&str> = st.paused_frames.iter().map(|f| f.id.as_str()).collect();
+        assert_eq!(ids, ["f0", "f1"]);
         let stack = st.paused_stack.clone().unwrap();
         assert_eq!(
             (stack.reason.as_str(), stack.exception.as_deref()),
@@ -576,30 +582,34 @@ pub(crate) mod tests {
         );
         process_debugger_event(&make_event("Debugger.resumed", json!({})), &state).await;
         let st = state.lock().await;
-        assert!(st.paused_stack.is_none() && st.paused_frame_ids.is_empty());
+        assert!(st.paused_stack.is_none() && st.paused_frames.is_empty());
     }
 
     /// #341: a pause deeper than call_stack lists keeps every frame's id,
     /// so `frame_index` reaches a frame past the listed ones (as on
-    /// Firefox); at most `MAX_FRAME_IDS`.
+    /// Firefox); at most `MAX_FRAME_IDS`. #345: and its scope chain.
     #[test]
     fn a_deep_pause_keeps_the_ids_of_frames_call_stack_does_not_list() {
         // Given a pause 83 frames deep
-        let frame = |n: usize| json!({"callFrameId": format!("f{n}"), "functionName": "dive", "url": "", "location": {"scriptId": "3", "lineNumber": 2, "columnNumber": 2}});
+        let chain = json!([{"type": "local"}, {"type": "global"}]);
+        let frame = |n: usize| json!({"callFrameId": format!("f{n}"), "functionName": "dive", "url": "", "location": {"scriptId": "3", "lineNumber": 2, "columnNumber": 2}, "scopeChain": chain});
         let paused =
             json!({"reason": "other", "callFrames": (0..83).map(frame).collect::<Vec<_>>()});
         // When it is read
-        let (ids, stack) = call_stack(&paused);
-        // Then every frame's id is kept, while the stack lists 50, cut
-        assert_eq!((ids.len(), ids[60].as_str()), (83, "f60"));
+        let (frames, stack) = call_stack(&paused);
+        // Then every frame's id and scope chain are kept, while the stack
+        // lists 50, cut
+        assert_eq!((frames.len(), frames[60].id.as_str()), (83, "f60"));
+        let kinds: Vec<&str> = frames[60].scopes.iter().map(|s| s.kind.as_str()).collect();
+        assert_eq!(kinds, ["local", "global"]);
         assert_eq!(stack.frames.len(), debugging::MAX_STACK_FRAMES);
         assert!(stack.truncated);
         // And a stack past MAX_FRAME_IDS keeps that many
         let deep = (0..debugging::MAX_FRAME_IDS + 3)
             .map(frame)
             .collect::<Vec<_>>();
-        let (ids, _) = call_stack(&json!({"reason": "other", "callFrames": deep}));
-        assert_eq!(ids.len(), debugging::MAX_FRAME_IDS);
+        let (frames, _) = call_stack(&json!({"reason": "other", "callFrames": deep}));
+        assert_eq!(frames.len(), debugging::MAX_FRAME_IDS);
     }
 
     /// ISSUE-67: pausing on exceptions keeps the tab's pauses (they were
@@ -915,7 +925,7 @@ pub(crate) mod tests {
         // Then the pause is forgotten
         let st = state.lock().await;
         assert!(st.paused_call_frame_id.is_none() && st.paused_stack.is_none());
-        assert!(st.paused_at.is_none() && st.paused_frame_ids.is_empty());
+        assert!(st.paused_at.is_none() && st.paused_frames.is_empty());
     }
 
     /// ISSUE-84 (Chrome): the `debugger;` script pause_on_load injects is

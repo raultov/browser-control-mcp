@@ -268,6 +268,7 @@ Values that cannot be handed over: An invalid `Date` has no JSON form (`"descrip
 - `debug` group
 - `frame_index` reaches every frame of the paused stack, also past the 50 `call_stack` lists: frame 60 of an 83-frame stack on Chrome 158 and Firefox 162 (Chrome refused it, naming 50 as the stack's size, #341)
 - past the stack the error names its size, and past 50 says `call_stack` lists the innermost 50
+- on Chrome a `scope` past the chain of the frame fails naming that frame's scopes, for every frame `frame_index` reaches: the pause keeps each frame's id with its chain (#345: past the 50 `call_stack` lists, Chrome's own `Could not find scope with given number` came back; frame 60 of an 82-frame recursion on Chrome 158)
 - Chrome keeps the frame ids of the innermost 20 000 frames of a pause, more than its stack holds (a function without arguments recursed 17 066 deep on Chrome 158); Firefox asks its debugger for the frame
 
 ## pause_on_exceptions

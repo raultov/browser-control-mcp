@@ -106,10 +106,10 @@ pub(crate) struct DebuggerState {
     /// The pauses and resumes of those frames, for the calls waiting.
     pub frame_events: cdp_domains::debugger::frames::FrameEvents,
     /// The kept pause's stack, innermost first (ISSUE-67), its frames'
-    /// URLs filled in when read, and the ids of those frames, for
-    /// `evaluate_on_call_frame`'s `frame_index`.
+    /// URLs filled in when read, and the ids and scope chains of those
+    /// frames, for `evaluate_on_call_frame`'s `frame_index` and `scope`.
     pub paused_stack: Option<debugging::CallStack>,
-    pub paused_frame_ids: Vec<String>,
+    pub paused_frames: Vec<debugging::PausedFrame>,
     /// When the tab pauses on exceptions (`pause_on_exceptions`).
     pub pause_on_exceptions: debugging::PauseOnExceptions,
     /// The agent stepped since the last `resume`: the pause a step brings
@@ -143,7 +143,7 @@ impl DebuggerState {
         self.paused_call_frame_id = None;
         self.paused_at = None;
         self.paused_stack = None;
-        self.paused_frame_ids.clear();
+        self.paused_frames.clear();
     }
 }
 

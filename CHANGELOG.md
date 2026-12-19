@@ -16,6 +16,11 @@ from a copy of its code: entries describe the differences from that release.
   as a value without a JSON form, though `JSON.stringify(-0)` is `"0"`. Its
   value is now `0`, with the description `-0`, on both browsers.
   `value_matrix.py` has the cell, and one for `-Infinity`.
+- `evaluate_on_call_frame` (#345): on Chrome a `scope` past the chain of
+  a frame past the 50 `call_stack` lists failed with Chrome's raw error
+  (`Could not find scope with given number`): the chains were kept for the
+  listed frames only. The pause now keeps each frame's id with its chain,
+  so frame 60 fails naming its scopes, as frame 10 does.
 - `fill_input` and `fill_form` (#346): a value no option of a `<select>`
   has failed repeating it ("has the value or label 'x'"), though both
   promise never to echo the text. The error now lists the options without
