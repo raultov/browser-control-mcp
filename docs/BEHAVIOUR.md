@@ -452,6 +452,11 @@ document logged since it was shown, and `get_console_logs` list each
 message once, whatever its level, and none a `clear` removed (1.9.0
 failed 5 on each browser, #327; 1.10.0 3 on Chrome and 1 on Firefox,
 #330, #331), and
+`emulate_matrix.py`: each of 7 `emulate` options given to a tab and to a
+second one, of another origin or a popup the first page opened, must
+leave the other tab as it was, work on the second, and outlive the
+first tab's reset (#306, #351; Chrome's locale and time zone of a popup
+are skipped: one per renderer process), and
 `role_matrix.py`: a `<header>` or `<footer>` in 22 places (the page, each
 kind of section, deep in one, an ARIA role, a named region, a shadow root,
 a slot) must have the role in `snapshot` that the browser's accessibility

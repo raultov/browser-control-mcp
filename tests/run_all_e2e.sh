@@ -105,7 +105,9 @@ status=$?
 # which heading-order compares (heading_matrix.py), audit_page's
 # errors-in-console must count the
 # errors the document a tab gets in each way logged since it was shown,
-# and get_console_logs list each once (document_matrix.py),
+# and get_console_logs list each once (document_matrix.py), each tab
+# must keep its own emulation, another origin's or a page's popup
+# (emulate_matrix.py),
 # credential headers sent and answered must be hidden
 # and standard ones shown (headers.py), and a secret the page writes
 # through its encoders must show in no reply (secrets.py). One PASS or FAIL
@@ -135,6 +137,7 @@ for check in "fuzz_tla.py:top-level await" "ws_matrix.py:WebSocket closes" "targ
     "role_matrix.py:header and footer roles" \
     "heading_matrix.py:heading levels" \
     "document_matrix.py:current document's errors" \
+    "emulate_matrix.py:emulation per tab" \
     "wait_text_matrix.py:wait_for text" \
     "route_type_matrix.py:typed routes" \
     "cookie_matrix.py:cookie kinds" \
