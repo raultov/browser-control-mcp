@@ -125,6 +125,15 @@ impl GeolocationGrants {
         Some(origin)
     }
 
+    /// The origins granted while a position is emulated (none otherwise):
+    /// what a reset of another tab leaves.
+    pub(crate) fn held(&self) -> Vec<String> {
+        match self.emulated {
+            true => self.origins.clone(),
+            false => Vec::new(),
+        }
+    }
+
     /// The emulation is reset: the origins granted, to take back.
     pub(crate) fn reset(&mut self) -> Vec<String> {
         self.emulated = false;

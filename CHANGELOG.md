@@ -16,6 +16,19 @@ from a copy of its code: entries describe the differences from that release.
   as a value without a JSON form, though `JSON.stringify(-0)` is `"0"`. Its
   value is now `0`, with the description `-0`, on both browsers.
   `value_matrix.py` has the cell, and one for `-Infinity`.
+- `emulate` (#351): on Chrome a page's popup of its site reads the
+  locale and time zone its opener was given and was refused its own with
+  Chrome's raw `Timezone override is already in effect`, and its reset
+  failed there, sending nothing after it. Chrome holds one locale and one
+  time zone per renderer process, which the two tabs share: the refusal
+  now says so and names the tab that emulates one, the popup's reset goes
+  on past what it does not hold, and the README states the limit.
+- `emulate`: on Firefox a reset took back the geolocation permission of
+  an origin another tab still emulated a position for (a popup of the
+  page's site), whose page was then asked again and waited. It now leaves
+  it until that tab is reset. Found by the new `emulate_matrix.py`, which
+  gives each of 7 options to two tabs (another origin, a popup) and checks
+  that each keeps its own.
 - `evaluate_on_call_frame` (#345): on Chrome a `scope` past the chain of
   a frame past the 50 `call_stack` lists failed with Chrome's raw error
   (`Could not find scope with given number`): the chains were kept for the

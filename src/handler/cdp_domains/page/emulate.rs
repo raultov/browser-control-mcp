@@ -806,6 +806,89 @@ async fn position_emulated_elsewhere(
     false
 }
 
+/// The overrides Chrome holds once per renderer process, not per tab, by
+/// their command (#351): a page and the popups it opens on its site share
+/// one process, so the first tab's locale or time zone is the others' too;
+/// Chrome refuses another tab's, and refuses to remove from a tab what
+/// another holds.
+const PER_PROCESS: [(&str, &str); 2] = [
+    ("Emulation.setLocaleOverride", "locale"),
+    ("Emulation.setTimezoneOverride", "time zone"),
+];
+
+/// What a per-process command overrides ([`PER_PROCESS`]).
+fn per_process(method: &str) -> Option<&'static str> {
+    PER_PROCESS
+        .iter()
+        .find(|(command, _)| *command == method)
+        .map(|(_, what)| *what)
+}
+
+/// The other tabs of an instance that emulate a locale or a time zone, as
+/// `tab-1 emulates 'fr-FR'`: whom a refusal names (#351).
+#[derive(Debug, Default)]
+pub(crate) struct Elsewhere {
+    locale: Vec<String>,
+    timezone: Vec<String>,
+}
+
+impl Elsewhere {
+    /// [`Self::of`] for a call that gives a locale or a time zone (none
+    /// else can be refused so).
+    async fn for_call(
+        args: &EmulateTool,
+        session: &crate::handler::BrowserSession,
+        own: &std::sync::Arc<tokio::sync::Mutex<Emulation>>,
+    ) -> Self {
+        if args.locale.is_none() && args.timezone.is_none() {
+            return Self::default();
+        }
+        Self::of(session, own).await
+    }
+
+    /// The tabs of `session` other than the one whose emulation is `own`
+    /// that emulate a locale or a time zone, in tab order.
+    async fn of(
+        session: &crate::handler::BrowserSession,
+        own: &std::sync::Arc<tokio::sync::Mutex<Emulation>>,
+    ) -> Self {
+        let mut states: Vec<_> = {
+            let tabs = crate::util::sync::read(&session.tabs);
+            let tabs = tabs.tabs.iter();
+            tabs.map(|(id, tab)| (id.clone(), tab.emulation_state.clone()))
+                .collect()
+        };
+        states.sort_by_key(|(id, _)| (id.len(), id.clone()));
+        let mut elsewhere = Self::default();
+        for (id, state) in states {
+            if std::sync::Arc::ptr_eq(&state, own) {
+                continue;
+            }
+            let identity = state.lock().await.identity.clone();
+            let named = |value: String| format!("{id} emulates '{value}'");
+            elsewhere.locale.extend(identity.locale.map(named));
+            elsewhere.timezone.extend(identity.timezone.map(named));
+        }
+        elsewhere
+    }
+
+    /// The error of a `what` (locale, time zone) Chrome refused: another
+    /// tab of the tab's renderer process holds one.
+    fn refusal(&self, what: &str) -> String {
+        let holders = match what {
+            "locale" => &self.locale,
+            _ => &self.timezone,
+        };
+        let named = match holders.as_slice() {
+            [] => String::new(),
+            some => format!("; {}", some.join(", ")),
+        };
+        format!(
+            "Chrome refused the {what}: it keeps one {what} per renderer process, and another tab of this tab's process holds one, which this tab reads (a page and the popups it opens on its site share a process{named}). Emulate the {what} on the tab that set it, which changes both, or reset that tab first. The call stopped there."
+        )
+    }
+}
+
 /// The CDP commands of a reset: every emulation removed, the offline
 /// switch of `state` (the tab reset) kept.
 fn reset_commands(state: &Emulation) -> Vec<(&'static str, Value)> {
@@ -878,6 +961,7 @@ impl EmulateTool {
         }
         let own = session.emulation_state(args.tab_id.clone())?;
         let shared = args.resets() && position_emulated_elsewhere(&session, &own).await;
+        let elsewhere = Elsewhere::for_call(&args, &session, &own).await;
         let merged = change(&session, args.tab_id.clone(), &target, |emulated| {
             let next = emulated.merged(&args);
             let mut commands = args.cdp_commands(&next);
@@ -886,6 +970,7 @@ impl EmulateTool {
                 next,
                 commands,
                 reset: args.resets(),
+                elsewhere,
             }
         })
         .await?;
@@ -921,6 +1006,9 @@ pub(crate) struct Change {
     pub(crate) commands: Vec<(&'static str, Value)>,
     /// Whether the call resets it ([`apply`]).
     pub(crate) reset: bool,
+    /// The other tabs that emulate a locale or a time zone, which a
+    /// refusal of Chrome's names (#351).
+    pub(crate) elsewhere: Elsewhere,
 }
 
 /// Changes the emulation of `session`'s tab `tab_id` (its CDP target
@@ -936,31 +1024,32 @@ pub(crate) async fn change(
 ) -> Result<Emulation, CallToolError> {
     let state = session.emulation_state(tab_id.clone())?;
     let mut emulated = state.lock().await;
-    let Change {
-        next,
-        commands,
-        reset,
-    } = make(&emulated);
-    apply(target, &commands, reset).await?;
-    *emulated = next.clone();
+    let planned = make(&emulated);
+    apply(target, &planned).await?;
+    *emulated = planned.next.clone();
     let debugger = session.debugger_state(tab_id)?;
     let frames = debugger.lock().await.debugged_frames();
-    to_frames(&frames, &frame_part(&commands)).await;
-    Ok(next)
+    to_frames(&frames, &frame_part(&planned.commands)).await;
+    Ok(planned.next)
 }
 
-/// Sends `commands` in order, failing at the first refused one, except, on
-/// a reset, [`BEST_EFFORT_ON_RESET`], which an older Chrome does not know.
-async fn apply(
-    target: &CdpTarget,
-    commands: &[(&str, Value)],
-    reset: bool,
-) -> Result<(), CallToolError> {
-    for (method, params) in commands {
+/// Sends the commands of `change` in order, failing at the first refused
+/// one, except, on a reset, [`BEST_EFFORT_ON_RESET`], which an older
+/// Chrome does not know, and a locale or time zone another tab of the
+/// process holds, which is not the tab's to remove (#351: the popup's
+/// reset failed, and stopped there). A locale or time zone refused
+/// otherwise fails naming why ([`Elsewhere::refusal`]).
+async fn apply(target: &CdpTarget, change: &Change) -> Result<(), CallToolError> {
+    for (method, params) in &change.commands {
         let sent = crate::handler::send_or(target, method, params.clone(), "CDP Error").await;
-        match sent {
-            Err(_) if reset && *method == BEST_EFFORT_ON_RESET => {}
-            other => {
+        let shared = per_process(method);
+        match (sent, shared) {
+            (Err(_), _) if change.reset && *method == BEST_EFFORT_ON_RESET => {}
+            (Err(_), Some(_)) if change.reset => {}
+            (Err(_), Some(what)) => {
+                return Err(CallToolError::from_message(change.elsewhere.refusal(what)));
+            }
+            (other, _) => {
                 other?;
             }
         }
@@ -1182,6 +1271,62 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(mock.commands_named("Browser.resetPermissions").len(), 1);
+    }
+
+    /// #351 (Chrome): a locale and a time zone are a renderer process's: a
+    /// tab whose process another tab's override holds (a page's popup of
+    /// its site) is refused its own, the error naming the tab that holds
+    /// one; its reset goes on past the overrides it does not hold (it
+    /// stopped there, failing).
+    #[tokio::test]
+    async fn a_locale_or_time_zone_another_tab_holds_is_explained() {
+        use crate::handler::cdp_domains::tests::{call, mock_handler, spawn_recording_mock};
+        // Given a tab emulating Tokyo, and Chrome holding it for the process
+        let mock = spawn_recording_mock().await;
+        mock.respond_with(
+            "Runtime.evaluate",
+            |_| json!({"result": {"result": {"type": "object", "value": {}}}}),
+        );
+        let handler = mock_handler(mock.http_port);
+        let session = handler.session(None).await.unwrap();
+        let tab = |id| {
+            crate::handler::cdp_domains::tests::register_target_on(&session, mock.http_port, id)
+        };
+        let (opener, popup) = (tab("T-page-1").await, tab("T-page-2").await);
+        let emulate = |args: Value| EmulateTool::handle(call("emulate", args), &handler);
+        emulate(json!({"tab_id": opener, "timezone": "Asia/Tokyo"}))
+            .await
+            .unwrap();
+        let held = |_: &Value| json!({"error": {"code": -32000, "message": "Timezone override is already in effect"}});
+        mock.respond_with("Emulation.setTimezoneOverride", held);
+        mock.respond_with("Emulation.setLocaleOverride", |_| json!({"error": {"code": -32000, "message": "Another locale override is already in effect"}}));
+        // When the popup asks for its own, Then the error says why and names the opener
+        let args = json!({"tab_id": popup, "timezone": "America/New_York", "geolocation": {"latitude": 1.0, "longitude": 2.0}});
+        let error = emulate(args).await.unwrap_err().to_string();
+        assert!(
+            error.starts_with(
+                "Chrome refused the time zone: it keeps one time zone per renderer process"
+            ),
+            "{error}"
+        );
+        assert!(
+            error.contains(&format!("{opener} emulates 'Asia/Tokyo'")),
+            "{error}"
+        );
+        assert!(!error.contains("CDP Error"), "{error}");
+        // And the call stopped there
+        assert!(
+            mock.commands_named("Emulation.setGeolocationOverride")
+                .is_empty()
+        );
+        // When the popup is reset, Then it goes on past the overrides it does not hold
+        emulate(json!({"tab_id": popup, "reset": true}))
+            .await
+            .unwrap();
+        assert_eq!(
+            mock.commands_named("Emulation.setCPUThrottlingRate").len(),
+            1
+        );
     }
 
     /// #231 (Chrome): the network throttling and `set_offline`'s switch go

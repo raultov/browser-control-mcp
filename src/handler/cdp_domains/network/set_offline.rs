@@ -58,6 +58,7 @@ impl SetOfflineTool {
                 next,
                 commands: vec![("Network.emulateNetworkConditions", conditions)],
                 reset: false,
+                elsewhere: Default::default(),
             }
         })
         .await?;

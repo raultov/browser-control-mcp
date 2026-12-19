@@ -465,7 +465,7 @@ pub(crate) async fn emulate(params: CallToolRequestParams, handler: &McpHandler)
             unsupported.join(", ")
         )));
     }
-    let (_, _, tab) = target(handler, &ids(&args.instance_id, &args.tab_id)).await?;
+    let (session, id, tab) = target(handler, &ids(&args.instance_id, &args.tab_id)).await?;
     if let Some(check) = args.names_check() {
         EmulateTool::names_error(&page::run_snippet(&tab.tab, &check).await?)?;
     }
@@ -477,19 +477,40 @@ pub(crate) async fn emulate(params: CallToolRequestParams, handler: &McpHandler)
         page::command(&tab.tab, method, params).await?;
     }
     if args.geolocation.is_some() || args.resets() {
-        geolocation_permission(&tab, args.geolocation.is_some()).await?;
+        let held = held_elsewhere(&session, &id).await;
+        geolocation_permission(&tab, args.geolocation.is_some(), &held).await?;
     }
     let seen = page::run_snippet(&tab.tab, &args.measure()).await?;
     Ok(args.reply(&seen))
 }
 
+/// The origins the tabs of `session` other than `own` hold the geolocation
+/// permission for while they emulate a position: a reset of `own` leaves
+/// them, as the permission is the origin's, which those tabs share (a
+/// page's popup of its site: its position was refused once its opener was
+/// reset, found by `emulate_matrix.py`, the family of #306 and #351).
+async fn held_elsewhere(session: &super::session::FirefoxSession, own: &str) -> Vec<String> {
+    let others: Vec<_> = {
+        let tabs = read(&session.tabs);
+        let others = tabs.tabs.iter().filter(|(id, _)| id.as_str() != own);
+        others.map(|(_, tab)| tab.geolocation.clone()).collect()
+    };
+    let mut held = Vec::new();
+    for grants in others {
+        held.extend(grants.lock().await.held());
+    }
+    held
+}
+
 /// Grants the geolocation permission of the page's origin (without it the
 /// page is asked, and waits), and from now on of each origin the tab goes
 /// to (#225: Firefox grants it per origin, see `pump::grant_position`);
-/// on a reset, takes every origin granted back to asking.
+/// on a reset, takes every origin granted back to asking, but those
+/// another tab still needs (`held`).
 async fn geolocation_permission(
     tab: &super::session::FirefoxTab,
     grant: bool,
+    held: &[String],
 ) -> Result<(), BackendError> {
     let origin = page::run_snippet(&tab.tab, "location.origin").await?;
     let origin = origin.as_str().filter(|o| o.starts_with("http"));
@@ -504,6 +525,7 @@ async fn geolocation_permission(
                 .filter(|o| !taken.iter().any(|t| t == o))
                 .map(str::to_string),
         );
+        taken.retain(|origin| !held.contains(origin));
         ("prompt", taken)
     };
     for origin in origins {
@@ -3016,6 +3038,65 @@ mod tests {
                 at("http://b:2", "prompt")
             ]
         );
+        ts::stop(&handler).await;
+    }
+
+    /// Firefox (`emulate_matrix.py`, the family of #306 and #351): the
+    /// permission is the origin's, which two tabs share (a page's popup of
+    /// its site): a reset of one leaves the origin another tab emulates a
+    /// position for, and the last reset takes it back.
+    #[tokio::test]
+    async fn a_reset_leaves_the_origin_another_tab_needs() {
+        // Given two tabs on http://a:1
+        let mock = MockFirefox::start(false).await.unwrap();
+        mock.bidi().respond_with(
+            "browsingContext.getTree",
+            |_| json!({"contexts": [{"context": "ctx-0", "url": "about:blank", "children": null}]}),
+        );
+        mock.bidi().respond_with("script.evaluate", |params| {
+            let origin = params["expression"] == "location.origin";
+            evaluate_success(ts::remote(&if origin {
+                json!("http://a:1")
+            } else {
+                json!({})
+            }))
+        });
+        let emulation = ["UserAgent", "Locale", "Timezone", "Geolocation"]
+            .map(|what| format!("emulation.set{what}Override"));
+        let others = ["browsingContext.setViewport", "permissions.setPermission"];
+        for method in emulation.iter().map(String::as_str).chain(others) {
+            mock.bidi().respond_with(method, |_| json!({}));
+        }
+        let handler = ts::handler(&mock);
+        for _ in 0..2 {
+            open_tab(call("open_tab", json!({})), &handler)
+                .await
+                .unwrap();
+        }
+        let run = |args: Value| emulate(call("emulate", args), &handler);
+        // When both emulate a position, and the first is reset
+        let place = json!({"latitude": 10.0, "longitude": 20.0});
+        for tab in ["tab-1", "tab-2"] {
+            run(json!({"tab_id": tab, "geolocation": place}))
+                .await
+                .unwrap();
+        }
+        run(json!({"tab_id": "tab-1", "reset": true}))
+            .await
+            .unwrap();
+        let states = || -> Vec<Value> {
+            let sent = mock.bidi().commands_named("permissions.setPermission");
+            sent.into_iter()
+                .map(|c| c.params["state"].clone())
+                .collect()
+        };
+        // Then the origin stays granted for the second
+        assert_eq!(states(), [json!("granted"), json!("granted")]);
+        // And the second's reset takes it back
+        run(json!({"tab_id": "tab-2", "reset": true}))
+            .await
+            .unwrap();
+        assert_eq!(states().last(), Some(&json!("prompt")));
         ts::stop(&handler).await;
     }
 

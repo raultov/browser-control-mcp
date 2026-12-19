@@ -1,0 +1,178 @@
+"""Every emulate option, with two tabs, on one browser.
+
+emulate "Emulates a device and environment in the tab": each tab its own.
+The issues about it came one tab at a time: a reset of one Chrome tab took
+back the geolocation permission another tab was given (#306), then a
+page's popup of its site read the time zone and locale its opener was
+given, was refused its own, and its reset failed (#351). Here each option
+is given to a first tab (A) and another to a second (B), which is a tab
+of another origin or a popup A's page opened on its site, and must hold:
+A's call leaves B as it was, B's own call works and leaves A's, and A's
+reset leaves B's. A cell a browser cannot keep is skipped, saying why
+(each in the README).
+
+Usage (from the repository root):
+    python3 -I tests/differential/emulate_matrix.py [--browser chrome|firefox]
+        [--bin target/debug/browser-control-mcp] [--only option[:relation]]
+Exits 1 when a cell fails.
+"""
+
+import argparse
+import json
+import os
+import re
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(os.path.dirname(HERE))
+sys.path.insert(0, os.path.join(ROOT, "tests", "compare"))
+
+from mcp_client import Server  # noqa: E402
+from siteserver import Site  # noqa: E402
+
+INTL = "Intl.DateTimeFormat().resolvedOptions()"
+POSITION = ("new Promise(r => navigator.geolocation.getCurrentPosition(p => r(p.coords.latitude), "
+            "e => r('error ' + e.code), {timeout: 2000}))")
+
+# Each option: what A is given, what B is given, what the page reads, and
+# the values A and B then read.
+OPTIONS = {
+    "viewport": ({"width": 500, "height": 400}, {"width": 600, "height": 450}, "innerWidth", 500, 600),
+    "pixel-ratio": ({"device_scale_factor": 2}, {"device_scale_factor": 3}, "devicePixelRatio", 2, 3),
+    "user-agent": ({"user_agent": "agent-a"}, {"user_agent": "agent-b"}, "navigator.userAgent", "agent-a", "agent-b"),
+    "locale": ({"locale": "fr-FR"}, {"locale": "de-DE"}, INTL + ".locale", "fr-FR", "de-DE"),
+    "timezone": ({"timezone": "Asia/Tokyo"}, {"timezone": "America/New_York"}, INTL + ".timeZone",
+                 "Asia/Tokyo", "America/New_York"),
+    "color-scheme": ({"color_scheme": "dark"}, {"color_scheme": "light"},
+                     "matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'", "dark", "light"),
+    "geolocation": ({"geolocation": {"latitude": 10.5, "longitude": 1}},
+                    {"geolocation": {"latitude": -33.5, "longitude": 151}}, POSITION, 10.5, -33.5),
+}
+
+# The options a browser does not emulate (the call fails naming them).
+UNSUPPORTED = {("firefox", "color-scheme")}
+
+# The checks an option leaves out, and why.
+UNCHECKED = {
+    # Chrome grants the permission to every origin of the browser, and
+    # an unemulated tab reads no position either way in a headless browser.
+    ("geolocation", "a-leaves-b"): "the position B reads without emulation is the browser's",
+}
+
+# The cells a browser cannot keep, and why: skipped, not failed.
+PER_PROCESS = "Chrome keeps one %s per renderer process, which a page shares with its popups of its site"
+GAPS = {
+    ("chrome", "locale", "popup"): PER_PROCESS % "locale",
+    ("chrome", "timezone", "popup"): PER_PROCESS % "time zone",
+}
+
+
+def read(server, tab, expression):
+    # A page in the background is not given a position until shown.
+    if expression == POSITION:
+        server.call("switch_tab", {"tab_id": tab})
+    reply = server.call("evaluate_js", {"tab_id": tab, "expression": expression}, timeout=30)
+    if reply.is_error:
+        raise RuntimeError("evaluate_js on %s: %s" % (tab, reply.short(120)))
+    return json.loads(reply.text)["value"]
+
+
+def emulate(server, tab, args):
+    reply = server.call("emulate", dict(args, tab_id=tab), timeout=30)
+    if reply.is_error:
+        raise RuntimeError("emulate %s on %s: %s" % (json.dumps(args), tab, reply.short(160)))
+
+
+def second_tab(server, site, relation):
+    """Opens B: a tab of another origin, or a popup of A's page."""
+    before = set(tabs(server))
+    if relation == "other-origin":
+        opened = server.call("open_tab", {"url": site.other_origin("/basic.html")})
+        found = re.search(r"tab-\d+", opened.text)
+        if found and found.group(0) not in before:
+            return found.group(0)
+    else:
+        server.call("click_element", {"tab_id": "tab-1", "selector": "button"})
+    for _ in range(100):
+        new = [tab for tab in tabs(server) if tab not in before]
+        if new:
+            time.sleep(0.5)
+            return new[0]
+        time.sleep(0.1)
+    raise RuntimeError("no second tab opened")
+
+
+def tabs(server):
+    text = server.call("list_tabs").text
+    return [tab["tab_id"] for tab in json.loads(text[text.index("{"):])["tabs"]]
+
+
+def cell(server, site, option, relation):
+    """Runs one cell; the failed checks, empty when it holds."""
+    args_a, args_b, expression, value_a, value_b = OPTIONS[option]
+    server.call("navigate", {"tab_id": "tab-1", "url": site.url("/tabs.html")})
+    b = second_tab(server, site, relation)
+    failed = []
+    try:
+        checked = (option, "a-leaves-b") not in UNCHECKED
+        before = read(server, b, expression) if checked else None
+        emulate(server, "tab-1", args_a)
+        if checked and read(server, b, expression) != before:
+            failed.append("A's call reached B (%r, was %r)" % (read(server, b, expression), before))
+        emulate(server, b, args_b)
+        got = (read(server, "tab-1", expression), read(server, b, expression))
+        if got != (value_a, value_b):
+            failed.append("after B's call A and B read %r, wanted %r" % (got, (value_a, value_b)))
+        emulate(server, "tab-1", {"reset": True})
+        if read(server, b, expression) != value_b:
+            failed.append("A's reset reached B (%r)" % read(server, b, expression))
+    finally:
+        server.call("close_tab", {"tab_id": b})
+        server.call("emulate", {"tab_id": "tab-1", "reset": True})
+    return failed
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--browser", default="chrome", choices=["chrome", "firefox"])
+    parser.add_argument("--bin", default=os.path.join(ROOT, "target", "debug", "browser-control-mcp"))
+    parser.add_argument("--only", help="an option, or option:relation")
+    parser.add_argument("--visible", action="store_true")
+    args = parser.parse_args()
+
+    command = [args.bin, "--browser", args.browser, "--tool-groups", "emulation"]
+    command += [] if args.visible else ["--headless"]
+    only_option, _, only_relation = (args.only or "").partition(":")
+    site = Site()
+    server = Server(command, timeout=120)
+    failures = count = 0
+    try:
+        server.call("navigate", {"url": site.url("/tabs.html")})  # the session's tab-1
+        for option in OPTIONS:
+            if (only_option and only_option != option) or (args.browser, option) in UNSUPPORTED:
+                continue
+            for relation in ("other-origin", "popup"):
+                if only_relation and only_relation != relation:
+                    continue
+                count += 1
+                name = "%s:%s" % (option, relation)
+                gap = GAPS.get((args.browser, option, relation))
+                if gap:
+                    print("SKIP %-26s %s" % (name, gap), flush=True)
+                    continue
+                try:
+                    failed = cell(server, site, option, relation)
+                except Exception as error:  # a cell that cannot run is a failure
+                    failed = [str(error)[:220]]
+                failures += bool(failed)
+                print("%s %-26s %s" % ("FAIL" if failed else "PASS", name, "; ".join(failed)), flush=True)
+    finally:
+        server.close()
+        site.stop()
+    print("Emulate matrix (%s): %d cells, %d failure(s)" % (args.browser, count, failures))
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
