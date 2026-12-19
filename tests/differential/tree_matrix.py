@@ -3,7 +3,8 @@
 A page's tree is more than its document: open shadow roots, slots and
 same-origin iframes hold what the page shows. Each tool that reads it
 (wait_for, inspect_dom, snapshot, find_in_snapshot, the selectors of the
-input tools, get_css_styles, audit_page, Firefox's get_performance_metrics)
+input tools, scroll's clipping ancestors, get_css_styles, audit_page,
+Firefox's get_performance_metrics)
 walked it with code of its own, and each had its own bug there: a modal
 dialog in a shadow root (#267), an image under an inert shadow host (#286),
 a text slotted over a shadow root's background (#290), a frame in a shadow
@@ -160,6 +161,16 @@ def click_ref(server, selector):
     return not reply.is_error and after != before and str(after).startswith("clicks:"), "%s; title %r" % (reply.short(100), after)
 
 
+def scroll(server, selector):
+    """#348: the button is said in view once scrolled to, its ancestors'
+    clips read through the flat tree."""
+    reply = server.call("scroll", {"selector": selector})
+    if reply.is_error:
+        return False, reply.short(120)
+    body = json.loads(reply.text[reply.text.index("{"):])
+    return body.get("element_in_view") is True, reply.short(120)
+
+
 def get_css_styles(server, selector):
     reply = server.call("get_css_styles", {"selector": selector, "properties": ["display"]})
     return not reply.is_error and "button#m" in reply.text, reply.short(120)
@@ -257,6 +268,7 @@ TOOLS = {
     "find_in_snapshot": find_in_snapshot,
     "click-selector": click_selector,
     "click-ref": click_ref,
+    "scroll": scroll,
     "get_css_styles": get_css_styles,
     "audit_page": audit_page,
     "get_performance_metrics": get_performance_metrics,

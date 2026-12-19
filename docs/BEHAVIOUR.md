@@ -134,6 +134,10 @@ server only when a sentence of the README is broken too (see the README's
 - stops at the first failing field naming what was done, and at a field after which the page opened a dialog: noted when it was the last field, else failing with the fields not filled
 - never echoes values
 
+## scroll
+
+- `selector` brings the element to the middle of its scroll containers and the viewport (`overflow: hidden` boxes scroll too), and `element_in_view` says whether part of its box is then shown: the box cut by the viewport and by each ancestor that clips it (`overflow` other than `visible`, `contain: paint`) and holds it in its containing-block chain, through open shadow roots and slots (an absolutely positioned element escapes a static ancestor, a fixed one every ancestor without a transform, a filter or containment); otherwise the reply says a fixed or clipped container hides it. #348: only the viewport was read, so an element an `overflow: clip` parent hid whole was in view. Measured on Chrome 158 and Firefox 162 against the page's hit test, 16 layouts; `tree_matrix.py` has the `scroll` column. A `clip-path` is not read
+
 ## evaluate_js
 
 - `await` at the top level (`const r = await fetch(u); r.json()`, also inside a template's `${...}`), as in a console, returning the last expression statement's value (trailing comments ignored; the expression is parsed with a JavaScript parser, so statements end where the browser ends them; an expression over 64 KB, or one that is not JavaScript, is not parsed: it runs once as written, as a plain script, and the browser's error is the answer, for long code with a note on the limit)

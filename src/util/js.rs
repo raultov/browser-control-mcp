@@ -235,18 +235,48 @@ fn status_of(selector: &str, body: &str) -> String {
 /// Scrolls the first element matching `selector` into view. Returns
 /// `{status: 'missing'}`, `{status: 'hidden'}` (no layout box, nothing to
 /// scroll to) or `{status: 'done', before, after, in_view}` with the window
-/// positions, so the reply can tell what moved.
+/// positions, so the reply can tell what moved. `in_view` is whether part
+/// of its box is left once cut by the viewport and by each ancestor that
+/// clips it (#348).
 pub fn scroll_into_view(selector: &str) -> String {
-    status_of(
-        selector,
-        "const before = { x: scrollX, y: scrollY }; \
-         el.scrollIntoView({ behavior: 'instant', block: 'center' }); \
-         const r = el.getBoundingClientRect(), win = el.ownerDocument.defaultView; \
-         if (r.width === 0 && r.height === 0) return { status: 'hidden' }; \
-         const in_view = r.bottom > 0 && r.top < win.innerHeight && r.right > 0 && r.left < win.innerWidth; \
-         return { status: 'done', before, after: { x: scrollX, y: scrollY }, in_view };",
-    )
+    let body = [COMPOSED, IN_VIEW, SCROLL_INTO_VIEW].join(" ");
+    status_of(selector, &body)
 }
+
+const SCROLL_INTO_VIEW: &str = "const before = { x: scrollX, y: scrollY }; \
+    el.scrollIntoView({ behavior: 'instant', block: 'center' }); \
+    const r = el.getBoundingClientRect(), win = el.ownerDocument.defaultView; \
+    if (r.width === 0 && r.height === 0) return { status: 'hidden' }; \
+    return { status: 'done', before, after: { x: scrollX, y: scrollY }, in_view: inView(el, r, win) };";
+
+/// `inView(el, r, win)`: whether part of `el`'s box `r` is left once cut
+/// by `win`'s viewport and by each ancestor, in the flat tree, that clips
+/// it: one whose `overflow` (or `contain: paint`) cuts its content and that
+/// holds `el` in its containing-block chain (an absolutely positioned box
+/// escapes a static ancestor, a fixed one every ancestor without a
+/// transform, a filter or containment). #348: only the viewport cut it, so
+/// an element an `overflow: clip` parent hid whole was said to be in view.
+/// The root and the body are left to the viewport, where their overflow
+/// goes; a `clip-path` is not read.
+const IN_VIEW: &str = "const inView = (el, r, win) => { \
+        const doc = el.ownerDocument, cut = { left: Math.max(r.left, 0), top: Math.max(r.top, 0), \
+            right: Math.min(r.right, win.innerWidth), bottom: Math.min(r.bottom, win.innerHeight) }; \
+        const paints = s => /paint|strict|content/.test(s.contain); \
+        const fixes = s => s.transform !== 'none' || s.perspective !== 'none' || s.filter !== 'none' || paints(s) || /layout/.test(s.contain) || /transform|perspective|filter/.test(s.willChange); \
+        const holds = (s, position) => position === 'fixed' ? fixes(s) : position === 'absolute' ? s.position !== 'static' || fixes(s) : true; \
+        let position = win.getComputedStyle(el).position; \
+        for (let node = flatParent(el); node && node !== doc.body && node !== doc.documentElement; node = flatParent(node)) { \
+            const s = win.getComputedStyle(node); \
+            if (!holds(s, position)) continue; \
+            position = s.position; \
+            if (s.display === 'inline' || s.display === 'contents') continue; \
+            const x = s.overflowX !== 'visible' || paints(s), y = s.overflowY !== 'visible' || paints(s); \
+            const b = node.getBoundingClientRect(), left = b.left + node.clientLeft, top = b.top + node.clientTop; \
+            if (x) { cut.left = Math.max(cut.left, left); cut.right = Math.min(cut.right, left + node.clientWidth); } \
+            if (y) { cut.top = Math.max(cut.top, top); cut.bottom = Math.min(cut.bottom, top + node.clientHeight); } \
+        } \
+        const open = (low, high, size) => size === 0 ? high >= low : high > low; \
+        return open(cut.left, cut.right, r.width) && open(cut.top, cut.bottom, r.height); };";
 
 /// Scrolls the window by `(left, top)` (JavaScript expressions) and returns
 /// `{status: 'done', before, after}` with the window positions.
@@ -1159,6 +1189,19 @@ mod tests {
             // Then it is one JSON string literal that parses back to the original
             assert_eq!(embedded_selector(&expression), selector, "{expression}");
         }
+    }
+
+    /// #348: scroll's `in_view` is cut by the ancestors that clip the
+    /// element, found with the flat tree's walk, not by the viewport alone.
+    #[test]
+    fn scroll_cuts_the_view_by_the_clipping_ancestors() {
+        let expression = scroll_into_view("#clipped");
+        assert!(expression.contains(COMPOSED), "{expression}");
+        assert!(expression.contains("in_view: inView(el, r, win)"));
+        for clip in ["flatParent(el)", "s.overflowX !== 'visible'", "paints(s)"] {
+            assert!(IN_VIEW.contains(clip), "{clip}");
+        }
+        assert!(!IN_VIEW.contains("parentElement"), "{IN_VIEW}");
     }
 
     /// AUD-IN-27: inspect_dom searches and cuts in the page; the query

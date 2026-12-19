@@ -21,6 +21,12 @@ from a copy of its code: entries describe the differences from that release.
   (`Could not find scope with given number`): the chains were kept for the
   listed frames only. The pause now keeps each frame's id with its chain,
   so frame 60 fails naming its scopes, as frame 10 does.
+- `scroll` (#348): with a `selector`, `element_in_view` was `true` for an
+  element an `overflow: clip` ancestor hid whole: only the viewport cut
+  its box. The box is now cut by each ancestor that clips it too (in its
+  containing-block chain, through shadow roots), and such an element is
+  reported still outside the viewport. `tree_matrix.py` has a `scroll`
+  column.
 - `fill_input` and `fill_form` (#346): a value no option of a `<select>`
   has failed repeating it ("has the value or label 'x'"), though both
   promise never to echo the text. The error now lists the options without
