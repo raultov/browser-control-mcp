@@ -1,0 +1,320 @@
+[
+ {
+  "type": "log",
+  "args": [
+   {
+    "type": "object",
+    "className": "Object",
+    "description": "Object",
+    "preview": {
+     "type": "object",
+     "description": "Object",
+     "overflow": false,
+     "properties": [
+      {
+       "name": "k",
+       "type": "string",
+       "value": "alpha7"
+      }
+     ]
+    }
+   },
+   {
+    "type": "object",
+    "subtype": "map",
+    "className": "Map",
+    "description": "Map(0)",
+    "preview": {
+     "type": "object",
+     "subtype": "map",
+     "description": "Map(0)",
+     "overflow": false,
+     "properties": [
+      {
+       "name": "size",
+       "type": "number",
+       "value": "0"
+      }
+     ]
+    }
+   }
+  ],
+  "executionContextId": 1,
+  "timestamp": 1797667668139.823
+ },
+ {
+  "type": "log",
+  "args": [
+   {
+    "type": "object",
+    "className": "Object",
+    "description": "Object",
+    "preview": {
+     "type": "object",
+     "description": "Object",
+     "overflow": false,
+     "properties": [
+      {
+       "name": "k",
+       "type": "string",
+       "value": "alpha7"
+      }
+     ]
+    }
+   },
+   {
+    "type": "object",
+    "subtype": "error",
+    "className": "Error",
+    "description": "Error: e\n    at http://127.0.0.1:8000/p.html:2:28",
+    "preview": {
+     "type": "object",
+     "subtype": "error",
+     "description": "Error: e\n    at http://127.0.0.1:8000/p.html:2:28",
+     "overflow": false,
+     "properties": [
+      {
+       "name": "stack",
+       "type": "string",
+       "value": "Error: e\n    at http://127.0.0.1:8000/p.html:2:28"
+      },
+      {
+       "name": "message",
+       "type": "string",
+       "value": "e"
+      }
+     ]
+    }
+   }
+  ],
+  "executionContextId": 1,
+  "timestamp": 1797667668139.945
+ },
+ {
+  "type": "log",
+  "args": [
+   {
+    "type": "string",
+    "value": "T2"
+   },
+   {
+    "type": "object",
+    "className": "Object",
+    "description": "Object",
+    "preview": {
+     "type": "object",
+     "description": "Object",
+     "overflow": false,
+     "properties": [
+      {
+       "name": "k1",
+       "type": "string",
+       "value": "alpha7"
+      },
+      {
+       "name": "k2",
+       "type": "number",
+       "value": "4242"
+      }
+     ]
+    }
+   },
+   {
+    "type": "object",
+    "subtype": "map",
+    "className": "Map",
+    "description": "Map(1)",
+    "preview": {
+     "type": "object",
+     "subtype": "map",
+     "description": "Map(1)",
+     "overflow": false,
+     "properties": [
+      {
+       "name": "size",
+       "type": "number",
+       "value": "1"
+      }
+     ],
+     "entries": [
+      {
+       "key": {
+        "type": "number",
+        "description": "1",
+        "overflow": false,
+        "properties": []
+       },
+       "value": {
+        "type": "number",
+        "description": "2",
+        "overflow": false,
+        "properties": []
+       }
+      }
+     ]
+    }
+   },
+   {
+    "type": "string",
+    "value": "SENTINEL9"
+   }
+  ],
+  "executionContextId": 1,
+  "timestamp": 1797667668139.998
+ },
+ {
+  "type": "log",
+  "args": [
+   {
+    "type": "object",
+    "subtype": "error",
+    "className": "Error",
+    "description": "Error: one\n    at http://127.0.0.1:8000/p.html:4:13",
+    "preview": {
+     "type": "object",
+     "subtype": "error",
+     "description": "Error: one\n    at http://127.0.0.1:8000/p.html:4:13",
+     "overflow": false,
+     "properties": [
+      {
+       "name": "stack",
+       "type": "string",
+       "value": "Error: one\n    at http://127.0.0.1:8000/p.html:4:13"
+      },
+      {
+       "name": "message",
+       "type": "string",
+       "value": "one"
+      }
+     ]
+    }
+   },
+   {
+    "type": "object",
+    "subtype": "error",
+    "className": "Error",
+    "description": "Error: two\n    at http://127.0.0.1:8000/p.html:4:31",
+    "preview": {
+     "type": "object",
+     "subtype": "error",
+     "description": "Error: two\n    at http://127.0.0.1:8000/p.html:4:31",
+     "overflow": false,
+     "properties": [
+      {
+       "name": "stack",
+       "type": "string",
+       "value": "Error: two\n    at http://127.0.0.1:8000/p.html:4:31"
+      },
+      {
+       "name": "message",
+       "type": "string",
+       "value": "two"
+      }
+     ]
+    }
+   },
+   {
+    "type": "object",
+    "className": "Object",
+    "description": "Object",
+    "preview": {
+     "type": "object",
+     "description": "Object",
+     "overflow": false,
+     "properties": [
+      {
+       "name": "k",
+       "type": "number",
+       "value": "1"
+      }
+     ]
+    }
+   }
+  ],
+  "executionContextId": 1,
+  "timestamp": 1797667668140.054
+ },
+ {
+  "type": "log",
+  "args": [
+   {
+    "type": "object",
+    "className": "Object",
+    "description": "Object",
+    "preview": {
+     "type": "object",
+     "description": "Object",
+     "overflow": false,
+     "properties": [
+      {
+       "name": "k",
+       "type": "object",
+       "value": "Object"
+      }
+     ]
+    }
+   }
+  ],
+  "executionContextId": 1,
+  "timestamp": 1797667668140.106
+ },
+ {
+  "type": "log",
+  "args": [
+   {
+    "type": "string",
+    "value": "%s is %d years"
+   },
+   {
+    "type": "string",
+    "value": "Bob"
+   },
+   {
+    "type": "number",
+    "value": 42,
+    "description": "42"
+   }
+  ],
+  "executionContextId": 1,
+  "timestamp": 1797667668140.131
+ },
+ {
+  "type": "log",
+  "args": [
+   {
+    "type": "string",
+    "value": "obj %o end"
+   },
+   {
+    "type": "object",
+    "className": "Object",
+    "description": "Object",
+    "preview": {
+     "type": "object",
+     "description": "Object",
+     "overflow": false,
+     "properties": [
+      {
+       "name": "a",
+       "type": "number",
+       "value": "1"
+      }
+     ]
+    }
+   }
+  ],
+  "executionContextId": 1,
+  "timestamp": 1797667668140.142
+ },
+ {
+  "type": "log",
+  "args": [
+   {
+    "type": "string",
+    "value": "100%%"
+   }
+  ],
+  "executionContextId": 1,
+  "timestamp": 1797667668140.165
+ }
+]

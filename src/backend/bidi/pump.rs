@@ -4,7 +4,7 @@
 
 use super::session::{FirefoxTabs, GeolocationGrants};
 use crate::handler::NetworkRequest;
-use crate::handler::cdp_domains::log::{ConsoleMessage, bare_call_text};
+use crate::handler::cdp_domains::log::{ConsoleMessage, bare_call_text, format};
 use crate::util::json::{opt_string, str_field, string_or_empty};
 use crate::util::sync::{read, write};
 use bidi_browser_lite::{BrowserClient, WsResponse};
@@ -500,19 +500,121 @@ fn bidi_stack(params: &Value) -> String {
 const DEBUGGER_EVAL: &str = "debugger eval code";
 
 /// The console arguments printed as Chrome previews them (Firefox's own
-/// text says `Object(3)`), or `None` when one is a value BiDi does not
-/// serialize (an error, a node, a map) or the first is a format string
-/// (`%s`): Firefox's text then says it better.
+/// text says `Object(3)`), the format read as Chrome's console reads it
+/// ([`format::call_text`]): Firefox has substituted it already, and what
+/// it leaves (`%%` alone) reads as on Chrome.
 fn args_text(params: &Value) -> Option<String> {
     let args = params.get("args")?.as_array()?;
-    let first = args.first()?;
-    if str_field(first, "type") == Some("string")
-        && str_field(first, "value").is_some_and(|text| text.contains('%'))
-    {
-        return None;
+    let shown = shown_args(args, &string_or_empty(params, "text"));
+    let args: Vec<format::Arg> = args.iter().zip(shown).map(bidi_arg).collect();
+    Some(format::call_text(&args))
+}
+
+/// Each argument as the console shows it: as [`bidi_value`] reads it, an
+/// error or a date (which BiDi gives without its message or its local
+/// text) as Firefox's text shows it when it is the only one, else as
+/// Chrome describes it. #347: one such argument made the whole call
+/// Firefox's text, which writes an object as `Object(1)`.
+fn shown_args(args: &[Value], text: &str) -> Vec<String> {
+    let read: Vec<Option<String>> = args.iter().map(|arg| bidi_value(arg, true)).collect();
+    let unread: Vec<usize> = (0..args.len()).filter(|&i| read[i].is_none()).collect();
+    let cut = match unread.as_slice() {
+        [only] => cut_from(text, args, *only),
+        _ => None,
+    };
+    read.into_iter()
+        .zip(args)
+        .map(|(shown, arg)| {
+            shown
+                .or_else(|| cut.clone())
+                .unwrap_or_else(|| described(arg))
+        })
+        .collect()
+}
+
+/// The part of Firefox's `text` that argument `index` of `args` is, told
+/// by Firefox's own text for each other argument, one space apart; `None`
+/// when one of those has no text known, or the text does not read so.
+fn cut_from(text: &str, args: &[Value], index: usize) -> Option<String> {
+    let own = |part: &[Value]| -> Option<String> {
+        let texts: Option<Vec<String>> = part.iter().map(firefox_text).collect();
+        texts.map(|texts| texts.join(" "))
+    };
+    let before = own(args.get(..index)?)?;
+    let after = own(args.get(index + 1..)?)?;
+    let rest = match index {
+        0 => text,
+        _ => text.strip_prefix(before.as_str())?.strip_prefix(' ')?,
+    };
+    let part = match index + 1 == args.len() {
+        true => rest,
+        false => rest.strip_suffix(after.as_str())?.strip_suffix(' ')?,
+    };
+    Some(part.to_string())
+}
+
+/// What Firefox's text of a console call writes for an argument, when
+/// known (Firefox 162): a primitive as it is, an object or an array by its
+/// size, a map or a set as Chrome describes it, and other kinds by their
+/// BiDi name (`function`, `promise`).
+fn firefox_text(arg: &Value) -> Option<String> {
+    let value = arg.get("value");
+    let count = || value.and_then(Value::as_array).map_or(0, Vec::len);
+    let kind = str_field(arg, "type")?;
+    match kind {
+        "string" | "bigint" => value?.as_str().map(str::to_string),
+        "number" => Some(match value? {
+            Value::String(special) => special.clone(),
+            other => format::js_number(other.as_f64()?),
+        }),
+        "boolean" | "null" | "undefined" => bidi_value(arg, true),
+        "object" => Some(format!("Object({})", count())),
+        "array" => Some(format!("Array({})", count())),
+        "map" | "set" | "regexp" => Some(described(arg)),
+        "function" | "symbol" | "promise" | "weakmap" | "typedarray" | "window" | "nodelist" => {
+            Some(kind.to_string())
+        }
+        _ => None,
     }
-    let printed: Option<Vec<String>> = args.iter().map(|arg| bidi_value(arg, true)).collect();
-    Some(printed?.join(" "))
+}
+
+/// A BiDi value BiDi gives without what the console shows of it, as Chrome
+/// describes it (`Map(1)`, `Error`, `Promise`, a date's ISO text).
+fn described(arg: &Value) -> String {
+    let evaluation = super::remote_value::evaluation(arg);
+    match (str_field(arg, "type"), evaluation.description.clone()) {
+        (Some("date"), _) | (_, None) => evaluation.as_text(),
+        (_, Some(description)) => description,
+    }
+}
+
+/// A BiDi console argument, shown as `shown`, as a format reads it.
+fn bidi_arg((arg, shown): (&Value, String)) -> format::Arg {
+    let value = arg.get("value");
+    let kind = str_field(arg, "type").unwrap_or_default();
+    let string = value
+        .and_then(Value::as_str)
+        .filter(|_| kind == "string")
+        .map(str::to_string);
+    let number = match (kind, value) {
+        ("number", Some(Value::String(special))) => format::special_number(special),
+        ("number", Some(number)) => number.as_f64(),
+        _ => None,
+    };
+    let description = match kind {
+        "object" => "Object".to_string(),
+        "array" => format!(
+            "Array({})",
+            value.and_then(Value::as_array).map_or(0, Vec::len)
+        ),
+        _ => string.clone().unwrap_or_else(|| shown.clone()),
+    };
+    format::Arg {
+        shown,
+        string,
+        description,
+        number,
+    }
 }
 
 /// The console methods whose text Firefox writes (the count or the time
@@ -576,6 +678,8 @@ fn bidi_value(arg: &Value, top: bool) -> Option<String> {
             None => "Array".to_string(),
         }),
         "object" => Some("Object".to_string()),
+        // Inside a preview, what BiDi does not serialize is described.
+        _ if !top => Some(described(arg)),
         _ => None,
     }
 }
@@ -821,6 +925,58 @@ mod tests {
             console_message(&events[2]["params"]).text,
             "Error: boom-error"
         );
+    }
+
+    /// #347 (Firefox): an object logged with an argument BiDi does not
+    /// serialize (a Map, an Error) keeps its preview, the other argument
+    /// read as Firefox shows it; #344: the format Firefox substituted reads
+    /// as on Chrome (the events as Firefox 162 reported them).
+    #[test]
+    fn console_arguments_print_one_by_one() {
+        // Given console calls mixing objects with a Map or Errors
+        let events: Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/bidi/event-log-console-formats.json"
+        ))
+        .unwrap();
+        // When they are read
+        let texts: Vec<String> = events
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|params| console_message(params).text)
+            .collect();
+        // Then each argument keeps its own text
+        assert_eq!(
+            texts,
+            [
+                "{k: 'alpha7'} Map(0)",
+                "{k: 'alpha7'} Error: e",
+                "T2 {k1: 'alpha7', k2: 4242} Map(1) SENTINEL9",
+                // (two errors cannot be told apart in Firefox's text)
+                "Error Error {k: 1}",
+                "{k: Object}",
+                "Bob is 42 years",
+                "obj  {a: 1}  end",
+                "100%",
+            ]
+        );
+    }
+
+    /// #347: an argument is cut from Firefox's text only when that text
+    /// reads as the other arguments' text around it.
+    #[test]
+    fn an_argument_is_cut_from_firefoxs_text_only_when_it_fits() {
+        let string = |text: &str| json!({"type": "string", "value": text});
+        let error = json!({"type": "error", "value": {}});
+        let args = [string("a b"), error.clone(), string("c")];
+        assert_eq!(
+            cut_from("a b TypeError: x y c", &args, 1).as_deref(),
+            Some("TypeError: x y")
+        );
+        assert_eq!(cut_from("something else", &args, 1), None);
+        // An argument whose own text is not known leaves it described
+        let node = json!({"type": "node", "value": {"localName": "div"}});
+        assert_eq!(cut_from("div Error: e", &[node, error], 1), None);
     }
 
     use super::*;

@@ -65,6 +65,21 @@ CELLS = {
     "time-log": ("console.time('t'); console.timeLog('t')", [TIME]),
     "time-end": ("console.time('t'); console.timeEnd('t')", [TIME + "( - timer ended)?"]),
     "clear": ("console.clear()", ["console.clear"]),
+    # A first argument that is a string is a format, substituted as
+    # Chrome's console does (#344: Chrome listed it as written, the values
+    # after it).
+    "format": ("console.log('%s is %d years', 'Bob', 42)", ["Bob is 42 years"]),
+    "format-integer": ("console.log('pct %% done %i', 7.9)", ["pct % done 7"]),
+    "format-float": ("console.log('%f', 1.5)", [r"1\.5"]),
+    "format-style": ("console.log('%cstyled', 'color:red')", ["styled"]),
+    "format-percent": ("console.log('100%%')", ["100%"]),
+    "format-again": ("console.log('%s', '%d', 5)", ["5"]),
+    "format-unknown": ("console.log('%x %s', 'a')", ["%x a"]),
+    "format-object": ("console.log('obj %o end', {a: 1})", [r"obj \{a: 1\} end"]),
+    # An object logged with a value BiDi does not serialize keeps its
+    # preview (#347: Firefox listed `Object(1) Map(0)`).
+    "with-map": ("console.log({k: 'alpha7'}, new Map())", [r"\{k: 'alpha7'\} Map\(0\)"]),
+    "with-error": ("console.log({k: 'alpha7'}, new Error('e'))", [r"\{k: 'alpha7'\} Error: e(\n.*)*"]),
 }
 
 # The cells a browser does not report, and why: skipped, not failed.
@@ -72,6 +87,8 @@ GAPS = {
     ("firefox", "group-end"): "Firefox reports no page's console.groupEnd() to WebDriver BiDi",
     ("firefox", "clear"): "Firefox reports no console.clear() to WebDriver BiDi",
     ("chrome", "count-reset"): "Chrome reports no message for console.countReset()",
+    ("firefox", "format-object"): "Firefox substitutes %o itself, setting the object apart: obj  {a: 1}  end",
+    ("firefox", "format-float"): "Firefox substitutes %f itself, with six decimals: 1.500000",
 }
 
 

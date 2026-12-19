@@ -20,6 +20,7 @@
 //! 3. **As thrown.** An uncaught error's text is the thrown value printed
 //!    as the console prints any value ([`arg_text`]).
 
+pub(crate) mod format;
 pub mod get_console_logs;
 
 use crate::handler::MAX_CONSOLE_MESSAGES;
@@ -1147,17 +1148,20 @@ fn preview_text(preview: &Value) -> Option<String> {
     }
 }
 
+/// A console call's message: its text as Chrome's console gives it, a
+/// format substituted ([`format::call_text`], #344), except for
+/// `console.dir` and `console.table`, whose arguments are listed as they
+/// are.
 fn console_api_call(params: &Value) -> ConsoleMessage {
-    let text = params
+    let args: Vec<format::Arg> = params
         .get("args")
         .and_then(Value::as_array)
-        .map(|args| {
-            args.iter()
-                .filter_map(arg_text)
-                .collect::<Vec<_>>()
-                .join(" ")
-        })
+        .map(|args| args.iter().filter_map(cdp_arg).collect())
         .unwrap_or_default();
+    let text = match str_field(params, "type") {
+        Some("dir" | "table") => format::joined(&args),
+        _ => format::call_text(&args),
+    };
     // Where the call was made; evaluated code has no URL.
     let frame = params
         .pointer("/stackTrace/callFrames/0")
@@ -1177,6 +1181,33 @@ fn console_api_call(params: &Value) -> ConsoleMessage {
         commit: 0,
         target_type: None,
     }
+}
+
+/// A CDP console argument as a format reads it; `None` for one with
+/// nothing to print ([`arg_text`]).
+fn cdp_arg(arg: &Value) -> Option<format::Arg> {
+    let shown = arg_text(arg)?;
+    let kind = str_field(arg, "type");
+    let string = str_field(arg, "value")
+        .filter(|_| kind == Some("string"))
+        .map(str::to_string);
+    let number = match kind {
+        Some("number") => arg
+            .get("value")
+            .and_then(Value::as_f64)
+            .or_else(|| str_field(arg, "unserializableValue").and_then(format::special_number)),
+        _ => None,
+    };
+    let description = str_field(arg, "description")
+        .map(str::to_string)
+        .or_else(|| string.clone())
+        .unwrap_or_else(|| shown.clone());
+    Some(format::Arg {
+        shown,
+        string,
+        description,
+        number,
+    })
 }
 
 /// One `console.*` argument as text: strings as is, numbers and booleans
@@ -1689,6 +1720,57 @@ mod tests {
             (m.source.as_str(), m.level.as_str()),
             ("console-api", "log")
         );
+    }
+
+    /// #344 (Chrome): a call whose first argument is a format reads as
+    /// Chrome's console shows it, its specifiers substituted (the
+    /// arguments as Chrome 158 reported them: V8 converted 7.9 for `%i`).
+    #[test]
+    fn a_console_format_is_substituted() {
+        // Given calls with a format, as Chrome reports them
+        let string = |text: &str| json!({"type": "string", "value": text});
+        let number = |n: i64| json!({"type": "number", "value": n, "description": n.to_string()});
+        let object = json!({"type": "object", "className": "Object", "description": "Object",
+            "preview": {"type": "object", "description": "Object", "overflow": false,
+                "properties": [{"name": "a", "type": "number", "value": "1"}]}});
+        let rows = [
+            (
+                json!([string("%s is %d years"), string("Bob"), number(42)]),
+                "Bob is 42 years",
+            ),
+            (json!([string("%cstyled"), string("color:red")]), "styled"),
+            (json!([string("pct %% done %i"), number(7)]), "pct % done 7"),
+            (json!([string("obj %o end"), object]), "obj {a: 1} end"),
+            (
+                json!([string("%d"), {"type": "number", "unserializableValue": "-0", "description": "-0"}]),
+                "0",
+            ),
+        ];
+        for (args, expected) in rows {
+            // When they are read
+            let params = json!({"type": "log", "timestamp": 2.0, "args": args});
+            let m = console_message("Runtime.consoleAPICalled", &params).unwrap();
+            // Then each has the text Chrome's console gives it
+            assert_eq!(m.text, expected, "{args}");
+        }
+        // And the same calls as Chrome 158 reported them read as its console
+        let events: Value = serde_json::from_str(include_str!(
+            "../../../../tests/fixtures/cdp/runtime-console-formats.json"
+        ))
+        .unwrap();
+        let text = |i: usize| {
+            console_message("Runtime.consoleAPICalled", &events[i])
+                .unwrap()
+                .text
+        };
+        assert_eq!(text(0), "{k: 'alpha7'} Map(0)");
+        assert_eq!(text(2), "T2 {k1: 'alpha7', k2: 4242} Map(1) SENTINEL9");
+        let formatted: Vec<String> = (5..8).map(text).collect();
+        assert_eq!(formatted, ["Bob is 42 years", "obj {a: 1} end", "100%"]);
+        // And console.dir and console.table read no format
+        let params = json!({"type": "dir", "timestamp": 2.0, "args": [string("100%%")]});
+        let m = console_message("Runtime.consoleAPICalled", &params).unwrap();
+        assert_eq!(m.text, "100%%");
     }
 
     #[test]

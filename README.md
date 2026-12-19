@@ -913,6 +913,11 @@ outside it, it is not.
     (`Uncaught str` and `uncaught exception: str`, a `TypeError`'s text,
     the names in a stack), and only Chrome gives an error's `cause`
     chain. The feature matrix states the differences known;
+  - on Firefox, the format of a call as Firefox substitutes it before
+    reporting it: `%o` and `%O` set the value apart with a space on each
+    side (`obj  {a: 1}  end`), `%o` leaves a string unquoted, `%f` writes
+    six decimals (`1.500000`), and a text read by `%d` or `%f` is `0` or
+    `NaN` where Chrome reads the number it starts with;
   - the same level: it is each browser's name for the call (Chrome's
     `startgroup` is Firefox's `group`, and Chrome's `log` for
     `console.timeLog` Firefox's `timelog`);

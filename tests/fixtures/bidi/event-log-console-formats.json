@@ -1,0 +1,259 @@
+[
+ {
+  "type": "console",
+  "method": "log",
+  "source": {
+   "realm": "r1",
+   "context": "ctx-0"
+  },
+  "args": [
+   {
+    "type": "object",
+    "value": [
+     [
+      "k",
+      {
+       "type": "string",
+       "value": "alpha7"
+      }
+     ]
+    ]
+   },
+   {
+    "type": "map",
+    "value": []
+   }
+  ],
+  "level": "info",
+  "text": "Object(1) Map(0)",
+  "timestamp": 1797667668115
+ },
+ {
+  "type": "console",
+  "method": "log",
+  "source": {
+   "realm": "r1",
+   "context": "ctx-0"
+  },
+  "args": [
+   {
+    "type": "object",
+    "value": [
+     [
+      "k",
+      {
+       "type": "string",
+       "value": "alpha7"
+      }
+     ]
+    ]
+   },
+   {
+    "type": "error",
+    "value": {}
+   }
+  ],
+  "level": "info",
+  "text": "Object(1) Error: e",
+  "timestamp": 1797667668115
+ },
+ {
+  "type": "console",
+  "method": "log",
+  "source": {
+   "realm": "r1",
+   "context": "ctx-0"
+  },
+  "args": [
+   {
+    "type": "string",
+    "value": "T2"
+   },
+   {
+    "type": "object",
+    "value": [
+     [
+      "k1",
+      {
+       "type": "string",
+       "value": "alpha7"
+      }
+     ],
+     [
+      "k2",
+      {
+       "type": "number",
+       "value": 4242
+      }
+     ]
+    ]
+   },
+   {
+    "type": "map",
+    "value": [
+     [
+      {
+       "type": "number",
+       "value": 1
+      },
+      {
+       "type": "number",
+       "value": 2
+      }
+     ]
+    ]
+   },
+   {
+    "type": "string",
+    "value": "SENTINEL9"
+   }
+  ],
+  "level": "info",
+  "text": "T2 Object(2) Map(1) SENTINEL9",
+  "timestamp": 1797667668115
+ },
+ {
+  "type": "console",
+  "method": "log",
+  "source": {
+   "realm": "r1",
+   "context": "ctx-0"
+  },
+  "args": [
+   {
+    "type": "error",
+    "value": {}
+   },
+   {
+    "type": "error",
+    "value": {}
+   },
+   {
+    "type": "object",
+    "value": [
+     [
+      "k",
+      {
+       "type": "number",
+       "value": 1
+      }
+     ]
+    ]
+   }
+  ],
+  "level": "info",
+  "text": "Error: one Error: two Object(1)",
+  "timestamp": 1797667668115
+ },
+ {
+  "type": "console",
+  "method": "log",
+  "source": {
+   "realm": "r1",
+   "context": "ctx-0"
+  },
+  "args": [
+   {
+    "type": "object",
+    "value": [
+     [
+      "k",
+      {
+       "type": "object",
+       "value": [
+        [
+         "m",
+         {
+          "type": "map",
+          "value": [
+           [
+            {
+             "type": "number",
+             "value": 1
+            },
+            {
+             "type": "number",
+             "value": 2
+            }
+           ]
+          ]
+         }
+        ]
+       ]
+      }
+     ]
+    ]
+   }
+  ],
+  "level": "info",
+  "text": "Object(1)",
+  "timestamp": 1797667668115
+ },
+ {
+  "type": "console",
+  "method": "log",
+  "source": {
+   "realm": "r1",
+   "context": "ctx-0"
+  },
+  "args": [
+   {
+    "type": "string",
+    "value": "Bob is 42 years"
+   }
+  ],
+  "level": "info",
+  "text": "Bob is 42 years",
+  "timestamp": 1797667668116
+ },
+ {
+  "type": "console",
+  "method": "log",
+  "source": {
+   "realm": "r1",
+   "context": "ctx-0"
+  },
+  "args": [
+   {
+    "type": "string",
+    "value": "obj "
+   },
+   {
+    "type": "object",
+    "value": [
+     [
+      "a",
+      {
+       "type": "number",
+       "value": 1
+      }
+     ]
+    ]
+   },
+   {
+    "type": "string",
+    "value": " end"
+   }
+  ],
+  "level": "info",
+  "text": "obj  Object(1)  end",
+  "timestamp": 1797667668116
+ },
+ {
+  "type": "console",
+  "method": "log",
+  "source": {
+   "realm": "r1",
+   "context": "ctx-0"
+  },
+  "args": [
+   {
+    "type": "string",
+    "value": "100%%"
+   }
+  ],
+  "level": "info",
+  "text": "100%%",
+  "timestamp": 1797667668116
+ }
+]

@@ -20,6 +20,19 @@ from a copy of its code: entries describe the differences from that release.
   has failed repeating it ("has the value or label 'x'"), though both
   promise never to echo the text. The error now lists the options without
   it; on a `<select multiple>` it names the line by its number.
+- `get_console_logs` (#344): on Chrome a call with a format,
+  `console.log('%s is %d years', 'Bob', 42)`, was listed as written with
+  the values after it (`%s is %d years Bob 42`). A first argument that is
+  a string is now read as Chrome's console reads it (`%s`, `%d`, `%i`,
+  `%f`, `%o`, `%O`, `%c`, `%%`), by one formatter for every feed: on
+  Firefox, which substitutes the format itself, what it leaves (`100%%`
+  alone) reads as on Chrome, in its workers too.
+- `get_console_logs` (#347): on Firefox an object logged with a value
+  WebDriver BiDi does not serialize (a `Map`, an `Error`) lost its values,
+  `Object(1) Map(0)`: the whole call fell back to Firefox's own text. Each
+  argument is now listed on its own, `{k: 'alpha7'} Map(0)` and
+  `{k: 'alpha7'} Error: e`. `console_matrix.py` has 10 new cells; Firefox
+  skips two, whose format it substitutes in its own way (README).
 
 ## [1.12.2] - 2026-12-17
 

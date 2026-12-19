@@ -19,7 +19,8 @@
 //! ended`).
 
 use crate::handler::cdp_domains::log::{
-    Channel, ConsoleMessage, array_preview, bare_call_text, canonical_level, object_preview, quoted,
+    Channel, ConsoleMessage, array_preview, bare_call_text, canonical_level, format,
+    object_preview, quoted,
 };
 use crate::util::bounded::BoundedMap;
 use crate::util::json::str_field;
@@ -74,9 +75,11 @@ impl WorkerConsole {
             .and_then(Value::as_array)
             .map_or(&[], Vec::as_slice);
         let printed: Vec<String> = args.iter().map(|arg| grip_text(arg, true)).collect();
+        let read: Vec<format::Arg> = args.iter().zip(&printed).map(grip_arg).collect();
         let call = Call {
             level,
             printed: &printed,
+            args: &read,
             stamp,
         };
         let text = self.text(worker.actor, &call)?;
@@ -117,6 +120,7 @@ impl WorkerConsole {
         let Call {
             level,
             printed,
+            args,
             stamp,
         } = *call;
         let label = || {
@@ -157,17 +161,39 @@ impl WorkerConsole {
             // A call without arguments is named as on Chrome, or is no
             // message (#259).
             _ if printed.is_empty() => bare_call_text(level),
-            _ => Some(printed.join(" ")),
+            // A format reads as on the page (#344).
+            _ => Some(format::call_text(args)),
         }
     }
 }
 
 /// One console call of a worker: its level (the console method), its
-/// arguments as printed and its stamp.
+/// arguments as printed and as a format reads them, and its stamp.
 struct Call<'a> {
     level: &'a str,
     printed: &'a [String],
+    args: &'a [format::Arg],
     stamp: f64,
+}
+
+/// An RDP grip (a console argument), printed `shown`, as a format reads
+/// it.
+fn grip_arg((grip, shown): (&Value, &String)) -> format::Arg {
+    let string = grip.as_str().map(str::to_string);
+    let number = match grip {
+        Value::Number(number) => number.as_f64(),
+        _ => str_field(grip, "type").and_then(format::special_number),
+    };
+    let description = match str_field(grip, "type") {
+        Some("object") => str_field(grip, "class").unwrap_or("Object").to_string(),
+        _ => shown.clone(),
+    };
+    format::Arg {
+        shown: shown.clone(),
+        string,
+        description,
+        number,
+    }
 }
 
 /// A timer's milliseconds as Firefox's text gives them: to the hundredth,
@@ -409,6 +435,25 @@ mod tests {
 
     fn line(level: &str, text: &str) -> Option<(String, String)> {
         Some((level.to_string(), text.to_string()))
+    }
+
+    /// #344: a worker's format reads as the page's, after what Firefox
+    /// substituted (Firefox 162 sends `console.log('%s', '%d', 5)` as
+    /// `["%d", 5]`, and `console.log('100%%')` as it is).
+    #[test]
+    fn a_workers_format_reads_as_the_pages() {
+        let mut console = WorkerConsole::default();
+        let rows = [
+            (json!(["%d", 5]), "5"),
+            (json!(["100%%"]), "100%"),
+            (json!(["%x", "a"]), "%x a"),
+            (json!(["%d", {"type": "-0"}]), "0"),
+        ];
+        for (at, (args, expected)) in rows.into_iter().enumerate() {
+            let at = f64::from(u32::try_from(at).unwrap());
+            let listed = listed(&mut console, DEDICATED, ("log", args, at));
+            assert_eq!(listed, line("log", expected));
+        }
     }
 
     /// #213: the targets send `console.count`'s counter empty: the count
