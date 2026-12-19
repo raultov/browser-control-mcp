@@ -1653,7 +1653,7 @@ mod e2e {
                 "ISSUE-47 an unknown one fails",
                 "fill_input",
                 fill("M47 a\nM47 z"),
-                "!the value or label 'M47 z'; nothing was changed",
+                "!the value or label of line 2 of the text; nothing was changed",
             ),
             (
                 "ISSUE-47 nothing changed",
@@ -5403,7 +5403,7 @@ mod e2e {
         // Every opt-in tool group: the suite drives them all.
         let secrets = secrets_file(browser);
         let mut mcp = Mcp::start(&["--tool-groups", "all", "--secrets", &secrets]).await;
-        mcp.list_tools(59).await;
+        mcp.list_tools(60).await;
         if browser == "chrome" {
             mcp.own_default_chrome().await;
         }
