@@ -8,6 +8,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 `browser-control-mcp` is the successor of `chrome-debug-mcp` 1.5.6 and starts
 from a copy of its code: entries describe the differences from that release.
 
+## [Unreleased]
+
+### Fixed
+
+- `evaluate_js` and `evaluate_on_call_frame` (#352): `-0` had `value: null`,
+  as a value without a JSON form, though `JSON.stringify(-0)` is `"0"`. Its
+  value is now `0`, with the description `-0`, on both browsers.
+  `value_matrix.py` has the cell, and one for `-Infinity`.
+
 ## [1.12.2] - 2026-12-17
 
 The issues filed against 1.12.1 (#341 to #343): three fixes.

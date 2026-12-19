@@ -369,12 +369,25 @@ pub(crate) fn from_cdp(remote: &Value) -> Evaluation {
     match (kind, subtype) {
         ("undefined", _) | ("object", Some("null")) => Evaluation::json(kind, subtype, Value::Null),
         ("object", _) => Evaluation::described(kind, subtype, description),
-        _ => match remote.get("value") {
-            Some(value) if text("unserializableValue").is_none() => {
-                Evaluation::json(kind, subtype, value.clone())
-            }
+        _ => match (remote.get("value"), text("unserializableValue")) {
+            (_, Some(special)) if kind == "number" => special_number(special),
+            (Some(value), None) => Evaluation::json(kind, subtype, value.clone()),
             _ => Evaluation::described(kind, subtype, description),
         },
+    }
+}
+
+/// A number the protocol hands over as text (`NaN`, `Infinity`,
+/// `-Infinity`, `-0`), described by it; `-0` also has the JSON form
+/// `JSON.stringify` gives it, `0` (#352). Both browsers' readers use it.
+pub(crate) fn special_number(text: &str) -> Evaluation {
+    let described = Evaluation::described("number", None, text);
+    match text {
+        "-0" => Evaluation {
+            json: "0".to_string(),
+            ..described
+        },
+        _ => described,
     }
 }
 
@@ -694,6 +707,26 @@ mod tests {
         ];
         for (evaluation, expected) in rows {
             assert_eq!(evaluation.to_json(), expected);
+        }
+    }
+
+    /// #352: `-0` has the JSON form `JSON.stringify` gives it, `0`, and
+    /// keeps its description; the numbers without one stay `null`.
+    #[test]
+    fn negative_zero_has_the_json_form_zero() {
+        // Given the numbers Chrome hands over as text
+        let number = |text: &str| json!({"type": "number", "unserializableValue": text, "description": text});
+        // Then -0 is 0, described as -0
+        assert_eq!(
+            from_cdp(&number("-0")).to_json(),
+            json!({"value": 0, "type": "number", "description": "-0"})
+        );
+        // And the others have no JSON form
+        for text in ["NaN", "Infinity", "-Infinity"] {
+            assert_eq!(
+                from_cdp(&number(text)).to_json(),
+                json!({"value": null, "type": "number", "description": text})
+            );
         }
     }
 

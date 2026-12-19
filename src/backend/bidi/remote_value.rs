@@ -18,7 +18,7 @@ pub(crate) fn evaluation(remote: &Value) -> Evaluation {
         "null" => Evaluation::json("object", Some("null"), Value::Null),
         "string" | "boolean" => Evaluation::json(kind, None, to_json(remote)),
         "number" => match value {
-            Some(Value::String(special)) => Evaluation::described(kind, None, special),
+            Some(Value::String(special)) => crate::handler::evaluation::special_number(special),
             _ => Evaluation::json(kind, None, to_json(remote)),
         },
         "bigint" => {
@@ -253,7 +253,7 @@ mod tests {
             json!({"value": null, "type": "symbol", "description": "Symbol()"}),
             json!({"value": null, "type": "bigint", "description": "10n"}),
             json!({"value": null, "type": "number", "description": "NaN"}),
-            json!({"value": null, "type": "number", "description": "-0"}),
+            json!({"value": 0, "type": "number", "description": "-0"}),
             json!({"value": "1970-01-01T00:00:00.000Z", "type": "object", "subtype": "date", "description": "Date"}),
             json!({"value": null, "type": "object", "subtype": "regexp", "description": "/a/g"}),
             json!({"value": null, "type": "object", "subtype": "map", "description": "Map(1)"}),

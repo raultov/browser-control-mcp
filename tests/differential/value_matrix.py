@@ -91,6 +91,9 @@ OTHER = {
     "long-string": ("'ab'.repeat(15000)", {"value": "ab" * 15000, "type": "string"}),
     "number": ("1.5", {"value": 1.5, "type": "number"}),
     "nan": ("NaN", {"value": None, "type": "number", "description": "NaN"}),
+    "infinity": ("-Infinity", {"value": None, "type": "number", "description": "-Infinity"}),
+    # JSON.stringify(-0) is "0" (#352: the value was null).
+    "negative-zero": ("-0", {"value": 0, "type": "number", "description": "-0"}),
     "bigint": ("10n", {"value": None, "type": "bigint", "description": "10n"}),
     "symbol": ("Symbol('s')", {"value": None, "type": "symbol", "description": "Symbol(s)"}),
     "function": ("(function f(a) { return a; })",

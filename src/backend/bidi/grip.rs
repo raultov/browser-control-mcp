@@ -109,7 +109,7 @@ pub(crate) fn evaluation(grip: &Value) -> Evaluation {
         "undefined" => Evaluation::json("undefined", None, Value::Null),
         "null" => Evaluation::json("object", Some("null"), Value::Null),
         special @ ("NaN" | "Infinity" | "-Infinity" | "-0") => {
-            Evaluation::described("number", None, special)
+            crate::handler::evaluation::special_number(special)
         }
         "longString" => Evaluation::json("string", None, to_json(grip)),
         "symbol" => Evaluation::described("symbol", None, &format!("Symbol({})", text("name"))),
@@ -332,6 +332,10 @@ mod tests {
             (
                 json!({"type": "NaN"}),
                 json!({"value": null, "type": "number", "description": "NaN"}),
+            ),
+            (
+                json!({"type": "-0"}),
+                json!({"value": 0, "type": "number", "description": "-0"}),
             ),
             (
                 json!({"type": "BigInt", "text": "10"}),
