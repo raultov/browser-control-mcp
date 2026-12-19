@@ -223,7 +223,22 @@ mod e2e {
         document.getElementById('s').attachShadow({mode: 'open'}).innerHTML = '<div aria-hidden=\"true\"><slot></slot></div>';</script>";
 
     /// The pages served as they are (by path prefix): content type, body.
-    const PAGES: [(&str, &str, &str); 19] = [
+    /// #349: a page that registers a credential with WebAuthn and asks
+    /// for an assertion of it, bounded at 3 s.
+    const PASSKEY: &str = r#"<!doctype html><title>passkey</title><script>
+    const b64 = buf => btoa(String.fromCharCode(...new Uint8Array(buf)));
+    window.reg = async (uv, rk) => { const c = await navigator.credentials.create({publicKey: {challenge: new Uint8Array(16),
+      rp: {name: 'e2e'}, user: {id: new Uint8Array([1, 2, 3]), name: 'u', displayName: 'U'},
+      pubKeyCredParams: [{type: 'public-key', alg: -7}], authenticatorSelection: {residentKey: rk, userVerification: uv}}});
+      window.__cred = c.rawId; return 'registered'; };
+    window.auth = async uv => { const ac = new AbortController(); setTimeout(() => ac.abort(), 3000);
+      try { const a = await navigator.credentials.get({signal: ac.signal, publicKey: {challenge: new Uint8Array(16),
+        userVerification: uv, allowCredentials: [{type: 'public-key', id: window.__cred}]}});
+        return b64(a.rawId) === b64(window.__cred) ? 'same-credential' : 'another-credential'; }
+      catch (e) { return 'refused ' + e.name; } };
+    </script>"#;
+
+    const PAGES: [(&str, &str, &str); 20] = [
         ("/data.csv", "text/csv", "a,b\n1,2\n"),
         (
             "/object247.html",
@@ -255,6 +270,7 @@ mod e2e {
         ("/csp288.html", "text/html", CSP288),
         ("/audit286.html", "text/html", AUDIT286),
         ("/fetch299.html", "text/html", FETCH299),
+        ("/passkey.html", "text/html", PASSKEY),
     ];
 
     /// The content type and body served for `path`.
@@ -5737,6 +5753,135 @@ mod e2e {
             ),
         ])
         .await;
+        let failures = mcp.finish().await;
+        assert!(failures.is_empty(), "failed steps {failures:?}");
+    }
+
+    /// Adds a virtual authenticator with `args` on the tab `tab` (`$TAB`:
+    /// the last opened); its `authenticator_id`.
+    async fn add_authenticator(mcp: &mut Mcp, label: &str, args: Value) -> String {
+        let args: Value = serde_json::from_str(&args.to_string().replace("$TAB", &mcp.last_tab))
+            .unwrap_or_default();
+        let (added, reply) = mcp.call("virtual_authenticator", args).await;
+        mcp.report(label, added, &reply);
+        let body: Value =
+            serde_json::from_str(&reply[reply.find('{').unwrap_or(0)..]).unwrap_or_default();
+        body["authenticator_id"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string()
+    }
+
+    /// `evaluate_js` of `expression` on `tab`.
+    fn on_tab(tab: &str, expression: &str) -> Value {
+        json!({"tab_id": tab, "expression": expression})
+    }
+
+    /// #349: the first tab registers a passkey and signs in with it; a
+    /// second add is refused; a second tab opens on `page`.
+    fn passkey_steps(page: Value) -> Vec<Step> {
+        let first = |expression| on_tab("tab-1", expression);
+        vec![
+            (
+                "#349 register a passkey",
+                "evaluate_js",
+                first("reg('required', 'required')"),
+                "registered",
+            ),
+            (
+                "#349 sign in with it",
+                "evaluate_js",
+                first("auth('required')"),
+                "same-credential",
+            ),
+            (
+                "#349 a second add is refused",
+                "virtual_authenticator",
+                json!({"action": "add"}),
+                "!holds one at most",
+            ),
+            ("#349 open a second tab", "open_tab", page, "tab_id"),
+        ]
+    }
+
+    /// #349: the second tab's authenticator cannot verify the user.
+    fn unverified_steps() -> Vec<Step> {
+        let second = |expression| on_tab("$TAB", expression);
+        vec![
+            (
+                "#349 register without verification",
+                "evaluate_js",
+                second("reg('discouraged', 'discouraged')"),
+                "registered",
+            ),
+            (
+                "#349 refused when verification is required",
+                "evaluate_js",
+                second("auth('required')"),
+                "refused NotAllowedError",
+            ),
+            (
+                "#349 signed in when it is not",
+                "evaluate_js",
+                second("auth('discouraged')"),
+                "same-credential",
+            ),
+            (
+                "#349 the first tab still signs in",
+                "evaluate_js",
+                on_tab("tab-1", "auth('required')"),
+                "same-credential",
+            ),
+        ]
+    }
+
+    /// #349: the first tab removes its own authenticator, not the second's.
+    fn removal_steps(first: &str, second: &str) -> Vec<Step> {
+        let remove =
+            |id: &str| json!({"tab_id": "tab-1", "action": "remove", "authenticator_id": id});
+        vec![
+            (
+                "#349 another tab's id is refused",
+                "virtual_authenticator",
+                remove(second),
+                "!is not this tab's",
+            ),
+            (
+                "#349 remove the first tab's",
+                "virtual_authenticator",
+                remove(first),
+                "removed",
+            ),
+            (
+                "#349 the page signs in with it no more",
+                "evaluate_js",
+                on_tab("tab-1", "auth('required')"),
+                "refused",
+            ),
+        ]
+    }
+
+    /// #349: a tab with a verifying virtual authenticator registers a
+    /// passkey and signs in with it (the same credential); a second tab
+    /// whose authenticator cannot verify the user is refused an assertion
+    /// that needs it, and given one that does not; each tab removes only
+    /// its own. On `localhost`: WebAuthn refuses an IP address as the RP
+    /// ID (Chrome 158: `This is an invalid domain`).
+    #[tokio::test]
+    #[ignore = "requires a real Chrome installation"]
+    async fn e2e_chrome_virtual_authenticator() {
+        let base = serve().await.replace("127.0.0.1", "localhost");
+        let mut mcp = Mcp::start(&["--tool-groups", "emulation"]).await;
+        let page = json!({"url": format!("{base}/passkey.html")});
+        let open = ("#349 open the page", "navigate");
+        mcp.step(open, page.clone(), "Navigated to").await;
+        let verifying = json!({"action": "add", "transport": "internal"});
+        let first = add_authenticator(&mut mcp, "#349 add a verifying one", verifying).await;
+        mcp.steps(passkey_steps(page)).await;
+        let cannot = json!({"tab_id": "$TAB", "action": "add", "has_user_verification": false});
+        let second = add_authenticator(&mut mcp, "#349 add one that cannot verify", cannot).await;
+        mcp.steps(unverified_steps()).await;
+        mcp.steps(removal_steps(&first, &second)).await;
         let failures = mcp.finish().await;
         assert!(failures.is_empty(), "failed steps {failures:?}");
     }

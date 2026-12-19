@@ -37,6 +37,9 @@ pub(crate) struct TabEntry {
     pub(crate) route_state: Arc<Mutex<crate::handler::routes::RouteState>>,
     /// What `emulate` set on the tab so far.
     pub(crate) emulation_state: Arc<Mutex<crate::handler::cdp_domains::page::emulate::Emulation>>,
+    /// The virtual authenticator `virtual_authenticator` added (#349),
+    /// forgotten with the tab.
+    pub(crate) webauthn_state: Arc<Mutex<crate::handler::cdp_domains::webauthn::WebauthnState>>,
     pub(crate) listeners: Option<ListenerHandles>,
 }
 
@@ -268,6 +271,7 @@ impl TabRegistry {
             dialog_state: Default::default(),
             route_state: Default::default(),
             emulation_state: Default::default(),
+            webauthn_state: Default::default(),
             listeners: None,
         };
 

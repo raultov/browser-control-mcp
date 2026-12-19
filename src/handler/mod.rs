@@ -1312,6 +1312,9 @@ pub(crate) struct BrowserSession {
     pub(crate) route_state: Arc<Mutex<routes::RouteState>>,
     /// What `emulate` set on the session-level page so far.
     pub(crate) emulation_state: Arc<Mutex<cdp_domains::page::emulate::Emulation>>,
+    /// The session-level page's virtual authenticator (none: the tool
+    /// needs a tab).
+    pub(crate) webauthn_state: Arc<Mutex<cdp_domains::webauthn::WebauthnState>>,
     pub(crate) chrome_manager: Arc<Mutex<dyn chrome_instance::ChromeManager>>,
     pub(crate) tabs: Arc<std::sync::RwLock<chrome_instance::tab_registry::TabRegistry>>,
     /// The listeners of the browser-level connection (downloads, tabs).
@@ -1400,6 +1403,7 @@ impl BrowserSession {
             dialog_state: Default::default(),
             route_state: Default::default(),
             emulation_state: Default::default(),
+            webauthn_state: Default::default(),
             chrome_manager,
             tabs: Arc::new(std::sync::RwLock::new(tabs)),
             session_listeners: Default::default(),
@@ -1887,6 +1891,7 @@ impl BrowserSession {
     state_accessor!(dialog_state, dialogs::DialogState);
     state_accessor!(route_state, routes::RouteState);
     state_accessor!(emulation_state, cdp_domains::page::emulate::Emulation);
+    state_accessor!(webauthn_state, cdp_domains::webauthn::WebauthnState);
 
     /// Whether an `enable_proxy_auth` handler still runs: it owns Chrome's
     /// Fetch domain, which mocked routes need too.

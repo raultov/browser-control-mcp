@@ -97,6 +97,8 @@ pub enum Capability {
     LaunchFeatures,
     /// Chrome's WebMCP testing domain.
     Webmcp,
+    /// A virtual WebAuthn authenticator (Chrome's `WebAuthn` domain).
+    VirtualAuthenticator,
     /// Raw CDP commands.
     RawCdp,
     /// Raw WebDriver BiDi commands.
@@ -170,6 +172,7 @@ impl Capabilities {
             Capability::LaunchFeatures,
             Capability::RawCdp,
             Capability::VideoRecording,
+            Capability::VirtualAuthenticator,
         ] {
             self.grant(c);
         }
@@ -214,6 +217,10 @@ impl Capabilities {
         self.deny(
             Capability::VideoRecording,
             "WebDriver BiDi has no video recording",
+        );
+        self.deny(
+            Capability::VirtualAuthenticator,
+            "WebDriver BiDi has no virtual authenticators (Firefox has them in classic WebDriver only)",
         );
     }
 
@@ -293,7 +300,7 @@ mod tests {
             (
                 BrowserKind::Chrome,
                 flags((false, false), true),
-                vec![RawCdp, Tracing],
+                vec![RawCdp, Tracing, VirtualAuthenticator],
                 vec![RawBidi, Webmcp, ProxyAuth, CookieImport],
             ),
             (
@@ -313,7 +320,7 @@ mod tests {
                     Tracing,
                     PerformanceMetrics,
                 ],
-                vec![Webmcp, CookieImport, LaunchFeatures],
+                vec![Webmcp, CookieImport, LaunchFeatures, VirtualAuthenticator],
             ),
             (
                 BrowserKind::Firefox,

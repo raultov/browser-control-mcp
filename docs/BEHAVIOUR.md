@@ -36,6 +36,15 @@ server only when a sentence of the README is broken too (see the README's
 - answers what the page now sees (with the position it reads and the active throttling; a `mobile` viewport the page lays out wider than asked, a page without a viewport meta tag at a phone's 980 px, comes with a note saying why)
 - Firefox: no `mobile`, media, throttling or `cpu_performance_tier` options (BiDi has no media, touch or throttling emulation yet, and Firefox no `navigator.cpuPerformance`; they fail naming them)
 
+## virtual_authenticator
+
+- `emulation` group; Chrome's `WebAuthn` domain, which the tool enables for the authenticator it adds (`WebAuthn.enable`, then `WebAuthn.addVirtualAuthenticator`: CTAP2, the user's presence simulated) and disables once it is removed, so the page's requests are the browser's own again (with the domain on and no authenticator they wait, then fail)
+- one per tab: a second `add` is refused naming the first (two authenticators on a tab made the page's requests fail on Chrome 158); a `remove` of an id that is not the tab's (another tab's, or one removed already) is refused before anything is sent; the authenticator is kept with the tab and forgotten when it closes, and one added before the tab's connection to Chrome changed went with that connection
+- an `add` Chrome refuses keeps no id and disables the domain again; when that fails too, the error says the tab's state is uncertain and to use a new tab
+- measured on Chrome 158 (`e2e_chrome_virtual_authenticator`): the authenticator lasts across the tab's navigations, to another site and back, and its reloads; with `is_user_verified: true` a passkey is registered and signed in with (the same credential); with `has_user_verification: false` a request that requires verification gets no assertion and one that does not gets it; with `has_user_verification: true` and `is_user_verified: false` every request is refused (`NotAllowedError`)
+- WebAuthn needs a domain: on `http://127.0.0.1` the page's request fails with `SecurityError: This is an invalid domain`, on `http://localhost` it works (a secure context)
+- Firefox: a capability error (WebDriver BiDi has no virtual authenticators)
+
 ## wait_for
 
 - waits (checking every 100 ms, at most 30 s) until a visible text appears or is gone (the text of the page, of its open shadow roots, a text node of a root included, and of its same-origin iframes; the text of a hidden element is not; `wait_text_matrix.py`: 10 places, on both browsers), a selector is `visible` / `hidden` / `attached` / `detached`, or the URL contains a text

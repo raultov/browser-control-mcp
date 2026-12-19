@@ -10,6 +10,17 @@ from a copy of its code: entries describe the differences from that release.
 
 ## [Unreleased]
 
+### Added
+
+- `virtual_authenticator` (#349), in the `emulation` group, Chrome only: a
+  virtual CTAP2 WebAuthn authenticator on the tab, so an agent can
+  register a passkey on a test site and sign in with it, and check what
+  the site does when the user is not verified. `action: "add"` (`transport`
+  `usb` or `internal`, `has_resident_key`, `has_user_verification`,
+  `is_user_verified`) returns its `authenticator_id`, `action: "remove"`
+  removes it; one per tab, kept across its navigations. Firefox refuses it
+  with a capability error: WebDriver BiDi has no virtual authenticators.
+
 ### Fixed
 
 - `evaluate_js` and `evaluate_on_call_frame` (#352): `-0` had `value: null`,

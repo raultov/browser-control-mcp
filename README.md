@@ -169,7 +169,7 @@ tools are off by default and listed only with `--tool-groups`:
 | `files` | `upload_file`, `save_pdf`, `record_video` | reads and writes files of the machine |
 | `raw` | `send_cdp_command`, `send_bidi_command`, `send_rdp_request`, `get_custom_events` | anything the protocol allows |
 | `perf` | `get_performance_metrics`, `profile_page_performance`, `audit_page`, `lighthouse_report` | niche |
-| `emulation` | `emulate` | niche |
+| `emulation` | `emulate`, `virtual_authenticator` | niche |
 | `network` | `mock_route`, `list_routes`, `remove_route`, `set_offline` | changes what the page receives |
 
 `--tool-groups all` lists every group. The page, input and observation
@@ -210,6 +210,7 @@ see the note.
 | `reload` | ✓ | ✓ | a pause, a dialog or HTTP authentication while loading fails at once, as with `navigate` (`navigation_matrix.py`, on both browsers: a page whose session expired, reloaded or reached by a `history` move) |
 | `scroll` | ✓ | ✓ | reports the window positions before and after; `wheel: true` dispatches a real mouse wheel event instead (`x`/`y` pixels, default 100 down) at `selector` or the viewport's centre, for a canvas or map listening to `wheel` (Chrome `Input.dispatchMouseEvent` `mouseWheel`, Firefox a BiDi `wheel` action) |
 | `emulate` | ✓ | partial | `emulation` group; viewport (`width`/`height`, `device_scale_factor`, `mobile`), media (`color_scheme`, `reduced_motion`, `forced_colors`, `media`), `user_agent`, `locale`, `timezone`, `geolocation` (with the permission to read it), `cpu_throttling` (1–20×), `cpu_performance_tier`, `network_throttling` (`slow-3g`, `fast-3g`, `4g`, `none`); each call adds to the earlier ones, `reset` removes them (not `set_offline`'s switch); answers what the page now sees; the tab's frames of another origin are emulated too. Firefox: only the viewport, pixel ratio, user agent, locale, time zone and geolocation (the other options fail naming them). Not emulated: the tab's service worker, and a worker already running keeps the real user agent. Chrome holds one locale and one time zone per renderer process: a page and the popups it opens on its site share them, and a tab refused its own is told which tab holds them ([details](docs/BEHAVIOUR.md#emulate)) |
+| `virtual_authenticator` | ✓ | ✗ | `emulation` group; Chrome's `WebAuthn` domain (WebDriver BiDi has no virtual authenticators); `action: "add"` adds a CTAP2 authenticator whose user's presence is simulated (`transport` `usb` or `internal`; `has_resident_key`, `has_user_verification` and `is_user_verified`, true by default, fixed when added) and returns its `authenticator_id`, `action: "remove"` removes it; one per tab, kept across its navigations and forgotten when it closes; WebAuthn needs a domain: `localhost` works, an IP address such as `127.0.0.1` does not ([details](docs/BEHAVIOUR.md#virtual_authenticator)) |
 | `wait_for` | ✓ | ✓ | waits (checking every 100 ms, at most 30 s) until every condition given holds: a visible `text` appears or `text_gone` disappears (in the page, its open shadow roots and same-origin iframes), the first match of `selector` is `visible` / `hidden` / `attached` / `detached`, or the URL contains `url`; a dialog, a debugger pause or the tab closing ends the wait at once; on timeout it fails naming what is missing ([details](docs/BEHAVIOUR.md#wait_for)) |
 | `inspect_dom` | ✓ | ✓ | includes open shadow roots and same-origin iframes (cross-origin ones are noted); at most 100 000 characters without `query` (cut in the page) |
 | `get_css_styles` | ✓ | ✓ | why an element looks as it does: the rules that match it, highest priority first (the `style` attribute as `element.style`), each with `selector`, `origin` (`author`, `inline-style`, `user-agent`), `stylesheet`, 0-based `line_number` and `column_number` where it is written (not given for a constructed sheet's rules, nor for every rule of a sheet a script changed), `at_rules` (`@layer`, `@supports`, `@media`, `@container`) and its declarations marked `important`, `invalid` or `overridden` (the server's reading: see the [scope](#scope-of-the-convenience-features)); `pseudo_elements`; `include_inherited` adds the ancestors' rules, `include_user_agent` the browser's, `properties` narrows the declarations, `max_rules` (30, at most 200); `computed` values of what is declared. Chrome: the `CSS` domain; Firefox: its inspector over the debugger port ([details](docs/BEHAVIOUR.md#get_css_styles)) |
@@ -1006,6 +1007,11 @@ that is missing or has no text.
   (a Chrome testing feature).
 - `record_video` is Chrome only (156 or later): WebDriver BiDi has no video
   recording.
+- `virtual_authenticator` is Chrome only: WebDriver BiDi has no virtual
+  authenticators (Firefox has them in classic WebDriver only). It adds one
+  CTAP2 authenticator per tab; U2F, changing its user verification once
+  added and listing its credentials are not offered. `send_cdp_command`
+  reaches the `WebAuthn` domain with its replies and events unfiltered.
 - `send_cdp_command` is Chrome only; `send_bidi_command` and
   `send_rdp_request` are Firefox only.
 - Cookie import (`--allow-cookie-import`) and launch presets (`features`) are

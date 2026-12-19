@@ -438,6 +438,11 @@ fn gated_tools() -> Vec<ToolEntry> {
         entry!(GetWebmcpInvocationTool, Gate::Webmcp, WEBMCP),
         entry!(ListWebmcpInvocationsTool, Gate::Webmcp, WEBMCP),
         entry!(CancelWebmcpInvocationTool, Gate::Webmcp, WEBMCP),
+        entry!(
+            cdp_domains::webauthn::VirtualAuthenticatorTool,
+            EMULATION,
+            &[Capability::VirtualAuthenticator]
+        ),
     ]
 }
 
@@ -2543,7 +2548,7 @@ The page reacted (the DOM changed) and settled after ",
         handler.flags.enable_webmcp = true;
         handler.tool_groups = vec![crate::cli::ToolGroup::All];
         let listed = names(listed_tools(&handler));
-        assert_eq!(listed.len(), 65);
+        assert_eq!(listed.len(), 66);
         assert!(listed.contains("restart_browser") && listed.contains("stop_browser"));
         assert!(!listed.contains("restart_chrome") && !listed.contains("stop_chrome"));
     }

@@ -11,6 +11,7 @@ pub mod network;
 pub mod page;
 pub mod runtime;
 pub mod storage;
+pub mod webauthn;
 pub mod webmcp;
 
 #[cfg(test)]
