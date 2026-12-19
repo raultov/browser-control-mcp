@@ -8,7 +8,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 `browser-control-mcp` is the successor of `chrome-debug-mcp` 1.5.6 and starts
 from a copy of its code: entries describe the differences from that release.
 
-## [Unreleased]
+## [1.13.0] - 2026-12-19
+
+The issues filed against 1.12.2 (#344 to #352), and what the new matrix
+for `emulate` found: `virtual_authenticator` adds a virtual CTAP2 WebAuthn
+authenticator to a Chrome tab; on both browsers `-0` has its value `0`; on
+Chrome a console call's format is read as Chrome's console reads it and on
+Firefox each argument is listed on its own; a scope past the chain of a
+deep frame names its scopes; `scroll` cuts the element's box by the
+ancestors that clip it; a `<select>`'s unknown value is not echoed; and
+`emulate` keeps each tab's own, telling a Chrome popup what holds its
+locale and time zone (`emulate_matrix.py`).
 
 ### Added
 
