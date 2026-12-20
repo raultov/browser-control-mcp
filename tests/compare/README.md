@@ -105,12 +105,12 @@ deliberate change, and its effect shows against the baseline.
 The Selenium MCP server is not on npm yet (0.1.0, "v1 in progress"), and
 its `package.json` takes `selenium-webdriver` from GitHub Packages, which
 needs a token. A checkout at the pinned commit (`SELENIUM_COMMIT` in
-`run.py`), with `selenium-webdriver` 4.54 from npm:
+`run.py`), with `selenium-webdriver` 4.55 from npm:
 
 ```sh
 git clone https://github.com/SeleniumHQ/mcp ~/.local/share/selenium-mcp/mcp
-cd ~/.local/share/selenium-mcp/mcp && git checkout ae86da8 && rm .npmrc
-npm pkg set dependencies.selenium-webdriver=^4.54.0 && npm install --omit=dev
+cd ~/.local/share/selenium-mcp/mcp && git checkout 655396f && rm .npmrc
+npm pkg set dependencies.selenium-webdriver=^4.55.0 && npm install --omit=dev
 ```
 
 `run.py` skips `se` when there is no checkout. Selenium Manager downloads

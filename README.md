@@ -27,98 +27,99 @@ chrome-devtools-mcp with runtime JavaScript debugging on both browsers.
 
 ## Comparison with Playwright MCP, chrome-devtools-mcp and Selenium MCP
 
-Measured on 2026-11-27 with browser-control-mcp 1.0.0-rc.5 built from
-the current sources, `@playwright/mcp` 0.0.86,
-`chrome-devtools-mcp` 1.14.0 (the latest of both on npm that day) and the
+Measured on 2026-12-20 with browser-control-mcp 1.13.0 built from
+the current sources, `@playwright/mcp` 0.0.88,
+`chrome-devtools-mcp` 1.17.0 (the latest of both on npm that day) and the
 official Selenium MCP server (`SeleniumHQ/mcp` 0.1.0, "v1 in progress",
-not on npm yet: a checkout of commit `ae86da8`), driven by the
-same stdio client through the same tasks on Chrome 158.0.8127.88
+not on npm yet: a checkout of commit `655396f`), driven by the
+same stdio client through the same tasks on Chrome 158.0.8127.107
 (headless, Linux) with `tests/compare/bench.py`. Every outcome was checked
 in the page, not taken from the reply. Tokens are estimated as characters
-/ 4 for every server. The HTTP authentication row comes from the
-`tests/compare` scenarios. The rows on secrets, top-level `await`,
-credential headers and WebSockets were checked on 2026-11-21, and the
-mocks row on 2026-11-22, in the sources and by running them, against
-`@playwright/mcp` 0.0.86 and `chrome-devtools-mcp` 1.13.0 (the mocks row
-again against 1.14.0, and every Selenium MCP cell on 2026-11-24); what
-browser-control promises there, and what it does not, is in
+/ 4 for every server. Every cell of "What each one can do" was checked
+the same day against those versions, in their sources and by running
+them (the `tests/compare` scenarios for frames of another origin, HTTP
+authentication, top-level `await`, mocks, offline mode, PDF, cookies and
+web storage; a covered element, a cross-origin iframe's snapshot and the
+credential headers by hand); what browser-control promises there, and
+what it does not, is in
 [Scope of the convenience features](#scope-of-the-convenience-features).
 
 **What each one can do**
 
 | | browser-control-mcp | Playwright MCP | chrome-devtools-mcp | Selenium MCP |
 | --- | --- | --- | --- | --- |
-| JavaScript debugger (breakpoints, call frames, stepping, script search) | **✓ Chrome and Firefox** (pause on load: Chrome; `--tool-groups debug`) | ✗ | ✗ | ✗ |
-| Firefox | **✓ next to Chrome, same tools** | ✓ one browser per server | ✗ | `--browser firefox`, "not yet tested" (its README) |
+| JavaScript debugger (breakpoints, call frames, stepping, script search) | **✓ Chrome and Firefox** (pause on load: Chrome; `--tool-groups debug`) | ✗ | ✗ (logpoints, which log and never pause) | ✗ |
+| Firefox | **✓ next to Chrome, same tools** | ✓ one browser per server | ✗ | ✓ one browser per server (`--browser firefox`, or `edge`) |
 | Several browsers and instances at once | **✓** | ✗ | ✗ | ✗ |
-| Selectors | CSS, snapshot refs, `host >>> inner` into shadow roots and iframes | CSS, snapshot refs | snapshot refs only | snapshot refs only |
-| Frames of another origin (payment forms, embedded editors) | ✓ in the snapshot, refs `f2e5` for every input tool, their console and network in the tab's logs | ✓ refs `f1e5` | ✗ | ✓ refs `f5e1` |
-| Snapshot of a long page | **bounded at 50 000 characters**, `find_in_snapshot` searches the rest | unbounded | unbounded | unbounded; controls and headings only unless `all: true` |
+| Selectors | CSS, snapshot refs, `host >>> inner` into shadow roots and iframes | CSS and Playwright selectors and locators (`getByRole(...)`), snapshot refs | snapshot refs only | snapshot refs only |
+| Frames of another origin (payment forms, embedded editors) | ✓ in the snapshot, refs `f2e5` for every input tool, their console and network in the tab's logs | ✓ refs `f1e5` | ✓ refs `2_4` | ✓ refs `f5e1` |
+| Snapshot of a long page | **bounded at 50 000 characters**, `find_in_snapshot` searches the rest | unbounded | unbounded | unbounded; controls, headings, alerts, dialogs and frames only unless `all: true` |
 | Waits for the page to react after an action | ✓ ~50 ms when nothing reacts | ✓ ~500 ms | ✓ ~200 ms | ✗ answers at once: a request the click starts is not waited for |
-| Clicking a covered or hidden element | **fails at once, naming the overlay** | fails after a 5 s timeout | reports success (the overlay gets the click) | fails after about 1 s, naming the overlay |
+| Clicking a covered or hidden element | **fails at once, naming the overlay** | fails after a 5 s timeout | fails after a 5 s timeout, not naming the overlay | fails after about 1 s, naming the overlay |
 | Page behind HTTP authentication (401) | **fails at once naming its scheme and realm and how to log in** (credentials in the URL), on Chrome and Firefox | fails with Chrome's invalid-credentials network error | reports success, with the same error and the console's 401 in the text | reports success, with an empty page |
 | Mock requests, offline mode | ✓ | ✓ | ✓ with `--categoryNetworkMocks`: a local file (status 200), another URL's response or an abort; offline | ✗ |
-| PDF | ✓ file or inline | ✓ file | ✗ | ✓ file (`--caps pdf`) |
+| PDF | ✓ file or inline | ✓ file (Chromium only) | ✗ | ✓ file (`--caps pdf`) |
 | Cookies and web storage | ✓ values hidden unless asked | ✓ values shown | ✗ | ✓ values shown (`--caps storage`) |
 | Secrets masked in output (`--secrets`) | **✓ a whole value, as written and JSON-, HTML- or URL-encoded** (up to six layers) | ✓ the literal text only: a value with `"` or `&` shows once the reply is JSON-, HTML- or URL-encoded | ✗ | ✗ (password fields' values are never shown) |
-| `await` at the top level of evaluated code | **✓ statements as in a console** (`const r = await fetch(u); r.status`), the last expression's value returned | ✗ takes a function (`async () => { ... }`) | ✗ takes a function; `format: "script"` runs statements, without `await` | ✗ takes a function, only with `--allow-evaluate` |
-| Credential headers in a request's details (`Authorization`, `Cookie`, `X-Api-Key`...) | **hidden by default**: only the standard headers on an allowlist of exact names show their value | shown | shown; `--redactNetworkHeaders` (off by default) hides them the same way | no request details: method, URL and status only |
+| `await` at the top level of evaluated code | **✓ statements as in a console** (`const r = await fetch(u); r.status`), the last expression's value returned | ✗ takes a function (`async () => { ... }`) or an expression | ✗ takes a function; `format: "script"` runs statements, without `await` | ✗ takes a function, only with `--allow-evaluate` |
+| Credential headers in a request's details (`Authorization`, `Cookie`, `X-Api-Key`...) | **hidden by default**: only the standard headers on an allowlist of exact names show their value | shown (Playwright leaves out `Cookie` and `Set-Cookie`) | shown; `--redactNetworkHeaders` (off by default) hides them the same way | no request details: method, URL and status only |
 | WebSocket frames and closes | **✓ per connection**: the document's, its frames', its workers' and its popups' (a Firefox popup's from when the debugger attaches) | ✗ not listed | ✗ not listed | ✗ not listed |
 | Performance | vitals + insights (INP, LCP breakdown and discovery, layout shifts, render-blocking, long scripts, DOM size, images, third parties; on Chrome: forced reflows, unused JS/CSS, trace export `.json`/`.gz`, DOM/listener counters after GC); CPU and network throttling on Chrome | trace file | trace + insights; CPU and network throttling | ✗ |
 | Page audit (accessibility, SEO, best practices) | ✓ `audit_page`, on Chrome and Firefox: failing elements with snapshot refs, no bundle; `lighthouse_report`: Lighthouse-style 0-100 scores of a cold mobile or desktop load (performance from a trace, with Speed Index, on Chrome) and the points each failing check costs | ✗ | Lighthouse, Chrome only: scores, failing elements with selectors, reports saved to disk | ✗ |
-| Heap snapshots, CSS styles, screencast | ✗ | video, tracing | ✓ | ✗ |
+| Heap snapshots, CSS styles, screencast | CSS styles (`get_css_styles`, Chrome and Firefox), screencast (`record_video`, Chrome); no heap snapshots | video, tracing | ✓ (heap analysis with `--memoryDebugging`) | ✗ |
+| Virtual WebAuthn authenticator (passkeys) | ✓ `virtual_authenticator`, Chrome (`--tool-groups emulation`) | ✗ | ✓ with `--categoryWebauthn` | ✗ |
 | Generates Playwright test code | ✗ | ✓ | ✗ | ✗ |
-| Telemetry | **none** | none found | usage statistics on by default; traced URLs sent to CrUX | Selenium Manager's usage statistics, daily, on by default (`SE_AVOID_STATS`) |
-| Single native binary (no Node.js) | **✓** | ✗ | ✗ | ✗ (Node.js, plus a `chromedriver` it downloads) |
+| Telemetry | **none** | none found | usage statistics on by default; traced URLs sent to CrUX; an npm update check | Selenium Manager's usage statistics, daily, on by default (`SE_AVOID_STATS`) |
+| Single native binary (no Node.js) | **✓** | ✗ | ✗ | ✗ (Node.js, plus the WebDriver driver Selenium Manager downloads: `chromedriver`, `geckodriver` or `msedgedriver`) |
 
 **Measured**
 
 | Task | browser-control-mcp | Playwright MCP | chrome-devtools-mcp | Selenium MCP |
 | --- | --- | --- | --- | --- |
-| MCP tools exposed | 31 by default; 41 with the debugger (`--tool-groups debug`); 59 with every group | 25 by default; 72 with every `--caps` | 33 by default; 63 with every category flag | 24 by default (5 of them for Selenium Grid); 47 with `--allow-evaluate --caps pdf,storage,vision` |
-| Tool list in context, default tools | **5 141 tokens** (6 766 with the debugger) | 5 565 tokens | 8 672 tokens | 2 082 tokens |
+| MCP tools exposed | 31 by default; 41 with the debugger (`--tool-groups debug`); 60 with every group | 25 by default; 72 with every `--caps` | 38 by default; 68 with every category flag | 24 by default (5 of them for Selenium Grid); 47 with `--allow-evaluate --caps pdf,storage,vision` |
+| Tool list in context, default tools | **5 130 tokens** (6 757 with the debugger) | 5 733 tokens | 9 997 tokens | 2 082 tokens |
 | Server instructions in context (Claude Code and opencode put them in the system prompt) | 309 tokens (427 with the debugger) | none | none | 96 tokens |
-| Tool list in context, every opt-in tool on | **11 535 tokens** | 12 326 tokens | 16 940 tokens | 3 868 tokens |
-| Snapshot of Hacker News | **4 020 tokens** | 10 941 tokens | 6 062 tokens | 1 535 tokens, controls and headings only; 6 540 with the text (`all: true`) |
-| Snapshot of Wikipedia "Web browser" | **12 547 tokens** (cut, searchable) | 34 475 tokens | 27 590 tokens | 3 620 tokens, controls and headings only; 14 677 with the text |
-| Snapshot of MDN `<input>` | **12 543 tokens** (cut, searchable) | 158 434 tokens | 76 077 tokens | 18 986 tokens, controls and headings only; 73 416 with the text. Its navigation there fails ("Cannot find context"), though the page loads |
-| Log in step by step (8 calls) | **296 tokens, 0.6 s** | 626 tokens, 1.2 s | 411 tokens, 1.4 s | 686 tokens, 0.7 s |
-| Log in with `fill_form` (5 calls) | **319 tokens, 0.4 s** | 433 tokens, 0.6 s | 355 tokens, 0.8 s | 429 tokens, 0.7 s |
-| Click, median | 52 ms | 516 ms | 233 ms | **25 ms** (it does not wait for the page to react) |
-| Evaluate JavaScript, median | **0 ms** | 502 ms | 202 ms | 1 ms |
-| Navigate (local page), median | **46 ms** | 55 ms | 110 ms | 59 ms |
+| Tool list in context, every opt-in tool on | **11 912 tokens** | 12 867 tokens | 18 314 tokens | 3 868 tokens |
+| Snapshot of Hacker News | **4 036 tokens** | 10 766 tokens | 6 017 tokens | 1 534 tokens without the text; 6 507 with it (`all: true`) |
+| Snapshot of Wikipedia "Web browser" | **12 563 tokens** (cut, searchable) | 33 506 tokens | 27 830 tokens | 3 650 tokens without the text; 14 835 with it |
+| Snapshot of MDN `<input>` | **12 560 tokens** (cut, searchable) | 160 298 tokens | 76 189 tokens | 18 995 tokens without the text; 73 436 with it. Its navigation there fails ("Cannot find context"), though the page loads |
+| Log in step by step (8 calls) | **305 tokens, 0.6 s** | 937 tokens, 1.2 s | 411 tokens, 1.4 s | 686 tokens, 0.7 s |
+| Log in with `fill_form` (5 calls) | **328 tokens, 0.5 s** | 447 tokens, 0.6 s | 355 tokens, 0.8 s | 429 tokens, 0.6 s |
+| Click, median | 63 ms | 516 ms | 233 ms | **34 ms** (it does not wait for the page to react) |
+| Evaluate JavaScript, median | **0 ms** | 501 ms | 203 ms | 1 ms |
+| Navigate (local page), median | **45 ms** | 57 ms | 111 ms | 65 ms |
 | Full-page screenshot of a 31 700 px page | cut at 16 384 px, with a note | 0.6 MB image in the reply, also saved to a file | saved to a file, with a warning that content past 16 384 px may repeat or be corrupted | ✗ the viewport only |
 | Navigation to an unknown host | error | error | success with the error in the text | error |
-| Navigate, then read the console (log, warning, errors) | 218 tokens (keeps the same site's earlier messages, here a favicon 404) | 190 tokens | 160 tokens | 70 tokens: no locations or stack, the logged object as `Object(1)` |
+| Navigate, then read the console (log, warning, errors) | 218 tokens (keeps the same site's earlier messages, here a favicon 404) | 191 tokens | 160 tokens | 70 tokens: no locations or stack, the logged object as `Object(1)` |
 | Navigate, then read the network log (3 requests) | 193 tokens (also lists the documents of the 2 pages before) | 115 tokens | 116 tokens | 81 tokens: the 2 requests the page fetched stay `pending` |
 
 ## Advantages of a native Rust binary
 
 browser-control-mcp is one compiled program; Playwright MCP,
 chrome-devtools-mcp and Selenium MCP run on Node.js. Measured on
-2026-11-24 with `tests/compare/footprint.py` (median of 5 runs, Linux,
-Chrome 158 headless): browser-control-mcp 1.0.0-rc.2, `@playwright/mcp`
-0.0.86 and `chrome-devtools-mcp` 1.14.0, each started with `npx` as its
-README shows, and with `node` directly; Selenium MCP 0.1.0 with `node`
-from a checkout, since it is not on npm yet.
+2026-12-20 with `tests/compare/footprint.py` (median of 5 runs, Linux,
+Chrome 158 headless): browser-control-mcp 1.13.0, `@playwright/mcp`
+0.0.88 and `chrome-devtools-mcp` 1.17.0, each started with `npx` as its
+README shows, and with `node` directly; Selenium MCP 0.1.0 (commit
+`655396f`) with `node` from a checkout, since it is not on npm yet.
 
 | | browser-control-mcp | Playwright MCP | chrome-devtools-mcp | Selenium MCP |
 | --- | --- | --- | --- | --- |
-| Needs at run time | **nothing else** | Node.js | Node.js | Node.js and `chromedriver` |
-| Installed | **one 30 MB file** (a 6.7 MB download on Linux x64) | 19 MB of npm packages, plus Node.js | 13 MB of npm packages, plus Node.js | 55 MB of npm packages, plus Node.js and a 28 MB `chromedriver` |
-| Start, until it answers MCP `initialize` | **4 ms** | 195 ms; 492 ms with `npx` | 291 ms; 587 ms with `npx` | 129 ms |
-| Memory of the server, idle (browser left out) | **13 MB** | 117 MB | 148 MB | 85 MB |
-| Memory of the server after 4 navigations | **23 MB** | 133 MB | 155 MB | 90 MB |
-| Extra process | none | npm under `npx`, 108 MB | npm under `npx`, 108 MB | `chromedriver`, 22 MB |
+| Needs at run time | **nothing else** | Node.js | Node.js | Node.js and `chromedriver` (for Chrome) |
+| Installed | **one 32 MB file** (a 7.3 MB download on Linux x64) | 20 MB of npm packages, plus Node.js | 11 MB of npm packages, plus Node.js | 55 MB of npm packages, plus Node.js and a 30 MB `chromedriver` |
+| Start, until it answers MCP `initialize` | **4 ms** | 204 ms; 480 ms with `npx` | 133 ms; 406 ms with `npx` | 134 ms |
+| Memory of the server, idle (browser left out) | **15 MB** | 117 MB | 86 MB | 86 MB |
+| Memory of the server after 4 navigations | **24 MB** | 124 MB | 156 MB | 93 MB |
+| Extra process | none | npm under `npx`, 108 MB | npm under `npx`, 107 MB | `chromedriver`, 23 MB |
 
 - **It starts at once.** A client that starts a server for each session or
-  each subagent waits 4 ms instead of about 0.1 to 0.6 s. The
+  each subagent waits 4 ms instead of about 0.1 to 0.5 s. The
   `npx ...@latest` command the other READMEs give also asks the npm
   registry for the latest version each time it starts (checked with
   `npx --loglevel=http`), and downloads it when there is a new one;
   browser-control runs what was installed, also offline.
-- **It uses 4 to 11 times less memory.** 13 to 23 MB against 85 to 155
-  MB (plus 22 MB for Selenium's `chromedriver`, or about 108 MB for npm
+- **It uses 4 to 8 times less memory.** 15 to 24 MB against 86 to 156
+  MB (plus 23 MB for Selenium's `chromedriver`, or about 108 MB for npm
   under `npx`), so many agents, each with its own server, fit on one
   machine. The browsers themselves use the same memory whatever drives
   them.
@@ -137,7 +138,7 @@ from a checkout, since it is not on npm yet.
 
 What it does not change: the browser's own work. Launching Chrome and
 loading a page take the same time whatever drives it (the first
-navigation, which launches Chrome, took 215 to 329 ms with the four
+navigation, which launches Chrome, took 209 to 441 ms with the four
 servers; Selenium MCP also starts `chromedriver` then). The faster clicks
 and evaluations in [Measured](#comparison-with-playwright-mcp-chrome-devtools-mcp-and-selenium-mcp)
 come mostly from how long each server waits after an action for the page
@@ -149,8 +150,8 @@ language.
 
 | Browser | Protocol | Validated with |
 | --- | --- | --- |
-| Chrome / Chromium | Chrome DevTools Protocol | Google Chrome 158.0.8127.88 (Linux) |
-| Firefox | WebDriver BiDi, plus the Firefox Remote Debugging Protocol (RDP) for the JavaScript debugger | Firefox 160.0.1 (Linux, snap) |
+| Chrome / Chromium | Chrome DevTools Protocol | Google Chrome 158.0.8127.107 (Linux) |
+| Firefox | WebDriver BiDi, plus the Firefox Remote Debugging Protocol (RDP) for the JavaScript debugger | Firefox 162.0 (Linux, snap) |
 
 The default browser is Chrome. Every instance runs one browser for its whole
 life: start the server with `--browser firefox`, or pass
@@ -1051,7 +1052,7 @@ that is missing or has no text.
   the next tool call; an attached Firefox keeps its orphan session, so
   restart that Firefox.
 - Firefox debugger: tabs are mapped to the debugger through Firefox's Remote
-  Agent (verified on Firefox 157 to 159); a Firefox without it answers the
+  Agent (verified on Firefox 157 to 162); a Firefox without it answers the
   debugger tools with an error instead of guessing a tab.
 - `get_network_logs` with `include_details: true` has no total size limit (each
   Firefox body is capped at 2 MB): use `url_filter` on busy pages.

@@ -33,12 +33,12 @@ RESULTS = os.path.join(HERE, "results")
 BASELINE = os.path.join(HERE, "baseline.json")
 
 # The other servers, pinned: a new version is a deliberate change here.
-PLAYWRIGHT = "@playwright/mcp@0.0.86"
-DEVTOOLS = "chrome-devtools-mcp@1.14.0"
+PLAYWRIGHT = "@playwright/mcp@0.0.88"
+DEVTOOLS = "chrome-devtools-mcp@1.17.0"
 PUPPETEER = "@hisma/server-puppeteer@0.6.5"
 # The official Selenium MCP server is not on npm yet: a checkout of
 # SeleniumHQ/mcp at this commit (see README.md), started with node.
-SELENIUM_COMMIT = "ae86da8"
+SELENIUM_COMMIT = "655396f"
 SELENIUM_BIN = os.path.expanduser("~/.local/share/selenium-mcp/mcp/bin/selenium-mcp.js")
 
 
