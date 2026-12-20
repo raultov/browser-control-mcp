@@ -87,6 +87,11 @@ CHANGED_BY_DESIGN = {
          "(documented as a limit; tests/differential/route_type_matrix.py holds it), and the script wants it blocked",
     320: "on Chrome a scheme-less url with no script loaded binds to each script that ends with it, as any urlRegex "
          "breakpoint does (documented: the description said the first), and the script wants one pause",
+    354: "the text of a console message is the browser's (README, 'The console and network logs carry what the "
+         "browser reports'): Firefox gives two Error arguments of one call without their messages, and the script "
+         "wants Chrome's text",
+    355: "the text of a console message is the browser's (README, 'The console and network logs carry what the "
+         "browser reports'): a number's notation is not promised, and the script wants Chrome's console's",
     257: "a revoked Proxy cannot be returned: Chrome reads its `then` as `await` does and Firefox's serialiser "
          "fails on it, so the call fails with that TypeError (documented; tests/differential/value_matrix.py "
          "skips that cell, saying why, and checks one inside an object, an array, a Map and a Set)",
