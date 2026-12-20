@@ -90,7 +90,8 @@ status=$?
 # whatever the filters (clear_matrix.py),
 # a mock_route narrowed to a kind of request must take that kind alone
 # (route_type_matrix.py), cookies must list, replace and delete each kind
-# of cookie as the page's own requests show (cookie_matrix.py),
+# of cookie as the page's own requests show, and select it by its domain,
+# not by a part of an IP address (cookie_matrix.py),
 # wait_for must see a shown text wherever it is, and no hidden one
 # (wait_text_matrix.py),
 # get_css_styles must leave unmarked the declaration whose value the

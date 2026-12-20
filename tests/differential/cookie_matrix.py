@@ -9,7 +9,9 @@ the same name. Here the page gets one cookie of each kind (from its
 script, from a header, with a path, Secure, HttpOnly, Partitioned...),
 and the page's own requests must show what each action did: `get` lists
 the cookie the page sends, `set` leaves only the new value sent, `delete`
-leaves none.
+leaves none. A `domain` selects the cookies of that domain: the page's
+host lists the cookie, and a trailing part of its IP address (`0.0.1`,
+#353) neither lists nor deletes it.
 
 Usage (from the repository root):
     python3 -I tests/differential/cookie_matrix.py [--browser chrome|firefox]
@@ -48,7 +50,9 @@ KINDS = {
 
 # `set` makes a cookie without a partition: a Partitioned cookie is
 # another cookie than the one it sets (both browsers keep the two).
-ACTIONS = ["get", "set", "delete"]
+# `domain` gets by the page's host; `ip-suffix` gets and deletes by a
+# trailing part of its address, which is no parent domain of an address.
+ACTIONS = ["get", "set", "delete", "domain", "ip-suffix"]
 CELLS = ["%s/%s" % (kind, action) for kind in KINDS for action in ACTIONS
          if not (action == "set" and KINDS[kind][2] is None)]
 
@@ -95,9 +99,9 @@ def sent(server, name):
     return [p[1] for p in pairs if p[0] == name and len(p) == 2]
 
 
-def listed(server, name):
-    """How many cookies named `name` get lists for the page."""
-    reply = server.call("cookies", {"action": "get", "name": name})
+def listed(server, name, domain=None):
+    """How many cookies named `name` get lists for the page (or `domain`)."""
+    reply = server.call("cookies", dict({"action": "get", "name": name}, **({"domain": domain} if domain else {})))
     return int(reply.text.split(" ", 1)[0]) if not reply.is_error else reply.short(120)
 
 
@@ -112,6 +116,15 @@ def run_cell(server, base, cell, number):
     if action == "get":
         count = listed(server, name)
         return count == 1, "get lists %s" % count
+    if action == "domain":
+        count = listed(server, name, "127.0.0.1")
+        return count == 1, "get by domain 127.0.0.1 lists %s" % count
+    if action == "ip-suffix":
+        count = listed(server, name, "0.0.1")
+        reply = server.call("cookies", {"action": "delete", "name": name, "domain": "0.0.1"})
+        after = sent(server, name)
+        ok = count == 0 and reply.text.startswith("No cookie matched") and after == ["old"]
+        return ok, "get by domain 0.0.1 lists %s; delete: %s; the page sends %s" % (count, reply.short(80), after)
     if action == "set":
         reply = server.call("cookies", dict({"action": "set", "name": name, "value": "new"}, **same))
         after, count = sent(server, name), listed(server, name)

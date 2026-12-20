@@ -23,6 +23,16 @@ from a copy of its code: entries describe the differences from that release.
   it (#355 quoted it), nor that the feature matrix states each difference
   of wording.
 
+### Fixed
+
+- `cookies` (#353): a `domain` that is a trailing part of an IP address
+  (`0.0.1`, `1`) selected the cookies of `127.0.0.1`, and `delete` removed
+  them: a cookie's domain was matched by its suffix only. It is now
+  matched as RFC 6265 domain-matches, and an IP address, which has no
+  subdomains, only whole. `cookie_matrix.py` gets and deletes each kind of
+  cookie by the page's host and by a part of its address (44 cells; a
+  part of the address failed on 1.13.0).
+
 ## [1.13.0] - 2026-12-19
 
 The issues filed against 1.12.2 (#344 to #352), and what the new matrix

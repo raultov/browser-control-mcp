@@ -147,11 +147,14 @@ impl Cookie {
         }
     }
 
-    /// Whether it belongs to `domain` or one of its subdomains.
+    /// Whether it belongs to `domain` or one of its subdomains, as RFC 6265
+    /// §5.1.3 domain-matches: an IP address has no subdomains, so only the
+    /// whole address selects its cookies (#353: `0.0.1` selected those of
+    /// `127.0.0.1`).
     fn of_domain(&self, domain: &str) -> bool {
         let wanted = domain.trim_start_matches('.').to_ascii_lowercase();
         let own = self.domain.trim_start_matches('.').to_ascii_lowercase();
-        own == wanted || own.ends_with(&format!(".{wanted}"))
+        own == wanted || (!is_ip_address(&own) && own.ends_with(&format!(".{wanted}")))
     }
 
     /// Whether a request to `url` would carry it (domain, path, secure).
@@ -395,6 +398,12 @@ fn secure_url(url: &url::Url) -> bool {
     }
 }
 
+/// Whether a cookie's domain is an IP address (`127.0.0.1`, `[::1]`).
+fn is_ip_address(host: &str) -> bool {
+    let bare = host.strip_prefix('[').and_then(|h| h.strip_suffix(']'));
+    bare.unwrap_or(host).parse::<std::net::IpAddr>().is_ok()
+}
+
 /// RFC 6265 §5.1.4 path-match: a cookie with path `/app` goes to `/app`
 /// and `/app/page`, not to `/application` (#143).
 fn path_matches(request: &str, cookie: &str) -> bool {
@@ -454,6 +463,29 @@ mod tests {
         assert!(cookie("a", ".example.com", "/", false).of_domain("example.com"));
         assert!(cookie("a", "app.example.com", "/", false).of_domain("example.com"));
         assert!(!cookie("a", "notexample.com", "/", false).of_domain("example.com"));
+    }
+
+    /// #353: a `domain` selects its own cookies and its subdomains'; an IP
+    /// address has no subdomains (RFC 6265 §5.1.3), so a trailing part of
+    /// one (`0.0.1`, `1`) selects none of its cookies.
+    #[test]
+    fn an_ip_address_has_no_subdomains() {
+        // Given cookies of an IPv4 address, an IPv6 address and a host name
+        let v4 = cookie("a", "127.0.0.1", "/", false);
+        let v6 = cookie("b", "[::1]", "/", false);
+        let host = cookie("c", "app.example.com", "/", false);
+        // When a domain selects them
+        // Then the IP addresses match only whole
+        assert!(v4.of_domain("127.0.0.1") && v6.of_domain("[::1]"));
+        for part in ["0.0.1", "1", ".0.0.1", "0.1"] {
+            assert!(!v4.of_domain(part), "{part}");
+        }
+        assert!(!v6.of_domain("1]"));
+        // And a host name still matches its parent domains
+        assert!(host.of_domain("example.com") && host.of_domain("com"));
+        // And the selection of the tool follows it
+        let suffix = tool(json!({"action": "get", "domain": "0.0.1"}));
+        assert!(suffix.select(vec![v4], "http://127.0.0.1/").is_empty());
     }
 
     /// #220: browsers store and send a Secure cookie over http to a
