@@ -8,7 +8,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 `browser-control-mcp` is the successor of `chrome-debug-mcp` 1.5.6 and starts
 from a copy of its code: entries describe the differences from that release.
 
-## [Unreleased]
+## [1.14.0] - 2026-12-20
+
+The issues filed against 1.13.0 (#353 to #357): three fixes, and two
+(#354, #355) that are the browser's text, so the README now says the
+console and network logs carry what the browser reports. `cookies` no
+longer matches a `domain` that is a trailing part of an IP address; on
+Chrome a redirected request's hops take their own headers; and on Firefox
+`current_navigation_only` keeps the page after a link to a 204 or a download.
 
 ### Changed
 
