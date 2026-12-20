@@ -889,6 +889,17 @@ outside it, it is not.
   score is an estimate of the one Lighthouse would give. A check reads
   what the page states (attributes, computed styles, what is painted
   under a text's middle), in the top document and its open shadow roots.
+- **The console and network logs carry what the browser reports.** The
+  server records what a browser reports of a watched target, each console
+  message once and in order and each request with what was reported of
+  it, and filters, folds, cuts and redacts it as the tools say. The
+  content is the browser's: a message's text and wording, how a value in
+  it is written (a number's notation, an object, an error, a stack), a
+  request's headers, status and failure reason. Not promised: that it
+  reads the same on both browsers or as in the browser's DevTools, nor
+  that it is right or complete where the browser reports it wrong or
+  incomplete. Such differences are the browsers' to fix, not this
+  server's: the agents that read the logs read either form.
 - **The console lists each message once, oldest first.** For a target the
   tab watches (its document, its frames, its dedicated workers and the
   workers they start, its service worker; Firefox: the service worker's
@@ -903,17 +914,16 @@ outside it, it is not.
   of them (the worker a copy names, an exception without its value, the
   millisecond and first line Firefox stamps on both its copies, the
   worker and microsecond stamp of what Firefox sends again each time it
-  announces a worker), never by a message's text alone. A console call
-  has the text Chrome's console gives it: made without arguments,
-  `console.trace()`, `console.assert(false)`, `console.group()` and
-  `console.groupCollapsed()` read `console.trace` and so on, and one that
-  prints nothing (`console.log()`, `console.table()`) is no message and is
-  not listed (Chrome reports none); `console.log('')` is listed with the
-  empty text it logged. Not promised:
+  announces a worker), never by a message's text alone. Made without
+  arguments, `console.trace()`, `console.assert(false)`, `console.group()`
+  and `console.groupCollapsed()` read `console.trace` and so on, and a
+  console call that prints nothing (`console.log()`, `console.table()`) is
+  no message and is not listed (Chrome reports none); `console.log('')` is
+  listed with the empty text it logged. Not promised:
   - the same words on both browsers. Each words its own messages
     (`Uncaught str` and `uncaught exception: str`, a `TypeError`'s text,
     the names in a stack), and only Chrome gives an error's `cause`
-    chain. The feature matrix states the differences known;
+    chain;
   - on Firefox, the format of a call as Firefox substitutes it before
     reporting it: `%o` and `%O` set the value apart with a space on each
     side (`obj  {a: 1}  end`), `%o` leaves a string unquoted, `%f` writes
@@ -968,7 +978,11 @@ it. For the convenience features, what is outside their stated
 [scope](#scope-of-the-convenience-features) is not a bug. For
 `evaluate_js` and `evaluate_on_call_frame`, an error the agent's code
 raises is the agent's: the call failing with it is the answer, whatever
-the message says or where it places the error. For the console,
+the message says or where it places the error. For the console and
+network logs, the content is the browser's: a message's text, a value's
+notation or a header that differs between Chrome and Firefox, or from the
+browser's DevTools, is not a bug of this server; a message or a request
+the server lost, or a field it took from another one, is. For the console,
 that leaves three things to report: a message listed twice, one listed
 before an older one, and a message or uncaught error of a watched target
 that is missing or has no text.

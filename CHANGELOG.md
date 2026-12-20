@@ -8,6 +8,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 `browser-control-mcp` is the successor of `chrome-debug-mcp` 1.5.6 and starts
 from a copy of its code: entries describe the differences from that release.
 
+## [Unreleased]
+
+### Changed
+
+- README: the console and network logs carry what the browser reports
+  ("Scope of the convenience features", "Reporting issues"). A message's
+  text, how a value in it is written, and a request's headers, status and
+  failure reason are the browser's: how they read on Chrome and on
+  Firefox, or in the browser's DevTools, and what a browser reports wrong
+  or incomplete, are not bugs of this server. A message or a request the
+  server loses, or a field it takes from another one, still is. The README
+  no longer says that a console call has the text Chrome's console gives
+  it (#355 quoted it), nor that the feature matrix states each difference
+  of wording.
+
 ## [1.13.0] - 2026-12-19
 
 The issues filed against 1.12.2 (#344 to #352), and what the new matrix
