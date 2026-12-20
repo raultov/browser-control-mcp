@@ -17,7 +17,12 @@ removed listed again after a restore (#331). Here each way of getting a
 document must count exactly the errors that document logged since it was
 shown (a page restored counts what it logged on its restore, not on its
 first load), and `get_console_logs` must list each message once (whatever
-its level), and none a `clear` removed.
+its level), and none a `clear` removed. `get_network_logs`
+`current_navigation_only` must list the shown document's request, when
+it was loaded again, and no other page's: Chrome starts a navigation's
+requests when it commits, Firefox when it starts, and a link to a 204 or
+to a download, which shows no document, left the page it did not leave
+out of the list on Firefox (#356).
 
 Usage (from the repository root):
     python3 -I tests/differential/document_matrix.py [--browser chrome|firefox]
@@ -83,6 +88,17 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = self.path.split("?")[0].split("#")[0]
+        if path in ("/nocontent", "/data.csv"):
+            # A link to either shows no document: the page stays.
+            body = b"" if path == "/nocontent" else b"a,b\n1,2\n"
+            self.send_response(204 if path == "/nocontent" else 200)
+            if body:
+                self.send_header("Content-Type", "text/csv")
+                self.send_header("Content-Disposition", "attachment; filename=data.csv")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         other_origin = "http://localhost:%d" % self.server.server_address[1]
         body = PAGES.get(path, "").replace("OTHER-ORIGIN", other_origin).encode()
         self.send_response(200 if body else 404)
@@ -105,6 +121,11 @@ def other(path):
 
 def error(text):
     return ("evaluate_js", {"expression": "console.error('%s ' + Math.random()); 1" % text})
+
+
+def link(path):
+    """A click on a link to `path` the step adds to the page."""
+    return ("link", {"path": path})
 
 
 # Returns the messages and removes them; leaves the page time to log.
@@ -147,7 +168,22 @@ WAYS = {
     "back-frames": ([to("/frames.html"), SETTLE, to("/clean.html"), BACK], []),
     "clear-then-back": ([to("/show.html"), CLEAR, to("/clean.html"), BACK], shown("SHOW-RESTORED", "SHOW-LOAD")),
     "clear-then-back-worker": ([to("/worker.html"), SETTLE, CLEAR, to("/clean.html"), BACK], []),
+    "no-content": ([to("/load.html"), link("/nocontent"), SETTLE], ["LOAD-ERROR"]),
+    "download": ([to("/load.html"), link("/data.csv"), SETTLE], ["LOAD-ERROR"]),
 }
+
+# The pages a tab shows (a frame's document is not one of them).
+PAGE_REQUEST = re.compile(r" GET \S+?(/[\w-]+\.html)\S* => .*\[Document\]")
+
+
+def current_requests(server):
+    """The pages whose document request `current_navigation_only` lists,
+    and how many times each."""
+    reply = server.call("get_network_logs", {"current_navigation_only": True})
+    if reply.is_error:
+        raise RuntimeError("get_network_logs: " + reply.short(160))
+    pages = [m.group(1) for m in map(PAGE_REQUEST.search, reply.text.splitlines()) if m]
+    return Counter(page for page in pages if page != "/frame-log.html")
 
 TOKENS = ["LOAD-ERROR", "LATER", "SHOW-LOAD", "SHOW-RESTORED", "THROWN-RESTORED", "KEPT-OUT-LOAD",
           "KEPT-OUT-RESTORED"]
@@ -171,11 +207,17 @@ LOGGED = re.compile(r"\b([A-Z]+(?:-[A-Z]+)+) (0\.\d+)")
 
 def run(server, base, other_base, steps):
     """Runs `steps` in a new tab; whether its document was restored, the
-    console's lines, and the messages a `clear` removed."""
+    console's lines, the messages a `clear` removed, the page shown and
+    the pages `current_navigation_only` lists."""
     server.call("open_tab", {"url": "about:blank"})
     cleared = set()
     for tool, args in steps:
-        if tool == "navigate" and isinstance(args.get("url"), tuple):
+        if tool == "link":
+            add = ("const a = document.createElement('a'); a.id = 'go'; a.textContent = 'go'; a.href = %s; "
+                   "document.body.prepend(a); 1" % json.dumps(args["path"]))
+            server.call("evaluate_js", {"expression": add})
+            tool, args = "click_element", {"selector": "#go"}
+        elif tool == "navigate" and isinstance(args.get("url"), tuple):
             args = {"url": other_base + args["url"][1]}
         elif tool == "navigate" and "url" in args:
             args = {"url": base + args["url"]}
@@ -187,8 +229,16 @@ def run(server, base, other_base, steps):
     # A restore's late error (a timer of `pageshow`) is in by then.
     server.call("evaluate_js", {"expression": "new Promise(r => setTimeout(r, 300)).then(() => 1)"})
     restored = json.loads(server.call("evaluate_js", {"expression": "!!window.restored"}).text)["value"]
+    page = json.loads(server.call("evaluate_js", {"expression": "location.pathname"}).text)["value"]
     logs = server.call("get_console_logs", {}).text
-    return restored, logs, cleared
+    return restored, logs, cleared, page, current_requests(server)
+
+
+def listed_wrong(page, restored, listed):
+    """What `current_navigation_only` lists wrong for the page shown: its
+    request (when loaded) once, no other page's."""
+    wanted = Counter() if restored else Counter({page: 1})
+    return "" if listed == wanted else "current_navigation_only lists %s, wanted %s" % (dict(listed), dict(wanted))
 
 
 def main():
@@ -213,19 +263,22 @@ def main():
                 continue
             count += 1
             try:
-                restored, logs, cleared = run(server, base, other_base, steps)
+                restored, logs, cleared, page, requests = run(server, base, other_base, steps)
                 wanted = sorted(wanted(restored) if callable(wanted) else wanted)
                 got = counted(server)
                 repeated = [line for line in logs.splitlines() if "[x" in line and "ws://" not in line]
                 listed = Counter(LOGGED.findall(logs))
                 repeated += ["%s %s (%d times)" % (t, n, c) for (t, n), c in listed.items() if c > 1]
                 back = ["%s %s" % m for m in listed if m in cleared]
-                ok = got == wanted and not repeated and not back
-                detail = "counted %s, wanted %s (%s)" % (got, wanted, "restored" if restored else "loaded")
+                network = listed_wrong(page, restored, requests)
+                ok = got == wanted and not repeated and not back and not network
+                detail = "counted %s, wanted %s (%s %s)" % (got, wanted, "restored" if restored else "loaded", page)
                 if repeated:
                     detail += "; get_console_logs repeats %s" % repeated
                 if back:
                     detail += "; get_console_logs lists again what clear removed: %s" % back
+                if network:
+                    detail += "; " + network
             except Exception as failure:  # a cell that cannot run is a failure
                 ok, detail = False, str(failure)[:220]
             finally:

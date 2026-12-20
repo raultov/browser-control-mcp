@@ -383,9 +383,9 @@ async fn on_navigation(method: &str, params: &Value, state: &PumpState) {
     {
         grant_position(&tab, &mut *geolocation.lock().await, url).await;
     }
+    follow_navigation(method, params, &mut *network.lock().await);
     match method {
         "browsingContext.navigationStarted" => {
-            network.lock().await.split_after_navigation(None);
             let at = params.get("timestamp").and_then(Value::as_f64);
             let (navigation, url) = (str_field(params, "navigation"), str_field(params, "url"));
             if let (Some(navigation), Some(at), Some(url)) = (navigation, at, url) {
@@ -404,6 +404,20 @@ async fn on_navigation(method: &str, params: &Value, state: &PumpState) {
             }
         }
         _ => {}
+    }
+}
+
+/// Starts a navigation's requests as it starts, and makes them the current
+/// ones once its document is shown, by its commit or its load (#356: a
+/// 204 or a download starts a navigation, and commits none).
+fn follow_navigation(method: &str, params: &Value, network: &mut crate::handler::NetworkState) {
+    match (method, str_field(params, "navigation")) {
+        ("browsingContext.navigationStarted", Some(navigation)) => {
+            network.start_navigation(navigation);
+        }
+        ("browsingContext.navigationStarted", None) => network.split_after_navigation(None),
+        (_, Some(navigation)) => network.show_navigation(navigation),
+        (_, None) => {}
     }
 }
 
@@ -1767,6 +1781,62 @@ mod tests {
         let network = tab.network.lock().await;
         assert_eq!(network.iter_current().len(), 1);
         assert_eq!(network.iter_all().len(), 2);
+    }
+
+    /// The event `method` of the tab's context: a navigation's (`id` its
+    /// navigation) or a request's (`id` the request, the document of
+    /// `navigation` when given).
+    fn on_tab(method: &str, id: &str, url: &str, navigation: Option<&str>) -> WsResponse {
+        let params = if method.starts_with("network.") {
+            json!({"context": "ctx-0", "navigation": navigation,
+                "request": {"request": id, "url": url, "method": "GET", "destination": "document"}})
+        } else {
+            json!({"context": "ctx-0", "url": url, "navigation": id})
+        };
+        event(method, params)
+    }
+
+    /// #356: a link to a 204 starts a navigation Firefox never commits:
+    /// the page's requests stay the current ones, with the 204's; one that
+    /// commits makes its own the current ones.
+    #[tokio::test]
+    async fn a_navigation_that_commits_nothing_leaves_the_page_current() {
+        // Given a page committed, with a script
+        let mock = MockBidi::start(MockBidiBehavior::Ready).await.unwrap();
+        let (client, state) = one_tab(&mock).await;
+        let (started, sent) = (
+            "browsingContext.navigationStarted",
+            "network.beforeRequestSent",
+        );
+        for (method, id, url, navigation) in [
+            (started, "n1", "http://a/p.html", None),
+            (sent, "P", "http://a/p.html", Some("n1")),
+            (
+                "browsingContext.navigationCommitted",
+                "n1",
+                "http://a/p.html",
+                None,
+            ),
+            (sent, "S", "http://a/p.js", None),
+            // When a link to a 204 starts a navigation, which commits nothing
+            (started, "n2", "http://a/nocontent", None),
+            (sent, "NC", "http://a/nocontent", Some("n2")),
+        ] {
+            route(&on_tab(method, id, url, navigation), &client, &state).await;
+        }
+        // Then the page's requests are the current ones, with the 204's
+        let network = read(&state.tabs).tabs["tab-1"].network.clone();
+        assert_eq!(network.lock().await.ordered_ids(true), ["P", "S", "NC"]);
+        // When a page then loads (its `load` without a commit counts too)
+        for (method, id, url, navigation) in [
+            (started, "n3", "http://a/q.html", None),
+            (sent, "Q", "http://a/q.html", Some("n3")),
+            ("browsingContext.load", "n3", "http://a/q.html", None),
+        ] {
+            route(&on_tab(method, id, url, navigation), &client, &state).await;
+        }
+        // Then its requests alone are the current ones
+        assert_eq!(network.lock().await.ordered_ids(true), ["Q"]);
     }
 
     /// #225 (Firefox): while `emulate` emulates a position, each origin the

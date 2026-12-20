@@ -41,6 +41,18 @@ from a copy of its code: entries describe the differences from that release.
   Chrome sent them, as Chrome's DevTools pairs them, and a hop Chrome says
   has none takes none. `outcome_matrix.py` redirects 15 requests a page
   makes as it loads (1.13.0 failed 4 of them on Chrome).
+- `get_network_logs` (#356): on Firefox, after a link to a 204 or to a
+  download, `current_navigation_only` listed that request alone, and no
+  longer the page still shown or its requests: Firefox's requests were
+  split as a navigation started, Chrome's as it commits. On Firefox a
+  navigation's requests are now the current ones once its document is
+  shown (its commit or its load, or at once for a page the back-forward
+  cache restores, which fetches none), and one that shows no document
+  leaves its request with the page's, as on Chrome, without taking one of
+  the 3 navigations kept. `document_matrix.py` checks
+  `current_navigation_only` in every way a tab gets its document, and two
+  ways it keeps it: a link to a 204 and to a download (21 ways; 1.13.0
+  failed the two on Firefox).
 
 ## [1.13.0] - 2026-12-19
 

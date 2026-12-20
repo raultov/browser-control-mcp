@@ -172,9 +172,11 @@ implements the semantic operations with its own protocol.
   errors a document logged since it was shown: on Chrome from when its
   contexts are cleared (a restored page logs before its commit), on
   Firefox from the top-level document its watcher announces (a restored
-  page commits nothing), #323, #327. A way of getting a document adds
-  its cell to `tests/differential/document_matrix.py` in the same
-  commit.
+  page commits nothing), #323, #327. `current_navigation_only` lists
+  the requests since it was shown: a navigation that shows no document
+  (a 204, a download) leaves the page current (#356). A way of getting a
+  document, or of keeping it, adds its cell to
+  `tests/differential/document_matrix.py` in the same commit.
 - **Firefox `get_issues` is under observation.** Firefox has no issues
   feed: the tool reads its security and deprecation console messages as
   issues, in a buffer of its own next to the console's, and three issues

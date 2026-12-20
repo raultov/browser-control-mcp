@@ -416,6 +416,12 @@ pub(crate) const MAX_CONSOLE_MESSAGES: usize = 1000;
 pub(crate) struct NavigationBucket {
     pub requests: std::collections::HashMap<String, NetworkRequest>,
     pub order: std::collections::VecDeque<String>,
+    /// On Firefox, the navigation that started the bucket, until its
+    /// document is shown: Chrome starts a bucket when a navigation
+    /// commits, Firefox when it starts, and one that never shows a
+    /// document (a 204, a download) left the page it did not leave out of
+    /// `current_navigation_only` (#356).
+    pub pending: Option<String>,
 }
 
 pub(crate) struct NetworkState {
@@ -810,6 +816,67 @@ impl NetworkState {
         }
     }
 
+    /// Starts the bucket of navigation `navigation` as it starts (Firefox),
+    /// its document not shown yet ([`Self::show_navigation`]). The
+    /// navigation before it, when it never showed one (a 204, a download,
+    /// one stopped), leaves its requests to the bucket of the page it did
+    /// not leave, and takes none of the navigations kept.
+    pub(crate) fn start_navigation(&mut self, navigation: &str) {
+        let unshown = self.navigations.len() > 1
+            && self
+                .navigations
+                .front()
+                .is_some_and(|front| !self.is_shown(front));
+        if unshown
+            && let Some(mut ended) = self.navigations.pop_front()
+            && let Some(left) = self.navigations.front_mut()
+        {
+            for id in ended.order {
+                if let Some(request) = ended.requests.remove(&id) {
+                    left.order.push_back(id.clone());
+                    left.requests.insert(id, request);
+                }
+            }
+            while left.order.len() > MAX_REQUESTS_PER_NAVIGATION {
+                if let Some(oldest) = left.order.pop_front() {
+                    left.requests.remove(&oldest);
+                }
+            }
+        }
+        self.split_after_navigation(None);
+        if let Some(front) = self.navigations.front_mut() {
+            front.pending = Some(navigation.to_string());
+        }
+    }
+
+    /// Notes that navigation `navigation` showed its document (Firefox's
+    /// `navigationCommitted`, or its `load`).
+    pub(crate) fn show_navigation(&mut self, navigation: &str) {
+        for bucket in &mut self.navigations {
+            if bucket.pending.as_deref() == Some(navigation) {
+                bucket.pending = None;
+            }
+        }
+    }
+
+    /// Whether the document of `bucket`'s navigation is shown: it said so,
+    /// or it fetched none (a page the back-forward cache restored, which
+    /// Firefox shows without a commit).
+    fn is_shown(&self, bucket: &NavigationBucket) -> bool {
+        let pending = bucket.pending.as_ref();
+        pending.is_none_or(|navigation| !self.documents.contains_key(navigation))
+    }
+
+    /// How many buckets, from the newest, hold the current document's
+    /// requests: the newest, and the one before it while the newest
+    /// navigation has not shown its document.
+    fn current_buckets(&self) -> usize {
+        match self.navigations.front() {
+            Some(front) if !self.is_shown(front) => 2,
+            _ => 1,
+        }
+    }
+
     /// Remembers a WebSocket connection; the oldest one beyond the cap is
     /// forgotten together with its frames. A connection already known (the
     /// same event from a popup's session and its tab's) is kept as it is,
@@ -955,10 +1022,12 @@ impl NetworkState {
     /// The ids of the logged requests, oldest first (`current_only`: of
     /// the current navigation).
     pub(crate) fn ordered_ids(&self, current_only: bool) -> Vec<String> {
-        // The front bucket is the current navigation.
+        // The front buckets are the current navigation's.
         let buckets = self.navigations.iter().rev();
         let skip = if current_only {
-            self.navigations.len().saturating_sub(1)
+            self.navigations
+                .len()
+                .saturating_sub(self.current_buckets())
         } else {
             0
         };
@@ -991,18 +1060,20 @@ impl NetworkState {
         })
     }
 
+    /// The current document's requests (see [`Self::current_buckets`]).
     pub(crate) fn iter_current(&self) -> std::collections::HashMap<String, NetworkRequest> {
-        self.navigations
-            .front()
-            .map(|b| b.requests.clone())
-            .unwrap_or_default()
+        let current = self.navigations.iter().take(self.current_buckets());
+        current
+            .flat_map(|bucket| bucket.requests.iter())
+            .map(|(id, request)| (id.clone(), request.clone()))
+            .collect()
     }
 
     pub(crate) fn current_ids(&self) -> std::collections::HashSet<String> {
-        self.navigations
-            .front()
-            .map(|b| b.requests.keys().cloned().collect())
-            .unwrap_or_default()
+        let current = self.navigations.iter().take(self.current_buckets());
+        current
+            .flat_map(|bucket| bucket.requests.keys().cloned())
+            .collect()
     }
 
     /// Forgets the requests `ids` (a `clear` that returned them).
@@ -2781,6 +2852,91 @@ mod tests {
         }
         let logged: Vec<String> = network.ordered_ids(false);
         assert_eq!(logged, ["d"]);
+    }
+
+    /// A request to `url` logged as id `id`, the document of navigation
+    /// `navigation` when given (as Firefox's pump notes it).
+    fn sent(network: &mut NetworkState, id: &str, url: &str, navigation: Option<&str>) {
+        if let Some(navigation) = navigation {
+            network.note_document(navigation.into(), id.into());
+        }
+        let request = NetworkRequest {
+            url: url.into(),
+            ..Default::default()
+        };
+        network.insert_request(id.into(), request);
+    }
+
+    /// #356: on Firefox a navigation's requests are the current ones once
+    /// its document is shown (committed or loaded), as on Chrome; one that
+    /// never shows one (a link to a 204, a download) leaves the page it did
+    /// not leave current, its request listed with that page's.
+    #[test]
+    fn a_navigation_without_a_document_leaves_the_page_current() {
+        // Given a page shown, with a script
+        let mut network = NetworkState::default();
+        network.start_navigation("n1");
+        sent(&mut network, "p", "http://a/p.html", Some("n1"));
+        network.show_navigation("n1");
+        sent(&mut network, "s", "http://a/p.js", None);
+        // When a link to a 204 starts a navigation that commits nothing
+        network.start_navigation("n2");
+        sent(&mut network, "nc", "http://a/nocontent", Some("n2"));
+        // Then the page's requests are still the current ones, with the 204
+        assert_eq!(network.ordered_ids(true), ["p", "s", "nc"]);
+        let current: std::collections::HashSet<String> = ["p", "s", "nc"].map(String::from).into();
+        assert_eq!(network.current_ids(), current);
+        assert_eq!(
+            network
+                .iter_current()
+                .into_keys()
+                .collect::<std::collections::HashSet<_>>(),
+            current
+        );
+        // When a download starts next, then a page that commits
+        network.start_navigation("n3");
+        sent(&mut network, "dl", "http://a/data.csv", Some("n3"));
+        assert_eq!(network.ordered_ids(true), ["p", "s", "nc", "dl"]);
+        network.start_navigation("n4");
+        sent(&mut network, "q", "http://a/q.html", Some("n4"));
+        network.show_navigation("n4");
+        // Then only the new page's are current, and the two that showed
+        // nothing were kept with the page they left: no navigation lost
+        assert_eq!(network.ordered_ids(true), ["q"]);
+        assert_eq!(network.ordered_ids(false), ["p", "s", "nc", "dl", "q"]);
+        // (the tab's first bucket, the page's and the new page's)
+        assert_eq!(network.navigations.len(), 3);
+    }
+
+    /// #356: a page the back-forward cache restores is shown without a
+    /// commit on Firefox, and fetches no document: its navigation's
+    /// requests are current at once; a navigation still loading its
+    /// document is not current until it commits.
+    #[test]
+    fn a_restored_page_is_current_without_a_commit() {
+        // Given a page shown, then another
+        let mut network = NetworkState::default();
+        for (navigation, id) in [("n1", "p"), ("n2", "q")] {
+            network.start_navigation(navigation);
+            sent(
+                &mut network,
+                id,
+                &format!("http://a/{id}.html"),
+                Some(navigation),
+            );
+            network.show_navigation(navigation);
+        }
+        // When the first is restored, then asks for an image
+        network.start_navigation("n3");
+        sent(&mut network, "img", "http://a/i.png", None);
+        // Then only the image is current
+        assert_eq!(network.ordered_ids(true), ["img"]);
+        // And a navigation whose document is still loading is not yet
+        network.start_navigation("n4");
+        sent(&mut network, "r", "http://a/r.html", Some("n4"));
+        assert_eq!(network.ordered_ids(true), ["img", "r"]);
+        network.show_navigation("n4");
+        assert_eq!(network.ordered_ids(true), ["r"]);
     }
 
     /// AUD-EV-11: a navigation's document request is found by the
