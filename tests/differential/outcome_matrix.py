@@ -11,8 +11,12 @@ stylesheet, an image, a font, a media file, a fetch, an XHR, a worker, a
 shared worker, an EventSource, a beacon) with its answer and the type
 Chrome names it by, on both browsers: the kinds were checked for their
 type alone, and one whose answer a browser does not report stayed
-`pending` with the right type (#247). A cell a browser reports to no
-protocol the server reads is skipped, saying why (each in the README's
+`pending` with the right type (#247). A redirected request's final
+response must have its own headers, not its hop's `Location`: Chrome
+reports a hop's headers in events that name no hop, and they were
+merged into the final response about one time in three (#357), so that
+cell redirects 15 requests, each made by a page as it loads. A cell a browser reports to no protocol the
+server reads is skipped, saying why (each in the README's
 get_network_logs row).
 
 Usage (from the repository root):
@@ -24,9 +28,12 @@ Exits 1 when a cell fails.
 import argparse
 import json
 import os
+import re
 import socket
 import sys
+import threading
 import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
@@ -155,6 +162,70 @@ def run_cell(server, outcome, make, wanted):
     return False, ("page: %s; lines: %s" % (page.short(60), " | ".join(lines)))[:260]
 
 
+REDIRECTS = 15
+
+
+class KeepAlive(BaseHTTPRequestHandler):
+    """/p.html?N fetches /a?N as it loads, which redirects (302) to /b?N,
+    over kept-alive connections: so Chrome reported the final response
+    before the hop's headers came last (a fetch run later did not)."""
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        number = self.path.split("?", 1)[-1]
+        if not number.isdecimal():
+            number = "0"
+        if self.path.startswith("/a?"):
+            self.send_response(302)
+            self.send_header("Location", "/b?" + number)
+            self.send_header("X-Hop", "302")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        page = self.path.startswith("/p.html?")
+        body = ("<script>fetch('/a?%s')</script>" % number).encode() if page else b"end"
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html" if page else "text/plain")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+def run_redirect_headers(server):
+    """Loads REDIRECTS pages that each fetch a redirected request: every
+    final response must list neither header of its hop (`Location`,
+    `X-Hop`), and its hop must keep its `Location`."""
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), KeepAlive)
+    httpd.daemon_threads = True
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    base = "http://127.0.0.1:%d" % httpd.server_address[1]
+    wrong = []
+    try:
+        for n in range(REDIRECTS):
+            server.call("navigate", {"url": "%s/p.html?%d" % (base, n)}, timeout=30)
+            request_id = None
+            for _ in range(20):
+                text = server.call("get_network_logs", {"url_filter": "/b?%d" % n}).text
+                found = re.search(r"^(\S+) GET \S+/b\?%d => 200" % n, text, re.M)
+                if found:
+                    request_id = found.group(1)
+                    break
+                time.sleep(0.1)
+            if request_id is None:
+                return False, "the redirected request of page %d is not listed answered" % n
+            details = json.loads(server.call("get_network_logs", {"request_id": request_id}).text)
+            headers = {name.lower() for name in (details.get("response_headers") or {})}
+            hops = details.get("redirects") or []
+            if headers & {"location", "x-hop"} or len(hops) != 1 or not hops[0].get("location"):
+                wrong.append("page %d: response headers %s, redirects %s" % (n, sorted(headers), hops))
+    finally:
+        httpd.shutdown()
+    return not wrong, ("%d of %d wrong: " % (len(wrong), REDIRECTS) + "; ".join(wrong))[:260]
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--browser", default="chrome", choices=["chrome", "firefox"])
@@ -183,6 +254,14 @@ def main():
                 ok, detail = False, str(error)[:220]
             failures += not ok
             print("%s %-20s %s" % ("PASS" if ok else "FAIL", outcome, detail if not ok else ""), flush=True)
+        if not args.only or args.only == "redirect-headers":
+            cells += 1
+            try:
+                ok, detail = run_redirect_headers(server)
+            except Exception as error:  # a cell that cannot run is a failure
+                ok, detail = False, str(error)[:220]
+            failures += not ok
+            print("%s %-20s %s" % ("PASS" if ok else "FAIL", "redirect-headers", detail if not ok else ""), flush=True)
     finally:
         server.close()
         site.stop()

@@ -32,6 +32,15 @@ from a copy of its code: entries describe the differences from that release.
   subdomains, only whole. `cookie_matrix.py` gets and deletes each kind of
   cookie by the page's host and by a part of its address (44 cells; a
   part of the address failed on 1.13.0).
+- `get_network_logs` (#357): on Chrome the final response of a redirected
+  request could list the headers of its 302 hop (`Location`), and its
+  request the hop's `Cookie`: a redirect's hops share Chrome's request
+  id, and the headers Chrome reports in its ExtraInfo events, which name
+  no hop, were kept by request id and merged into whichever hop was
+  logged. Each hop now takes the next ExtraInfo of each kind, in the order
+  Chrome sent them, as Chrome's DevTools pairs them, and a hop Chrome says
+  has none takes none. `outcome_matrix.py` redirects 15 requests a page
+  makes as it loads (1.13.0 failed 4 of them on Chrome).
 
 ## [1.13.0] - 2026-12-19
 

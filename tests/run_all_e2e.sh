@@ -56,7 +56,8 @@ status=$?
 # rejection with reason null, messages while a page loads after a site change, requests, redirects, mocked and
 # aborted routes, and the tab's emulation and offline switch) must work in
 # every kind of target a tab has, listed once (target_matrix.py), every
-# way a request ends must be listed once, saying how (outcome_matrix.py),
+# way a request ends must be listed once, saying how, and a redirected
+# request's final response without its hop's headers (outcome_matrix.py),
 # a request still listed must give its bodies by its id after the tab
 # navigated, or say why not (body_matrix.py),
 # every kind of value evaluate_js returns must have the JSON form the page's

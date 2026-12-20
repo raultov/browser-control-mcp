@@ -25,12 +25,7 @@ pub(crate) async fn process_network_event(event: &WsResponse, state: &Arc<Mutex<
         "Network.dataReceived" => on_data(&mut st, request_id, params),
         "Network.requestWillBeSentExtraInfo" | "Network.responseReceivedExtraInfo" => {
             let response = method == "Network.responseReceivedExtraInfo";
-            let headers = params.get("headers").cloned().unwrap_or_default();
-            st.note_extra_headers(request_id, response, headers);
-            let status = params.get("statusCode").and_then(serde_json::Value::as_i64);
-            if let Some(status) = status.filter(|_| response) {
-                st.note_extra_status(request_id, status, str_field(params, "headersText"));
-            }
+            st.note_extra_info(request_id, response, extra_info(params, response));
         }
         "Network.webSocketCreated" => {
             let url = str_field(params, "url").unwrap_or("").to_string();
@@ -54,6 +49,29 @@ pub(crate) async fn process_network_event(event: &WsResponse, state: &Arc<Mutex<
     }
 }
 
+/// The ExtraInfo of a `Network.requestWillBeSentExtraInfo` (`response`
+/// false) or `Network.responseReceivedExtraInfo` event's `params`.
+fn extra_info(params: &serde_json::Value, response: bool) -> crate::handler::ExtraInfo {
+    let status = params
+        .get("statusCode")
+        .and_then(serde_json::Value::as_i64)
+        .filter(|_| response);
+    let text = str_field(params, "headersText").and_then(crate::handler::status_text);
+    crate::handler::ExtraInfo {
+        headers: params.get("headers").cloned().unwrap_or_default(),
+        status: status.map(|status| (status, text)),
+        stamp: params
+            .pointer("/connectTiming/requestTime")
+            .and_then(serde_json::Value::as_f64),
+    }
+}
+
+/// Whether Chrome says, by `field` of `params`, that a response has no
+/// ExtraInfo (absent: it has).
+fn without_extra_info(params: &serde_json::Value, field: &str) -> bool {
+    params.get(field).and_then(serde_json::Value::as_bool) == Some(false)
+}
+
 fn on_request(st: &mut NetworkState, request_id: &str, params: &serde_json::Value) {
     let Some(req) = params.get("request") else {
         return;
@@ -72,6 +90,9 @@ fn on_request(st: &mut NetworkState, request_id: &str, params: &serde_json::Valu
         && let Some(previous) = st.find_request_mut(request_id)
     {
         answer(previous, hop);
+        if without_extra_info(params, "redirectHasExtraInfo") {
+            st.note_hop_without_extra_info(request_id);
+        }
     }
     st.insert_request(
         request_id.to_string(),
@@ -104,6 +125,9 @@ fn on_response(st: &mut NetworkState, request_id: &str, params: &serde_json::Val
     req.header_bytes = headers.map_or(0, |bytes| bytes as u64);
     if let Some(kind) = str_field(params, "type") {
         req.resource_type = Some(kind.to_string());
+    }
+    if without_extra_info(params, "hasExtraInfo") {
+        st.note_hop_without_extra_info(request_id);
     }
     st.apply_extra_headers(request_id);
 }
@@ -616,6 +640,128 @@ mod tests {
         let mut st = state.lock().await;
         let headers = st.find_request_mut("r2").unwrap().request_headers.clone();
         assert_eq!(headers, Some(json!({"Cookie": "late=1"})));
+    }
+
+    /// The events of a request to `/a` that Chrome redirects (302) to
+    /// `/b`, which answers 200, each hop with its ExtraInfo; the 200's
+    /// `responseReceivedExtraInfo` comes after its `responseReceived`, as
+    /// Chrome sends it about one time in three (#357).
+    fn redirected(hop_has_extra_info: bool) -> Vec<(&'static str, serde_json::Value)> {
+        let hop_request = json!({"requestId": "R", "connectTiming": {"requestTime": 1.0},
+            "headers": {"Cookie": "only-a=1", "Host": "a"}});
+        let hop_response = json!({"requestId": "R", "statusCode": 302,
+            "headers": {"Location": "/b", "X-Hop": "1", "Set-Cookie": "s=hop"},
+            "headersText": "HTTP/1.1 302 Found\r\nLocation: /b\r\n\r\n"});
+        let mut events = vec![(
+            "Network.requestWillBeSent",
+            json!({"requestId": "R", "timestamp": 1.0,
+                "request": {"url": "http://a/a", "method": "GET", "headers": {"Accept": "*/*"}}}),
+        )];
+        if hop_has_extra_info {
+            events.push(("Network.requestWillBeSentExtraInfo", hop_request));
+            events.push(("Network.responseReceivedExtraInfo", hop_response));
+        }
+        events.extend([
+            (
+                "Network.requestWillBeSent",
+                json!({"requestId": "R", "timestamp": 2.0,
+                "request": {"url": "http://a/b", "method": "GET", "headers": {"Accept": "*/*"}},
+                "redirectHasExtraInfo": hop_has_extra_info,
+                "redirectResponse": {"status": 302, "headers": {"Location": "/b"}}}),
+            ),
+            (
+                "Network.requestWillBeSentExtraInfo",
+                json!({"requestId": "R",
+                "connectTiming": {"requestTime": 2.0}, "headers": {"Host": "a"}}),
+            ),
+            (
+                "Network.responseReceived",
+                json!({"requestId": "R", "hasExtraInfo": true,
+                "response": {"status": 200, "headers": {"Content-Type": "text/plain"}}}),
+            ),
+            (
+                "Network.responseReceivedExtraInfo",
+                json!({"requestId": "R", "statusCode": 200,
+                "headers": {"Content-Type": "text/plain", "Set-Cookie": "s=final"},
+                "headersText": "HTTP/1.1 200 OK\r\n\r\n"}),
+            ),
+        ]);
+        events
+    }
+
+    /// The headers of request `R` once `events` were processed, each
+    /// `copies` times (a second session delivers them again, #141).
+    async fn final_headers(
+        events: &[(&str, serde_json::Value)],
+        copies: usize,
+    ) -> (serde_json::Value, serde_json::Value) {
+        let state = Arc::new(Mutex::new(NetworkState::default()));
+        for (method, params) in events {
+            for _ in 0..copies {
+                process_network_event(&make_event(method, params.clone()), &state).await;
+            }
+        }
+        let mut st = state.lock().await;
+        let request = st.find_request_mut("R").unwrap();
+        let headers = |h: &Option<serde_json::Value>| h.clone().unwrap_or_default();
+        (
+            headers(&request.request_headers),
+            headers(&request.response_headers),
+        )
+    }
+
+    /// #357: a redirect's hops share Chrome's request id, and its ExtraInfo
+    /// events name no hop: each hop takes the next ExtraInfo of each kind,
+    /// in the order Chrome sent them, as Chrome's DevTools pairs them. The
+    /// final response listed the 302 hop's `Location` and `X-Hop` when its
+    /// own ExtraInfo came after its `responseReceived`, and its request the
+    /// hop's `Cookie`.
+    #[tokio::test]
+    async fn a_redirects_hops_take_their_own_extra_info() {
+        // Given a request redirected once, its final ExtraInfo coming last
+        let events = redirected(true);
+        // When its events are processed
+        let (request, response) = final_headers(&events, 1).await;
+        // Then the final response has its own headers, none of the hop's
+        assert_eq!(
+            response,
+            json!({"Content-Type": "text/plain", "Set-Cookie": "s=final"})
+        );
+        // And the final request has its own, without the hop's Cookie
+        assert_eq!(request, json!({"Accept": "*/*", "Host": "a"}));
+    }
+
+    /// #357: a hop Chrome says has no ExtraInfo (`redirectHasExtraInfo:
+    /// false`: a redirect made inside the browser, such as an HSTS upgrade,
+    /// or a cached one) takes none, and the next hop takes the first.
+    #[tokio::test]
+    async fn a_hop_without_extra_info_takes_none() {
+        // Given a redirect whose hop had no ExtraInfo
+        let events = redirected(false);
+        // When its events are processed
+        let (request, response) = final_headers(&events, 1).await;
+        // Then the final request and response have the ExtraInfo there is
+        assert_eq!(request, json!({"Accept": "*/*", "Host": "a"}));
+        assert_eq!(
+            response,
+            json!({"Content-Type": "text/plain", "Set-Cookie": "s=final"})
+        );
+    }
+
+    /// #357, #141: every event of a redirect delivered twice (a popup's
+    /// auto-attached session and its tab's) pairs the hops as once.
+    #[tokio::test]
+    async fn copies_of_a_redirects_extra_info_pair_as_once() {
+        // Given a redirect each of whose events comes twice
+        let events = redirected(true);
+        // When they are processed
+        let (request, response) = final_headers(&events, 2).await;
+        // Then the final request and response have their own headers
+        assert_eq!(request, json!({"Accept": "*/*", "Host": "a"}));
+        assert_eq!(
+            response,
+            json!({"Content-Type": "text/plain", "Set-Cookie": "s=final"})
+        );
     }
 
     /// Chrome 158: of the script of a shared worker the tab's session gets

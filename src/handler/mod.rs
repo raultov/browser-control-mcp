@@ -483,16 +483,56 @@ fn is_internal_url(url: &str) -> bool {
 /// Requests whose ExtraInfo headers are kept.
 pub(crate) const MAX_EXTRA_HEADERS: usize = 256;
 
-/// The ExtraInfo headers of one request (see [`NetworkState::extra_headers`]).
+/// ExtraInfo events kept of each kind for one request, and hops told to
+/// have none: Chrome follows at most 20 redirects.
+pub(crate) const MAX_EXTRA_HOPS: usize = 32;
+
+/// The ExtraInfo of one request id (see [`NetworkState::extra_headers`]),
+/// hop by hop: a redirect's hops share the id, and Chrome's ExtraInfo
+/// events name no hop. Each hop takes the next event of each kind, in the
+/// order Chrome sent them, as Chrome's DevTools pairs them; a hop Chrome
+/// says has none (`redirectHasExtraInfo` or `hasExtraInfo` false: a
+/// redirect made inside the browser, a cached answer) takes none (#357:
+/// the final response merged the 302 hop's `Location`).
 #[derive(Clone, Debug, Default)]
 pub struct ExtraHeaders {
-    /// From `Network.requestWillBeSentExtraInfo`.
-    pub request: Option<serde_json::Value>,
-    /// From `Network.responseReceivedExtraInfo`.
-    pub response: Option<serde_json::Value>,
-    /// The status of `Network.responseReceivedExtraInfo`, and its text
-    /// when the answer has a status line ([`NetworkState::apply_extra_headers`]).
+    /// From `Network.requestWillBeSentExtraInfo`, in the order sent.
+    pub requests: Vec<ExtraInfo>,
+    /// From `Network.responseReceivedExtraInfo`, in the order sent.
+    pub responses: Vec<ExtraInfo>,
+    /// The hops (0: the first request) Chrome said have no ExtraInfo.
+    pub bare_hops: Vec<usize>,
+}
+
+/// One ExtraInfo event of a request.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExtraInfo {
+    pub headers: serde_json::Value,
+    /// A response's status, and its text when the answer has a status
+    /// line ([`NetworkState::apply_extra_headers`]).
     pub status: Option<(i64, Option<String>)>,
+    /// A request's `connectTiming.requestTime`: the same event a second
+    /// session delivers again (a popup's, #141) carries the same, another
+    /// hop another.
+    pub stamp: Option<f64>,
+}
+
+impl ExtraHeaders {
+    /// Where the ExtraInfo of hop `hop` is in each list: past those of the
+    /// hops before it that have some; `None` for a hop that has none.
+    fn slot(&self, hop: usize) -> Option<usize> {
+        if self.bare_hops.contains(&hop) {
+            return None;
+        }
+        Some(hop - self.bare_hops.iter().filter(|bare| **bare < hop).count())
+    }
+}
+
+/// The text of the status line `HTTP/1.1 200 OK` that starts
+/// `headers_text` (`OK`).
+pub(crate) fn status_text(headers_text: &str) -> Option<String> {
+    let line = headers_text.lines().next()?;
+    line.splitn(3, ' ').nth(2).map(str::to_string)
 }
 
 /// Whether `headers`, a request's, say it fetches the script of a shared
@@ -639,28 +679,47 @@ impl NetworkState {
         self.downloads.contains_key(navigation)
     }
 
-    /// Keeps ExtraInfo headers of `id` (`response` false: the request's)
-    /// and merges what is known into the logged request.
-    pub(crate) fn note_extra_headers(
-        &mut self,
-        id: &str,
-        response: bool,
-        headers: serde_json::Value,
-    ) {
+    /// The kept ExtraInfo of `id`, made when there is none yet.
+    fn extra_of(&mut self, id: &str) -> Option<&mut ExtraHeaders> {
         if self.extra_headers.get_mut(id).is_none() {
             self.extra_headers
                 .insert(id.to_string(), ExtraHeaders::default());
         }
-        if let Some(extra) = self.extra_headers.get_mut(id) {
-            match response {
-                true => extra.response = Some(headers),
-                false => extra.request = Some(headers),
+        self.extra_headers.get_mut(id)
+    }
+
+    /// Keeps an ExtraInfo event of `id` (`response` false: the request's),
+    /// unless a second session delivered it already, and merges what is
+    /// known into the logged request.
+    pub(crate) fn note_extra_info(&mut self, id: &str, response: bool, info: ExtraInfo) {
+        if let Some(extra) = self.extra_of(id) {
+            let kept = match response {
+                true => &mut extra.responses,
+                false => &mut extra.requests,
+            };
+            if !kept.contains(&info) && kept.len() < MAX_EXTRA_HOPS {
+                kept.push(info);
             }
         }
         self.apply_extra_headers(id);
     }
 
-    /// Merges the kept ExtraInfo headers of `id` into its logged request.
+    /// Notes that the hop of `id` logged now has no ExtraInfo, as Chrome
+    /// says of its response (`hasExtraInfo`, or the next hop's
+    /// `redirectHasExtraInfo`).
+    pub(crate) fn note_hop_without_extra_info(&mut self, id: &str) {
+        let Some(hop) = self.find_request_mut(id).map(|r| r.redirects.len()) else {
+            return;
+        };
+        if let Some(extra) = self.extra_of(id)
+            && !extra.bare_hops.contains(&hop)
+            && extra.bare_hops.len() < MAX_EXTRA_HOPS
+        {
+            extra.bare_hops.push(hop);
+        }
+    }
+
+    /// Merges the kept ExtraInfo of the hop of `id` logged now into it.
     pub(crate) fn apply_extra_headers(&mut self, id: &str) {
         let Some(extra) = self.extra_headers.get(id).cloned() else {
             return;
@@ -668,36 +727,26 @@ impl NetworkState {
         let Some(request) = self.find_request_mut(id) else {
             return;
         };
-        if let Some(headers) = &extra.request {
-            merge_headers(&mut request.request_headers, headers);
+        let Some(slot) = extra.slot(request.redirects.len()) else {
+            return;
+        };
+        if let Some(info) = extra.requests.get(slot) {
+            merge_headers(&mut request.request_headers, &info.headers);
         }
-        if let Some(headers) = &extra.response {
-            merge_headers(&mut request.response_headers, headers);
-        }
+        let Some(info) = extra.responses.get(slot) else {
+            return;
+        };
+        merge_headers(&mut request.response_headers, &info.headers);
         // The script of a shared worker: Chrome reports its answer to the
         // worker's own target, which is no tab's, and to the tab only this
         // ExtraInfo of it. Without its status the request stayed `pending`.
         if request.response_status.is_none()
             && fetches_a_shared_worker(request.request_headers.as_ref())
-            && let Some((status, text)) = extra.status
+            && let Some((status, text)) = info.status.clone()
         {
             request.response_status = Some(status);
             request.response_status_text = text;
         }
-    }
-
-    /// Keeps the status `Network.responseReceivedExtraInfo` gave for `id`
-    /// (and the text of its status line, `HTTP/1.1 200 OK`, when it has
-    /// one), for [`Self::apply_extra_headers`].
-    pub(crate) fn note_extra_status(&mut self, id: &str, status: i64, status_line: Option<&str>) {
-        let text = status_line
-            .and_then(|line| line.lines().next())
-            .and_then(|line| line.splitn(3, ' ').nth(2))
-            .map(str::to_string);
-        if let Some(extra) = self.extra_headers.get_mut(id) {
-            extra.status = Some((status, text));
-        }
-        self.apply_extra_headers(id);
     }
 
     /// Records that `request_id` is the document of navigation `navigation`.
