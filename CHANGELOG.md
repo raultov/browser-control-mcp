@@ -29,6 +29,8 @@ Chrome a redirected request's hops take their own headers; and on Firefox
   no longer says that a console call has the text Chrome's console gives
   it (#355 quoted it), nor that the feature matrix states each difference
   of wording.
+- Dependencies: `tokio` 1.54.2, `tracing` 0.1.45, `tracing-subscriber`
+  0.3.24 and `psl` 2.1.279 (Dependabot's #350).
 
 ### Fixed
 
