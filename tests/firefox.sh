@@ -48,6 +48,8 @@ start_firefox() {
   # --start-debugger-server needs remote-enabled and chrome.enabled; with
   # prompt-connection=false any local process can drive this browser through
   # the RDP port: this profile is for tests only.
+  # max_resumed_crashes: a start this script stops at once counts as a crash,
+  # and after 3 Firefox starts itself again in safe mode, without its ports.
   cat <<'EOF' > "$PROFILE_DIR/user.js"
 user_pref("devtools.debugger.remote-enabled", true);
 user_pref("devtools.chrome.enabled", true);
@@ -55,6 +57,7 @@ user_pref("devtools.debugger.prompt-connection", false);
 user_pref("browser.shell.checkDefaultBrowser", false);
 user_pref("app.update.auto", false);
 user_pref("app.update.enabled", false);
+user_pref("toolkit.startup.max_resumed_crashes", -1);
 EOF
   local firefox_bin="${FIREFOX_PATH:-$(command -v firefox || echo /usr/bin/firefox)}"
   local mode=() label="headless"
