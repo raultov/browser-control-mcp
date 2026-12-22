@@ -26,6 +26,10 @@ pub struct CaptureScreenshotTool {
     pub selector: Option<String>,
 }
 
+/// The `quality` of a jpeg or webp capture that gives none (Firefox's own
+/// default too).
+const DEFAULT_QUALITY: u32 = 100;
+
 /// Why a page in the background is not captured.
 const BACKGROUND: &str = "The tab is in the background (its page is hidden) and Chrome draws no frames for it, so nothing was captured: bring it to the front with switch_tab first.";
 
@@ -118,7 +122,11 @@ impl CaptureScreenshotTool {
     ) -> Result<CallToolResult, CallToolError> {
         let (args, target) = (self, target);
         let mut command_params = json!({"format": format, "fromSurface": true});
-        if let (Some(q), Some(map)) = (args.quality, command_params.as_object_mut()) {
+        // Chrome's own default is 80 (#362); a png takes none.
+        let quality = args
+            .quality
+            .or((format != "png").then_some(DEFAULT_QUALITY));
+        if let (Some(q), Some(map)) = (quality, command_params.as_object_mut()) {
             map.insert("quality".to_string(), json!(q));
         }
         let note = match (args.selector.as_deref(), args.full_page.unwrap_or(false)) {
@@ -430,6 +438,30 @@ mod tests {
         // In the mock server, if the result is not exactly right, we might get an error because the mock server
         // doesn't return the mocked screenshot data. We'll update the mock server to return valid data.
         assert!(result.is_ok(), "Handle should succeed: {:?}", result.err());
+    }
+
+    /// #362 (Chrome): a jpeg or webp capture without `quality` asks for the
+    /// 100 the schema gives as the default (Chrome's own is 80); a given one
+    /// is kept, and a png is asked for none.
+    #[tokio::test]
+    async fn the_default_quality_is_the_schemas() {
+        use crate::handler::cdp_domains::tests::{call, mock_handler, spawn_recording_mock};
+        for (args, asked) in [
+            (json!({"format": "jpeg"}), json!(100)),
+            (json!({"format": "webp"}), json!(100)),
+            (json!({"format": "jpg", "quality": 80}), json!(80)),
+            (json!({}), json!(null)),
+        ] {
+            // Given a page
+            let mock = spawn_recording_mock().await;
+            let handler = mock_handler(mock.http_port);
+            // When it is captured
+            let capture = call("capture_screenshot", args.clone());
+            let _ = CaptureScreenshotTool::handle(capture, &handler).await;
+            // Then Chrome is asked for that quality
+            let sent = mock.commands_named("Page.captureScreenshot");
+            assert_eq!(sent[0].params["quality"], asked, "{args}");
+        }
     }
 
     /// ISSUE-68 (Chrome): a tab whose page stays hidden (in the background)

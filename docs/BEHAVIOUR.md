@@ -95,7 +95,7 @@ server only when a sentence of the README is broken too (see the README's
 
 ## capture_screenshot
 
-- `format` `png`, `jpeg` (or `jpg`) or `webp`
+- `format` `png`, `jpeg` (or `jpg`) or `webp`, the last two at `quality` 100 unless another is given (#362: on Chrome 158 none was sent, and its own default is 80, a jpeg of 17 724 bytes instead of 55 259; Firefox 162's is 100)
 - `full_page` at most 16 384 CSS pixels per side (a text note says when cut), so the image has up to that times the device pixel ratio (a page 9 050 px tall at an emulated ratio of 2 gives one image 18 100 px tall, measured on both browsers)
 - `selector` captures one element (CSS, `host >>> inner` or a snapshot ref), scrolled into view for the capture and the page's scroll put back after it, whole even when taller than the viewport, cut to the page when partly outside it (with a note)
 - a hidden or zero-size element is refused before anything scrolls, and one still outside the page once scrolled to is refused with the scroll put back

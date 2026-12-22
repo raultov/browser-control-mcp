@@ -8,6 +8,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 `browser-control-mcp` is the successor of `chrome-debug-mcp` 1.5.6 and starts
 from a copy of its code: entries describe the differences from that release.
 
+## [Unreleased]
+
+### Fixed
+
+- `capture_screenshot` (#362): on Chrome a `jpeg` or `webp` capture without
+  `quality` was encoded at Chrome's own default, 80, not the 100 its schema
+  gives (Firefox's default). It is now asked for.
+
 ## [1.14.0] - 2026-12-20
 
 The issues filed against 1.13.0 (#353 to #357): three fixes, and two
