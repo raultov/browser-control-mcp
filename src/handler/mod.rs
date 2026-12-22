@@ -807,20 +807,31 @@ impl NetworkState {
             bucket.order.retain(|other| other != id);
             Some((id.to_string(), request))
         });
-        self.navigations.push_front(NavigationBucket::default());
+        self.push_navigation(None);
         self.navigations.truncate(MAX_NAVIGATIONS_RETAINED);
-        self.loaded_before_connection = false;
         if let (Some((id, request)), Some(bucket)) = (moved, self.navigations.front_mut()) {
             bucket.order.push_back(id.clone());
             bucket.requests.insert(id, request);
         }
     }
 
+    /// Puts an empty bucket before the others, of the navigation `pending`
+    /// (Firefox) when it is starting.
+    fn push_navigation(&mut self, pending: Option<&str>) {
+        self.navigations.push_front(NavigationBucket {
+            pending: pending.map(str::to_string),
+            ..Default::default()
+        });
+        self.loaded_before_connection = false;
+    }
+
     /// Starts the bucket of navigation `navigation` as it starts (Firefox),
     /// its document not shown yet ([`Self::show_navigation`]). The
     /// navigation before it, when it never showed one (a 204, a download,
     /// one stopped), leaves its requests to the bucket of the page it did
-    /// not leave, and takes none of the navigations kept.
+    /// not leave, and takes none of the navigations kept: the oldest of
+    /// them is dropped once this one shows its document (#358: it was
+    /// dropped here, for a link to a 204 too).
     pub(crate) fn start_navigation(&mut self, navigation: &str) {
         let unshown = self.navigations.len() > 1
             && self
@@ -843,10 +854,8 @@ impl NetworkState {
                 }
             }
         }
-        self.split_after_navigation(None);
-        if let Some(front) = self.navigations.front_mut() {
-            front.pending = Some(navigation.to_string());
-        }
+        self.push_navigation(Some(navigation));
+        self.navigations.truncate(MAX_NAVIGATIONS_RETAINED + 1);
     }
 
     /// Notes that navigation `navigation` showed its document (Firefox's
@@ -857,6 +866,7 @@ impl NetworkState {
                 bucket.pending = None;
             }
         }
+        self.navigations.truncate(self.listed_buckets());
     }
 
     /// Whether the document of `bucket`'s navigation is shown: it said so,
@@ -875,6 +885,19 @@ impl NetworkState {
             Some(front) if !self.is_shown(front) => 2,
             _ => 1,
         }
+    }
+
+    /// How many buckets, from the newest, are listed: those of the
+    /// navigations kept, and the newest one's too while it has not shown
+    /// its document, as it may show none and then is no navigation of its
+    /// own.
+    fn listed_buckets(&self) -> usize {
+        MAX_NAVIGATIONS_RETAINED + self.current_buckets() - 1
+    }
+
+    /// The buckets listed, the newest first (see [`Self::listed_buckets`]).
+    fn listed(&self) -> impl DoubleEndedIterator<Item = &NavigationBucket> {
+        self.navigations.iter().take(self.listed_buckets())
     }
 
     /// Remembers a WebSocket connection; the oldest one beyond the cap is
@@ -1011,7 +1034,7 @@ impl NetworkState {
 
     pub(crate) fn iter_all(&self) -> std::collections::HashMap<String, NetworkRequest> {
         let mut all = std::collections::HashMap::new();
-        for bucket in self.navigations.iter().rev() {
+        for bucket in self.listed().rev() {
             for (id, req) in &bucket.requests {
                 all.insert(id.clone(), req.clone());
             }
@@ -1023,16 +1046,12 @@ impl NetworkState {
     /// the current navigation).
     pub(crate) fn ordered_ids(&self, current_only: bool) -> Vec<String> {
         // The front buckets are the current navigation's.
-        let buckets = self.navigations.iter().rev();
-        let skip = if current_only {
-            self.navigations
-                .len()
-                .saturating_sub(self.current_buckets())
-        } else {
-            0
+        let wanted = match current_only {
+            true => self.current_buckets(),
+            false => self.listed_buckets(),
         };
+        let buckets = self.navigations.iter().take(wanted).rev();
         buckets
-            .skip(skip)
             .flat_map(|bucket| bucket.order.iter().cloned())
             .collect()
     }
@@ -2906,6 +2925,42 @@ mod tests {
         assert_eq!(network.ordered_ids(false), ["p", "s", "nc", "dl", "q"]);
         // (the tab's first bucket, the page's and the new page's)
         assert_eq!(network.navigations.len(), 3);
+    }
+
+    /// #358: a navigation that shows no document drops none of the 3 kept,
+    /// also while it is the newest; one that shows its document, or
+    /// fetches none (restored), drops the oldest.
+    #[test]
+    fn a_navigation_without_a_document_drops_none_of_those_kept() {
+        // Given three pages shown
+        let mut network = NetworkState::default();
+        let load = |network: &mut NetworkState, id: &str, shown: bool| {
+            network.start_navigation(id);
+            sent(network, id, &format!("http://a/{id}"), Some(id));
+            if shown {
+                network.show_navigation(id);
+            }
+        };
+        for page in ["p1", "p2", "p3"] {
+            load(&mut network, page, true);
+        }
+        // When links to a 204 and a download start navigations
+        load(&mut network, "nc", false);
+        assert_eq!(network.ordered_ids(false), ["p1", "p2", "p3", "nc"]);
+        load(&mut network, "dl", false);
+        // Then the three pages are listed still
+        let listed = ["p1", "p2", "p3", "nc", "dl"];
+        assert_eq!(network.ordered_ids(false), listed);
+        assert_eq!(network.iter_all().len(), listed.len());
+        // And a fourth page drops the first once it is shown, not before
+        load(&mut network, "p4", false);
+        assert_eq!(network.ordered_ids(false)[0], "p1");
+        network.show_navigation("p4");
+        assert_eq!(network.ordered_ids(false), ["p2", "p3", "nc", "dl", "p4"]);
+        // And so does a page restored, which says no more
+        network.start_navigation("restored");
+        assert_eq!(network.ordered_ids(false), ["p3", "nc", "dl", "p4"]);
+        assert_eq!(network.iter_all().len(), 4);
     }
 
     /// #356: a page the back-forward cache restores is shown without a

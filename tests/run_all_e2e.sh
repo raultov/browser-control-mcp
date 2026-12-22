@@ -110,7 +110,8 @@ status=$?
 # errors-in-console must count the
 # errors the document a tab gets in each way logged since it was shown,
 # get_console_logs list each once, and get_network_logs
-# current_navigation_only that document's requests (document_matrix.py), each tab
+# current_navigation_only that document's requests, and without it the last 3
+# navigations' (document_matrix.py), each tab
 # must keep its own emulation, another origin's or a page's popup
 # (emulate_matrix.py),
 # credential headers sent and answered must be hidden

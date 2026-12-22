@@ -22,7 +22,8 @@ its level), and none a `clear` removed. `get_network_logs`
 it was loaded again, and no other page's: Chrome starts a navigation's
 requests when it commits, Firefox when it starts, and a link to a 204 or
 to a download, which shows no document, left the page it did not leave
-out of the list on Firefox (#356).
+out of the list on Firefox (#356). Without it the pages of the last 3
+navigations must be listed: such a link dropped the oldest on Firefox (#358).
 
 Usage (from the repository root):
     python3 -I tests/differential/document_matrix.py [--browser chrome|firefox]
@@ -172,18 +173,35 @@ WAYS = {
     "download": ([to("/load.html"), link("/data.csv"), SETTLE], ["LOAD-ERROR"]),
 }
 
+THREE = [to("/clean.html"), to("/load.html"), to("/throw.html")]
+
+# Each way after three pages: the steps after them, and the pages
+# get_network_logs lists then.
+KEPT = {
+    "three": ([], ["/clean.html", "/load.html", "/throw.html"]),
+    "three-no-content": ([link("/nocontent"), SETTLE], ["/clean.html", "/load.html", "/throw.html"]),
+    "three-download": ([link("/data.csv"), SETTLE], ["/clean.html", "/load.html", "/throw.html"]),
+    "three-both-links": ([link("/nocontent"), SETTLE, link("/data.csv"), SETTLE],
+                         ["/clean.html", "/load.html", "/throw.html"]),
+    "three-no-content-then-page": ([link("/nocontent"), SETTLE, to("/show.html")],
+                                   ["/load.html", "/show.html", "/throw.html"]),
+    "three-then-back": ([BACK], ["/load.html", "/throw.html"]),
+    "three-then-push": ([PUSH], ["/clean.html", "/load.html", "/throw.html"]),
+}
+
 # The pages a tab shows (a frame's document is not one of them).
 PAGE_REQUEST = re.compile(r" GET \S+?(/[\w-]+\.html)\S* => .*\[Document\]")
 
 
-def current_requests(server):
-    """The pages whose document request `current_navigation_only` lists,
-    and how many times each."""
-    reply = server.call("get_network_logs", {"current_navigation_only": True})
+def page_requests(server, args):
+    """The pages whose document request `get_network_logs` lists with
+    `args`, and how many times each."""
+    reply = server.call("get_network_logs", args)
     if reply.is_error:
         raise RuntimeError("get_network_logs: " + reply.short(160))
     pages = [m.group(1) for m in map(PAGE_REQUEST.search, reply.text.splitlines()) if m]
     return Counter(page for page in pages if page != "/frame-log.html")
+
 
 TOKENS = ["LOAD-ERROR", "LATER", "SHOW-LOAD", "SHOW-RESTORED", "THROWN-RESTORED", "KEPT-OUT-LOAD",
           "KEPT-OUT-RESTORED"]
@@ -209,6 +227,17 @@ def run(server, base, other_base, steps):
     """Runs `steps` in a new tab; whether its document was restored, the
     console's lines, the messages a `clear` removed, the page shown and
     the pages `current_navigation_only` lists."""
+    cleared = walk(server, base, other_base, steps)
+    # A restore's late error (a timer of `pageshow`) is in by then.
+    server.call("evaluate_js", {"expression": "new Promise(r => setTimeout(r, 300)).then(() => 1)"})
+    restored = json.loads(server.call("evaluate_js", {"expression": "!!window.restored"}).text)["value"]
+    page = json.loads(server.call("evaluate_js", {"expression": "location.pathname"}).text)["value"]
+    logs = server.call("get_console_logs", {}).text
+    return restored, logs, cleared, page, page_requests(server, {"current_navigation_only": True})
+
+
+def walk(server, base, other_base, steps):
+    """Runs `steps` in a new tab; the messages a `clear` removed."""
     server.call("open_tab", {"url": "about:blank"})
     cleared = set()
     for tool, args in steps:
@@ -226,12 +255,7 @@ def run(server, base, other_base, steps):
             raise RuntimeError("%s: %s" % (tool, reply.short(160)))
         if tool == "get_console_logs":
             cleared.update(LOGGED.findall(reply.text))
-    # A restore's late error (a timer of `pageshow`) is in by then.
-    server.call("evaluate_js", {"expression": "new Promise(r => setTimeout(r, 300)).then(() => 1)"})
-    restored = json.loads(server.call("evaluate_js", {"expression": "!!window.restored"}).text)["value"]
-    page = json.loads(server.call("evaluate_js", {"expression": "location.pathname"}).text)["value"]
-    logs = server.call("get_console_logs", {}).text
-    return restored, logs, cleared, page, current_requests(server)
+    return cleared
 
 
 def listed_wrong(page, restored, listed):
@@ -285,6 +309,20 @@ def main():
                 server.call("close_tab", {})
             failures += not ok
             print("%s %-22s %s" % ("PASS" if ok else "FAIL", way, "" if ok else detail), flush=True)
+        for way, (steps, wanted) in KEPT.items():
+            if args.only and args.only != way:
+                continue
+            count += 1
+            try:
+                walk(server, base, other_base, THREE + steps)
+                listed = sorted(page_requests(server, {}))
+                ok, detail = listed == wanted, "get_network_logs lists %s, wanted %s" % (listed, wanted)
+            except Exception as failure:  # a cell that cannot run is a failure
+                ok, detail = False, str(failure)[:220]
+            finally:
+                server.call("close_tab", {})
+            failures += not ok
+            print("%s %-26s %s" % ("PASS" if ok else "FAIL", way, "" if ok else detail), flush=True)
     finally:
         server.close()
         httpd.shutdown()

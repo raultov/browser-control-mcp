@@ -35,6 +35,12 @@ from a copy of its code: entries describe the differences from that release.
   has the ancestor's own distance. `cascade_matrix.py` adds 8 cells (gaps,
   a filter, a shadow root, a slot, an iframe; 1.14.0 failed 7 on each
   browser).
+- `get_network_logs` (#358): on Firefox a link to a 204 or to a download
+  dropped the oldest of the last 3 navigations, though it shows no
+  document (#356's fix gave it back a place only once the next navigation
+  started). The oldest is now dropped once a navigation shows its document.
+  `document_matrix.py` adds 7 ways after three pages (1.14.0 failed 3 on
+  Firefox).
 
 ## [1.14.0] - 2026-12-20
 
