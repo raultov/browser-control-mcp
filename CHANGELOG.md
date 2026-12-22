@@ -8,7 +8,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 `browser-control-mcp` is the successor of `chrome-debug-mcp` 1.5.6 and starts
 from a copy of its code: entries describe the differences from that release.
 
-## [Unreleased]
+## [1.15.0] - 2026-12-22
+
+The issues filed against 1.14.0 (#358 to #365), all fixed. With `--local`,
+accepting the `beforeunload` that held a navigation no longer leaves the
+tab on a remote page; `handle_dialog` names each dialog of a chain on
+Firefox; `wait_for` checks the page's text and URL whatever frame its
+`selector` is in; `get_css_styles` gives an inherited rule its ancestor's
+distance; a control its `<fieldset>` disables is told disabled; the
+insights' CLS is the largest session window; Chrome's `jpeg` and `webp`
+captures default to quality 100; and on Firefox a link to a 204 or a
+download drops none of the last 3 navigations.
 
 ### Fixed
 
