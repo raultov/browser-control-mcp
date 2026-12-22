@@ -184,7 +184,7 @@ const AUDIT: &str = r#"const audit = (wanted, maxElements) => {
         add('accessibility', 'tabindex', 'tabindex above 0 changes the focus order: use 0 or -1',
             ordered.filter(el => Number(el.getAttribute('tabindex')) > 0).map(el => ({ el, detail: 'tabindex ' + el.getAttribute('tabindex') })), ordered.length);
         const TARGET = 'a[href], button, input:not([type=hidden]), select, textarea, summary, [role=button], [role=link], [role=checkbox], [role=radio], [role=tab], [role=menuitem], [onclick]';
-        const targets = elements.filter(el => matches(el, TARGET) && !el.disabled && exposed(el))
+        const targets = elements.filter(el => matches(el, TARGET) && !matches(el, ':disabled') && exposed(el))
             .map(el => ({ el, rect: el.getBoundingClientRect() })).filter(t => t.rect.width > 0 && t.rect.height > 0).slice(0, 2000);
         const inSentence = el => {
             if (el.tagName !== 'A' || getComputedStyle(el).display !== 'inline') return false;

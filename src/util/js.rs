@@ -617,7 +617,7 @@ pub fn file_input(selector: &str) -> String {
 const FILE_INPUT_STATUS: &str = " const input = fileInput(el), W = el.ownerDocument.defaultView; \
      const via = input !== el ? { via_label: true, input: 'input' + (input.id ? '#' + input.id : input.name ? '[name=' + input.name + ']' : '') } : {}; \
      if (!(input instanceof W.HTMLInputElement) || input.type !== 'file') return { status: 'not_file' }; \
-     if (input.disabled) return { status: 'disabled', ...via }; \
+     if (input.matches(':disabled')) return { status: 'disabled', ...via }; \
      return { status: 'ok', multiple: input.multiple, ...via };";
 
 /// The element `selector` names itself (`null` when none), for commands
@@ -1576,6 +1576,17 @@ mod tests {
             "{dispatch}"
         );
         assert!(dispatch.contains("el.focus(); fire();"), "{dispatch}");
+    }
+
+    /// #364: a file input a disabled fieldset disables is disabled, as for
+    /// the other input tools (`input.disabled` is only its own attribute).
+    #[test]
+    fn a_file_input_of_a_disabled_fieldset_is_disabled() {
+        let check = file_input("#f");
+        assert!(
+            check.contains("if (input.matches(':disabled')) return { status: 'disabled'"),
+            "{check}"
+        );
     }
 
     /// ISSUE-37: the click check says whether the control is disabled

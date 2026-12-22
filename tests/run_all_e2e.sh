@@ -74,7 +74,9 @@ status=$?
 # calls sent at once against a tab's state must each hold, and input
 # actions sent at once must each act (pipelined_matrix.py), snapshot must
 # list a button exactly when the browser lets it take the focus, wherever
-# a modal dialog or `inert` makes it inert (inert_matrix.py), audit_page
+# a modal dialog or `inert` makes it inert (inert_matrix.py), a control its
+# own attribute or a fieldset disables must be disabled for each tool that
+# looks at it (disabled_matrix.py), audit_page
 # must name as a text's background the layer painted under it, wherever
 # that layer is (contrast_matrix.py), a point click over a frame of
 # another origin must reach the frame at the point in its viewport, wherever
@@ -127,6 +129,7 @@ for check in "fuzz_tla.py:top-level await" "ws_matrix.py:WebSocket closes" "targ
     "console_matrix.py:console calls" \
     "pipelined_matrix.py:calls sent at once" \
     "inert_matrix.py:inert content" \
+    "disabled_matrix.py:disabled controls" \
     "contrast_matrix.py:contrast backgrounds" \
     "frame_point_matrix.py:point clicks in frames" \
     "leave_matrix.py:leaving a beforeunload page" \

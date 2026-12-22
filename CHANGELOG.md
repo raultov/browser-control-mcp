@@ -15,6 +15,14 @@ from a copy of its code: entries describe the differences from that release.
 - `capture_screenshot` (#362): on Chrome a `jpeg` or `webp` capture without
   `quality` was encoded at Chrome's own default, 80, not the 100 its schema
   gives (Firefox's default). It is now asked for.
+- `upload_file` (#364): on both browsers a file input disabled by an
+  ancestor `<fieldset disabled>` took the file: only the input's own
+  attribute was read. It is now refused, as `click_element` and
+  `fill_input` refuse such a control. The same mechanism left `snapshot`
+  without `[disabled]` on such a control, and on the options of such a
+  `<select>`, and had `audit_page` count it as a target: both now ask the
+  browser. `disabled_matrix.py` holds 7 ways of disabling a control to the
+  page's `:disabled` in the five tools (1.14.0 failed 3 on each browser).
 
 ## [1.14.0] - 2026-12-20
 

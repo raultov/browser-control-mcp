@@ -160,6 +160,10 @@ implements the semantic operations with its own protocol.
   (#267, #286, #290, #291, #311). A tool that reads the tree, or a new
   place in it, adds its column or row to
   `tests/differential/tree_matrix.py` in the same commit.
+- **Disabled is the browser's.** A snippet asks `matches(':disabled')`,
+  never the `disabled` property alone, which misses a control its
+  `<fieldset>` disables (#364). A tool that looks at it adds its check to
+  `tests/differential/disabled_matrix.py` in the same commit.
 - **A referenced name is the browser's.** What `aria-labelledby` and
   `aria-describedby` name is walked as the accessible-name computation
   walks it (`textAlternative` in `util/outline.rs`), not read from

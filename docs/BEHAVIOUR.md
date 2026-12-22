@@ -76,6 +76,7 @@ server only when a sentence of the README is broken too (see the README's
 - a tree item is named by its own text (not its nested items'), the cells of a `grid` are `gridcell`, and elements show `[description="…"]` (`aria-describedby`, `aria-description`), `[pressed=true|false|mixed]`, `[current=page|…]` and `[live=polite|assertive]` (an `aria-live` element without a role is `generic`; `alert`, `status` and `log` are live regions)
 - a field the page rejects (`aria-invalid`) or the browser does (`:user-invalid`, once the user changed it or tried to submit) is `[invalid]`, with `[error="..."]` from its `aria-errormessage`, `aria-describedby` or the browser's validation message
 - a field is `[required]` from the native `required`, or from `aria-required="true"` on a role that takes it (`checkbox`, `combobox`, `gridcell`, `listbox`, `radiogroup`, `searchbox`, `spinbutton`, `switch`, `textbox`, `tree`, `treegrid`, `columnheader`, `rowheader`): what the page declares, not proof that its form enforces it
+- a control is `[disabled]` when the browser says so (`:disabled`: its own attribute or a disabled `<fieldset>` around it, but not in the fieldset's first `<legend>`), or its `aria-disabled` does; `click_element`, `fill_input`, `fill_form` and `upload_file` refuse a control on the same `:disabled`, and `audit_page`'s target size leaves it out (#364: `upload_file` gave a file to an input its fieldset disables, `snapshot` did not mark such a control and the target size counted it, as the `disabled` property tells only the control's own attribute). `disabled_matrix.py`: 7 ways, on Chrome 158 and Firefox 162; 1.14.0 failed 3 on each
 - a native `<select>` lists its options under its combobox (`[selected]`, `[disabled]`, optgroups as groups; no refs: `fill_input` picks one), the first 25 and how many more, all of them for `find_in_snapshot`
 - what the page made inert is left out: `inert` subtrees (on the body or the root element, the whole page; on an `<iframe>`, its content) and, while a modal `<dialog>` is open (marked `[modal]`, also in an open shadow root), everything of its document outside it (content slotted into it stays), for a `selector` scope too
 - an element that is only clickable (an `onclick` handler, as an attribute or set by script as `el.onclick`, or a pointer cursor), draggable (`draggable="true"`, marked `[draggable]`) or a drop zone (`ondrop`/`ondragover`, likewise) is one named line with a ref for `drag`, unless it holds links, buttons or fields, which are listed under it
@@ -547,7 +548,13 @@ exactly when the browser lets it (and each `<iframe>` it is in) take the
 focus, wherever a modal `<dialog>` or `inert` makes it inert (the
 document, an open shadow root, a nested one, a slot, a same-origin
 iframe, the `<iframe>` itself, the body, the root element, a `selector`
-scope), and `leave_matrix.py`: a page with a `beforeunload` handler,
+scope), and `disabled_matrix.py`: a button, a field, a `<select>` and a
+file input disabled by their own attribute, by a `<fieldset>`, by an outer
+one, in its first `<legend>` (enabled) or its second must be `[disabled]`
+in `snapshot`, refused by `click_element`, `fill_input` and `upload_file`
+and left out of `audit_page`'s target size exactly when the page's own
+`:disabled` says so (7 ways; 1.14.0 failed 3 on each browser, #364), and
+`leave_matrix.py`: a page with a `beforeunload` handler,
 left by `navigate`, `reload`, a `history` move back or forward, or by its
 own link, form, `location.href` or `history.back()`, must stop at the
 dialog, its reply naming it (Chrome 158 was seen opening the dialog of a

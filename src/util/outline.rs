@@ -376,7 +376,7 @@ const OUTLINE: &str = r#"const outline = (root, maxDepth, maxChars, maxOptions, 
         const out = [], flag = (on, state) => { if (on) out.push('[' + state + ']'); };
         const box = el.type === 'checkbox' || el.type === 'radio';
         flag(box ? el.checked : el.getAttribute('aria-checked') === 'true', 'checked');
-        flag(el.disabled || el.getAttribute('aria-disabled') === 'true', 'disabled');
+        flag(el.disabled || matches(el, ':disabled') || el.getAttribute('aria-disabled') === 'true', 'disabled');
         flag(el.required || el.getAttribute('aria-required') === 'true' && REQUIRABLE.has(role), 'required');
         flag(draggable(el), 'draggable');
         let why = '';
@@ -423,7 +423,7 @@ const OUTLINE: &str = r#"const outline = (root, maxDepth, maxChars, maxOptions, 
             const parts = ['option'], label = clean(o.label);
             const flag = (on, name) => { if (on) parts.push('[' + name + ']'); };
             if (label) parts.push(JSON.stringify(cut(label, 100)));
-            flag(o.selected, 'selected'); flag(o.disabled || group.disabled, 'disabled');
+            flag(o.selected, 'selected'); flag(o.disabled || matches(group, ':disabled'), 'disabled');
             push(d, parts.join(' '));
         };
         for (const child of select.children) {
@@ -829,6 +829,16 @@ mod tests {
         assert!(OUTLINE.contains("out.push('[invalid]'); if (why) out.push('[error=' + JSON.stringify(cut(why, 100)) + ']');"), "{OUTLINE}");
     }
 
+    /// #364: a control a disabled `<fieldset>` disables is `[disabled]`, as
+    /// one with its own attribute (the `disabled` property says only that).
+    #[test]
+    fn a_control_of_a_disabled_fieldset_is_disabled() {
+        assert!(
+            OUTLINE.contains("flag(el.disabled || matches(el, ':disabled') || "),
+            "{OUTLINE}"
+        );
+    }
+
     /// ISSUE-46: a native `<select>` lists its options under its combobox
     /// (labels, selected and disabled, optgroups as groups, no refs: they
     /// are picked with fill_input), at most a few in `snapshot` with a line
@@ -841,7 +851,7 @@ mod tests {
         );
         assert!(
             OUTLINE.contains(
-                "flag(o.selected, 'selected'); flag(o.disabled || group.disabled, 'disabled');"
+                "flag(o.selected, 'selected'); flag(o.disabled || matches(group, ':disabled'), 'disabled');"
             ),
             "{OUTLINE}"
         );
