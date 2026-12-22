@@ -57,7 +57,7 @@ server only when a sentence of the README is broken too (see the README's
 - the mark compares the declarations of one property: a reply that lists a shorthand and one of its longhands ends with a note naming each such pair (`'margin' and 'margin-top', 'gap' and 'row-gap' are not compared with each other`, at most 5) and pointing to `computed`. Measured on Chrome 158 and Firefox 162: `#t { margin: 0 }` over `div { margin-top: 40px }` leaves both unmarked, and the computed `margin-top` is `0px`
 - which properties a shorthand sets is the page's browser's answer, not a list of the server's: each property declared or asked for is set to `initial` in a style of no document, and the longhands it lists are the shorthand's (`font` sets `line-height`, `inset` sets `top`; two shorthands that set a longhand in common, `border` and `border-color`, are a pair too). The same answer decides which declarations and computed values `properties` keeps. 1.7.0 told them by their names, and missed `border-color`, `inset`, `gap`, `font`, `place-items`, `columns` and `border-radius` (#318; `cascade_matrix.py`: 13 cells, both orders of a pair, two pairs, `outline` and `outline-offset` named alike and not noted, one property and custom properties not noted)
 - `pseudo_elements`
-- with `include_inherited` the ancestors' rules (`distance` 1 is the parent), whose declarations are not marked
+- with `include_inherited` the ancestors' rules (`distance` 1 is the parent), whose declarations are not marked. An ancestor without rules, or without the properties asked for, is left out and the others keep their distance (#361: they were numbered as listed, so a grandparent's rule was at 1 when the parent had none). A shadow root's host is the parent of the root's children; from an element assigned to a slot Chrome's inspector goes up through the slot and the shadow root's elements to the host, as the element inherits, and Firefox's straight to the host, listing none of the rules between. `cascade_matrix.py`: 8 cells, on Chrome 158 and Firefox 162; 1.14.0 failed 7 on each
 - `computed` values of the declared properties (or of `properties`, which also limits the declarations; a shorthand matches its longhands)
 - user-agent rules only with `include_user_agent`
 - at most `max_rules` rules (30). Chrome: the `CSS` domain, in the frame the selector names. Firefox: its inspector over the debugger port (refs, open shadow roots and same-origin frames work)
@@ -426,7 +426,9 @@ shorthand declared with one of its longhands (`margin`, `border`,
 asking for the shorthand keeping the longhand and its computed value, and
 two properties named alike (`outline`, `outline-offset`), one property or
 custom properties not (1.7.0 failed 9 of these 13 cells on each browser,
-#318), and
+#318); and an ancestor's rule must be listed at its distance, whichever
+ancestors have none (8 cells: gaps, `properties`, a shadow root, a slot,
+an iframe; 1.14.0 failed 7 on each browser, #361), and
 `tree_matrix.py`: a text, a button and an image without `alt` in each
 place of the page's tree (the document, an open shadow root, a nested
 one, a slot, a same-origin iframe, a shadow root in one, a nested

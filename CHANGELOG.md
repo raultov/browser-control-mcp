@@ -29,6 +29,12 @@ from a copy of its code: entries describe the differences from that release.
   at most), as web.dev defines CLS, by the same code as
   `lighthouse_report`'s metric, whose insights it corrects too; `culprits`
   are that window's shifts.
+- `get_css_styles` (#361): with `include_inherited` an ancestor's rules
+  were numbered as listed, so a grandparent's rule had `distance` 1 when
+  the parent had no rule, or none of the `properties` asked for. Each now
+  has the ancestor's own distance. `cascade_matrix.py` adds 8 cells (gaps,
+  a filter, a shadow root, a slot, an iframe; 1.14.0 failed 7 on each
+  browser).
 
 ## [1.14.0] - 2026-12-20
 

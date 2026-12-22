@@ -63,8 +63,10 @@ pub(crate) struct CssStyles {
     pub(crate) matched: Vec<CssRule>,
     /// By pseudo-element (`::before`...), highest priority first.
     pub(crate) pseudo_elements: Vec<(String, Vec<CssRule>)>,
-    /// By ancestor, the nearest first (the parent is 1).
-    pub(crate) inherited: Vec<Vec<CssRule>>,
+    /// By ancestor, the nearest first, with its distance (the parent is
+    /// 1): an ancestor without rules is left out, and the others keep
+    /// theirs (#361: they were numbered by their place in this list).
+    pub(crate) inherited: Vec<(usize, Vec<CssRule>)>,
     /// Computed values, by property.
     pub(crate) computed: BTreeMap<String, String>,
     /// The longhands each shorthand declared or asked for sets, as the
@@ -112,7 +114,7 @@ impl CssStyles {
             .pseudo_elements
             .iter_mut()
             .map(|(_, r)| r)
-            .chain(&mut self.inherited)
+            .chain(self.inherited.iter_mut().map(|(_, r)| r))
         {
             rules.retain_mut(keep);
         }
@@ -127,7 +129,7 @@ impl CssStyles {
             true => self
                 .matched
                 .iter()
-                .chain(self.inherited.iter().flatten())
+                .chain(self.inherited.iter().flat_map(|(_, r)| r))
                 .flat_map(|rule| {
                     rule.declarations
                         .iter()
@@ -161,7 +163,7 @@ impl CssStyles {
             .matched
             .iter()
             .chain(self.pseudo_elements.iter().flat_map(|(_, r)| r))
-            .chain(self.inherited.iter().flatten());
+            .chain(self.inherited.iter().flat_map(|(_, r)| r));
         let declared = rules.flat_map(|r| r.declarations.iter().map(|d| d.name.as_str()));
         let wanted = args.properties.iter().flatten().map(|p| p.trim());
         let names: std::collections::BTreeSet<String> = declared
@@ -187,11 +189,11 @@ impl CssStyles {
         for (_, rules) in &mut self.pseudo_elements {
             take(rules);
         }
-        for rules in &mut self.inherited {
+        for (_, rules) in &mut self.inherited {
             take(rules);
         }
         self.pseudo_elements.retain(|(_, rules)| !rules.is_empty());
-        self.inherited.retain(|rules| !rules.is_empty());
+        self.inherited.retain(|(_, rules)| !rules.is_empty());
         left_out
     }
 
@@ -245,8 +247,7 @@ impl CssStyles {
             let inherited: Vec<Value> = self
                 .inherited
                 .iter()
-                .enumerate()
-                .map(|(i, list)| json!({"distance": i + 1, "rules": rules(list)}))
+                .map(|(distance, list)| json!({"distance": distance, "rules": rules(list)}))
                 .collect();
             out["inherited"] = json!(inherited);
         }
@@ -477,8 +478,10 @@ pub(crate) fn from_chrome(
         element: element.to_string(),
         matched: chrome_rules(matched, sheets),
         pseudo_elements: chrome_pseudo_elements(matched, sheets),
+        // Chrome lists every ancestor, from the parent, with rules or not.
         inherited: inherited
-            .map(|holder| chrome_rules(holder, sheets))
+            .enumerate()
+            .map(|(i, holder)| (i + 1, chrome_rules(holder, sheets)))
             .collect(),
         computed: chrome_computed(computed),
         longhands: BTreeMap::new(),
@@ -617,17 +620,33 @@ pub(crate) struct Sheets {
     pub(crate) by_id: HashMap<String, String>,
 }
 
+/// The element of a Firefox page style `getApplied` reply.
+#[derive(Debug, Default)]
+pub(crate) struct Inspected {
+    /// `p#inner.box`.
+    pub(crate) label: String,
+    /// The inspector's actors of its ancestor elements, the parent first:
+    /// `getApplied` names an ancestor by its actor, and lists none
+    /// without rules.
+    pub(crate) ancestors: Vec<String>,
+}
+
 /// The styles of a Firefox page style `getApplied` reply (`applied`) and
 /// `getComputed` reply (`computed`), its rules' sheets named from `sheets`.
 pub(crate) fn from_firefox(
-    element: &str,
+    element: &Inspected,
     applied: &Value,
     computed: &Value,
     sheets: &Sheets,
 ) -> CssStyles {
     let mut styles = CssStyles {
-        element: element.to_string(),
+        element: element.label.clone(),
         ..Default::default()
+    };
+    // One the chain does not hold comes after those listed before it.
+    let distance_of = |actor: &str, listed: &[(usize, Vec<CssRule>)]| {
+        let place = element.ancestors.iter().position(|a| a == actor);
+        place.map_or_else(|| listed.last().map_or(1, |(d, _)| d + 1), |i| i + 1)
     };
     let mut ancestors: Vec<String> = Vec::new();
     for entry in applied["entries"].as_array().into_iter().flatten() {
@@ -637,10 +656,11 @@ pub(crate) fn from_firefox(
         let pseudo = entry["pseudoElement"].as_str().unwrap_or_default();
         if let Some(ancestor) = entry["inherited"].as_str() {
             match ancestors.iter().position(|a| a == ancestor) {
-                Some(at) => styles.inherited[at].push(rule),
+                Some(at) => styles.inherited[at].1.push(rule),
                 None => {
                     ancestors.push(ancestor.to_string());
-                    styles.inherited.push(vec![rule]);
+                    let distance = distance_of(ancestor, &styles.inherited);
+                    styles.inherited.push((distance, vec![rule]));
                 }
             }
         } else if !pseudo.is_empty() {
@@ -1173,6 +1193,14 @@ mod tests {
         }
     }
 
+    /// An inspected element whose ancestors no rule names.
+    fn inspected(label: &str) -> Inspected {
+        Inspected {
+            label: label.into(),
+            ..Default::default()
+        }
+    }
+
     fn overridden(rule: &CssRule) -> Vec<bool> {
         rule.declarations.iter().map(|d| d.overridden).collect()
     }
@@ -1406,6 +1434,35 @@ mod tests {
         );
     }
 
+    /// #361: an ancestor's rules keep its distance from the element when a
+    /// nearer one has none, or none of the properties asked for.
+    #[test]
+    fn an_ancestor_keeps_its_distance() {
+        // Given a parent that sets the font and a great-grandparent the color
+        let styles = || CssStyles {
+            inherited: vec![
+                (1, vec![rule(".parent", &[("font-size", "9px", false)])]),
+                (2, vec![]),
+                (3, vec![rule(".outer", &[("color", "blue", false)])]),
+            ],
+            ..Default::default()
+        };
+        let distances = |args: Value| -> Vec<Value> {
+            let mut styles = styles();
+            styles.select(&tool(args));
+            let json = styles.to_json();
+            let inherited = json["inherited"].as_array().unwrap().iter();
+            inherited.map(|i| i["distance"].clone()).collect()
+        };
+        // Then each keeps its own, whatever is left out
+        assert_eq!(
+            distances(json!({"selector": "p", "include_inherited": true})),
+            [1, 3]
+        );
+        let color = json!({"selector": "p", "include_inherited": true, "properties": ["color"]});
+        assert_eq!(distances(color), [3]);
+    }
+
     /// #318: the page is asked for the longhands of what is declared and
     /// asked for (no custom property), each set to `initial` in a style of
     /// no document, and its JSON answer is read; another answer gives none.
@@ -1413,7 +1470,7 @@ mod tests {
     fn the_page_expands_the_shorthands() {
         let styles = CssStyles {
             matched: vec![rule("#t", &[("Gap", "0", false), ("--x", "1", false)])],
-            inherited: vec![vec![rule("body", &[("font", "12px serif", false)])]],
+            inherited: vec![(1, vec![rule("body", &[("font", "12px serif", false)])])],
             ..Default::default()
         };
         let args = tool(json!({"selector": "#t", "properties": ["inset", "gap"]}));
@@ -1567,7 +1624,7 @@ mod tests {
             "inlineStyle": {"cssProperties": [prop("font-weight", "bold", true), prop("font-style", "normal", false)]},
             "matchedCSSRules": [ua, boxed, bad, media],
             "pseudoElements": [{"pseudoType": "before", "matches": [css("#inner::before", 6, vec![prop("content", "\"x\"", true)])]}],
-            "inherited": [{"matchedCSSRules": [css("#outer", 1, vec![prop("color", "blue", true)])]}],
+            "inherited": [{"matchedCSSRules": []}, {"matchedCSSRules": [css("#outer", 1, vec![prop("color", "blue", true)])]}],
         })
     }
 
@@ -1695,7 +1752,8 @@ mod tests {
             "a user-agent rule's properties are all declared"
         );
         assert_eq!(styles.pseudo_elements[0].0, "::before");
-        assert_eq!(styles.inherited[0][0].selector, "#outer");
+        assert_eq!(styles.inherited[1].0, 2);
+        assert_eq!(styles.inherited[1].1[0].selector, "#outer");
         assert_eq!(styles.computed["color"], "rgb(0, 128, 0)");
     }
 
@@ -1710,7 +1768,12 @@ mod tests {
         let user = json!({"entries": [entry("r1", 1), entry("r0", 100)]});
         let mut both = json!({"entries": [entry("r0", 100), entry("r1", 1), entry("r9", 1)]});
         mark_user_agent(&mut both, &rule_actors(&user));
-        let styles = from_firefox("p", &both, &json!({}), &page_sheets("http://a/"));
+        let styles = from_firefox(
+            &inspected("p"),
+            &both,
+            &json!({}),
+            &page_sheets("http://a/"),
+        );
         let origins: Vec<&str> = styles.matched.iter().map(|r| r.origin.as_str()).collect();
         assert_eq!(origins, ["inline-style", "author", "user-agent"]);
         assert_eq!(styles.matched[2].stylesheet, None);
@@ -1910,7 +1973,7 @@ mod tests {
             (sheets[1].id.clone(), sheet.to_string()),
         ]);
         let styles = from_firefox(
-            "button#go.btn",
+            &inspected("button#go.btn"),
             &applied,
             &json!({}),
             &Sheets {
@@ -1937,7 +2000,12 @@ mod tests {
             .unwrap();
         assert_eq!(container.at_rules, ["@container box (min-width: 100px)"]);
         // And a sheet the page did not find is the page's, as before
-        let styles = from_firefox("button#go.btn", &applied, &json!({}), &page_sheets(page));
+        let styles = from_firefox(
+            &inspected("button#go.btn"),
+            &applied,
+            &json!({}),
+            &page_sheets(page),
+        );
         assert!(
             styles
                 .matched
@@ -2127,7 +2195,10 @@ mod tests {
         let applied = firefox_applied();
         let computed = json!({"computed": {"color": {"matched": true, "value": "rgb(0, 128, 0)"}}});
         let styles = from_firefox(
-            "p#inner",
+            &Inspected {
+                label: "p#inner".into(),
+                ancestors: vec!["domnode8".into(), "domnode9".into()],
+            },
             &applied,
             &computed,
             &page_sheets("http://a/page.html"),
@@ -2148,7 +2219,8 @@ mod tests {
         assert!(styles.matched[2].declarations[1].invalid);
         assert!(styles.matched[3].declarations[0].important);
         assert_eq!(styles.pseudo_elements[0].0, "::before");
-        assert_eq!(styles.inherited[0][0].selector, "#outer");
+        assert_eq!(styles.inherited[0].0, 2);
+        assert_eq!(styles.inherited[0].1[0].selector, "#outer");
         assert_eq!(styles.computed["color"], "rgb(0, 128, 0)");
     }
 }

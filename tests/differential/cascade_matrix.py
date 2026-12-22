@@ -20,6 +20,12 @@ be noted too, asking for the shorthand must keep the longhand's
 declaration and its computed value, and two properties named alike that
 set nothing in common (`outline` and `outline-offset`) must not be noted.
 
+With `include_inherited` each ancestor's rules are listed with its
+distance (the parent is 1). #361 found a grandparent's rule at distance 1
+when the parent had none: the ancestors listed were numbered. Here each
+rule listed must be at the distance of the ancestor it is written for,
+whichever ancestors have no rule, or none of the properties asked for.
+
 Usage (from the repository root):
     python3 -I tests/differential/cascade_matrix.py [--browser chrome|firefox]
         [--bin target/debug/browser-control-mcp] [--only cell]
@@ -90,6 +96,32 @@ NOTED = {
 }
 
 
+# Each cell of inherited rules: the body, the selector and the properties
+# asked for, and each rule listed (.a, .b... on an ancestor) with its
+# distance (by browser where they differ: Chrome's inspector goes up through
+# the slot an element is assigned to, Firefox's to the host).
+SHEET = "<style>.a { color: %s } .b { color: %s } .f { font-size: 9px }</style>" % (RED, BLUE)
+SHADOWED = (SHEET + "<div class=a><section><div id=h%s>%s</div></section></div><script>document.getElementById('h')"
+            ".attachShadow({mode: 'open'}).innerHTML = %r</script>")
+INHERITED = {
+    "inherited-parent": (SHEET + "<div class=a><section class=b><p id=t>t</p></section></div>", "#t", None,
+                         [(1, ".b"), (2, ".a")]),
+    "inherited-parent-without-rule": (SHEET + "<div class=a><section><p id=t>t</p></section></div>", "#t", None,
+                                      [(2, ".a")]),
+    "inherited-gaps": (SHEET + "<div class=a><div><div class=b><span><em><b id=t>t</b></em></span></div></div></div>",
+                       "#t", None, [(3, ".b"), (5, ".a")]),
+    "inherited-filtered": (SHEET + "<div class=a><section class=f><p id=t>t</p></section></div>", "#t", ["color"],
+                           [(2, ".a")]),
+    "inherited-shadow-child": (SHADOWED % ("", "", "<b id=t>t</b>"), "#h >>> #t", None, [(3, ".a")]),
+    "inherited-shadow-host-rule": (SHADOWED % (" class=b", "", "<i><b id=t>t</b></i>"), "#h >>> #t", None,
+                                   [(2, ".b"), (4, ".a")]),
+    "inherited-slotted": (SHADOWED % (" class=b", "<p id=t>t</p>", "<i><slot></slot></i>"), "#t", None,
+                          {"chrome": [(3, ".b"), (5, ".a")], "firefox": [(1, ".b"), (3, ".a")]}),
+    "inherited-iframe": ("<iframe id=f srcdoc=\"%s<div class=a><p><b id=t>t</b></p></div>\"></iframe>" % SHEET,
+                         "#f >>> #t", None, [(2, ".a")]),
+}
+
+
 def page(sheet, attribute):
     style = ' style="%s"' % attribute if attribute else ""
     return ("<!doctype html><html><head><link rel=icon href=data:,><style>%s</style></head>"
@@ -105,6 +137,8 @@ def serve():
         def do_GET(self):
             cell = self.path.strip("/")
             body = page(*CELLS[cell]) if cell in CELLS else page(NOTED.get(cell, ("",))[0], "")
+            if cell in INHERITED:
+                body = ("<!doctype html><link rel=icon href=data:,>" + INHERITED[cell][0]).encode()
             self.send_response(200)
             self.send_header("Content-Type", "text/html")
             self.send_header("Content-Length", str(len(body)))
@@ -142,6 +176,19 @@ def run_noted(server, base, cell):
     return noted and not missing, "note: %s; computed missing: %s" % (note or "none", missing)
 
 
+def run_inherited(server, base, cell, browser):
+    _, selector, properties, wanted = INHERITED[cell]
+    wanted = wanted[browser] if isinstance(wanted, dict) else wanted
+    server.call("navigate", {"url": "%s/%s" % (base, cell)})
+    asked = {"selector": selector, "include_inherited": True}
+    reply = server.call("get_css_styles", dict(asked, properties=properties) if properties else asked)
+    if reply.is_error:
+        return False, reply.short(200)
+    styles, _ = json.JSONDecoder().raw_decode(reply.text[reply.text.index("{"):])
+    listed = [(group["distance"], rule["selector"]) for group in styles.get("inherited", []) for rule in group["rules"]]
+    return listed == wanted, "listed %s, wanted %s" % (listed, wanted)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--browser", default="chrome", choices=["chrome", "firefox"])
@@ -156,12 +203,15 @@ def main():
     server = Server(command, timeout=120)
     failures = count = 0
     try:
-        for cell in list(CELLS) + list(NOTED):
+        for cell in list(CELLS) + list(NOTED) + list(INHERITED):
             if args.only and args.only != cell:
                 continue
             count += 1
             try:
-                ok, detail = (run_cell if cell in CELLS else run_noted)(server, base, cell)
+                if cell in INHERITED:
+                    ok, detail = run_inherited(server, base, cell, args.browser)
+                else:
+                    ok, detail = (run_cell if cell in CELLS else run_noted)(server, base, cell)
             except Exception as error:  # a cell that cannot run is a failure
                 ok, detail = False, str(error)[:220]
             failures += not ok

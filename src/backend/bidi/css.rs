@@ -66,7 +66,7 @@ async fn read_in(
     };
     let inspector = actor("inspectorActor")?;
     let node = node_of(rdp, form, &inspector, &args.selector).await?;
-    let node_actor = node["actor"].clone();
+    let node_actor = node["node"]["actor"].clone();
     let page_style = request(rdp, &inspector, "getPageStyle", json!({})).await?;
     let page_style = page_style["pageStyle"]["actor"]
         .as_str()
@@ -82,13 +82,16 @@ async fn read_in(
     }
     let computed = json!({"node": node_actor, "filter": "user"});
     let computed = request(rdp, &page_style, "getComputed", computed).await?;
-    let label = node_label(&node);
+    let element = css_styles::Inspected {
+        label: node_label(&node["node"]),
+        ancestors: ancestors(&node),
+    };
     let thread = thread_of(rdp, form);
     let sheets = css_styles::Sheets {
         page: page.to_string(),
         by_id: sheet_urls(&thread, &args.selector, &rules).await,
     };
-    let mut styles = css_styles::from_firefox(&label, &rules, &computed, &sheets);
+    let mut styles = css_styles::from_firefox(&element, &rules, &computed, &sheets);
     styles.longhands = longhands(&thread, &styles.to_expand(args)).await?;
     Ok(styles)
 }
@@ -148,7 +151,8 @@ fn thread_of(rdp: &RdpClient, form: &Value) -> TargetThread {
     )
 }
 
-/// The inspector's node form of the element `selector` names.
+/// The inspector's form of the element `selector` names, `{node,
+/// newParents}`.
 async fn node_of(
     rdp: &RdpClient,
     form: &Value,
@@ -184,11 +188,36 @@ async fn node_of(
     node_in(&reply, "node").ok_or_else(|| css_styles::not_found(selector))
 }
 
-/// The node form a walker reply holds under `key` (a `disconnectedNode`:
-/// `{node, newParents}`), when the walker found one.
+/// The `disconnectedNode` (`{node, newParents}`) a walker reply holds under
+/// `key`, when the walker found one.
 fn node_in(reply: &Value, key: &str) -> Option<Value> {
-    let node = &reply[key]["node"];
-    node["actor"].is_string().then(|| node.clone())
+    let found = &reply[key];
+    found["node"]["actor"].is_string().then(|| found.clone())
+}
+
+/// The actors of the ancestor elements of a `disconnectedNode`, the parent
+/// first. The walker is new, so its `newParents` holds every one of them;
+/// a shadow root is a node of its own there, not an element, so the host is
+/// the parent of the root's children, as on Chrome.
+fn ancestors(found: &Value) -> Vec<String> {
+    let parents = found["newParents"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
+    let mut at = &found["node"];
+    let mut actors = Vec::new();
+    for _ in parents {
+        let Some(parent) = parents
+            .iter()
+            .find(|p| p["actor"].is_string() && p["actor"] == at["parent"])
+        else {
+            break;
+        };
+        if parent["nodeType"] == 1 {
+            actors.extend(parent["actor"].as_str().map(str::to_string));
+        }
+        at = parent;
+    }
+    actors
 }
 
 /// The `getNodeFromActor` request for the element an evaluation answered
@@ -250,11 +279,28 @@ mod tests {
         // And its answer gives the node
         let found = json!({"from": "w", "node": {"node": {"actor": "server1.conn1.child27/domnode22", "nodeName": "B"}, "newParents": []}});
         assert_eq!(
-            node_in(&found, "node").unwrap()["actor"],
+            node_in(&found, "node").unwrap()["node"]["actor"],
             "server1.conn1.child27/domnode22"
         );
         let resolved = json!({"nodeFront": {"node": {"actor": "a1"}}});
-        assert_eq!(node_in(&resolved, "nodeFront").unwrap()["actor"], "a1");
+        assert_eq!(
+            node_in(&resolved, "nodeFront").unwrap()["node"]["actor"],
+            "a1"
+        );
+    }
+
+    /// #361 (Firefox 162's form): the ancestors are the elements up the
+    /// `parent` links of `newParents`, a shadow root skipped.
+    #[test]
+    fn ancestors_are_the_elements_above() {
+        let node = |actor: &str, parent: &str, kind: u8| json!({"actor": actor, "parent": parent, "nodeType": kind});
+        // Given a node in a shadow root, its parents in no set order
+        let found = json!({"node": node("b", "i", 1), "newParents": [
+            node("host", "html", 1), node("i", "root", 1), node("root", "host", 11), node("html", "doc", 1)]});
+        // Then its ancestors are the elements, the parent first
+        assert_eq!(ancestors(&found), ["i", "host", "html"]);
+        // And a node whose parents are not told has none
+        assert!(ancestors(&json!({"node": node("b", "i", 1)})).is_empty());
     }
 
     /// ISSUE-59 (Firefox): without the debugger port, the call fails saying
