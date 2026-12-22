@@ -11,7 +11,8 @@ use serde_json::{Value, json};
 /// lcp_supported, inp_supported}`, at most 5 entries per list. A long
 /// frame's parts are only those the browser reports (Chrome 157 adds
 /// `styleDuration` and `forcedStyleDuration`): a missing one is left out,
-/// never 0 (#152). A function of `since`, see [`snippet`].
+/// never 0 (#152). `cls` holds every shift not caused by input, of which
+/// [`layout_shift`] makes the score. A function of `since`, see [`snippet`].
 const SNIPPET: &str = concat!(
     "((since) => { ",
     crate::util::js::slice_text!(),
@@ -72,12 +73,8 @@ const SNIPPET: &str = concat!(
         presentation_delay_ms: ms(Math.max(0, worstEvent.startTime + worstEvent.duration - worstEvent.processingEnd)),
     } : null;
     const shifts = take('layout-shift');
-    const cls = shifts && {
-        score: Math.round(shifts.filter(s => !s.hadRecentInput).reduce((sum, s) => sum + s.value, 0) * 1000) / 1000,
-        culprits: top(shifts.filter(s => !s.hadRecentInput).map(s => ({ value: Math.round(s.value * 1000) / 1000,
-            at_ms: ms(s.startTime), moved: (s.sources || []).map(x => describe(x.node)).filter(Boolean).slice(0, 3) }))
-            .filter(s => s.value > 0), 'value'),
-    };
+    const cls = shifts && { shifts: shifts.filter(s => !s.hadRecentInput).map(s => ({ value: s.value, at_ms: ms(s.startTime),
+        moved: (s.sources || []).map(x => describe(x.node)).filter(Boolean).slice(0, 3) })) };
     const blocking = resources.some(r => 'renderBlockingStatus' in r)
         ? top(resources.filter(r => r.renderBlockingStatus === 'blocking')
             .map(r => ({ url: url(r.name), type: r.initiatorType, duration_ms: ms(r.duration), end_ms: ms(r.responseEnd) })), 'duration_ms')
@@ -198,6 +195,9 @@ fn annotated(mut found: Value, render_blocking: &str) -> Value {
     let lcp_supported = found.get("lcp_supported") == Some(&Value::Bool(true));
     let inp_unsupported = found.get("inp_supported") == Some(&Value::Bool(false));
     let supported = (lcp_supported, inp_unsupported);
+    if let Some(shifts) = found["cls"]["shifts"].as_array() {
+        found["cls"] = layout_shift(shifts);
+    }
     let notes = missing_notes(&found, supported, render_blocking);
     let findings: Vec<String> = [
         lcp_finding(&found["lcp"]),
@@ -508,6 +508,58 @@ fn image_finding(images: &Value) -> Option<String> {
     ))
 }
 
+/// A session window of layout shifts closes after a second without one,
+/// or five seconds after it opened (ms), as web.dev defines CLS.
+const SHIFT_GAP_MS: f64 = 1_000.0;
+const SHIFT_WINDOW_MS: f64 = 5_000.0;
+
+/// Of layout shifts `(ms, score)` in time order, the session window with
+/// the largest sum, which is the page's CLS (web.dev, Lighthouse): where it
+/// is in `shifts`, and its sum. The one rule for the insights and for
+/// `lighthouse_report`'s metric (#359: the insights added every shift up).
+pub(crate) fn largest_window(shifts: &[(f64, f64)]) -> (std::ops::Range<usize>, f64) {
+    let (mut largest, mut opened, mut sum) = ((0..0, 0.0), 0, 0.0);
+    for (i, (at, score)) in shifts.iter().enumerate() {
+        let closed = |last: &(f64, f64)| {
+            at - last.0 > SHIFT_GAP_MS || at - shifts[opened].0 > SHIFT_WINDOW_MS
+        };
+        if i > 0 && closed(&shifts[i - 1]) {
+            (opened, sum) = (i, 0.0);
+        }
+        sum += score;
+        if sum > largest.1 {
+            largest = (opened..i + 1, sum);
+        }
+    }
+    largest
+}
+
+/// Most layout shifts the insights list.
+const MAX_CULPRITS: usize = 5;
+
+/// The insights' `cls` from the page's `shifts` (`{value, at_ms, moved}`,
+/// in time order): the `score` of the [`largest_window`] and its largest
+/// shifts, the `culprits` of that score.
+fn layout_shift(shifts: &[Value]) -> Value {
+    let rounded = |value: f64| (value * 1000.0).round() / 1000.0;
+    let read = |shift: &Value, key: &str| shift[key].as_f64().unwrap_or_default();
+    let timed: Vec<(f64, f64)> = shifts
+        .iter()
+        .map(|shift| (read(shift, "at_ms"), read(shift, "value")))
+        .collect();
+    let (window, score) = largest_window(&timed);
+    let mut culprits: Vec<Value> = shifts[window]
+        .iter()
+        .map(|shift| {
+            json!({"value": rounded(read(shift, "value")), "at_ms": shift["at_ms"], "moved": shift["moved"]})
+        })
+        .filter(|shift| read(shift, "value") > 0.0)
+        .collect();
+    culprits.sort_by(|a, b| read(b, "value").total_cmp(&read(a, "value")));
+    culprits.truncate(MAX_CULPRITS);
+    json!({"score": rounded(score), "culprits": culprits})
+}
+
 /// A high CLS, with what its largest shift moved.
 fn cls_finding(cls: &Value) -> Option<String> {
     let rated = rating(cls["score"].as_f64()?, (0.1, 0.25))?;
@@ -696,7 +748,7 @@ mod tests {
                 "encoded_body_size": 51700, "decoded_body_size": 51700},
             "lcp": {"time_ms": 4200, "element": "img#hero", "url": "http://a/hero.jpg",
                 "breakdown": {"ttfb_ms": 900, "load_delay_ms": 100, "load_duration_ms": 2900, "render_delay_ms": 300}},
-            "cls": {"score": 0.3, "culprits": [{"value": 0.3, "at_ms": 900, "moved": ["div#ad"]}]},
+            "cls": {"shifts": [{"value": 0.3, "at_ms": 900, "moved": ["div#ad"]}]},
             "render_blocking": [], "long_scripts": [], "slowest_resources": [], "lcp_supported": true
         });
         let findings = annotate(slow)["findings"].clone();
@@ -709,7 +761,7 @@ mod tests {
                 "the document (51700 bytes) is sent uncompressed"
             ])
         );
-        let quiet = json!({"document": null, "lcp": null, "cls": {"score": 0, "culprits": []},
+        let quiet = json!({"document": null, "lcp": null, "cls": {"shifts": []},
             "render_blocking": [], "long_frames": [], "long_scripts": [], "slowest_resources": [], "lcp_supported": true});
         let insights = annotate(quiet);
         assert!(insights.get("findings").is_none(), "{insights}");
@@ -720,6 +772,41 @@ mod tests {
                 "lcp is null: the page painted no largest-contentful-paint candidate yet"
             ])
         );
+    }
+
+    /// #359: CLS is the session window of layout shifts with the largest
+    /// sum (1 s gap, 5 s at most), as web.dev and `lighthouse_report` have
+    /// it, and its culprits are that window's.
+    #[test]
+    fn cls_is_the_largest_session_window() {
+        let shift = |at: f64, value: f64, moved: &str| json!({"value": value, "at_ms": at, "moved": [moved]});
+        let cls = |shifts: Vec<Value>| annotate(json!({"cls": {"shifts": shifts}}));
+        // Given two windows, each good, that add up to over 0.1
+        let two = cls(vec![shift(250.0, 0.0615, "a"), shift(1750.0, 0.0615, "b")]);
+        // Then the score is one window's, and no finding
+        assert_eq!(two["cls"]["score"], 0.062);
+        assert!(two.get("findings").is_none(), "{two}");
+        // And a window of small shifts beats a larger shift alone, whose
+        // element is no culprit of the score
+        let many = cls(vec![
+            shift(100.0, 0.09, "alone"),
+            shift(3000.0, 0.05, "c"),
+            shift(3500.0, 0.06, "d"),
+        ]);
+        assert_eq!(
+            many["cls"],
+            json!({"score": 0.11, "culprits": [
+                {"value": 0.06, "at_ms": 3500.0, "moved": ["d"]},
+                {"value": 0.05, "at_ms": 3000.0, "moved": ["c"]}]})
+        );
+        assert_eq!(
+            many["findings"],
+            json!(["CLS is 0.11 (needs improvement, over 0.1): the largest shift moved d"])
+        );
+        // And a window closes 5 s after it opened, whatever the gap
+        let steady: Vec<(f64, f64)> = (0..8).map(|n| (f64::from(n) * 900.0, 0.01)).collect();
+        assert_eq!(largest_window(&steady).0, 0..6);
+        assert_eq!(cls(vec![])["cls"], json!({"score": 0.0, "culprits": []}));
     }
 
     /// ISSUE-53: insights include INP, LCP discovery, DOM size, oversized or
@@ -743,7 +830,7 @@ mod tests {
                 "discovery": {"lazy_loaded": true, "fetch_priority": "auto"}},
             "inp": {"duration_ms": 340, "name": "click", "target": "button#buy",
                 "input_delay_ms": 20, "processing_ms": 280, "presentation_delay_ms": 40},
-            "cls": {"score": 0, "culprits": []},
+            "cls": {"shifts": []},
             "render_blocking": [],
             "long_scripts": [],
             "slowest_resources": [],

@@ -23,6 +23,12 @@ from a copy of its code: entries describe the differences from that release.
   `<select>`, and had `audit_page` count it as a target: both now ask the
   browser. `disabled_matrix.py` holds 7 ways of disabling a control to the
   page's `:disabled` in the five tools (1.14.0 failed 3 on each browser).
+- `profile_page_performance` `insights` (#359): `cls.score` added up every
+  layout shift of the page, so two shifts 1.5 s apart of 0.062 each read
+  0.123 with a finding. It is now the largest session window (1 s gap, 5 s
+  at most), as web.dev defines CLS, by the same code as
+  `lighthouse_report`'s metric, whose insights it corrects too; `culprits`
+  are that window's shifts.
 
 ## [1.14.0] - 2026-12-20
 

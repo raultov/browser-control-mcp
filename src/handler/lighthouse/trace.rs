@@ -13,11 +13,6 @@ use serde_json::Value;
 /// A task blocks the main thread for whatever it lasts beyond this (ms).
 const BLOCKING_THRESHOLD_MS: f64 = 50.0;
 
-/// A session window of layout shifts closes after a second without one,
-/// or five seconds after it opened (µs).
-const SHIFT_GAP_US: f64 = 1_000_000.0;
-const SHIFT_WINDOW_US: f64 = 5_000_000.0;
-
 /// The metrics a trace gives, by [`Metric`]; `None` for one it lacks.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub(crate) struct LoadMetrics {
@@ -159,7 +154,7 @@ fn total_blocking_time(events: &[Value], navigation: Navigation, fcp: f64) -> f6
 /// viewport is set right before the load (Lighthouse's `RECENT_INPUT_WINDOW`).
 const RECENT_INPUT_WINDOW_MS: f64 = 500.0;
 
-/// The renderer's layout shifts Lighthouse counts, `(ts, score)` in time
+/// The renderer's layout shifts Lighthouse counts, `(ms, score)` in time
 /// order: those not caused by recent input, and those flagged so within
 /// 500 ms of the start until a first unflagged one (its
 /// `getLayoutShiftEvents`, the viewport change taken as the navigation's
@@ -186,7 +181,7 @@ fn counted_shifts(events: &[Value], navigation: Navigation) -> Vec<(f64, f64)> {
         let score = data["weighted_score_delta"]
             .as_f64()
             .or(data["score"].as_f64());
-        counted.push((ts(shift), score.unwrap_or_default()));
+        counted.push((ts(shift) / 1000.0, score.unwrap_or_default()));
     }
     counted
 }
@@ -194,16 +189,8 @@ fn counted_shifts(events: &[Value], navigation: Navigation) -> Vec<(f64, f64)> {
 /// The largest session window of the shifts Lighthouse counts, rounded to
 /// 4 decimals.
 fn cumulative_layout_shift(events: &[Value], navigation: Navigation) -> f64 {
-    let (mut largest, mut current, mut opened, mut last) = (0.0f64, 0.0, 0.0, f64::MIN);
-    for (at, score) in counted_shifts(events, navigation) {
-        if at - last > SHIFT_GAP_US || at - opened > SHIFT_WINDOW_US {
-            current = 0.0;
-            opened = at;
-        }
-        current += score;
-        last = at;
-        largest = largest.max(current);
-    }
+    let (_, largest) =
+        crate::handler::insights::largest_window(&counted_shifts(events, navigation));
     (largest * 10_000.0).round() / 10_000.0
 }
 

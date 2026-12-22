@@ -1,6 +1,6 @@
 {
   "cls": {
-    "culprits": [
+    "shifts": [
       {
         "at_ms": 405.1,
         "moved": [
@@ -10,8 +10,7 @@
         ],
         "value": 0.001
       }
-    ],
-    "score": 0.001
+    ]
   },
   "document": {
     "decoded_body_size": 416005,
