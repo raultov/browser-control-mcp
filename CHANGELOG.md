@@ -8,6 +8,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 `browser-control-mcp` is the successor of `chrome-debug-mcp` 1.5.6 and starts
 from a copy of its code: entries describe the differences from that release.
 
+## [1.16.0] - 2026-12-22
+
+`emulate` on Firefox takes the colour scheme, reduced motion, print media
+and network throttling (#366), so a test on a slow network or in the dark
+theme runs on both browsers. Firefox's touch and CPU are not emulated:
+those options still fail, each saying why.
+
+### Added
+
+- `emulate` on Firefox (#366) takes `color_scheme`, `reduced_motion`,
+  `media` and `network_throttling`, as on Chrome: they were refused. The
+  colour scheme goes over WebDriver BiDi (Firefox 159 or later), the other
+  three over Firefox's debugger port, which a launched Firefox has. The
+  three network profiles have Chrome's numbers and a download takes the
+  same time on both browsers; what differs (a cached or a mocked response
+  is throttled too) is in `docs/BEHAVIOUR.md`.
+
+### Changed
+
+- `emulate` on Firefox: `mobile`, `forced_colors`, `cpu_throttling` and
+  `cpu_performance_tier` still fail, each now with its own reason. A call
+  this Firefox cannot serve whole (no debugger port, a version without the
+  option) fails before any of it is applied.
+- `lighthouse_report` on Firefox names the tab's own `network_throttling`
+  in `conditions` and in its note, as the load runs with it.
+- The documentation says that Chrome can drop `emulate`'s `media` at a
+  navigation, which it did before too: give it again once the page loaded.
+
+### Fixed
+
+- Firefox: a debugger tool whose connection was lost said that the next
+  call reconnects, which it does not for the tabs already open. It now says
+  what was lost with it and to open a new tab.
+
 ## [1.15.0] - 2026-12-22
 
 The issues filed against 1.14.0 (#358 to #365), all fixed. With `--local`,
