@@ -47,7 +47,19 @@ pub(crate) fn prompt_answer(
 /// allowed: both browsers answer the dialog command before it commits, and
 /// a navigation started meanwhile meets the dialog again (Chrome) or
 /// cancels it (Firefox: "Beforeunload prompt was rejected"), ISSUE-76.
-pub(crate) const LEAVE_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+const LEAVE_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How long accepting a `beforeunload` waits for that navigation:
+/// [`LEAVE_WAIT`], and with `local` (the server runs with `--local`) as long
+/// as `navigate` waits for a page, since where it ends is checked then: a
+/// redirect to a remote address that a slow server answered after
+/// [`LEAVE_WAIT`] was followed unchecked (#360).
+pub(crate) fn leave_wait(local: bool) -> std::time::Duration {
+    match local {
+        true => crate::handler::navigation::LOAD_TIMEOUT,
+        false => LEAVE_WAIT,
+    }
+}
 
 /// Whether answering `dialog` with `accept` lets the page navigate away.
 pub(crate) fn leaving(accept: bool, dialog: Option<&OpenDialog>) -> bool {
@@ -55,11 +67,12 @@ pub(crate) fn leaving(accept: bool, dialog: Option<&OpenDialog>) -> bool {
 }
 
 /// The URL of the first event of `events` that `committed` reads one from
-/// (the tab's navigation committing), within [`LEAVE_WAIT`]; shared by
-/// both browsers, each reading its own events.
+/// (the tab's navigation committing), within `wait` ([`leave_wait`]);
+/// shared by both browsers, each reading its own events.
 pub(crate) async fn left_to<I>(
     mut events: impl Stream<Item = I> + Unpin,
     committed: impl Fn(I) -> Option<String>,
+    wait: std::time::Duration,
 ) -> Option<String> {
     let first = async {
         while let Some(event) = events.next().await {
@@ -69,21 +82,22 @@ pub(crate) async fn left_to<I>(
         }
         None
     };
-    tokio::time::timeout(LEAVE_WAIT, first).await.ok().flatten()
+    tokio::time::timeout(wait, first).await.ok().flatten()
 }
 
 /// `handle_dialog`'s reply once an accepted `beforeunload` let the page
 /// go, naming the URL its navigation committed to (`None`: it did not
-/// within [`LEAVE_WAIT`]).
+/// within `wait`).
 pub(crate) fn handled_leaving(
     dialog: Option<&OpenDialog>,
     reached: Option<&str>,
+    wait: std::time::Duration,
 ) -> rust_mcp_sdk::schema::CallToolResult {
     let note = match reached {
         Some(url) => format!("The tab navigated to {url}."),
         None => format!(
             "The tab did not commit a navigation within {} s: check it with list_tabs before navigating again.",
-            LEAVE_WAIT.as_secs()
+            wait.as_secs()
         ),
     };
     let mut reply = handled(true, dialog);

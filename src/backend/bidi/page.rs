@@ -134,9 +134,7 @@ pub(crate) async fn stay_local_after(
         Err(_) => return navigated,
     };
     if navigated.is_err() && crate::handler::navigation::left_local(local, &landed) {
-        // Best effort: there may be no prompt (a navigation error).
-        let dismiss = json!({"context": tab.context_id(), "accept": false});
-        let _ = command(tab, "browsingContext.handleUserPrompt", dismiss).await;
+        dismiss_prompt(tab).await;
     }
     stay_local(tab, local, &landed).await?;
     navigated
@@ -154,6 +152,12 @@ pub(crate) async fn stay_local(tab: &Tab, local: bool, landed: &str) -> Result<(
     Err(crate::handler::navigation::left_local_error(
         landed, blanked,
     ))
+}
+
+/// Dismisses the dialog `tab` shows. Best effort: there may be none.
+pub(crate) async fn dismiss_prompt(tab: &Tab) {
+    let dismiss = json!({"context": tab.context_id(), "accept": false});
+    let _ = command(tab, "browsingContext.handleUserPrompt", dismiss).await;
 }
 
 /// Sends `tab` to about:blank and waits for it; whether it got there.
@@ -437,17 +441,31 @@ pub(crate) async fn url_now(tab: &Tab) -> Option<String> {
 /// How often [`moved_from`] reads the tab's URL.
 const MOVE_POLL: std::time::Duration = std::time::Duration::from_millis(100);
 
+/// How long the tab must show about:blank for [`moved_from`] to take it as
+/// where it went: Firefox shows it for a moment while a navigation to
+/// another site changes the tab's process, before it commits (a poll met it
+/// in half the tries, Firefox 162).
+const BLANK_HOLD: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// The URL `tab` shows once it is another than `before`: pending for ever
 /// while it is not (or without a `before` to compare with). A history move
 /// a `beforeunload` held commits without `navigationCommitted` once the
-/// dialog is accepted (#293).
+/// dialog is accepted (#293). about:blank counts once it lasts
+/// ([`BLANK_HOLD`]): it was taken for the page a slow redirect reached, and
+/// with `--local` that page then went unchecked (#360).
 pub(crate) async fn moved_from(tab: &Tab, before: Option<&str>) -> String {
     let Some(before) = before else {
         return std::future::pending().await;
     };
+    let mut blank_since = None;
     loop {
         tokio::time::sleep(MOVE_POLL).await;
-        if let Some(url) = url_now(tab).await.filter(|url| url != before) {
+        let Some(url) = url_now(tab).await.filter(|url| url != before) else {
+            blank_since = None;
+            continue;
+        };
+        let held = |since: Instant| since.elapsed() >= BLANK_HOLD;
+        if url != "about:blank" || held(*blank_since.get_or_insert_with(Instant::now)) {
             return url;
         }
     }
@@ -1954,6 +1972,36 @@ mod tests {
         assert!(error.contains("close_tab"), "{error}");
         let other = evaluation_error(&BidiError::Disconnected).to_string();
         assert!(other.contains("connection to Firefox dropped"), "{other}");
+    }
+
+    /// #360 (Firefox): about:blank, which the tab shows for a moment as a
+    /// navigation to another site changes its process, is not where it
+    /// went: the page reached after it is.
+    #[tokio::test]
+    async fn a_moment_on_about_blank_is_not_where_the_tab_went() {
+        use super::super::test_support as ts;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        // Given a tab that shows about:blank for three polls, then a page
+        let mock = bidi_browser_lite::test_support::MockFirefox::start(false)
+            .await
+            .unwrap();
+        let polls = AtomicUsize::new(0);
+        let handler = ts::handler(&mock);
+        let session = handler.firefox(None).await.unwrap();
+        let (_, tab) = session.tab(None).await.unwrap();
+        mock.bidi()
+            .respond_with("browsingContext.getTree", move |_| {
+                let url = match polls.fetch_add(1, Ordering::SeqCst) {
+                    0..3 => "about:blank",
+                    _ => "http://b/next",
+                };
+                json!({"contexts": [{"context": "ctx-0", "url": url, "children": null}]})
+            });
+        // When it is watched from the page it leaves
+        let reached = moved_from(&tab.tab, Some("http://a/leaving")).await;
+        // Then the page is where it went
+        assert_eq!(reached, "http://b/next");
+        ts::stop(&handler).await;
     }
 
     /// BID-18: capture_screenshot maps format, quality and origin.

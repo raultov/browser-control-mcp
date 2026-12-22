@@ -97,7 +97,7 @@ pub(crate) async fn handle_dialog(
     use crate::handler::cdp_domains::page::handle_dialog::HandleDialogTool;
     let args: HandleDialogTool = parse_args(params)?;
     let session = handler.firefox(args.instance_id.as_deref()).await?;
-    let (_, tab) = session.tab(args.tab_id.as_deref()).await?;
+    let (id, tab) = session.tab(args.tab_id.as_deref()).await?;
     // Read first: closing it makes Firefox announce it closed.
     let asked = crate::handler::dialogs::Asked::read(&tab.dialog).await;
     let dialog = asked.dialog.clone();
@@ -113,21 +113,57 @@ pub(crate) async fn handle_dialog(
     asked.forget(&tab.dialog).await;
     match reply {
         Ok(_) if leaving => {
-            let reached = left_to(&tab.tab, events, before.as_deref()).await;
+            let local = handler.flags.local;
+            let wait = crate::handler::dialogs::leave_wait(local);
+            let reached = left_to(&tab.tab, events, before.as_deref(), wait).await;
+            let on = Replacing {
+                id: &id,
+                tab: &tab.tab,
+                local,
+            };
+            arrived(&session, on, reached.as_deref()).await?;
             Ok(crate::handler::dialogs::handled_leaving(
                 dialog.as_ref(),
                 reached.as_deref(),
+                wait,
             ))
         }
         Ok(_) => Ok(crate::handler::dialogs::handled(
             args.accept,
             dialog.as_ref(),
         )),
-        Err(e) if e.to_string().contains("no such alert") => Err(CallToolError::from_message(
-            crate::handler::dialogs::NO_DIALOG,
-        )),
-        Err(e) => Err(e.into()),
+        Err(e) => Err(prompt_refused(e)),
     }
+}
+
+/// Why Firefox refused `browsingContext.handleUserPrompt`.
+fn prompt_refused(error: BackendError) -> CallToolError {
+    if error.to_string().contains("no such alert") {
+        return CallToolError::from_message(crate::handler::dialogs::NO_DIALOG);
+    }
+    error.into()
+}
+
+/// Lists tab `on` at the URL `reached` once an accepted `beforeunload` let
+/// it go (a history move announces no URL: `list_tabs` gave the page
+/// left), and with `--local` fails when that is no local address, the tab
+/// sent back to about:blank: the call the dialog held (`navigate`,
+/// `reload`) ended without checking it (#360).
+async fn arrived(
+    session: &FirefoxSession,
+    on: Replacing<'_>,
+    reached: Option<&str>,
+) -> Result<(), BackendError> {
+    let Some(landed) = reached else {
+        return Ok(());
+    };
+    if let Some(tab) = write(&session.tabs).tabs.get_mut(on.id) {
+        tab.url = landed.to_string();
+    }
+    if crate::handler::navigation::left_local(on.local, landed) {
+        return Err(super::debugger::sent_back(session, on, landed).await);
+    }
+    Ok(())
 }
 
 /// `browsingContext.handleUserPrompt`'s parameters answering `dialog` on
@@ -146,7 +182,7 @@ fn prompt_params(
 }
 
 /// The URL `tab` reached once an accepted `beforeunload` let it go (at
-/// URL `before`), within `dialogs::LEAVE_WAIT`: Firefox answers before
+/// URL `before`), within `wait` (`dialogs::leave_wait`): Firefox answers before
 /// the navigation commits, and a navigation started meanwhile would
 /// cancel it (ISSUE-76). A history move commits announcing nothing
 /// (`events`): its URL tells (#293).
@@ -156,9 +192,10 @@ async fn left_to(
         Item = bidi_browser_lite::BidiResult<bidi_browser_lite::WsResponse>,
     > + Unpin,
     before: Option<&str>,
+    wait: std::time::Duration,
 ) -> Option<String> {
     tokio::select! {
-        reached = crate::handler::dialogs::left_to(events, committed_url) => reached,
+        reached = crate::handler::dialogs::left_to(events, committed_url, wait) => reached,
         moved = page::moved_from(tab, before) => Some(moved),
     }
 }
@@ -3325,6 +3362,55 @@ mod tests {
         ts::stop(&handler).await;
     }
 
+    /// #360 (Firefox): with --local, accepting the `beforeunload` that held
+    /// a navigation fails when the tab ends on an address that is not
+    /// local, and the tab is sent back to about:blank, any dialog of that
+    /// page dismissed first.
+    #[tokio::test]
+    async fn local_mode_refuses_an_accept_that_ends_remote() {
+        // Given a --local tab with a beforeunload open, whose navigation
+        // commits on a remote address
+        let mock = std::sync::Arc::new(MockFirefox::start(false).await.unwrap());
+        let handler = failing_on(&mock, "http://127.0.0.1:8/leaving.html");
+        let session = handler.firefox(None).await.unwrap();
+        session.browser().await.unwrap();
+        let (_, tab) = session.tab(None).await.unwrap();
+        let open = json!({"context": "ctx-0", "type": "beforeunload", "message": "Leave?", "handler": "ignore"});
+        mock.bidi().emit("browsingContext.userPromptOpened", open);
+        opened(&tab).await;
+        let firefox = mock.clone();
+        tokio::spawn(async move {
+            let bidi = firefox.bidi();
+            while bidi.count("browsingContext.handleUserPrompt") == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            let committed = json!({"context": "ctx-0", "navigation": "n9", "timestamp": 1, "url": "http://127.0.0.2:8/r.html"});
+            bidi.emit("browsingContext.navigationCommitted", committed);
+        });
+        // When it is accepted
+        let accept = call("handle_dialog", json!({"accept": true}));
+        let error = handle_dialog(accept, &handler)
+            .await
+            .unwrap_err()
+            .to_string();
+        // Then it fails naming --local and the remote origin
+        assert!(
+            error.contains("--local") && error.ends_with("(http://127.0.0.2:8)"),
+            "{error}"
+        );
+        assert!(error.contains("sent back to about:blank"), "{error}");
+        // And the page's dialog was dismissed, then the tab blanked
+        let handled = mock
+            .bidi()
+            .commands_named("browsingContext.handleUserPrompt");
+        let accepted: Vec<&Value> = handled.iter().map(|c| &c.params["accept"]).collect();
+        assert_eq!(accepted, [&json!(true), &json!(false)]);
+        let sent = mock.bidi().commands_named("browsingContext.navigate");
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].params["url"], "about:blank");
+        ts::stop(&handler).await;
+    }
+
     /// #293 (Firefox): a history move a `beforeunload` held commits
     /// without `browsingContext.navigationCommitted` (nor `load`) once the
     /// dialog is accepted: the move is seen in the tab's URL instead, and
@@ -3373,6 +3459,8 @@ mod tests {
             "{}",
             ts::text(&reply)
         );
+        // And the tab is listed there
+        assert_eq!(read(&session.tabs).tabs["tab-1"].url, "http://a/first");
         ts::stop(&handler).await;
     }
 

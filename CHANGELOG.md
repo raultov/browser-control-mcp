@@ -12,6 +12,19 @@ from a copy of its code: entries describe the differences from that release.
 
 ### Fixed
 
+- `--local` (#360): on both browsers `handle_dialog` accepting the
+  `beforeunload` that held a `navigate`, a `reload` or a history move left
+  the tab on the page it reached, though not local (after a redirect, or on
+  a history entry). The accept now checks where the tab ends, as those
+  calls do: it fails naming the origin and the tab goes back to
+  about:blank, any dialog or pause of that page closed first. It waits up
+  to 30 s for the move (5 s without `--local`): a redirect answered after
+  5 s was followed unchecked too. `leave_matrix.py` adds 23 cells with
+  `--local` (1.14.0 failed 22 on each browser).
+- `handle_dialog`: on Firefox, accepting a `beforeunload` could name
+  about:blank as the page reached, when the move was to another site, and
+  after a history move `list_tabs` went on giving the page left. Both found
+  by `leave_matrix.py`.
 - `capture_screenshot` (#362): on Chrome a `jpeg` or `webp` capture without
   `quality` was encoded at Chrome's own default, 80, not the 100 its schema
   gives (Firefox's default). It is now asked for.
@@ -49,8 +62,8 @@ from a copy of its code: entries describe the differences from that release.
   `dialog_matrix.py` adds 6 chains (1.14.0 failed all on Firefox).
 - `wait_for` (#365): on both browsers, with a `selector` in a frame of
   another origin (`f1e5`), `url`, `text` and `text_gone` were checked in
-  that frame too, and the reply gave its URL. They are the page's again,
-  and only the selector is looked for in the frame. `wait_text_matrix.py`
+  that frame too, and the reply gave its URL. They are now the page's, and
+  only the selector is looked for in the frame. `wait_text_matrix.py`
   adds 18 cells (1.14.0 failed them all on each browser).
 
 ## [1.14.0] - 2026-12-20

@@ -649,24 +649,39 @@ async fn paused_while_loading(
     if on.local {
         let landed = super::page::landed(on.tab).await;
         if crate::handler::navigation::left_local(on.local, &landed) {
-            let blanked = blank_unpaused(session, on).await;
-            return crate::handler::navigation::left_local_error(&landed, blanked);
+            return sent_back(session, on, &landed).await;
         }
     }
     BackendError::InvalidArgument(paused.during(call))
 }
 
-/// How many times [`blank_unpaused`] tries: the page can pause again (a
-/// second `debugger;`) once resumed, before about:blank replaces it.
+/// The `--local` error for tab `on`, which ended on `landed`, an address
+/// that is not local, once it was sent back to about:blank.
+pub(crate) async fn sent_back(
+    session: &FirefoxSession,
+    on: Replacing<'_>,
+    landed: &str,
+) -> BackendError {
+    let blanked = blank_unblocked(session, on).await;
+    crate::handler::navigation::left_local_error(landed, blanked)
+}
+
+/// How many times [`blank_unblocked`] tries: the page can pause again (a
+/// second `debugger;`) or open another dialog once let go, before
+/// about:blank replaces it.
 const BLANK_TRIES: usize = 3;
 
-/// Sends tab `on`, whose page paused, to about:blank: each try first
-/// resumes the pause (the page would hold the navigation), and a pause
-/// during the navigation ends that try. Whether it got there.
-async fn blank_unpaused(session: &FirefoxSession, on: Replacing<'_>) -> bool {
+/// Sends tab `on`, whose page may be paused or show a dialog, to
+/// about:blank: each try first resumes the pause and dismisses the dialog
+/// (either would hold the navigation), and one that comes during the
+/// navigation ends that try. Whether it got there.
+async fn blank_unblocked(session: &FirefoxSession, on: Replacing<'_>) -> bool {
+    use super::page;
     for _ in 0..BLANK_TRIES {
         resume_pause(session, on.id).await;
-        if let Ok(blanked) = race_pause(session, on.id, super::page::blank(on.tab)).await {
+        page::dismiss_prompt(on.tab).await;
+        let blanking = page::unless_prompt(on.tab, "navigate", page::blank(on.tab));
+        if let Ok(Ok(blanked)) = race_pause(session, on.id, blanking).await {
             return blanked;
         }
     }

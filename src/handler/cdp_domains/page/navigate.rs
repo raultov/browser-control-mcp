@@ -244,14 +244,20 @@ pub(crate) async fn stay_local(
 /// it: the tab is sent back to about:blank, as when it loads
 /// ([`stay_local`]), and the error is the `--local` one, never the dialog's
 /// text or the pause, so no later tool reads the page (#117:
-/// `handle_dialog` let it finish loading; #124: `resume` did).
+/// `handle_dialog` let it finish loading; #124: `resume` did). A
+/// `beforeunload` is the dialog of the page being left: the tab is still on
+/// it, though Chrome's history already gives the entry it goes to, and
+/// accepting it checks where the tab ends (#360).
 pub(crate) async fn interrupted(
     target: &CdpTarget,
     local: bool,
     stopped: &Interruption,
     call: &str,
 ) -> CallToolError {
-    let blocked = matches!(stopped, Interruption::Dialog(_) | Interruption::Paused(_));
+    let blocked = match stopped {
+        Interruption::Dialog(dialog) => dialog.kind != "beforeunload",
+        other => matches!(other, Interruption::Paused(_)),
+    };
     if local
         && blocked
         && let Some(landed) = committed_url(target).await
@@ -1401,6 +1407,33 @@ pub(crate) mod tests {
         let sent = mock.commands_named("Page.navigate");
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0].params["url"], "about:blank");
+    }
+
+    /// #360 (Chrome): with --local, the `beforeunload` of the page being
+    /// left fails the call naming the dialog, though Chrome's history then
+    /// gives the remote entry it goes to: the tab is still on its local
+    /// page, which is neither blanked nor its dialog dismissed (accepting
+    /// it checks where the tab ends).
+    #[tokio::test]
+    async fn local_mode_keeps_the_dialog_of_the_page_being_left() {
+        // Given a --local Chrome whose history gives a remote pending entry
+        let mock = spawn_recording_mock().await;
+        committed_url(mock, "http://127.0.0.2:8/r.html");
+        let handler = mock_handler(mock.http_port);
+        let session = handler.session(None).await.unwrap();
+        let target = session.target(None).await.unwrap();
+        let before = mock.commands_named("Page.navigate").len();
+        // When a beforeunload stops the move
+        let leave = json!({"type": "beforeunload", "message": ""});
+        let leave = crate::handler::dialogs::OpenDialog::from_chrome(&leave);
+        let error = interrupted(&target, true, &Interruption::Dialog(leave), "navigate").await;
+        // Then the error names the dialog, and nothing was sent to the page
+        assert!(error.to_string().contains("beforeunload dialog"), "{error}");
+        assert_eq!(mock.commands_named("Page.navigate").len(), before);
+        assert!(
+            mock.commands_named("Page.handleJavaScriptDialog")
+                .is_empty()
+        );
     }
 
     /// A --local Chrome whose navigation commits `landed`, where the page

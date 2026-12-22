@@ -571,7 +571,9 @@ own link, form, `location.href` or `history.back()`, must stop at the
 dialog, its reply naming it (Chrome 158 was seen opening the dialog of a
 click's `history.back()` after the click answered; not since 1.7.0, in 48
 tries), and `handle_dialog` accepting it must name the URL the tab
-reached, and `contrast_matrix.py`: `audit_page` must name as a text's
+reached, which `list_tabs` must give; and with `--local` one that ends on
+an address that is not local (23 cells, #360; 1.14.0 failed 22 on each
+browser) must fail naming it, the tab back on about:blank, and `contrast_matrix.py`: `audit_page` must name as a text's
 background the colour of the layer painted under it, wherever that layer
 is (an ancestor, a sibling, the shadow root the text is slotted into, a
 nested one, the host, the light tree or an outer shadow root under text
@@ -625,6 +627,24 @@ when none is known to be open. #363: on Firefox the next dialog was
 forgotten as the last closed, when its event was read before the answer to
 `handle_dialog`, and the next call closed it saying `"dialog": null`; a call
 sent at once was told that no dialog was open.
+
+Accepting a `beforeunload` completes a move whose call already ended, with
+the dialog as its error. With `--local` the accept checks where the tab
+ends, as `navigate` and `reload` do, whoever started the move (a call, or
+the page's own link): on an address that is not local it fails naming it
+and the tab goes back to about:blank, a dialog or a pause of that page
+closed first. It waits for the move as long as `navigate` waits for a page
+(30 s, not 5 s), as a server that is slow to redirect ends it later; a
+move that takes longer still is not checked. #360: the accept named the
+remote page and left the tab on it. While the dialog is open the tab is
+still on the page being left, though Chrome's history already gives the
+entry it goes to (a move back to a remote entry was refused by that,
+leaving the dialog open), and Firefox shows about:blank for a moment as a
+move to another site changes the tab's process: about:blank counts as the
+page reached once it lasts 2 s. `leave_matrix.py`: 23 cells with `--local`
+on Chrome 158 and Firefox 162 (five ways to end remote, on a page that
+opens dialogs at once, late or in a burst, or pauses; a server that takes
+6 s; and two that end local).
 
 A call that fails because the browser did not answer a command in time
 (`Command <method> timed out after 10s`, on either protocol) adds what

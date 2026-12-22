@@ -1,3 +1,4 @@
+use super::navigate::stay_local;
 use crate::handler::McpHandler;
 use crate::handler::dialogs::{self, NO_DIALOG};
 use rust_mcp_sdk::{
@@ -50,11 +51,14 @@ impl HandleDialogTool {
             Ok(_) if dialogs::leaving(args.accept, dialog.as_ref()) => {
                 // Chrome answers before the navigation commits; a navigation
                 // started meanwhile would meet the dialog again (ISSUE-76).
-                let reached = dialogs::left_to(events, main_frame_url).await;
-                Ok(dialogs::handled_leaving(
-                    dialog.as_ref(),
-                    reached.as_deref(),
-                ))
+                let local = handler.flags.local;
+                let wait = dialogs::leave_wait(local);
+                let reached = dialogs::left_to(events, main_frame_url, wait).await;
+                let reached = reached.as_deref();
+                // The call the dialog held (`navigate`, `reload`) ended
+                // without checking where the tab does (#360).
+                stay_local(&target, local, reached.unwrap_or_default()).await?;
+                Ok(dialogs::handled_leaving(dialog.as_ref(), reached, wait))
             }
             Ok(_) => Ok(dialogs::handled(args.accept, dialog.as_ref())),
             Err(cdp_browser_lite::CdpError::ProtocolError { message, .. })
@@ -154,6 +158,47 @@ mod tests {
             text.ends_with("The tab navigated to http://a/next."),
             "{text}"
         );
+    }
+
+    /// #360 (Chrome): with --local, accepting the `beforeunload` that held a
+    /// navigation fails when the tab ends on an address that is not local
+    /// (a redirect's target), as `navigate` does, and the tab is sent back
+    /// to about:blank; one that ends on a local address succeeds.
+    #[tokio::test]
+    async fn local_mode_refuses_an_accept_that_ends_remote() {
+        use crate::handler::cdp_domains::tests::fire_events_after;
+        for (landed, remote) in [
+            ("http://127.0.0.2:8/r.html", true),
+            ("http://127.0.0.1:8/next.html", false),
+        ] {
+            // Given a --local Chrome whose page asks before it unloads
+            let mock = spawn_recording_mock().await;
+            mock.respond_with("Page.navigate", |_| json!({"frameId": "F"}));
+            let mut handler = mock_handler(mock.http_port);
+            handler.flags.local = true;
+            let session = handler.session(None).await.unwrap();
+            session.target(None).await.unwrap();
+            let leave = json!({"type": "beforeunload", "message": ""});
+            session.dialog_state.lock().await.open = Some(dialogs::OpenDialog::from_chrome(&leave));
+            let committed = json!({"frame": {"id": "F", "url": landed}});
+            let committed = vec![("Page.frameNavigated", committed)];
+            fire_events_after(mock, "Page.handleJavaScriptDialog", committed);
+            // When it is accepted
+            let accept = call("handle_dialog", json!({"accept": true}));
+            let reply = HandleDialogTool::handle(accept, &handler).await;
+            // Then a remote end is the --local error, the tab on about:blank
+            let sent = mock.commands_named("Page.navigate");
+            let blanked = sent.iter().any(|c| c.params["url"] == "about:blank");
+            assert_eq!(blanked, remote, "{landed}");
+            match reply {
+                Ok(reply) => assert!(!remote, "{}", reply_text(&reply)),
+                Err(error) => {
+                    let error = error.to_string();
+                    assert!(remote && error.contains("--local"), "{error}");
+                    assert!(error.ends_with("(http://127.0.0.2:8)"), "{error}");
+                }
+            }
+        }
     }
 
     /// AUD-EV-05: while a dialog is open, page tools fail at once naming it

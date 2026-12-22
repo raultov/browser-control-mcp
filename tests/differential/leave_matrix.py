@@ -8,9 +8,19 @@ cell leaves an armed page another way (navigate to a URL, reload, a
 history move back or forward, and the page's own link, form, assignment to
 `location.href` and `history.back()`): the move must stop at the dialog,
 its reply saying so, and accepting it must name the URL the tab reached,
-the one it then shows. (Chrome 158 was seen opening the dialog of a
+the one it then shows and list_tabs gives. (Chrome 158 was seen opening the dialog of a
 click's `history.back()` after the click answered; since 1.7.0 the reply
 names it in every try, on both browsers, and the cell asks it to.)
+
+With `--local` the accept lets the tab go where the call the dialog held
+would not have left it: a navigation that ends on an address that is not
+local, after a redirect or on a history entry, fails and leaves the tab on
+about:blank, and handle_dialog ended it there without a check (#360). Here
+each way that can end remote is held by the dialog, on a page that loads
+at once, late, or that opens dialogs or pauses as it loads: the accept must
+fail naming `--local` and the address, the tab end on about:blank and stay
+there; one that ends local must succeed. (The remote pages are the
+browser's own answers, `mock_route`: nothing leaves the machine.)
 
 Usage (from the repository root):
     python3 -I tests/differential/leave_matrix.py [--browser chrome|firefox]
@@ -24,6 +34,7 @@ import os
 import re
 import sys
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -39,7 +50,7 @@ LEAVING = ("<!doctype html><title>leaving</title>"
            "<a id=link href=/second.html>link</a>"
            "<form id=form action=/second.html><input name=q value=x><button id=submit>submit</button></form>"
            "<button id=back onclick=\"history.back()\">back</button>"
-           "<button id=go onclick=\"location.href = '/second.html?js'\">go</button>")
+           "<button id=go onclick=\"location.href = location.search.slice(1) || '/second.html?js'\">go</button>")
 
 PAGES = {
     "/first.html": "<!doctype html><title>first</title>first",
@@ -66,9 +77,36 @@ CELLS = {
                           "/first.html"),
 }
 
+REMOTE = "http://remote.test"
+# Each remote page, and what it does as it loads.
+REMOTE_PAGES = {
+    "plain": "<title>remote</title><p>REMOTE</p>",
+    "alert": "<script>alert('one')</script><p>REMOTE</p>",
+    "alerts": "<script>for (let i = 0; i < 4; i++) alert('burst ' + i)</script><p>REMOTE</p>",
+    "late-alert": "<script>setTimeout(() => alert('late'), 30)</script><p>REMOTE</p>",
+    "pause": "<script>debugger; document.title = 'resumed'</script><p>REMOTE</p>",
+}
+# Each way to leave under --local: the calls before the page is armed, the
+# page left, the call that leaves it, and whether it ends remote. The local
+# server redirects /hop/<page>, and /once/<page> from its second request on.
+LOCAL_CELLS = {
+    "navigate-redirected": ([], "/leaving.html", ("navigate", {"url": "{base}/hop/{page}"}), True),
+    "navigate-redirected-late": ([], "/leaving.html", ("navigate", {"url": "{base}/slow-hop/{page}"}), True),
+    "reload-redirected": ([], "/once/{page}", ("reload", {}), True),
+    "history-back-remote": ([("evaluate_js", {"expression": "location.href = '%s/{page}'; 1" % REMOTE})],
+                            "/leaving.html", ("navigate", {"history": "back"}), True),
+    "page-link-redirected": ([], "/leaving.html?{base}/hop/{page}", ("click_element", {"selector": "#go"}), True),
+    "navigate-local": ([], "/leaving.html", ("navigate", {"url": "{base}/second.html"}), False),
+    "navigate-local-late": ([], "/leaving.html", ("navigate", {"url": "{base}/slow.html"}), False),
+}
+# Longer than handle_dialog waits without --local.
+SLOW_S = 6
+
 
 def serve():
     """The pages on 127.0.0.1 and a free port."""
+    seen = {}
+
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
@@ -76,7 +114,19 @@ def serve():
             pass
 
         def do_GET(self):
-            body = PAGES.get(self.path.split("?")[0])
+            path = self.path.split("?")[0]
+            _, way, page = (path.split("/") + ["", ""])[:3]
+            if way.startswith("slow"):
+                time.sleep(SLOW_S)
+            asked = seen.setdefault(path, 0)
+            seen[path] += 1
+            if way in ("hop", "slow-hop") or way == "once" and asked:
+                self.send_response(302)
+                self.send_header("Location", "%s/%s" % (REMOTE, page))
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            body = LEAVING if way == "once" else PAGES.get(path.replace("/slow.html", "/second.html"))
             data = (body or "").encode()
             self.send_response(200 if body else 404)
             self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -89,6 +139,11 @@ def serve():
     return httpd
 
 
+def body_of(reply):
+    """The JSON of a reply, after its first line if any."""
+    return json.loads(reply.text[reply.text.index("{"):])
+
+
 def call(server, tool, args, tab):
     reply = server.call(tool, dict(args, tab_id=tab))
     if reply.is_error and tool != "navigate" and tool != "reload":
@@ -97,12 +152,13 @@ def call(server, tool, args, tab):
 
 
 def run(server, base, cell):
-    """What the accept named and where the tab is, for `cell`."""
+    """What the accept named, where the tab is and where list_tabs says it
+    is, for `cell`."""
     pages, before, (tool, args), _ = CELLS[cell]
     opened = server.call("open_tab", {"url": base + pages[0]})
     if opened.is_error:
         raise RuntimeError("open_tab: " + opened.short(160))
-    tab = json.loads(opened.text[opened.text.index("{"):])["tab_id"]
+    tab = body_of(opened)["tab_id"]
     try:
         for page in pages[1:]:
             call(server, "navigate", {"url": base + page}, tab)
@@ -116,7 +172,50 @@ def run(server, base, cell):
         accepted = call(server, "handle_dialog", {"accept": True}, tab)
         named = re.search(r"The tab navigated to (\S+)\.(?:\n|$)", accepted.text)
         where = json.loads(call(server, "evaluate_js", {"expression": "location.href"}, tab).text)["value"]
-        return (named.group(1) if named else accepted.short(120)), where
+        listed = next(t["url"] for t in body_of(server.call("list_tabs", {}))["tabs"] if t["tab_id"] == tab)
+        return (named.group(1) if named else accepted.short(120)), where, listed
+    finally:
+        server.call("close_tab", {"tab_id": tab})
+
+
+def run_local(server, base, cell, page):
+    """What is wrong with `cell` under --local, its remote page `page`."""
+    before, start, (tool, args), remote = LOCAL_CELLS[cell]
+
+    def filled(value):
+        return json.loads(json.dumps(value).replace("{base}", base).replace("{page}", page))
+
+    tab = body_of(server.call("open_tab", {"url": base + "/first.html"}))["tab_id"]
+    try:
+        # A tab's routes are its own; a breakpoint keeps the page's own
+        # `debugger;` from being resumed at once.
+        for name, body in REMOTE_PAGES.items():
+            server.call("mock_route", {"tab_id": tab, "url_pattern": "%s/%s" % (REMOTE, name),
+                                       "body": "<!doctype html>" + body, "content_type": "text/html"})
+        if page == "pause":
+            server.call("set_breakpoint", {"tab_id": tab, "url": base + "/none.js", "line_number": 0})
+        for step, step_args in before:
+            server.call(step, dict(filled(step_args), tab_id=tab))
+            time.sleep(1)
+            while not server.call("handle_dialog", {"tab_id": tab, "accept": True}).is_error:
+                pass
+            server.call("resume", {"tab_id": tab})
+        server.call("navigate", {"tab_id": tab, "url": base + filled(start)})
+        call(server, "click_element", {"selector": "#arm"}, tab)
+        left = server.call(tool, dict(filled(args), tab_id=tab), timeout=60)
+        if "beforeunload" not in left.text:
+            raise RuntimeError("%s did not stop at the dialog: %s" % (tool, left.short(160)))
+        accepted = server.call("handle_dialog", {"tab_id": tab, "accept": True}, timeout=60)
+        time.sleep(0.5)
+        listed = body_of(server.call("list_tabs", {}))["tabs"]
+        where = next(t["url"] for t in listed if t["tab_id"] == tab)
+        href = server.call("evaluate_js", {"tab_id": tab, "expression": "location.href"}).short(120)
+        if remote:
+            ok = (accepted.is_error and "--local" in accepted.text and REMOTE in accepted.text
+                  and "sent back to about:blank" in accepted.text and where == "about:blank" and "about:blank" in href)
+        else:
+            ok = not accepted.is_error and where in accepted.text and where.startswith(base)
+        return "" if ok else "handle_dialog: %s; at %s; location %s" % (accepted.short(900)[-330:], where, href)
     finally:
         server.call("close_tab", {"tab_id": tab})
 
@@ -141,13 +240,26 @@ def main():
             count += 1
             wanted = base + path
             try:
-                named, where = run(server, base, name)
-                ok = named == wanted and where == wanted
-                detail = "named %s, at %s, wanted %s" % (named, where, wanted)
+                named, where, listed = run(server, base, name)
+                ok = named == where == listed == wanted
+                detail = "named %s, at %s, listed at %s, wanted %s" % (named, where, listed, wanted)
             except Exception as error:  # a cell that cannot run is a failure
                 ok, detail = False, str(error)[:220]
             failures += not ok
             print("%s %-20s %s" % ("PASS" if ok else "FAIL", name, "" if ok else detail), flush=True)
+        server.close()
+        server = Server(command + ["--local", "--tool-groups", "network,debug"], timeout=120)
+        for cell, (_, _, _, remote) in LOCAL_CELLS.items():
+            for page in REMOTE_PAGES if remote else ["plain"]:
+                if args.only and args.only not in (cell, "local") or "late" in cell and page != "plain":
+                    continue
+                count += 1
+                try:
+                    wrong = run_local(server, base, cell, page)
+                except Exception as error:  # a cell that cannot run is a failure
+                    wrong = str(error)[:220]
+                failures += bool(wrong)
+                print("%s --local %-36s %s" % ("FAIL" if wrong else "PASS", cell + ":" + page, wrong), flush=True)
     finally:
         server.close()
         httpd.shutdown()
