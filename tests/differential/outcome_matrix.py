@@ -175,18 +175,18 @@ class KeepAlive(BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
-        number = self.path.split("?", 1)[-1]
-        if not number.isdecimal():
-            number = "0"
+        # A number, so nothing of the request reaches a header as text.
+        asked = self.path.split("?", 1)[-1]
+        number = int(asked) if asked.isdecimal() else 0
         if self.path.startswith("/a?"):
             self.send_response(302)
-            self.send_header("Location", "/b?" + number)
+            self.send_header("Location", "/b?%d" % number)
             self.send_header("X-Hop", "302")
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
         page = self.path.startswith("/p.html?")
-        body = ("<script>fetch('/a?%s')</script>" % number).encode() if page else b"end"
+        body = ("<script>fetch('/a?%d')</script>" % number).encode() if page else b"end"
         self.send_response(200)
         self.send_header("Content-Type", "text/html" if page else "text/plain")
         self.send_header("Content-Length", str(len(body)))

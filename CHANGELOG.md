@@ -65,6 +65,9 @@ from a copy of its code: entries describe the differences from that release.
   that frame too, and the reply gave its URL. They are now the page's, and
   only the selector is looked for in the frame. `wait_text_matrix.py`
   adds 18 cells (1.14.0 failed them all on each browser).
+- The test server of `outcome_matrix.py` builds its `Location` header from
+  a number, not from text of the request (code scanning alert 12). Not in
+  the published binary: the text was checked to be digits.
 
 ## [1.14.0] - 2026-12-20
 

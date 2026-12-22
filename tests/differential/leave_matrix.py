@@ -86,6 +86,8 @@ REMOTE_PAGES = {
     "late-alert": "<script>setTimeout(() => alert('late'), 30)</script><p>REMOTE</p>",
     "pause": "<script>debugger; document.title = 'resumed'</script><p>REMOTE</p>",
 }
+# Where the local server redirects to: looked up, never built from a request.
+REMOTE_URLS = {name: "%s/%s" % (REMOTE, name) for name in REMOTE_PAGES}
 # Each way to leave under --local: the calls before the page is armed, the
 # page left, the call that leaves it, and whether it ends remote. The local
 # server redirects /hop/<page>, and /once/<page> from its second request on.
@@ -122,7 +124,7 @@ def serve():
             seen[path] += 1
             if way in ("hop", "slow-hop") or way == "once" and asked:
                 self.send_response(302)
-                self.send_header("Location", "%s/%s" % (REMOTE, page))
+                self.send_header("Location", REMOTE_URLS.get(page, REMOTE))
                 self.send_header("Content-Length", "0")
                 self.end_headers()
                 return
