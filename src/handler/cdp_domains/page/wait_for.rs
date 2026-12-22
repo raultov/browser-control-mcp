@@ -1,5 +1,6 @@
 use crate::handler::McpHandler;
 use crate::handler::cdp_domains::cdp_target::CdpTarget;
+use crate::handler::cdp_domains::frame_scope::enter_frame;
 use rust_mcp_sdk::{
     macros,
     schema::{CallToolError, CallToolRequestParams, CallToolResult},
@@ -91,6 +92,36 @@ pub(crate) enum CheckError {
 /// One condition: its key in the check's outcome and how to name it.
 type Condition = (&'static str, String);
 
+/// The JavaScript of one check, by where it runs: the texts and the URL are
+/// the page's, the selector's element is in the document its frame prefix
+/// names (#365: with a `selector` in a frame of another origin the whole
+/// check ran there, and `url` and `text` were the frame's).
+pub(crate) struct Checks {
+    /// In the tab's page.
+    pub(crate) page: String,
+    /// In the frame of another origin the selector is inside, if any: its
+    /// number, and the check of the selector alone.
+    pub(crate) frame: Option<(usize, String)>,
+}
+
+/// One outcome from the check of the page and, when the selector is in a
+/// frame of another origin, the selector's state from the frame's check.
+pub(crate) async fn checked<F: Future<Output = Result<Value, CheckError>>>(
+    page: F,
+    frame: Option<F>,
+) -> Result<Value, CheckError> {
+    let mut outcome = page.await?;
+    if let Some(frame) = frame {
+        let inside = frame.await?;
+        for key in ["selector", "matches"] {
+            if let Some(value) = inside.get(key) {
+                outcome[key] = value.clone();
+            }
+        }
+    }
+    Ok(outcome)
+}
+
 impl WaitForTool {
     /// The conditions asked for, or why the arguments make no sense.
     fn conditions(&self) -> Result<Vec<Condition>, CallToolError> {
@@ -142,18 +173,37 @@ impl WaitForTool {
         Ok(())
     }
 
-    /// The JavaScript of one check (shared by every browser).
-    pub(crate) fn expression(&self) -> String {
-        crate::util::js::wait_check(&crate::util::js::WaitConditions {
+    /// The JavaScript of one check (shared by every browser), or why the
+    /// selector names no element (a frame alone).
+    pub(crate) fn checks(&self) -> Result<Checks, CallToolError> {
+        use crate::util::js::{WaitConditions, wait_check};
+        let selector = self.selector.as_deref();
+        let inside = selector.and_then(crate::handler::frames::in_frame);
+        if let (Some(inside), Some(selector)) = (&inside, selector) {
+            inside.element(selector)?;
+        }
+        let state = self.state.unwrap_or_default().name();
+        let page = WaitConditions {
             text: self.text.as_deref(),
             text_gone: self.text_gone.as_deref(),
-            selector: self.selector.as_deref(),
-            state: self.state.unwrap_or_default().name(),
+            selector: selector.filter(|_| inside.is_none()),
+            state,
             url: self.url.as_deref(),
+        };
+        let frame = WaitConditions {
+            text: None,
+            text_gone: None,
+            selector,
+            state,
+            url: None,
+        };
+        Ok(Checks {
+            page: wait_check(&page),
+            frame: inside.map(|inside| (inside.frame, wait_check(&frame))),
         })
     }
 
-    /// Runs `check` (one evaluation of [`Self::expression`]) every [`POLL`]
+    /// Runs `check` (one run of [`Self::checks`]) every [`POLL`]
     /// until the conditions hold (the reply) or the timeout passes (an
     /// error naming what is still missing).
     pub(crate) async fn poll<F: Future<Output = Result<Value, CheckError>>>(
@@ -190,15 +240,20 @@ impl WaitForTool {
     ) -> Result<CallToolResult, CallToolError> {
         let args: WaitForTool = crate::handler::parse_args(params)?;
         args.check_arguments()?;
-        let target = crate::handler::resolve_target_at(
-            handler,
-            args.instance_id.clone(),
-            args.tab_id.clone(),
-            args.selector.as_deref(),
-        )
-        .await?;
-        let expression = args.expression();
-        let waiting = args.poll(|| check(&target, &expression));
+        let checks = args.checks()?;
+        let session = handler.session(args.instance_id.clone()).await?;
+        let target = session.target(args.tab_id.clone()).await?;
+        let framed = match &checks.frame {
+            Some((number, expression)) => {
+                let frame = enter_frame(target.clone(), &session.frames, *number).await?;
+                Some((frame, expression))
+            }
+            None => None,
+        };
+        let waiting = args.poll(|| {
+            let frame = framed.as_ref().map(|(frame, e)| check(frame, e));
+            checked(check(&target, &checks.page), frame)
+        });
         target
             .race_interruptions("wait_for", waiting)
             .await
@@ -364,6 +419,49 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("give it as 'text_gone'"), "{error}");
+    }
+
+    /// #365: with a selector in a frame of another origin only its state is
+    /// checked in the frame: the texts and the URL are the page's, and so
+    /// is the URL the reply gives.
+    #[tokio::test]
+    async fn a_framed_selector_leaves_the_text_and_url_to_the_page() {
+        let literals = |text: &str, selector: &str, url: &str| {
+            format!(
+                "const text = {text}, gone = null, selector = {selector}, state = \"visible\", url = {url};"
+            )
+        };
+        // Given a selector in frame 1, a text and a URL
+        let framed = tool(json!({"selector": "f1e5", "text": "Top", "url": "/top"}));
+        // Then the page is asked for the last two, and frame 1 for the first
+        let checks = framed.checks().unwrap();
+        let in_page = literals("\"Top\"", "null", "\"/top\"");
+        assert!(checks.page.contains(&in_page), "{}", checks.page);
+        let (number, frame) = checks.frame.unwrap();
+        assert_eq!(number, 1);
+        let in_frame = literals("null", "\"f1e5\"", "null");
+        assert!(frame.contains(&in_frame), "{frame}");
+        // And the outcome is the page's with the frame's selector
+        let page = json!({"href": "http://a/top", "text": true, "url": true});
+        let inside = json!({"href": "http://b/child", "selector": false, "matches": 2});
+        let outcome = checked(
+            std::future::ready(Ok(page)),
+            Some(std::future::ready(Ok(inside))),
+        );
+        assert_eq!(
+            outcome.await.ok(),
+            Some(
+                json!({"href": "http://a/top", "text": true, "url": true, "selector": false, "matches": 2})
+            )
+        );
+        // And a selector of the page is checked with the rest, in one check
+        let plain = tool(json!({"selector": "#a", "text": "Top"})).checks();
+        let plain = plain.unwrap();
+        assert!(plain.frame.is_none());
+        let whole = literals("\"Top\"", "\"#a\"", "null");
+        assert!(plain.page.contains(&whole), "{}", plain.page);
+        // And a frame alone names no element
+        assert!(tool(json!({"selector": "f1"})).checks().is_err());
     }
 
     /// ISSUE-2: the conditions appear after a few checks: the reply says

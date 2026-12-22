@@ -48,6 +48,7 @@ server only when a sentence of the README is broken too (see the README's
 ## wait_for
 
 - waits (checking every 100 ms, at most 30 s) until a visible text appears or is gone (the text of the page, of its open shadow roots, a text node of a root included, and of its same-origin iframes; the text of a hidden element is not; `wait_text_matrix.py`: 10 places, on both browsers), a selector is `visible` / `hidden` / `attached` / `detached`, or the URL contains a text
+- the text and the URL are the page's whatever the `selector`: only a selector inside a frame of another origin (`f1e5`, `f1 >>> css`) is looked for in that frame (#365: the whole check ran there, so the tab's text and URL timed out, and the frame's, which `text` does not cover, were taken for them). `wait_text_matrix.py`: 9 combinations, in a frame of another port and of another host, by ref and by CSS, on Chrome 158 and Firefox 162; 1.14.0 failed all on both
 - a dialog or debugger pause ends the wait at once, as does the tab closing (on Firefox also the instance closing)
 - a `selector` is checked by its first match, as the input tools act on it: a timeout on one that matches several elements, the first without a visible box, says so, and `state` given with a `text` and no `selector` points to `text_gone` (both measured on both browsers)
 
@@ -397,7 +398,9 @@ on Chrome, 4 of 15, #357), and
 open shadow root, as a text node of a root, of a nested root, of a root
 in a same-origin iframe, slotted, or in an iframe must be seen by
 `wait_for`, and one hidden in the page, in a hidden host or in a hidden
-element of a root must not be, and
+element of a root must not be, and a text or a URL given with a selector
+in a frame of another origin must be the page's, not the frame's (18
+cells; 1.14.0 failed them all on each browser, #365), and
 `route_type_matrix.py`: a `mock_route` narrowed to a kind of request
 (`Image`, `Script`, `Fetch` or `XHR`) must fail the loads of that kind
 alone, counting each, let another kind fall through to an older route,

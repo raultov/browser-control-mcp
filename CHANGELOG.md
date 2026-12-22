@@ -47,6 +47,11 @@ from a copy of its code: entries describe the differences from that release.
   it), and a call sent at once answered that no dialog was open. The next
   dialog is now kept, on both browsers, and waited for up to 200 ms.
   `dialog_matrix.py` adds 6 chains (1.14.0 failed all on Firefox).
+- `wait_for` (#365): on both browsers, with a `selector` in a frame of
+  another origin (`f1e5`), `url`, `text` and `text_gone` were checked in
+  that frame too, and the reply gave its URL. They are the page's again,
+  and only the selector is looked for in the frame. `wait_text_matrix.py`
+  adds 18 cells (1.14.0 failed them all on each browser).
 
 ## [1.14.0] - 2026-12-20
 

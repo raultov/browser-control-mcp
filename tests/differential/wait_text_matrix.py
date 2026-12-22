@@ -7,6 +7,13 @@ element) never seen: the wait timed out on a text the page showed. Here
 each place a shown text can be must be seen at once, and a text the page
 hides must not be (`text` times out, `text_gone` holds).
 
+The text and the URL are the page's whatever the `selector`: with one in a
+frame of another origin (`f1e1`) the whole check ran in that frame, so the
+tab's URL and text timed out and the frame's were taken for them (#365).
+Here a selector in a frame of another origin, on another port (the same
+site, so Chrome keeps it in the page's process) and on another host, is
+waited for with each other condition, of the page and of the frame.
+
 Usage (from the repository root):
     python3 -I tests/differential/wait_text_matrix.py [--browser chrome|firefox]
         [--bin target/debug/browser-control-mcp] [--only cell]
@@ -15,8 +22,10 @@ Exits 1 when a cell fails.
 
 import argparse
 import os
+import re
 import sys
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -50,6 +59,21 @@ CELLS = {
 }
 
 
+# Each cell with a selector in the frame: the conditions given with it, and
+# whether they hold (the frame's own text and URL are not the page's).
+FRAMED = {
+    "selector-alone": ({}, True),
+    "tab-url": ({"url": "/top-only"}, True),
+    "frame-url": ({"url": "/frame-only"}, False),
+    "tab-text": ({"text": "TOPMARK"}, True),
+    "frame-text": ({"text": "FRAMEMARK"}, False),
+    "tab-text-gone": ({"text_gone": "TOPMARK"}, False),
+    "frame-text-gone": ({"text_gone": "FRAMEMARK"}, True),
+    "all-of-the-tab": ({"text": "TOPMARK", "url": "/top-only", "text_gone": "FRAMEMARK"}, True),
+    "hidden-in-the-frame": ({"state": "hidden", "text": "TOPMARK"}, False),
+}
+
+
 def serve():
     """Each cell's page at /<cell>, on 127.0.0.1 and a free port."""
     class Handler(BaseHTTPRequestHandler):
@@ -57,7 +81,12 @@ def serve():
             pass
 
         def do_GET(self):
-            body = CELLS.get(self.path.strip("/"), ("", True))[0]
+            path, _, frame = self.path.partition("?")
+            body = CELLS.get(path.strip("/"), ("", True))[0]
+            if path == "/top-only":
+                body = "<p>TOPMARK</p><iframe src='%s/frame-only'></iframe>" % frame
+            if path == "/frame-only":
+                body = "<button id=b>Inner</button><p>FRAMEMARK</p>"
             page = ("<!doctype html><html><head><link rel=icon href=data:,></head><body>%s</body></html>"
                     % body).encode()
             self.send_response(200)
@@ -80,6 +109,27 @@ def run_cell(server, base, cell):
     return ok, "text: %s; text_gone: %s" % (seen.short(100), gone.short(100))
 
 
+def run_framed(server, url, cell):
+    conditions, holds = FRAMED[cell]
+    server.call("navigate", {"url": url})
+    ref = None
+    for _ in range(20):
+        ref = re.search(r'button "Inner" \[ref=(f\d+e\d+)\]', server.call("snapshot", {}).text)
+        if ref:
+            break
+        time.sleep(0.25)
+    if not ref:
+        return False, "snapshot gave no ref in the frame"
+    failed = []
+    frame = ref.group(1).split("e")[0]
+    for selector in (ref.group(1), frame + " >>> #b"):
+        reply = server.call("wait_for", dict({"selector": selector, "timeout_ms": 700}, **conditions))
+        # Either way the reply names the tab's URL, never the frame's.
+        if reply.is_error == holds or "/top-only?" not in reply.text:
+            failed.append("%s: %s" % (selector, reply.short(160)))
+    return not failed, "; ".join(failed)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--browser", default="chrome", choices=["chrome", "firefox"])
@@ -89,7 +139,7 @@ def main():
     args = parser.parse_args()
 
     command = [args.bin, "--browser", args.browser] + ([] if args.visible else ["--headless"])
-    httpd = serve()
+    httpd, other = serve(), serve()
     base = "http://127.0.0.1:%d" % httpd.server_port
     server = Server(command, timeout=120)
     failures = count = 0
@@ -104,9 +154,24 @@ def main():
                 ok, detail = False, str(error)[:220]
             failures += not ok
             print("%s %-26s %s" % ("PASS" if ok else "FAIL", cell, "" if ok else detail), flush=True)
+        port = httpd.server_port
+        for relation, origin in (("other-port", "http://127.0.0.1:%d" % other.server_port),
+                                 ("other-host", "http://localhost:%d" % port)):
+            for cell in FRAMED:
+                name = "framed-%s:%s" % (cell, relation)
+                if args.only and args.only not in (name, "framed"):
+                    continue
+                count += 1
+                try:
+                    ok, detail = run_framed(server, "%s/top-only?%s" % (base, origin), cell)
+                except Exception as error:  # a cell that cannot run is a failure
+                    ok, detail = False, str(error)[:220]
+                failures += not ok
+                print("%s %-38s %s" % ("PASS" if ok else "FAIL", name, "" if ok else detail), flush=True)
     finally:
         server.close()
         httpd.shutdown()
+        other.shutdown()
     print("Wait text matrix (%s): %d cells, %d failure(s)" % (args.browser, count, failures))
     return 1 if failures else 0
 

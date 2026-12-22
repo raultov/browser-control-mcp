@@ -31,7 +31,7 @@ use crate::handler::cdp_domains::page::emulate::EmulateTool;
 use crate::handler::cdp_domains::page::navigate::{Destination, HistoryStep, NavigateTool};
 use crate::handler::cdp_domains::page::save_pdf::{SavePdfTool, printed_pages};
 use crate::handler::cdp_domains::page::scroll::ScrollTool;
-use crate::handler::cdp_domains::page::wait_for::WaitForTool;
+use crate::handler::cdp_domains::page::wait_for::{WaitForTool, checked};
 use crate::handler::cdp_domains::runtime::evaluate_js::EvaluateJsTool;
 use crate::handler::cdp_domains::runtime::find_in_snapshot::FindInSnapshotTool;
 use crate::handler::cdp_domains::runtime::inspect_dom::InspectDomTool;
@@ -567,11 +567,25 @@ pub(crate) async fn wait_for(params: CallToolRequestParams, handler: &McpHandler
     let args: WaitForTool = parse_args(params)?;
     args.check_arguments()?;
     let ids = ids(&args.instance_id, &args.tab_id);
-    let (session, id, tab) = target_at(handler, &ids, args.selector.as_deref()).await?;
-    let expression = args.expression();
+    let expressions = args.checks()?;
+    let (session, id, tab) = target(handler, &ids).await?;
+    let framed = match &expressions.frame {
+        Some((number, expression)) => {
+            let frame = super::frames::enter_frame(tab.clone(), &session.frames, &id, *number);
+            Some((frame.await?.tab, expression))
+        }
+        None => None,
+    };
     // "no such frame" answers since the last check that answered.
     let gone = std::sync::atomic::AtomicU32::new(0);
-    let checks = args.poll(|| page::poll_snippet(&tab.tab, &expression, &gone));
+    let checks = args.poll(|| {
+        let frame = framed.as_ref();
+        let frame = frame.map(|(frame, e)| page::poll_snippet(frame, e, &gone));
+        checked(
+            page::poll_snippet(&tab.tab, &expressions.page, &gone),
+            frame,
+        )
+    });
     // Ends at once when Firefox destroys the tab (ISSUE-107), as on Chrome.
     let destroyed = page::destroyed(&tab.tab);
     let checks = async {
