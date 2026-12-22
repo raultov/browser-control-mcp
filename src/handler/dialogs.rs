@@ -6,6 +6,7 @@
 
 use serde_json::{Value, json};
 use std::future::Future;
+use tokio::sync::Mutex;
 use tokio_stream::{Stream, StreamExt};
 
 /// Longest part of a dialog's message quoted in an error.
@@ -113,6 +114,9 @@ pub(crate) struct OpenDialog {
 pub(crate) struct DialogState {
     /// The dialog open now, if any.
     pub(crate) open: Option<OpenDialog>,
+    /// How many dialogs the browser announced closed, so `handle_dialog`
+    /// tells the dialog it closed from the next one ([`Asked`]).
+    pub(crate) closings: u64,
     /// File choosers the page opened so far, so an action can tell the
     /// ones it opened (ISSUE-81).
     pub(crate) file_choosers: u64,
@@ -121,6 +125,60 @@ pub(crate) struct DialogState {
     /// Whether the page crashed (Chrome's `Inspector.targetCrashed`) and no
     /// page of the tab committed since (ISSUE-102).
     pub(crate) crashed: bool,
+}
+
+impl DialogState {
+    /// Keeps what the browser announced: a dialog opened, or (`None`) the
+    /// open one closed.
+    pub(crate) fn announced(&mut self, opened: Option<OpenDialog>) {
+        self.closings += u64::from(opened.is_none());
+        self.open = opened;
+    }
+}
+
+/// How long `handle_dialog` waits for the event of the dialog it is asked
+/// to close: the browser sent it before anything the agent saw of the
+/// dialog, but the task that keeps the tab's dialog may not have read it.
+const OPENING_WAIT: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// The dialog `handle_dialog` answers, as the tab's state held it before
+/// the answer was sent.
+#[derive(Debug)]
+pub(crate) struct Asked {
+    /// `None` when no dialog is known to be open.
+    pub(crate) dialog: Option<OpenDialog>,
+    closings: u64,
+}
+
+impl Asked {
+    /// Reads it from `state`, waiting [`OPENING_WAIT`] for one at most.
+    pub(crate) async fn read(state: &Mutex<DialogState>) -> Self {
+        let deadline = tokio::time::Instant::now() + OPENING_WAIT;
+        loop {
+            {
+                let state = state.lock().await;
+                if state.open.is_some() || tokio::time::Instant::now() >= deadline {
+                    return Self {
+                        dialog: state.open.clone(),
+                        closings: state.closings,
+                    };
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    /// Forgets the dialog in `state` once the browser answered: closed or
+    /// not, it is stale. Not when the browser announced it closed already:
+    /// the dialog open then is the next one, which the page's handler
+    /// opened at once (#363: it was forgotten, and the next call closed it
+    /// saying `"dialog": null`).
+    pub(crate) async fn forget(&self, state: &Mutex<DialogState>) {
+        let mut state = state.lock().await;
+        if state.closings == self.closings {
+            state.open = None;
+        }
+    }
 }
 
 impl OpenDialog {
@@ -272,6 +330,51 @@ mod tests {
             8
         };
         assert_eq!(unless_blocked(slow, ended, alert).await, Ok(8));
+    }
+
+    fn named(message: &str) -> Option<OpenDialog> {
+        let params = json!({"type": "alert", "message": message});
+        Some(OpenDialog::from_chrome(&params))
+    }
+
+    /// #363: a dialog the page opens as the one before it closes stays
+    /// known, whether its events are read before the answer or after, and
+    /// though both say the same; the one closed is forgotten.
+    #[tokio::test]
+    async fn the_next_dialog_of_a_chain_is_kept() {
+        let state = Mutex::new(DialogState::default());
+        // Given an open dialog, read by handle_dialog
+        state.lock().await.announced(named("same"));
+        let asked = Asked::read(&state).await;
+        assert_eq!(asked.dialog, named("same"));
+        // When the events of its closing and of the next come first
+        state.lock().await.announced(None);
+        state.lock().await.announced(named("same"));
+        asked.forget(&state).await;
+        // Then the next one is known
+        let asked = Asked::read(&state).await;
+        assert_eq!(asked.dialog, named("same"));
+        // And when they come after the answer, the closed one is forgotten
+        asked.forget(&state).await;
+        assert_eq!(state.lock().await.open, None);
+        state.lock().await.announced(None);
+        state.lock().await.announced(named("third"));
+        assert_eq!(Asked::read(&state).await.dialog, named("third"));
+    }
+
+    /// #363: a dialog whose event is not read yet is waited for a moment;
+    /// without one the wait ends.
+    #[tokio::test]
+    async fn a_dialog_about_to_be_read_is_waited_for() {
+        let state = Mutex::new(DialogState::default());
+        let reading = async {
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            state.lock().await.announced(named("late"));
+        };
+        let (asked, ()) = tokio::join!(Asked::read(&state), reading);
+        assert_eq!(asked.dialog, named("late"));
+        let none = Mutex::new(DialogState::default());
+        assert_eq!(Asked::read(&none).await.dialog, None);
     }
 
     /// Long messages are cut; a prompt's default answer is kept.

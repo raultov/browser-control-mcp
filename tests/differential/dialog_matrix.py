@@ -26,6 +26,12 @@ opens its dialog after the drag answered, and no reply can name a dialog
 that opens after it (1.7.0 did, as it waited 1 s for every action on a
 tab in the background). That cell is skipped, saying why.
 
+A handler that opens several dialogs, one as the last closes, must have
+handle_dialog name each as it closes it, with a call between or none, and
+though they say the same: on Firefox the next dialog was forgotten as the
+last closed, and closed later as `"dialog": null` (#363; it depends on
+which event is read first, so each chain runs several times).
+
 Usage (from the repository root):
     python3 -I tests/differential/dialog_matrix.py [--browser chrome|firefox]
         [--bin target/debug/browser-control-mcp] [--only cell]
@@ -65,7 +71,9 @@ body { margin: 0 } .c { position: absolute; width: 120px; height: 30px }
 <div class=c id=dz style="left: 400px; top: 110px; background: #eee" ondrop="alert('drop')">dz</div>
 <div class=c id=ld style="left: 400px; top: 210px; background: #ccc" onmousedown="setTimeout(() => alert('late drag'), 150)">ld</div>
 <input class=c id=lk style="left: 200px; top: 260px" onkeydown="if (event.key === 'b') setTimeout(() => alert('late key'), 0)">
-<script>window.seen = [];
+<button class=c id=ch style="left: 10px; top: 310px" onclick="alert('one'); const ok = confirm('two'); chained = ok + ':' + prompt('three', 'dflt')">ch</button>
+<button class=c id=cs style="left: 200px; top: 310px" onclick="alert('same'); alert('same'); alert('same'); chained = 'done'">cs</button>
+<script>window.seen = []; window.chained = '';
 const note = e => seen.push(e.type + ':' + (e.target.id || e.target.tagName));
 for (const k of ['mouseover', 'click', 'keydown', 'change', 'drop']) addEventListener(k, note, true);
 document.getElementById('dz').addEventListener('dragover', e => e.preventDefault());
@@ -110,6 +118,17 @@ SAYS = {
     "fill-readied": "nothing was typed",
     "fill-form-first": "#f3",
 }
+
+# Each chain: the button, the answers, the dialogs they must name, and what
+# the page then holds.
+CHAINS = {
+    "chain": ("#ch", [{"accept": True}, {"accept": True}, {"accept": True, "prompt_text": "abc"}],
+              [("alert", "one"), ("confirm", "two"), ("prompt", "three")], "true:abc"),
+    "chain-dismissed": ("#ch", [{"accept": True}, {"accept": False}, {"accept": False}],
+                        [("alert", "one"), ("confirm", "two"), ("prompt", "three")], "false:null"),
+    "chain-same-text": ("#cs", [{"accept": True}] * 3, [("alert", "same")] * 3, "done"),
+}
+CHAIN_ROUNDS = 6
 
 LIMIT_MS = 2000
 
@@ -179,6 +198,31 @@ def run_cell(server, base, browser, cell, background):
             server.call("close_tab", {"tab_id": front})
 
 
+def run_chain(server, base, cell, between):
+    """The rounds of the chain `cell` that named a dialog wrong."""
+    button, answers, wanted, holds = CHAINS[cell]
+    wrong = []
+    for turn in range(CHAIN_ROUNDS):
+        tab = tab_of(server.call("open_tab", {"url": base + "/page.html"}))
+        try:
+            server.call("click_element", {"tab_id": tab, "selector": button})
+            named = []
+            for answer in answers:
+                reply = server.call("handle_dialog", dict(answer, tab_id=tab))
+                if reply.is_error:
+                    raise RuntimeError("handle_dialog: " + reply.short(120))
+                dialog = json.loads(reply.text[reply.text.index("{"):])["dialog"] or {}
+                named.append((dialog.get("type"), dialog.get("message")))
+                if between:
+                    server.call("evaluate_js", {"tab_id": tab, "expression": "1"})
+            held = evaluate(server, tab, "chained")
+            if named != wanted or held != holds:
+                wrong.append("round %d named %s, the page holds %r" % (turn, named, held))
+        finally:
+            server.call("close_tab", {"tab_id": tab})
+    return wrong
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--browser", default="chrome", choices=["chrome", "firefox"])
@@ -209,6 +253,18 @@ def main():
                     ok, detail = False, str(error)[:220]
                 failures += not ok
                 print("%s %-30s %s" % ("PASS" if ok else "FAIL", name, "" if ok else detail), flush=True)
+        for cell in CHAINS:
+            if args.only and args.only != cell:
+                continue
+            for between in (False, True):
+                count += 1
+                name = cell + (" (a call between)" if between else "")
+                try:
+                    wrong = run_chain(server, base, cell, between)
+                except Exception as error:  # a cell that cannot run is a failure
+                    wrong = [str(error)[:220]]
+                failures += bool(wrong)
+                print("%s %-34s %s" % ("FAIL" if wrong else "PASS", name, "; ".join(wrong)), flush=True)
     finally:
         server.close()
         httpd.shutdown()

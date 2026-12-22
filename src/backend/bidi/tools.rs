@@ -99,7 +99,8 @@ pub(crate) async fn handle_dialog(
     let session = handler.firefox(args.instance_id.as_deref()).await?;
     let (_, tab) = session.tab(args.tab_id.as_deref()).await?;
     // Read first: closing it makes Firefox announce it closed.
-    let dialog = tab.dialog.lock().await.open.clone();
+    let asked = crate::handler::dialogs::Asked::read(&tab.dialog).await;
+    let dialog = asked.dialog.clone();
     let prompt = prompt_params(&tab.tab, &args, dialog.as_ref());
     let leaving = crate::handler::dialogs::leaving(args.accept, dialog.as_ref());
     let before = match leaving {
@@ -109,7 +110,7 @@ pub(crate) async fn handle_dialog(
     // Subscribed first: the navigation can commit before the reply is read.
     let events = tab.tab.on_module("browsingContext");
     let reply = page::command(&tab.tab, "browsingContext.handleUserPrompt", prompt).await;
-    tab.dialog.lock().await.open = None;
+    asked.forget(&tab.dialog).await;
     match reply {
         Ok(_) if leaving => {
             let reached = left_to(&tab.tab, events, before.as_deref()).await;

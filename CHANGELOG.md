@@ -41,6 +41,12 @@ from a copy of its code: entries describe the differences from that release.
   started). The oldest is now dropped once a navigation shows its document.
   `document_matrix.py` adds 7 ways after three pages (1.14.0 failed 3 on
   Firefox).
+- `handle_dialog` (#363): on Firefox, when a handler opens a dialog as the
+  last one closes, the next was often forgotten, so the call that closed it
+  answered `"dialog": null` (and a tool called meanwhile was not told of
+  it), and a call sent at once answered that no dialog was open. The next
+  dialog is now kept, on both browsers, and waited for up to 200 ms.
+  `dialog_matrix.py` adds 6 chains (1.14.0 failed all on Firefox).
 
 ## [1.14.0] - 2026-12-20
 

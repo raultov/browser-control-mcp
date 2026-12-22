@@ -186,7 +186,7 @@ pub(crate) async fn process_dialog_event(
         }
         _ => return,
     };
-    state.lock().await.open = opened;
+    state.lock().await.announced(opened);
 }
 
 /// Starts the listeners of [`process_dialog_event`]: the `Page` events and

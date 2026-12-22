@@ -32,7 +32,8 @@ impl HandleDialogTool {
         let target = session.target_ignoring_dialogs(args.tab_id.clone()).await?;
         let state = session.dialog_state(args.tab_id.clone())?;
         // Read first: closing it makes Chrome announce it closed.
-        let dialog = state.lock().await.open.clone();
+        let asked = dialogs::Asked::read(&state).await;
+        let dialog = asked.dialog.clone();
         let mut params = json!({"accept": args.accept});
         let answer =
             dialogs::prompt_answer(args.accept, args.prompt_text.as_deref(), dialog.as_ref());
@@ -44,8 +45,7 @@ impl HandleDialogTool {
         let reply = target
             .send_raw_command("Page.handleJavaScriptDialog", params)
             .await;
-        // Closed or not, the tracked dialog is stale once Chrome answered.
-        state.lock().await.open = None;
+        asked.forget(&state).await;
         match reply {
             Ok(_) if dialogs::leaving(args.accept, dialog.as_ref()) => {
                 // Chrome answers before the navigation commits; a navigation

@@ -511,7 +511,11 @@ succeed when its effect happened and fail saying what was not done, and
 leave a background page hidden once the dialog is closed; and a drag and
 a long text during which a timer of the page opens a dialog must fail
 naming it (Firefox: the drag notes it; on a hidden Firefox page the
-drag's timer fires after the drag answered, and that cell is skipped), and
+drag's timer fires after the drag answered, and that cell is skipped);
+and each dialog of a chain (an alert, a confirm and a prompt, or three
+alerts of one text, one opened as the last closes) must be named by the
+`handle_dialog` that closes it, with a call between them and without (6
+rounds each; 1.14.0 failed all 6 chains on Firefox, #363), and
 `body_matrix.py`: a POST made on a page, read by its id on the page,
 after a navigation on the same site, to another site and after two, must
 give its request body, and its response body or, on Chrome after a
@@ -611,6 +615,13 @@ runs:
   sent, and an input action's reply notes the dialog. Not promised on
   Firefox: that input sent in the moment between a dialog opening and the
   tool's next command reaches the page.
+
+A handler can open several dialogs, each as the last one closes:
+`handle_dialog` names the one it closed, and waits up to 200 ms for one
+when none is known to be open. #363: on Firefox the next dialog was
+forgotten as the last closed, when its event was read before the answer to
+`handle_dialog`, and the next call closed it saying `"dialog": null`; a call
+sent at once was told that no dialog was open.
 
 A call that fails because the browser did not answer a command in time
 (`Command <method> timed out after 10s`, on either protocol) adds what

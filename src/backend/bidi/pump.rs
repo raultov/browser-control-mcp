@@ -312,7 +312,7 @@ async fn on_prompt(method: &str, params: &Value, state: &PumpState) {
     if let Some(dialog) = tab_part(state, params, |t| t.dialog.clone()) {
         let opened = (method == "browsingContext.userPromptOpened")
             .then(|| crate::handler::dialogs::OpenDialog::from_firefox(params));
-        dialog.lock().await.open = opened;
+        dialog.lock().await.announced(opened);
     }
 }
 
