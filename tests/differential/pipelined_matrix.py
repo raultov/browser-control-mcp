@@ -87,6 +87,25 @@ def emulate_keys(server, browser, site):
     return seen == "QA-UA-keys | Asia/Tokyo | fr-FR | 10.5,20.25", seen
 
 
+def emulate_media(server, browser, site):
+    """Media and network throttling set at once all hold, though Firefox
+    takes them over two protocols (#366)."""
+    replies = at_once(server, [
+        ("emulate", {"color_scheme": "dark"}),
+        ("emulate", {"network_throttling": "4g"}),
+        ("emulate", {"reduced_motion": True}),
+        ("emulate", {"timezone": "Asia/Tokyo"}),
+    ])
+    if failed(replies):
+        return False, "; ".join(failed(replies))
+    seen = value(server, "(async () => { const t = performance.now(); await (await fetch('/api/echo')).text();"
+                         " return [matchMedia('(prefers-color-scheme: dark)').matches,"
+                         " matchMedia('(prefers-reduced-motion: reduce)').matches,"
+                         " Intl.DateTimeFormat().resolvedOptions().timeZone, performance.now() - t >= 165].join(); })()")
+    listed = "4g" in server.call("emulate", {"width": 500, "height": 400}).text
+    return seen == "true,true,Asia/Tokyo,true" and listed, "%s; listed: %s" % (seen, listed)
+
+
 def emulate_same(server, browser, site):
     """Calls setting the same option: one of them holds, and a later call
     sent alone holds (#237: no set order among calls sent at once)."""
@@ -113,7 +132,7 @@ def offline_and_throttling(server, browser, site):
         if failed(replies):
             return False, "; ".join(failed(replies))
         online = value(server, "navigator.onLine")
-        report = server.call("emulate", {"cpu_throttling": 1}).text
+        report = server.call("emulate", {"reduced_motion": False}).text
         kept = "slow-3g" in report
         return online is False and kept, "onLine %s; throttling kept: %s" % (online, kept)
     finally:
@@ -282,6 +301,7 @@ def evaluate_overlap(server, browser, site):
 
 CASES = {
     "emulate-keys": emulate_keys,
+    "emulate-media": emulate_media,
     "emulate-same": emulate_same,
     "offline-throttling": offline_and_throttling,
     "routes": routes,
@@ -296,9 +316,7 @@ CASES = {
 }
 
 # The cases a browser cannot run, and why: skipped, not failed.
-GAPS = {
-    ("firefox", "offline-throttling"): "Firefox has no network throttling",
-}
+GAPS = {}
 
 
 def main():

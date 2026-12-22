@@ -1,13 +1,14 @@
 //! Firefox's `lighthouse_report`: the same load and report as on Chrome
 //! with what WebDriver BiDi gives. The viewport and the device pixel ratio
-//! are emulated and the cache bypassed, but there is no CPU or network
-//! throttling, no touch and no trace: FCP and LCP come from the Web
+//! are emulated and the cache bypassed, but the report throttles neither
+//! CPU nor network, and has no touch and no trace: FCP and LCP come from the Web
 //! Performance APIs, TBT, CLS and Speed Index cannot be measured, so the
 //! performance category has no score; the other three are scored.
 
 use super::page;
 use super::tools::{ids, target};
 use crate::backend::BackendError;
+use crate::handler::cdp_domains::page::emulate::NetworkThrottling;
 use crate::handler::lighthouse::scoring::Metric;
 use crate::handler::lighthouse::trace::LoadMetrics;
 use crate::handler::lighthouse::{Findings, LighthouseReportTool};
@@ -16,8 +17,17 @@ use bidi_browser_lite::Tab;
 use rust_mcp_sdk::schema::{CallToolError, CallToolRequestParams, CallToolResult};
 use serde_json::{Value, json};
 
-/// What Firefox's report cannot measure.
-pub(crate) const NO_TRACE_NOTE: &str = "Firefox: no CPU or network throttling, touch or trace over WebDriver BiDi: the load ran at full speed, FCP and LCP come from the Web Performance APIs, and total_blocking_time_ms, cumulative_layout_shift and speed_index_ms cannot be measured";
+/// What Firefox's report cannot measure, and how fast its load ran: at the
+/// network throttling `emulate` gave the tab, if any (#366).
+fn no_trace_note(own: Option<NetworkThrottling>) -> String {
+    let speed = match own {
+        Some(network) => format!("with the tab's network_throttling '{}'", network.as_str()),
+        None => "at full speed".to_string(),
+    };
+    format!(
+        "Firefox: the report has no CPU or network throttling, touch or trace: the load ran {speed}, FCP and LCP come from the Web Performance APIs, and total_blocking_time_ms, cumulative_layout_shift and speed_index_ms cannot be measured"
+    )
+}
 
 /// The page's viewport and device pixel ratio.
 const VIEWPORT: &str = "({ width: innerWidth, height: innerHeight, ratio: devicePixelRatio })";
@@ -127,7 +137,6 @@ async fn examine(
         insights::add_unused_code(&mut annotated, Err(super::performance::NO_COVERAGE.into()));
         insights::add_forced_reflows(&mut annotated, Err(super::performance::NO_TRACE.into()));
         findings.insights = Some(annotated);
-        findings.notes.push(NO_TRACE_NOTE.into());
     }
     Ok(findings)
 }
@@ -160,7 +169,13 @@ pub(crate) async fn report(
     let found = examine(&args, (&tab, refs), &url, handler.flags.local).await;
     let _ = super::performance::set_cache_behavior(&tab.tab, "default").await;
     restore_viewport(&tab.tab, before).await;
-    Ok(args.report("Firefox", found?))
+    let mut found = found?;
+    let emulated = super::emulation::state(&session, (&id, &tab)).await;
+    found.own_network = emulated.network_throttling();
+    if args.wants_performance() {
+        found.notes.push(no_trace_note(found.own_network));
+    }
+    Ok(args.report("Firefox", found))
 }
 
 #[cfg(test)]
@@ -180,5 +195,17 @@ mod tests {
             viewport_of(&json!({"width": 412, "height": 823, "ratio": 1.75})),
             Some((412, 823, 1.75))
         );
+    }
+
+    /// #366: the report says at which speed the load ran: the tab's own
+    /// throttling, which the report leaves on, or full speed.
+    #[test]
+    fn the_note_names_the_tabs_own_throttling() {
+        let slow = no_trace_note(Some(NetworkThrottling::Slow3g));
+        assert!(
+            slow.contains("ran with the tab's network_throttling 'slow-3g'"),
+            "{slow}"
+        );
+        assert!(no_trace_note(None).contains("ran at full speed"));
     }
 }

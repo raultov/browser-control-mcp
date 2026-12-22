@@ -25,8 +25,10 @@ and Location, a mocked request answered by a route of the tab, and one a
 route fails (#212). Each must be listed exactly once: a cell found by
 presence alone missed the duplicates (#207). The tab's settings too, which
 the issues about emulation were mostly cells of (#225, #227, #231): what
-emulate sets (user agent, time zone and locale; a window's position), set
-before the owner starts, and set_offline. WebSockets have their own table
+emulate sets (user agent, time zone and locale; a window's position, its
+colour scheme and reduced motion, print media; the network throttling, by
+the latency of a request: #366), set before the owner starts (print media
+once it loaded), and set_offline. WebSockets have their own table
 (ws_matrix.py).
 
 Usage (from the repository root):
@@ -54,11 +56,25 @@ OWNERS = ["document", "iframe-same-origin", "iframe-cross-origin", "iframe-neste
           "service-worker"]
 FEATURES = ["console", "console-imported", "uncaught", "uncaught-imported", "thrown-value", "burst",
             "rejection-null", "load", "request", "redirect", "mock", "abort",
-            "emulate", "geolocation", "offline"]
+            "emulate", "geolocation", "media", "print", "throttled", "offline"]
 
 # What the `emulate` and `geolocation` cells set on the tab before the
 # owner loads, and what the owner must then see.
 EMULATED_TZ, EMULATED_LOCALE, POSITION = "Asia/Tokyo", "fr-FR", (10.5, 20.25)
+# What the `media`, `print` and `throttled` cells set, and the media a
+# window must then read. 4g's latency is 165 ms, and a request to this
+# server takes a few without it.
+SETTINGS = {
+    "media": {"color_scheme": "dark", "reduced_motion": True},
+    "print": {"media": "print"},
+    "throttled": {"network_throttling": "4g"},
+}
+MEDIA = {"media": {"dark": True, "reduce": True, "print": False},
+         "print": {"dark": False, "reduce": False, "print": True}}
+LATENCY_4G = 165
+# The latency of slow-3g, the slowest profile: a busy machine makes a
+# request under 4g take some hundreds of ms more, never that.
+LATENCY_SLOW_3G = 2000
 
 # The cells a browser reports to no protocol the server reads, or where it
 # does not apply what the server sets, and why (each in the README's
@@ -76,6 +92,7 @@ GAPS = {
 }
 GAPS[("firefox", "worker-nested", "emulate")] = "Firefox: a worker another worker started keeps the real user agent"
 GAPS[("chrome", "worker-nested", "offline")] = "Chrome: a worker another worker started still reaches the network offline"
+GAPS[("chrome", "worker-nested", "throttled")] = "Chrome: a worker another worker started is not throttled"
 for _owner in ("iframe-cross-origin", "iframe-nested"):
     GAPS[("firefox", _owner, "geolocation")] = "Firefox: a frame of another origin reads no position"
 
@@ -85,13 +102,17 @@ ONLINE_KEPT = {("firefox", owner) for owner in ("worker", "worker-nested", "work
 
 # The cells that do not apply, on either browser: skipped, saying why.
 NO_GEOLOCATION = "a worker has no navigator.geolocation"
+NO_MEDIA = "a worker has no matchMedia"
+SHARED_SW = "the service worker serves every tab of its origin: no tab's %s reaches it"
+OWN_TAB = "a popup is a tab of its own: emulate sets the tab it is given"
+WORKER_OWNERS = ("worker", "worker-nested", "worker-parent", "worker-in-cross-iframe", "service-worker")
 NOT_APPLICABLE = {
-    **{(owner, "geolocation"): NO_GEOLOCATION
-       for owner in ("worker", "worker-nested", "worker-parent", "worker-in-cross-iframe", "service-worker")},
-    ("service-worker", "emulate"): "the service worker serves every tab of its origin: no tab's emulation reaches it",
-    ("service-worker", "offline"): "the service worker serves every tab of its origin: no tab's offline switch reaches it",
-    ("popup", "emulate"): "a popup is a tab of its own: emulate sets the tab it is given",
-    ("popup", "geolocation"): "a popup is a tab of its own: emulate sets the tab it is given",
+    **{(owner, "geolocation"): NO_GEOLOCATION for owner in WORKER_OWNERS},
+    **{(owner, feature): NO_MEDIA for owner in WORKER_OWNERS for feature in MEDIA},
+    ("service-worker", "emulate"): SHARED_SW % "emulation",
+    ("service-worker", "throttled"): SHARED_SW % "emulation",
+    ("service-worker", "offline"): SHARED_SW % "offline switch",
+    **{("popup", feature): OWN_TAB for feature in ("emulate", "geolocation", *SETTINGS)},
 }
 
 # How many times the `burst` cell throws its error.
@@ -103,7 +124,7 @@ WORKERS = {"worker": "?worker=1", "worker-nested": "?worker=nested", "worker-par
 # Waits for the owner's answer to the command of `token`.
 WAIT = """
 await new Promise((resolve, reject) => {
-  const done = e => { const t = String(e.data); if (t.startsWith('done:%(token)s:')) resolve(t.slice(%(skip)d)); };
+  const done = e => { const t = String(e.data); if (t.startsWith('done:%(token)s:')) { window.answered = performance.now(); resolve(t.slice(%(skip)d)); } };
   addEventListener('message', done);
   setTimeout(() => reject(new Error('no answer from the owner')), 10000);
 })"""
@@ -177,6 +198,13 @@ class Cell:
         return self.js("%s.postMessage(%s, '*'); %s" % (target, json.dumps(command), WAIT % {
             "token": self.token, "skip": len(prefix)}))
 
+    def timed(self, target, command):
+        """How long the owner takes to answer `command`, in ms (the page's
+        clock)."""
+        self.js("window.sent = performance.now(); 1")
+        self.command(target, command)
+        return self.js("window.answered - window.sent")
+
     def until(self, tool, args, check, seconds=6):
         text = ""
         for _ in range(int(seconds / 0.5)):
@@ -245,7 +273,15 @@ class Cell:
                                          "locale": EMULATED_LOCALE})
         if self.feature == "geolocation":
             self.server.call("emulate", {"geolocation": {"latitude": POSITION[0], "longitude": POSITION[1]}})
-        target = self.open()
+        # But print, once it loaded: a Chrome tab can lose it as it
+        # navigates (docs/BEHAVIOUR.md, emulate).
+        late = self.feature == "print"
+        target = self.open() if late else None
+        if self.feature in SETTINGS:
+            set_up = self.server.call("emulate", SETTINGS[self.feature])
+            if set_up.is_error:
+                return False, set_up.text
+        target = target or self.open()
         token = self.token
         details = {"include_details": True}
         if self.feature == "emulate":
@@ -255,6 +291,12 @@ class Cell:
         if self.feature == "geolocation":
             where = self.command(target, "geo:" + token)
             return where == "%s,%s" % POSITION, where
+        if self.feature in MEDIA:
+            seen = self.env(target)
+            return seen.get("media") == MEDIA[self.feature], json.dumps(seen)
+        if self.feature == "throttled":
+            took = self.timed(target, "fetch:%s:/api/echo?slow=%s" % (token, token))
+            return LATENCY_4G <= took < LATENCY_SLOW_3G, "the request took %d ms" % took
         if self.feature == "offline":
             # Set once the owner loaded (a page cannot load offline).
             self.call("set_offline", {"offline": True})
@@ -329,7 +371,7 @@ class Cell:
             self.call("remove_route", {})
         if self.feature == "offline":
             self.call("set_offline", {"offline": False})
-        if self.feature in ("emulate", "geolocation"):
+        if self.feature in ("emulate", "geolocation", *SETTINGS):
             self.server.call("emulate", {"reset": True})
         if self.owner == "service-worker":
             self.js("await navigator.serviceWorker.getRegistrations()"

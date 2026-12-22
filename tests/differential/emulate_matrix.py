@@ -8,7 +8,11 @@ given, was refused its own, and its reset failed (#351). Here each option
 is given to a first tab (A) and another to a second (B), which is a tab
 of another origin or a popup A's page opened on its site, and must hold:
 A's call leaves B as it was, B's own call works and leaves A's, and A's
-reset leaves B's. A cell a browser cannot keep is skipped, saying why
+reset leaves B's. The third relation, `moves`, is the tab with itself: what
+it is given must hold after a reload, on a page of another site, and back
+and forward between them, until its reset (#366). Last, a download under
+each network profile must take about its latency and its size at the
+profile's rate (`rate:`). A cell a browser cannot keep is skipped, saying why
 (each in the README).
 
 Usage (from the repository root):
@@ -35,6 +39,10 @@ INTL = "Intl.DateTimeFormat().resolvedOptions()"
 POSITION = ("new Promise(r => navigator.geolocation.getCurrentPosition(p => r(p.coords.latitude), "
             "e => r('error ' + e.code), {timeout: 2000}))")
 
+# The profile whose latency a request to this server (a few ms) takes.
+PROFILE = ("(async () => { const t = performance.now(); await (await fetch('/api/echo')).text(); "
+           "const ms = performance.now() - t; return ms < 120 ? 'none' : ms < 480 ? '4g' : 'fast-3g'; })()")
+
 # Each option: what A is given, what B is given, what the page reads, and
 # the values A and B then read.
 OPTIONS = {
@@ -46,18 +54,26 @@ OPTIONS = {
                  "Asia/Tokyo", "America/New_York"),
     "color-scheme": ({"color_scheme": "dark"}, {"color_scheme": "light"},
                      "matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'", "dark", "light"),
+    "reduced-motion": ({"reduced_motion": True}, {"reduced_motion": False},
+                       "matchMedia('(prefers-reduced-motion: reduce)').matches", True, False),
+    "print": ({"media": "print"}, {"media": "screen"}, "matchMedia('print').matches", True, False),
+    "network": ({"network_throttling": "4g"}, {"network_throttling": "fast-3g"}, PROFILE, "4g", "fast-3g"),
     "geolocation": ({"geolocation": {"latitude": 10.5, "longitude": 1}},
                     {"geolocation": {"latitude": -33.5, "longitude": 151}}, POSITION, 10.5, -33.5),
 }
 
-# The options a browser does not emulate (the call fails naming them).
-UNSUPPORTED = {("firefox", "color-scheme")}
+# Each network profile, its latency (ms) and rate (bytes/s), and how much
+# is downloaded. Firefox sends what a second allows at once, so a download
+# is some seconds long, and the time may differ by a third.
+RATES = {"slow-3g": (2000, 50_000, 150_000), "fast-3g": (562.5, 180_000, 540_000),
+         "4g": (165, 1_012_500, 3_037_500)}
 
 # The checks an option leaves out, and why.
 UNCHECKED = {
     # Chrome grants the permission to every origin of the browser, and
     # an unemulated tab reads no position either way in a headless browser.
     ("geolocation", "a-leaves-b"): "the position B reads without emulation is the browser's",
+    ("geolocation", "reset"): "the same",
 }
 
 # The cells a browser cannot keep, and why: skipped, not failed.
@@ -133,6 +149,48 @@ def cell(server, site, option, relation):
     return failed
 
 
+def moves(server, site, option):
+    """The `moves` cell: what the tab reads after each move of its own."""
+    args, _, expression, value, _ = OPTIONS[option]
+    go = lambda **where: server.call("navigate", dict(where, tab_id="tab-1"))
+    go(url=site.url("/kept.html"))
+    before = read(server, "tab-1", expression) if (option, "reset") not in UNCHECKED else None
+    emulate(server, "tab-1", args)
+    failed = []
+    try:
+        for name, move in (
+                ("at once", lambda: None),
+                ("reload", lambda: server.call("reload", {"tab_id": "tab-1"})),
+                ("another site", lambda: go(url=site.other_origin("/kept.html"))),
+                ("back", lambda: go(history="back")),
+                ("forward", lambda: go(history="forward"))):
+            moved = move()
+            if moved is not None and moved.is_error:
+                raise RuntimeError("%s: %s" % (name, moved.short(160)))
+            got = read(server, "tab-1", expression)
+            if got != value:
+                failed.append("%s: read %r, wanted %r" % (name, got, value))
+    finally:
+        server.call("emulate", {"tab_id": "tab-1", "reset": True})
+    if before is not None and read(server, "tab-1", expression) != before:
+        failed.append("the reset left %r (was %r)" % (read(server, "tab-1", expression), before))
+    return failed
+
+
+def rate(server, site, profile):
+    """The `rate` cell: how long a download takes under `profile`."""
+    latency, speed, size = RATES[profile]
+    server.call("navigate", {"tab_id": "tab-1", "url": site.url("/basic.html")})
+    emulate(server, "tab-1", {"network_throttling": profile})
+    try:
+        took = read(server, "tab-1", "(async () => { const t = performance.now(); "
+                                     "await (await fetch('/bytes?n=%d')).text(); return performance.now() - t; })()" % size)
+    finally:
+        server.call("emulate", {"tab_id": "tab-1", "reset": True})
+    wanted = latency + 1000 * size / speed
+    return [] if abs(took - wanted) < wanted / 3 else ["took %d ms, wanted about %d" % (took, wanted)]
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--browser", default="chrome", choices=["chrome", "firefox"])
@@ -147,26 +205,36 @@ def main():
     site = Site()
     server = Server(command, timeout=120)
     failures = count = 0
+
+    def report(name, run):
+        try:
+            failed = run()
+        except Exception as error:  # a cell that cannot run is a failure
+            failed = [str(error)[:220]]
+        print("%s %-27s %s" % ("FAIL" if failed else "PASS", name, "; ".join(failed)), flush=True)
+        return bool(failed)
+
     try:
         server.call("navigate", {"url": site.url("/tabs.html")})  # the session's tab-1
         for option in OPTIONS:
-            if (only_option and only_option != option) or (args.browser, option) in UNSUPPORTED:
+            if only_option and only_option != option:
                 continue
-            for relation in ("other-origin", "popup"):
+            for relation in ("other-origin", "popup", "moves"):
                 if only_relation and only_relation != relation:
                     continue
                 count += 1
                 name = "%s:%s" % (option, relation)
                 gap = GAPS.get((args.browser, option, relation))
                 if gap:
-                    print("SKIP %-26s %s" % (name, gap), flush=True)
+                    print("SKIP %-27s %s" % (name, gap), flush=True)
                     continue
-                try:
-                    failed = cell(server, site, option, relation)
-                except Exception as error:  # a cell that cannot run is a failure
-                    failed = [str(error)[:220]]
-                failures += bool(failed)
-                print("%s %-26s %s" % ("FAIL" if failed else "PASS", name, "; ".join(failed)), flush=True)
+                failures += report(name, lambda: moves(server, site, option) if relation == "moves"
+                                   else cell(server, site, option, relation))
+        for profile in RATES:
+            if only_option and (only_option, only_relation or profile) != ("rate", profile):
+                continue
+            count += 1
+            failures += report("rate:" + profile, lambda: rate(server, site, profile))
     finally:
         server.close()
         site.stop()

@@ -79,6 +79,9 @@ pub(crate) struct FirefoxTab {
     pub(crate) routes: Arc<Mutex<crate::handler::routes::RouteState>>,
     /// The origins `emulate` granted the geolocation permission (#225).
     pub(crate) geolocation: Arc<Mutex<GeolocationGrants>>,
+    /// What `emulate` set so far, for its replies; held while a call sets
+    /// more, so that calls sent at once add up.
+    pub(crate) emulation: Arc<Mutex<crate::handler::cdp_domains::page::emulate::Emulation>>,
 }
 
 /// Most origins [`GeolocationGrants`] remembers; one past it is granted
@@ -236,6 +239,7 @@ impl FirefoxTabs {
             dialog: Default::default(),
             routes: Default::default(),
             geolocation: Default::default(),
+            emulation: Default::default(),
         };
         self.tabs.insert(id.clone(), entry);
         if self.active.is_none() {

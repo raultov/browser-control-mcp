@@ -491,22 +491,35 @@ pub(crate) async fn scroll(params: CallToolRequestParams, handler: &McpHandler) 
 /// `emulate`: the viewport and device pixel ratio through
 /// `browsingContext.setViewport`, the user agent, locale, time zone and
 /// geolocation through `emulation.*` (each leaves what it does not give
-/// as it was, so calls add up as on Chrome). Firefox has no BiDi media or
-/// touch emulation: those options fail naming them.
+/// as it was, so calls add up as on Chrome), the other media and the
+/// network throttling over the debugger (`emulation.rs`). What Firefox, or
+/// this one, cannot emulate fails before anything is changed.
 pub(crate) async fn emulate(params: CallToolRequestParams, handler: &McpHandler) -> ToolResult {
     let args: EmulateTool = parse_args(params)?;
     args.check_arguments()?;
-    let unsupported = args.chrome_only();
-    if !unsupported.is_empty() {
-        return Err(CallToolError::from_message(format!(
-            "{} not available on Firefox: WebDriver BiDi has no media, touch, throttling or CPU performance tier emulation yet, and Firefox has no navigator.cpuPerformance (Firefox emulates the viewport, device_scale_factor, user_agent, locale, timezone and geolocation)",
-            unsupported.join(", ")
-        )));
-    }
+    args.check_on_firefox()?;
     let (session, id, tab) = target(handler, &ids(&args.instance_id, &args.tab_id)).await?;
+    let mut emulated = super::emulation::state(&session, (&id, &tab)).await;
     if let Some(check) = args.names_check() {
         EmulateTool::names_error(&page::run_snippet(&tab.tab, &check).await?)?;
     }
+    super::emulation::media_and_network(&session, (&id, &tab.tab), &args).await?;
+    emulate_identity(&session, (&id, &tab), &args).await?;
+    let next = emulated.merged(&args);
+    *emulated = next.clone();
+    drop(emulated);
+    let mut seen = page::run_snippet(&tab.tab, &args.measure()).await?;
+    next.annotate_on_firefox(&args, &mut seen);
+    Ok(args.reply(&seen))
+}
+
+/// The viewport, user agent, locale, time zone and position of `args`, on
+/// tab `id` (all removed on a reset).
+async fn emulate_identity(
+    session: &FirefoxSession,
+    (id, tab): (&str, &super::session::FirefoxTab),
+    args: &EmulateTool,
+) -> Result<(), BackendError> {
     let context = tab.tab.context_id();
     if let Some(viewport) = args.bidi_viewport(context) {
         page::command(&tab.tab, "browsingContext.setViewport", viewport).await?;
@@ -515,11 +528,10 @@ pub(crate) async fn emulate(params: CallToolRequestParams, handler: &McpHandler)
         page::command(&tab.tab, method, params).await?;
     }
     if args.geolocation.is_some() || args.resets() {
-        let held = held_elsewhere(&session, &id).await;
-        geolocation_permission(&tab, args.geolocation.is_some(), &held).await?;
+        let held = held_elsewhere(session, id).await;
+        geolocation_permission(tab, args.geolocation.is_some(), &held).await?;
     }
-    let seen = page::run_snippet(&tab.tab, &args.measure()).await?;
-    Ok(args.reply(&seen))
+    Ok(())
 }
 
 /// The origins the tabs of `session` other than `own` hold the geolocation

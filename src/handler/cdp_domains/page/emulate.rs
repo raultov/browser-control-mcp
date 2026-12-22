@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 
 #[macros::mcp_tool(
     name = "emulate",
-    description = "Emulates a device and environment in the tab: viewport, device pixel ratio, mobile with touch, CSS media features, user agent, locale, time zone, geolocation (permission granted), CPU and network throttling, CPU performance tier. Each call adds to the earlier ones; 'reset' removes them all. Returns what the page now sees. For offline use set_offline. Firefox emulates only the viewport, pixel ratio, user agent, locale, time zone and geolocation: the other options fail there.",
+    description = "Emulates a device and environment in the tab: viewport, device pixel ratio, mobile with touch, CSS media features, user agent, locale, time zone, geolocation (permission granted), CPU and network throttling, CPU performance tier. Each call adds to the earlier ones; 'reset' removes them all. Returns what the page now sees. For offline use set_offline. Firefox has no mobile, forced_colors, cpu_throttling or cpu_performance_tier: they fail there.",
     destructive_hint = false
 )]
 #[derive(Debug, ::serde::Deserialize, ::serde::Serialize, macros::JsonSchema)]
@@ -25,13 +25,13 @@ pub struct EmulateTool {
     pub device_scale_factor: Option<f64>,
     /// Mobile viewport and touch events (Chrome only).
     pub mobile: Option<bool>,
-    /// prefers-color-scheme (Chrome only).
+    /// prefers-color-scheme.
     pub color_scheme: Option<ColorScheme>,
-    /// true = prefers-reduced-motion: reduce (Chrome only).
+    /// true = prefers-reduced-motion: reduce.
     pub reduced_motion: Option<bool>,
     /// true = forced-colors: active (Chrome only).
     pub forced_colors: Option<bool>,
-    /// CSS media type (Chrome only).
+    /// CSS media type.
     pub media: Option<MediaType>,
     /// navigator.userAgent and the User-Agent header.
     pub user_agent: Option<String>,
@@ -45,7 +45,7 @@ pub struct EmulateTool {
     pub cpu_throttling: Option<f64>,
     /// The tier navigator.cpuPerformance reports; 'none' removes it (Chrome only).
     pub cpu_performance_tier: Option<CpuPerformanceTier>,
-    /// Network preset; 'none' removes it (Chrome only; for offline use set_offline).
+    /// Network preset; 'none' removes it (for offline use set_offline).
     pub network_throttling: Option<NetworkThrottling>,
     /// Remove every emulation; takes no other option.
     pub reset: Option<bool>,
@@ -331,6 +331,32 @@ impl Emulation {
         }
     }
 
+    /// The network throttling, if any.
+    pub(crate) fn network_throttling(&self) -> Option<NetworkThrottling> {
+        self.network_throttling
+    }
+
+    /// Forgets what Firefox takes over its debugger, whose connection was
+    /// lost: Firefox dropped it then.
+    pub(crate) fn forget_over_debugger(&mut self) {
+        self.reduced_motion = None;
+        self.media = None;
+        self.network_throttling = None;
+    }
+
+    /// [`Self::annotate`] on Firefox, where print media is light whatever
+    /// the colour scheme set (Chrome shows the one set).
+    pub(crate) fn annotate_on_firefox(&self, args: &EmulateTool, seen: &mut Value) {
+        self.annotate(args, seen);
+        let dark_print =
+            self.media == Some(MediaType::Print) && self.color_scheme == Some(ColorScheme::Dark);
+        if dark_print && (args.media.is_some() || args.color_scheme.is_some()) {
+            seen["notes"] = json!([
+                "color_scheme: Firefox prints light, so the page reads 'light' while media is 'print'; it reads 'dark' again with media 'screen'"
+            ]);
+        }
+    }
+
     /// Adds the active CPU and network throttling and CPU performance tier
     /// (or the values `args` just cleared them to) to `seen`, as the page
     /// cannot read them (it reads the tier as a number).
@@ -392,9 +418,17 @@ impl NetworkThrottling {
         }
     }
 
-    /// Its `Network.emulateNetworkConditions` parameters (`latency` in ms,
-    /// throughput in bytes/s).
+    /// Its `Network.emulateNetworkConditions` parameters.
     pub(crate) fn cdp_conditions(self) -> Value {
+        let mut conditions = self.conditions();
+        conditions["offline"] = json!(false);
+        conditions
+    }
+
+    /// Its latency (ms) and throughputs (bytes/s), under the names both
+    /// Chrome's `Network.emulateNetworkConditions` and Firefox's
+    /// `setNetworkThrottling` (RDP) take.
+    pub(crate) fn conditions(self) -> Value {
         let (latency, down, up) = match self {
             Self::Slow3g => (2000.0, 50_000.0, 50_000.0),
             Self::Fast3g => (562.5, 180_000.0, 84_375.0),
@@ -402,7 +436,6 @@ impl NetworkThrottling {
             Self::None => (0.0, -1.0, -1.0),
         };
         json!({
-            "offline": false,
             "latency": latency,
             "downloadThroughput": down,
             "uploadThroughput": up,
@@ -480,6 +513,12 @@ pub enum MediaType {
     Print,
 }
 
+/// The `target-configuration` option (RDP) of Firefox's reduced motion.
+const REDUCED_MOTION: &str = "reducedMotionEmulation";
+
+/// The `target-configuration` option (RDP) of Firefox's print media.
+const PRINT: &str = "printSimulationEnabled";
+
 /// What the page sees after an emulation.
 /// What the reply says of the position on a page paused in the debugger.
 const PAUSED_POSITION: &str =
@@ -511,6 +550,12 @@ const GEOLOCATED: &str = "Promise.race([new Promise(resolve => navigator.geoloca
     e => resolve({ error: e.message }), { maximumAge: 0, timeout: 2000 })), \
     new Promise(resolve => setTimeout(() => resolve({ error: 'no position within 3 s' }), 3000))])";
 
+/// The names of the `options` given.
+fn given(options: &[(bool, &'static str)]) -> Vec<&'static str> {
+    let given = options.iter().filter(|(given, _)| *given);
+    given.map(|(_, name)| *name).collect()
+}
+
 impl EmulateTool {
     /// Whether a reset was asked for.
     pub(crate) fn resets(&self) -> bool {
@@ -524,46 +569,106 @@ impl EmulateTool {
 
     /// The media options given (`media` and CDP media features).
     fn media_options(&self) -> Vec<&'static str> {
-        [
-            self.color_scheme.map(|_| "color_scheme"),
-            self.reduced_motion.map(|_| "reduced_motion"),
-            self.forced_colors.map(|_| "forced_colors"),
-            self.media.map(|_| "media"),
-        ]
-        .into_iter()
-        .flatten()
-        .collect()
+        given(&[
+            (self.color_scheme.is_some(), "color_scheme"),
+            (self.reduced_motion.is_some(), "reduced_motion"),
+            (self.forced_colors.is_some(), "forced_colors"),
+            (self.media.is_some(), "media"),
+        ])
     }
 
     /// The user agent, locale, time zone and geolocation options given.
     fn identity_options(&self) -> Vec<&'static str> {
-        [
-            self.user_agent.as_ref().map(|_| "user_agent"),
-            self.locale.as_ref().map(|_| "locale"),
-            self.timezone.as_ref().map(|_| "timezone"),
-            self.geolocation.map(|_| "geolocation"),
-        ]
-        .into_iter()
-        .flatten()
-        .collect()
+        given(&[
+            (self.user_agent.is_some(), "user_agent"),
+            (self.locale.is_some(), "locale"),
+            (self.timezone.is_some(), "timezone"),
+            (self.geolocation.is_some(), "geolocation"),
+        ])
     }
 
-    /// The options Firefox cannot emulate that were given.
-    pub(crate) fn chrome_only(&self) -> Vec<&'static str> {
-        let mut options = self.media_options();
-        if self.mobile.is_some() {
-            options.push("mobile");
+    /// Refuses the options Firefox cannot emulate (#366), each with why
+    /// (measured on Firefox 162).
+    pub(crate) fn check_on_firefox(&self) -> Result<(), CallToolError> {
+        let options = [
+            (
+                self.mobile.is_some(),
+                "mobile",
+                "its touch emulation leaves navigator.maxTouchPoints at 0 and clicks send no touch events (width, height and device_scale_factor work)",
+            ),
+            (
+                self.forced_colors.is_some(),
+                "forced_colors",
+                "it cannot set it for one tab",
+            ),
+            (
+                self.cpu_throttling.is_some(),
+                "cpu_throttling",
+                "it cannot slow a tab's CPU",
+            ),
+            (
+                self.cpu_performance_tier.is_some(),
+                "cpu_performance_tier",
+                "it has no navigator.cpuPerformance",
+            ),
+        ];
+        let refused: Vec<String> = options
+            .iter()
+            .filter(|(given, ..)| *given)
+            .map(|(_, name, why)| format!("{name} not available on Firefox: {why}"))
+            .collect();
+        if refused.is_empty() {
+            return Ok(());
         }
-        if self.cpu_throttling.is_some() {
-            options.push("cpu_throttling");
+        Err(CallToolError::from_message(format!(
+            "{}. Nothing was changed.",
+            refused.join("; ")
+        )))
+    }
+
+    /// The options given that Firefox takes over its debugger (RDP), which
+    /// WebDriver BiDi has not (#366).
+    pub(crate) fn over_debugger(&self) -> Vec<&'static str> {
+        given(&[
+            (self.reduced_motion.is_some(), "reduced_motion"),
+            (self.media.is_some(), "media"),
+            (self.network_throttling.is_some(), "network_throttling"),
+        ])
+    }
+
+    /// The network profile the call throttles to (`none` throttles nothing).
+    pub(crate) fn throttles(&self) -> Option<NetworkThrottling> {
+        self.network_throttling
+            .filter(|&profile| profile != NetworkThrottling::None)
+    }
+
+    /// The options of Firefox's `target-configuration` (RDP) the call sets,
+    /// both removed on a reset.
+    pub(crate) fn rdp_configuration(&self) -> serde_json::Map<String, Value> {
+        let mut options = serde_json::Map::new();
+        if self.resets() {
+            options.insert(REDUCED_MOTION.into(), Value::Null);
+            options.insert(PRINT.into(), json!(false));
         }
-        if self.cpu_performance_tier.is_some() {
-            options.push("cpu_performance_tier");
+        if let Some(reduce) = self.reduced_motion {
+            let value = if reduce { "reduce" } else { "no-preference" };
+            options.insert(REDUCED_MOTION.into(), json!(value));
         }
-        if self.network_throttling.is_some() {
-            options.push("network_throttling");
+        if let Some(media) = self.media {
+            options.insert(PRINT.into(), json!(media == MediaType::Print));
         }
         options
+    }
+
+    /// `emulation.setMediaFeaturesOverride` (WebDriver BiDi, Firefox 159 or
+    /// later) for the colour scheme of the call, removed on a reset.
+    pub(crate) fn bidi_color_scheme(&self, context: &str) -> Option<Value> {
+        let features = match self.color_scheme {
+            Some(scheme) => json!({"prefers-color-scheme": scheme}),
+            None if self.resets() => Value::Null,
+            None => return None,
+        };
+        Some(json!({"features": features, "contexts": [context]}))
     }
 
     /// Checks the arguments (before any browser work).
@@ -1503,7 +1608,6 @@ mod tests {
         );
         let reset = tool(json!({"reset": true}));
         assert_eq!(reset.cdp_commands(&Emulation::default()).len(), 11);
-        assert_eq!(phone.chrome_only(), ["color_scheme", "media", "mobile"]);
     }
 
     /// ISSUE-43: each call adds to the earlier ones: Chrome replaces its
@@ -1620,7 +1724,8 @@ mod tests {
     fn cpu_performance_tier() {
         let args = tool(json!({"cpu_performance_tier": "low"}));
         args.check_arguments().unwrap();
-        assert_eq!(args.chrome_only(), ["cpu_performance_tier"]);
+        let refused = args.check_on_firefox().unwrap_err().to_string();
+        assert!(refused.contains("no navigator.cpuPerformance"), "{refused}");
         let state = Emulation::default().merged(&args);
         assert_eq!(
             args.cdp_commands(&state),
@@ -1652,9 +1757,98 @@ mod tests {
         );
     }
 
+    /// #366 (Firefox): each option it cannot emulate is refused with its own
+    /// reason, those it can are not named; one it can alone is not refused.
+    #[test]
+    fn firefox_refuses_each_option_with_its_reason() {
+        // Given a call with every option Firefox refuses, and some it takes
+        let args = tool(
+            json!({"mobile": true, "forced_colors": true, "cpu_throttling": 2.0,
+            "cpu_performance_tier": "low", "color_scheme": "dark", "network_throttling": "4g"}),
+        );
+        // When it is checked for Firefox, Then each refused one says why
+        let error = args.check_on_firefox().unwrap_err().to_string();
+        for (option, why) in [
+            ("mobile", "navigator.maxTouchPoints"),
+            ("forced_colors", "for one tab"),
+            ("cpu_throttling", "slow a tab's CPU"),
+            ("cpu_performance_tier", "no navigator.cpuPerformance"),
+        ] {
+            let named = format!("{option} not available on Firefox: ");
+            let reason = error.split_once(&named).map(|(_, rest)| rest);
+            assert!(
+                reason.is_some_and(|r| r.split("; ").next().unwrap().contains(why)),
+                "{option}: {error}"
+            );
+        }
+        assert!(!error.contains("color_scheme") && !error.contains("network_throttling"));
+        assert!(error.ends_with("Nothing was changed."), "{error}");
+        // And the options it takes are not refused
+        let taken = tool(
+            json!({"color_scheme": "dark", "reduced_motion": true, "media": "print",
+            "network_throttling": "slow-3g", "width": 390, "height": 844}),
+        );
+        assert!(taken.check_on_firefox().is_ok());
+    }
+
+    /// #366 (Firefox): the colour scheme goes over WebDriver BiDi, reduced
+    /// motion and print over the debugger's `target-configuration`; a
+    /// reset removes the three, and a call sends only what it gives.
+    #[test]
+    fn media_become_firefox_overrides() {
+        // Given a call with the three, When it is translated
+        let args = tool(json!({"color_scheme": "dark", "reduced_motion": true, "media": "print"}));
+        // Then each goes where Firefox takes it
+        assert_eq!(
+            args.bidi_color_scheme("C1"),
+            Some(json!({"features": {"prefers-color-scheme": "dark"}, "contexts": ["C1"]}))
+        );
+        assert_eq!(args.over_debugger(), ["reduced_motion", "media"]);
+        let set = json!({"reducedMotionEmulation": "reduce", "printSimulationEnabled": true});
+        assert_eq!(Value::Object(args.rdp_configuration()), set);
+        // And their other values override too
+        let back = tool(json!({"reduced_motion": false, "media": "screen"}));
+        let off =
+            json!({"reducedMotionEmulation": "no-preference", "printSimulationEnabled": false});
+        assert_eq!(Value::Object(back.rdp_configuration()), off);
+        assert!(back.bidi_color_scheme("C1").is_none());
+        // And a reset removes them
+        let reset = tool(json!({"reset": true}));
+        assert_eq!(
+            reset.bidi_color_scheme("C1"),
+            Some(json!({"features": null, "contexts": ["C1"]}))
+        );
+        let removed = json!({"reducedMotionEmulation": null, "printSimulationEnabled": false});
+        assert_eq!(Value::Object(reset.rdp_configuration()), removed);
+        // And a viewport touches none of them
+        let size = tool(json!({"width": 400, "height": 300}));
+        assert!(size.rdp_configuration().is_empty() && size.over_debugger().is_empty());
+    }
+
+    /// #366 (Firefox): dark and print together read light there, and the
+    /// reply says so; either alone, or a later call about neither, does not.
+    #[test]
+    fn dark_print_is_explained_on_firefox() {
+        let notes = |state: &Emulation, args: &EmulateTool| {
+            let mut seen = json!({});
+            state.annotate_on_firefox(args, &mut seen);
+            seen["notes"][0].as_str().map(str::to_string)
+        };
+        let (dark, print) = (
+            tool(json!({"color_scheme": "dark"})),
+            tool(json!({"media": "print"})),
+        );
+        let state = Emulation::default().merged(&dark);
+        assert_eq!(notes(&state, &dark), None);
+        let both = state.merged(&print);
+        assert!(notes(&both, &print).unwrap().contains("prints light"));
+        let slow = tool(json!({"network_throttling": "4g"}));
+        assert_eq!(notes(&both.merged(&slow), &slow), None);
+    }
+
     /// ISSUE-52: CPU and network throttling become their Chrome CDP
     /// commands, stay in the tab's emulation state across calls, appear in
-    /// the reply, and are refused on Firefox and when out of range.
+    /// the reply, and are refused when out of range.
     #[test]
     fn cpu_and_network_throttling() {
         let error = |args: Value| tool(args).check_arguments().unwrap_err().to_string();
@@ -1663,7 +1857,6 @@ mod tests {
         // Given 4x CPU slowdown and Fast 3G (also accepted by its DevTools name)
         let args = tool(json!({"cpu_throttling": 4.0, "network_throttling": "Fast 3G"}));
         args.check_arguments().unwrap();
-        assert_eq!(args.chrome_only(), ["cpu_throttling", "network_throttling"]);
         let state = Emulation::default().merged(&args);
         let commands = args.cdp_commands(&state);
         assert_eq!(

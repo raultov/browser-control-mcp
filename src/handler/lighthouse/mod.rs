@@ -159,6 +159,9 @@ pub(crate) struct Findings {
     pub(crate) insights: Option<Value>,
     /// What the agent should know about this report.
     pub(crate) notes: Vec<String>,
+    /// The network throttling `emulate` gave the tab, when the load ran
+    /// with it (Firefox, where the report throttles nothing itself).
+    pub(crate) own_network: Option<NetworkThrottling>,
 }
 
 /// The current time, in ms since the epoch (console messages carry it):
@@ -354,12 +357,12 @@ impl LighthouseReportTool {
     }
 
     /// The conditions of the reply: the device's, with the throttling only
-    /// when the load was throttled.
-    fn conditions(&self, throttled: bool) -> Value {
+    /// when the load was throttled, else the tab's `own` network.
+    fn conditions(&self, throttled: bool, own: Option<NetworkThrottling>) -> Value {
         let c = self.device().conditions();
         let (cpu, network) = match throttled {
             true => (c.cpu_slowdown, c.network.as_str()),
-            false => (1.0, "none"),
+            false => (1.0, own.unwrap_or(NetworkThrottling::None).as_str()),
         };
         json!({
             "viewport": format!("{}x{}", c.width, c.height),
@@ -481,7 +484,7 @@ impl LighthouseReportTool {
         let mut body = json!({
             "url": found.url,
             "device": self.device().name(),
-            "conditions": self.conditions(throttled),
+            "conditions": self.conditions(throttled, found.own_network),
             "scores": scores,
         });
         if !metrics.is_null() {

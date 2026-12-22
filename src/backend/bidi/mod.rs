@@ -7,6 +7,7 @@
 
 pub(crate) mod css;
 pub(crate) mod debugger;
+pub(crate) mod emulation;
 pub(crate) mod frame_value;
 pub(crate) mod frames;
 pub(crate) mod grip;
@@ -54,6 +55,10 @@ pub(crate) fn protocol_error(method: &str, error: &bidi_browser_lite::BidiError)
     }
 }
 
+/// What a lost debugger connection means for the agent: unlike WebDriver
+/// BiDi's, it is not opened again for the tabs it had.
+const DEBUGGER_DROPPED: &str = "the connection to Firefox's debugger dropped (Firefox stopped, or a reply over 256 MB closed it), and with it this tab's breakpoints and the reduced_motion, media and network_throttling emulate set. If Firefox still runs, a tab opened now (open_tab) has a new one";
+
 /// The error of a failed RDP `request` (Firefox's debugger protocol).
 pub(crate) fn rdp_protocol_error(
     request: &str,
@@ -61,7 +66,10 @@ pub(crate) fn rdp_protocol_error(
 ) -> BackendError {
     BackendError::RdpProtocol {
         request: request.to_string(),
-        message: error_message(error),
+        message: match error {
+            bidi_browser_lite::BidiError::Disconnected => DEBUGGER_DROPPED.to_string(),
+            other => other.to_string(),
+        },
     }
 }
 
@@ -92,5 +100,21 @@ mod lost_connection_tests {
             text.contains("256 MB") && text.contains("next call reconnects"),
             "{text}"
         );
+    }
+
+    /// #366 (Firefox): a dropped debugger connection says what went with it
+    /// and what to do: the next call does not open it again for this tab.
+    #[test]
+    fn lost_debugger_connection_is_explained() {
+        let error = super::rdp_protocol_error(
+            "setNetworkThrottling",
+            &bidi_browser_lite::BidiError::Disconnected,
+        );
+        let text = error.to_string();
+        assert!(
+            text.contains("network_throttling") && text.contains("open_tab"),
+            "{text}"
+        );
+        assert!(!text.contains("next call reconnects"), "{text}");
     }
 }

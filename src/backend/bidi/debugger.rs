@@ -69,6 +69,8 @@ pub(crate) struct TabDebugger {
     pub(crate) pause: Arc<StdMutex<Option<PauseInfo>>>,
     /// When the tab pauses on exceptions (`pause_on_exceptions`).
     pub(crate) pause_on_exceptions: debugging::PauseOnExceptions,
+    /// Where `emulate` sends what BiDi has not (`emulation.rs`).
+    pub(crate) emulation: super::emulation::EmulationActors,
     _task: ListenerHandles,
     /// The resource watch (WebSocket frames, page errors), see `watch.rs`.
     _watch: ListenerHandles,
@@ -178,6 +180,7 @@ async fn attach(browser: &Browser, tab: &FirefoxTab) -> Result<TabDebugger, Back
         breakpoints: BreakpointIds::default(),
         pause,
         pause_on_exceptions: debugging::PauseOnExceptions::None,
+        emulation: Default::default(),
         _task: task,
         _watch: watch,
     };
@@ -361,7 +364,7 @@ pub(crate) async fn watch_session_tab(
 /// order: the browser (session slot), the tab's attach gate while it
 /// attaches, the map of debuggers (only to look one up or insert it), then
 /// the tab's debugger, held while `f` runs.
-async fn with_debugger<T>(
+pub(crate) async fn with_debugger<T>(
     session: &FirefoxSession,
     tab_id: Option<&str>,
     f: impl AsyncFnOnce(&mut TabDebugger) -> Result<T, BackendError>,

@@ -26,7 +26,7 @@ server only when a sentence of the README is broken too (see the README's
 - `emulation` group
 - `width`/`height`, `device_scale_factor`, `mobile` (touch), `color_scheme`, `reduced_motion`, `forced_colors`, `media` (`print`), `user_agent`, `locale`, `timezone` (checked by the page's `Intl` first), `geolocation` (the page is granted the permission to read it; Firefox grants it per origin, so each origin the tab goes to is granted as its navigation starts, and a reset takes them all back; Chrome grants it to every origin of the browser, and a reset takes it back once no other tab of the instance emulates a position, so another tab's position stays readable: measured on Chrome 158 with two tabs of two origins), `cpu_throttling` (1–20×), `cpu_performance_tier` (`low`, `mid`, `high`, `ultra`, `unknown`, `none` to remove: what `navigator.cpuPerformance` reports, `Emulation.setCPUPerformanceOverride`), `network_throttling` (`slow-3g`, `fast-3g`, `4g`, `none`), `reset` (it leaves `set_offline`'s switch as it is)
 - each call adds to the earlier ones, also when sent at once (calls sent at once that set the same option run in no set order: one of them wins, not necessarily the last sent; to choose, send them one after another)
-- each tab keeps its own: one tab's call and its reset leave another tab's emulation, a tab of another origin or a popup its page opened on its site (`emulate_matrix.py`: 7 options, two relations, on Chrome 158 and Firefox 162). On Firefox a reset leaves the geolocation permission of an origin another tab still emulates a position for (a popup of the page's site was refused its position once its opener was reset; found by the matrix)
+- each tab keeps its own: one tab's call and its reset leave another tab's emulation, a tab of another origin or a popup its page opened on its site (`emulate_matrix.py`: 10 options, two relations, on Chrome 158 and Firefox 162). On Firefox a reset leaves the geolocation permission of an origin another tab still emulates a position for (a popup of the page's site was refused its position once its opener was reset; found by the matrix)
 - Chrome holds one locale and one time zone per renderer process, and a page shares its process with the popups it opens on its site: the popup reads the opener's, its own is refused (the error names the tab that emulates one, instead of Chrome's `Timezone override is already in effect`), and only a reset of the tab that set them removes them, from both (#351; the popup's reset failed at the locale, Chrome refusing to remove what another tab holds, and sent nothing after it: it now goes on). A popup asked for the value the opener holds is told nothing, as Chrome refuses nothing then. `emulate_matrix.py` skips these two cells on Chrome
 - Chrome (#306) grants the geolocation permission to every origin of the browser, and a reset takes it back once no other tab of the instance emulates a position
 - the tab's frames of another origin are emulated too, as they attach and with each call (Chrome emulates each apart; there their `devicePixelRatio` stays the screen's)
@@ -34,7 +34,12 @@ server only when a sentence of the README is broken too (see the README's
 - the tab's service worker, which serves every tab of its origin, is not emulated (Chrome still gives it the time zone and locale)
 - Firefox: a frame of another origin reads no position (`POSITION_UNAVAILABLE`)
 - answers what the page now sees (with the position it reads and the active throttling; a `mobile` viewport the page lays out wider than asked, a page without a viewport meta tag at a phone's 980 px, comes with a note saying why)
-- Firefox: no `mobile`, media, throttling or `cpu_performance_tier` options (BiDi has no media, touch or throttling emulation yet, and Firefox no `navigator.cpuPerformance`; they fail naming them)
+- Firefox (#366) refuses four options, each with its reason, before anything is changed (measured on Firefox 162): `mobile` (its touch emulation makes `(pointer: coarse)` match, but `navigator.maxTouchPoints` stays 0 and a click sends mouse events only), `forced_colors` and `cpu_throttling` (no way to set them for one tab), and `cpu_performance_tier` (no `navigator.cpuPerformance`)
+- Firefox takes `color_scheme` over WebDriver BiDi (`emulation.setMediaFeaturesOverride`, Firefox 159 or later; an older one fails naming the version), and `reduced_motion`, `media` and `network_throttling` over its debugger port, on the watcher of the tab's debugger (`target-configuration` and `network-parent`, developer tools internals verified on Firefox 162). Without that port they fail naming it, and nothing of the call is applied. They end with the debugger's connection: attached to a running Firefox, when the server leaves it
+- what is set, but Chrome's print media (below), holds after a reload, on another site and back and forward between them, in a frame of another origin and in the page's workers (`emulate_matrix.py`, `target_matrix.py`, on both browsers; on Chrome a worker another worker started is not throttled, as it stays online offline)
+- `media: "print"` with `color_scheme: "dark"`: a page on Firefox reads light, as Firefox prints light, and the reply says so; Chrome reads both
+- Chrome can lose `media: "print"` at a navigation or a reload (measured on Chrome 158, also with 1.15.0): each CDP session of a page puts its own media type back then, the last one attached wins, and one that set none puts back none. The tab an instance starts with keeps it until a route is added to it with `mock_route` (removed since or not); a tab opened with `open_tab` loses it at its first navigation. Give `media` again once the page loaded. The media features (`color_scheme`, `reduced_motion`, `forced_colors`) and the rest of the emulation hold, and on Firefox all of it does
+- `network_throttling` takes the same numbers on both browsers, and a download the same time within a few ms (200 kB with `slow-3g`: 6.0 s on both). Different on Firefox: a response from the HTTP cache is throttled too (200 kB from the cache: 6.0 s, against 1 ms on Chrome), and so is a mocked one (its latency, 2.0 s, against 1 ms); with a second profile, or with `none`, an upload under way keeps the rate it started with (Chrome changes it at once), and so does a download with a second profile (`none` lets it go on at full speed). A request of the service worker is throttled on neither
 
 ## virtual_authenticator
 
@@ -227,7 +232,7 @@ Values that cannot be handed over: An invalid `Date` has no JSON form (`"descrip
 ## set_offline
 
 - `network` group
-- requests fail as without a network and `navigator.onLine` is false, until set back (Chrome `Network.emulateNetworkConditions`, Firefox `emulation.setNetworkConditions`), keeping `emulate`'s `network_throttling`, which in turn keeps the tab offline
+- requests fail as without a network and `navigator.onLine` is false, until set back (Chrome `Network.emulateNetworkConditions`, Firefox `emulation.setNetworkConditions`), keeping `emulate`'s `network_throttling`, which in turn keeps the tab offline (Chrome takes both in one command, Firefox each over its own protocol)
 - its frames of another origin and its workers too, except the tab's service worker, which serves every tab of its origin and keeps the network
 - Chrome: a worker another worker started also keeps it
 - Firefox: a worker's `navigator.onLine` stays `true` (its requests fail)
@@ -271,7 +276,7 @@ Values that cannot be handed over: An invalid `Date` has no JSON form (`"descrip
 - `scores` 0-100 for `performance`, `accessibility`, `seo` and `best_practices` (`categories` narrows them) with Lighthouse's formula: its log-normal curves for FCP, LCP, TBT, CLS and Speed Index (from the trace's screenshots) with weights 10/25/30/25/10, and its audit weights for the `audit_page` checks plus `http-status-code` (1 for `viewport` and `mixed-content`, which it does not score, and 3 for `duplicate-id`, which flags any duplicate id; `document-title` and `image-alt` count in two categories; a check that did not apply is left out)
 - `metrics` gives each value, score and the points it costs, `failed` each failing check with `points_lost` per category (costliest first) and its elements with snapshot refs, then `passed` and `not_applicable` ids, `insights` as `profile_page_performance` gives them (with the load's unused JS/CSS and forced reflows on Chrome), and notes
 - Chrome: about 5-15 s
-- Firefox: viewport and device pixel ratio only (no throttling, touch or trace), FCP and LCP from the Web Performance APIs, `performance` `null` with a note
+- Firefox: viewport and device pixel ratio only (no throttling, touch or trace; the tab's own `network_throttling` stays on, and `conditions` and a note name it), FCP and LCP from the Web Performance APIs, `performance` `null` with a note
 
 ## set_breakpoint
 
@@ -381,7 +386,8 @@ document, a same- or cross-origin iframe, a nested iframe, a worker, a
 worker that worker started, a worker that started one, a worker of a
 cross-origin iframe, a popup and the tab's service worker must each reach
 the tab's tools exactly once, and each must see what `emulate` set (user
-agent, time zone, locale; a window's position) and `set_offline` (a cell a
+agent, time zone, locale, network throttling; a window's position and
+media) and `set_offline` (a cell a
 browser reports to no protocol the server reads, or one it does not apply
 what the server sets to, is skipped, saying why), and
 `outcome_matrix.py`: a request answered with a status, redirected, aborted
@@ -479,11 +485,14 @@ when it was loaded, and no other page's (1.9.0 failed 5 on each browser,
 links on Firefox, #356), and without it the pages of the last 3
 navigations, after those links too (7 ways more; 1.14.0 failed 3 on
 Firefox, #358), and
-`emulate_matrix.py`: each of 7 `emulate` options given to a tab and to a
+`emulate_matrix.py`: each of 10 `emulate` options given to a tab and to a
 second one, of another origin or a popup the first page opened, must
 leave the other tab as it was, work on the second, and outlive the
 first tab's reset (#306, #351; Chrome's locale and time zone of a popup
-are skipped: one per renderer process), and
+are skipped: one per renderer process), and hold after a reload, on
+another site, and back and forward between them, and a download under each
+network profile must take about its latency and its size at its rate
+(#366), and
 `role_matrix.py`: a `<header>` or `<footer>` in 22 places (the page, each
 kind of section, deep in one, an ARIA role, a named region, a shadow root,
 a slot) must have the role in `snapshot` that the browser's accessibility

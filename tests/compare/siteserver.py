@@ -103,6 +103,8 @@ class Handler(SimpleHTTPRequestHandler):
             return self.redirect(302, query.get("to", "/basic.html"))
         if path == "/kept.html":
             return self.send_body(200, "<!doctype html><title>Kept</title><h1>Kept page</h1>")
+        if path == "/bytes":
+            return self.send_body(200, b"x" * int(query.get("n", "0")), "text/plain")
         if path == "/chain":
             return self.redirect(301, "/chain2")
         if path == "/chain2":

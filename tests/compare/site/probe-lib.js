@@ -24,7 +24,10 @@ self.probeLib = {
   // What the owner sees of the tab's emulation and network switch.
   env() {
     const intl = Intl.DateTimeFormat().resolvedOptions();
-    return JSON.stringify({ua: navigator.userAgent, tz: intl.timeZone, locale: intl.locale, online: navigator.onLine});
+    // A worker has no media.
+    const media = self.matchMedia && {dark: matchMedia('(prefers-color-scheme: dark)').matches,
+      reduce: matchMedia('(prefers-reduced-motion: reduce)').matches, print: matchMedia('print').matches};
+    return JSON.stringify({ua: navigator.userAgent, tz: intl.timeZone, locale: intl.locale, online: navigator.onLine, media});
   },
   // The position a window reads (`lat,lon`), or why it read none.
   geo(answer) {

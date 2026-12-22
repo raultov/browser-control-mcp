@@ -210,7 +210,7 @@ see the note.
 | `navigate` | ✓ | ✓ | `url` must be absolute (`http`, `https` or `file`; a `javascript:` URL is refused, pointing to `evaluate_js`), or `history: "back"` / `"forward"` moves one entry of the tab's history; waits for the page to load (at most 30 s, else with a note) and answers the final URL and the HTTP status; fails saying why on a network error, on a URL the browser downloads instead of opening, on a page that asks for an HTTP login (a 401 with a `Basic`, `Digest` or `NTLM` challenge: log in with `http://user:password@host/path`), on a dialog or a debugger pause while loading, and at either end of the history ([details](docs/BEHAVIOUR.md#navigate)) |
 | `reload` | ✓ | ✓ | a pause, a dialog or HTTP authentication while loading fails at once, as with `navigate` (`navigation_matrix.py`, on both browsers: a page whose session expired, reloaded or reached by a `history` move) |
 | `scroll` | ✓ | ✓ | reports the window positions before and after; `wheel: true` dispatches a real mouse wheel event instead (`x`/`y` pixels, default 100 down) at `selector` or the viewport's centre, for a canvas or map listening to `wheel` (Chrome `Input.dispatchMouseEvent` `mouseWheel`, Firefox a BiDi `wheel` action) |
-| `emulate` | ✓ | partial | `emulation` group; viewport (`width`/`height`, `device_scale_factor`, `mobile`), media (`color_scheme`, `reduced_motion`, `forced_colors`, `media`), `user_agent`, `locale`, `timezone`, `geolocation` (with the permission to read it), `cpu_throttling` (1–20×), `cpu_performance_tier`, `network_throttling` (`slow-3g`, `fast-3g`, `4g`, `none`); each call adds to the earlier ones, `reset` removes them (not `set_offline`'s switch); answers what the page now sees; the tab's frames of another origin are emulated too. Firefox: only the viewport, pixel ratio, user agent, locale, time zone and geolocation (the other options fail naming them). Not emulated: the tab's service worker, and a worker already running keeps the real user agent. Chrome holds one locale and one time zone per renderer process: a page and the popups it opens on its site share them, and a tab refused its own is told which tab holds them ([details](docs/BEHAVIOUR.md#emulate)) |
+| `emulate` | ✓ | partial | `emulation` group; viewport (`width`/`height`, `device_scale_factor`, `mobile`), media (`color_scheme`, `reduced_motion`, `forced_colors`, `media`), `user_agent`, `locale`, `timezone`, `geolocation` (with the permission to read it), `cpu_throttling` (1–20×), `cpu_performance_tier`, `network_throttling` (`slow-3g`, `fast-3g`, `4g`, `none`); each call adds to the earlier ones, `reset` removes them (not `set_offline`'s switch); answers what the page now sees; the tab's frames of another origin are emulated too. Firefox: no `mobile`, `forced_colors`, `cpu_throttling` or `cpu_performance_tier` (each fails saying why); `color_scheme` needs Firefox 159 or later, and `reduced_motion`, `media` and `network_throttling` its debugger port. Chrome can drop `media` at a navigation: give it again then. Not emulated: the tab's service worker, and a worker already running keeps the real user agent. Chrome holds one locale and one time zone per renderer process: a page and the popups it opens on its site share them, and a tab refused its own is told which tab holds them ([details](docs/BEHAVIOUR.md#emulate)) |
 | `virtual_authenticator` | ✓ | ✗ | `emulation` group; Chrome's `WebAuthn` domain (WebDriver BiDi has no virtual authenticators); `action: "add"` adds a CTAP2 authenticator whose user's presence is simulated (`transport` `usb` or `internal`; `has_resident_key`, `has_user_verification` and `is_user_verified`, true by default, fixed when added) and returns its `authenticator_id`, `action: "remove"` removes it; one per tab, kept across its navigations and forgotten when it closes; WebAuthn needs a domain: `localhost` works, an IP address such as `127.0.0.1` does not ([details](docs/BEHAVIOUR.md#virtual_authenticator)) |
 | `wait_for` | ✓ | ✓ | waits (checking every 100 ms, at most 30 s) until every condition given holds: a visible `text` appears or `text_gone` disappears (in the page, its open shadow roots and same-origin iframes), the first match of `selector` is `visible` / `hidden` / `attached` / `detached`, or the URL contains `url`; a dialog, a debugger pause or the tab closing ends the wait at once; on timeout it fails naming what is missing ([details](docs/BEHAVIOUR.md#wait_for)) |
 | `inspect_dom` | ✓ | ✓ | includes open shadow roots and same-origin iframes (cross-origin ones are noted); at most 100 000 characters without `query` (cut in the page) |
@@ -284,7 +284,8 @@ The JavaScript debugger tools on Firefox need its debugger (RDP) port: on by
 default for a launched Firefox, `--firefox-rdp-port` for an attached one. The
 same port gives Firefox's WebSocket frames and the console messages BiDi does
 not report (script errors with their file and line, cookie and security
-warnings, CSS warnings, platform messages), in the same shapes as Chrome.
+warnings, CSS warnings, platform messages), in the same shapes as Chrome,
+and takes three options of `emulate`.
 Each tab's debugger watches them: the session's first tabs are attached when
 the session starts and `open_tab` attaches its tab before loading the URL; a
 tab the page opened is attached by the first `get_console_logs` or
@@ -1006,14 +1007,15 @@ that is missing or has no text.
   Firefox: it has no Performance or Tracing domain, so they read what the
   Web Performance APIs give and say what is missing (JS heap, layout and
   style counts, long tasks, total blocking time).
-- `lighthouse_report` is partial on Firefox: WebDriver BiDi has no CPU or
-  network throttling, touch emulation or trace, so the load runs at full
-  speed, FCP and LCP come from the Web Performance APIs, TBT, CLS and Speed
-  Index are `null` and performance has no score (the other three categories
-  are scored). On both browsers it is Lighthouse-style, not Lighthouse:
-  throttling is applied (Lighthouse simulates it by default), TBT runs to
-  the end of the trace instead of Time to Interactive, and the other
-  categories weigh the `audit_page` checks, fewer than Lighthouse's audits.
+- `lighthouse_report` is partial on Firefox: it has no CPU or network
+  throttling, touch emulation or trace there, so the load runs at full speed
+  (or with the `network_throttling` `emulate` gave the tab), FCP and LCP
+  come from the Web Performance APIs, TBT, CLS and Speed Index are `null`
+  and performance has no score (the other three categories are scored). On
+  both browsers it is Lighthouse-style, not Lighthouse: throttling is
+  applied (Lighthouse simulates it by default), TBT runs to the end of the
+  trace instead of Time to Interactive, and the other categories weigh the
+  `audit_page` checks, fewer than Lighthouse's audits.
 - Firefox WebSocket frames and page errors need the Firefox debugger port
   (WebDriver BiDi has no WebSocket frame events); binary frames are reported
   as Firefox gives them, not base64 as on Chrome.

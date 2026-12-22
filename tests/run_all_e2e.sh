@@ -113,8 +113,8 @@ status=$?
 # get_console_logs list each once, and get_network_logs
 # current_navigation_only that document's requests, and without it the last 3
 # navigations' (document_matrix.py), each tab
-# must keep its own emulation, another origin's or a page's popup
-# (emulate_matrix.py),
+# must keep its own emulation, another origin's or a page's popup, and
+# hold it as it moves (emulate_matrix.py),
 # credential headers sent and answered must be hidden
 # and standard ones shown (headers.py), and a secret the page writes
 # through its encoders must show in no reply (secrets.py). One PASS or FAIL

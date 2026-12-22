@@ -3307,8 +3307,6 @@ mod e2e {
         ]
     }
 
-    /// ISSUE-9: a phone-sized viewport at 2x, dark mode where the browser
-    /// can emulate it, then a reset.
     /// ISSUE-61: the CPU performance tier the page reads (Chrome), and a
     /// capability error on Firefox, which has no navigator.cpuPerformance.
     fn cpu_tier_steps(i: &Value, chrome: bool) -> Vec<Step> {
@@ -3336,17 +3334,14 @@ mod e2e {
         ]
     }
 
+    /// ISSUE-9: a phone-sized viewport at 2x, dark mode, throttling where
+    /// the browser has it, then a reset.
     fn emulate_steps(instance: &str, chrome: bool) -> Vec<Step> {
         let i = json!(instance);
-        let dark = if chrome {
-            "\"color_scheme\": \"dark\""
-        } else {
-            "!color_scheme not available on Firefox"
-        };
         let throttle = if chrome {
             "\"cpu_throttling\": 4.0"
         } else {
-            "!cpu_throttling, network_throttling not available on Firefox"
+            "!cpu_throttling not available on Firefox: it cannot slow a tab's CPU. Nothing was changed."
         };
         vec![
             (
@@ -3359,7 +3354,7 @@ mod e2e {
                 "ISSUE-9 emulate dark mode",
                 "emulate",
                 json!({"instance_id": i, "color_scheme": "dark"}),
-                dark,
+                "\"color_scheme\": \"dark\"",
             ),
             (
                 "ISSUE-52 throttle CPU and network",
@@ -3370,6 +3365,7 @@ mod e2e {
         ]
         .into_iter()
         .chain(cpu_tier_steps(&i, chrome))
+        .chain(media_and_network_steps(&i))
         .chain(emulate_identity_steps(&i))
         .chain([(
             "ISSUE-9 reset",
@@ -3380,6 +3376,25 @@ mod e2e {
         .chain(after_reset_steps(&i))
         .chain(mobile_layout_steps(&i, chrome))
         .collect()
+    }
+
+    /// #366: reduced motion, print and the network throttling, on both
+    /// browsers.
+    fn media_and_network_steps(i: &Value) -> Vec<Step> {
+        vec![
+            (
+                "#366 reduced motion, print and network throttling",
+                "emulate",
+                json!({"instance_id": i, "reduced_motion": true, "media": "print", "network_throttling": "fast-3g"}),
+                "\"network_throttling\": \"fast-3g\"",
+            ),
+            (
+                "#366 the page reads the media and waits the latency",
+                "evaluate_js",
+                json!({"instance_id": i, "expression": "const t = performance.now(); await (await fetch(location.href)).text(); [matchMedia('print').matches, matchMedia('(prefers-reduced-motion: reduce)').matches, performance.now() - t >= 562].join()"}),
+                "true,true,true",
+            ),
+        ]
     }
 
     /// ISSUE-43: emulate adds to earlier calls, sets the user agent,
