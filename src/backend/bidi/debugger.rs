@@ -902,11 +902,7 @@ async fn bound_column(
                 .filter(|c| *c >= from)
                 .min()
                 .ok_or_else(|| {
-                    let after =
-                        asked.map_or(String::new(), |c| format!(" at or after column_number {c}"));
-                    BackendError::InvalidArgument(format!(
-                        "line_number {agent_line} of {url} has no breakable position{after}"
-                    ))
+                    BackendError::InvalidArgument(debugging::no_position(url, agent_line, asked))
                 })
         }
     }
@@ -957,7 +953,7 @@ fn breakpoint_error(error: &BidiError, url: &str, line: u32) -> BackendError {
     match error {
         BidiError::ProtocolError { error, message, .. } if error == codes::INVALID_ARGUMENT => {
             let reason = if message.contains("no breakable position") {
-                format!("line_number {line} of {url} has no breakable position")
+                debugging::no_position(url, line, None)
             } else if message.contains("no loaded source") {
                 format!(
                     "no loaded script has the URL {url}: give column_number, or set the breakpoint once the script is loaded"

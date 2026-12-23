@@ -153,6 +153,13 @@ impl BreakpointSet {
     }
 }
 
+/// Why no breakpoint is set on 0-based `line` of `script`, a line without
+/// code (or with none at or after `column`), the same on both browsers.
+pub(crate) fn no_position(script: &str, line: u32, column: Option<u32>) -> String {
+    let after = column.map_or(String::new(), |c| format!(" at or after column_number {c}"));
+    format!("line_number {line} of {script} has no breakable position{after}")
+}
+
 /// The condition a breakpoint is set with for `condition` (pause when it
 /// is truthy) and `log` (a logpoint: log `label` and its value, and never
 /// pause; only when `condition` holds, with one), as DevTools does on

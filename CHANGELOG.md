@@ -23,6 +23,10 @@ from a copy of its code: entries describe the differences from that release.
 - `call_stack` (#369): a pause on `throw undefined` has `"exception":
   "undefined"` on both browsers. Chrome had no `exception` field, and Firefox
   said `null`, as for `throw null`.
+- `set_breakpoint` (#372): on Chrome a line without code (a comment, an
+  empty line) fails, as on Firefox and as its description says, and names the
+  next line with code. Chrome set it there, and only the changed
+  `line_number` told.
 - `step_over`, `step_into`, `step_out` (#373): on Chrome a step that ends
   `pause_on_load`'s pause with the page running takes its `debugger;` out of
   the tab's new documents, as `resume` does: a later `navigate` paused there.

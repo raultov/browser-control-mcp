@@ -60,13 +60,10 @@ impl SetBreakpointTool {
             None => place_everywhere(&target, &state, method, params).await?,
         };
         let reply = placed.reply;
-        let past_end = args.past_loaded_end(&reply, &*state.lock().await);
-        if let Some(last) = past_end {
+        let no_code = args.no_code_there(&reply, &*state.lock().await);
+        if let Some(why) = no_code {
             remove_everywhere(&target, &state, &placed.breakpoint).await;
-            return Err(CallToolError::from_message(format!(
-                "There is no code at or after line {} in the loaded script with this URL (its last line is {last}): nothing was set. Pick a line with code ('search_scripts' finds it).",
-                args.line_number
-            )));
+            return Err(CallToolError::from_message(why));
         }
         let set = {
             let mut state = state.lock().await;
@@ -76,6 +73,43 @@ impl SetBreakpointTool {
         };
         super::sync_pauses(&target, &state).await;
         Ok(set.reply())
+    }
+
+    /// Why the breakpoint Chrome set (`reply`) is refused: the line has no
+    /// code. Chrome binds it to the next one that has (#372: only the
+    /// changed number in the reply told), or to none past the last.
+    fn no_code_there(&self, reply: &Value, state: &DebuggerState) -> Option<String> {
+        if let Some(last) = self.past_loaded_end(reply, state) {
+            return Some(format!(
+                "There is no code at or after line {} in the loaded script with this URL (its last line is {last}): nothing was set. Pick a line with code ('search_scripts' finds it).",
+                self.line_number
+            ));
+        }
+        let next = self.bound_at(reply)?;
+        let line = number(next, "lineNumber").filter(|line| *line != self.line_number)?;
+        let script = self.script().unwrap_or("the script");
+        let why =
+            crate::handler::debugging::no_position(script, self.line_number, self.column_number);
+        let column = number(next, "columnNumber").unwrap_or_default();
+        Some(format!(
+            "{why}: nothing was set. The next one is at line_number {line}, column_number {column}."
+        ))
+    }
+
+    /// Where `reply` says that Chrome bound the breakpoint (`locations` for
+    /// one by URL, `actualLocation` by script id): on the requested line, in
+    /// the scripts it bound in, else the first place.
+    fn bound_at<'a>(&self, reply: &'a Value) -> Option<&'a Value> {
+        let bound = reply["locations"].as_array().into_iter().flatten();
+        let bound = bound.chain(reply.get("actualLocation"));
+        let asked = |at: &&Value| number(at, "lineNumber") == Some(self.line_number);
+        bound.clone().find(asked).or_else(|| bound.clone().next())
+    }
+
+    /// What names the script: its URL, else its id or its hash.
+    fn script(&self) -> Option<&str> {
+        let named = self.url.as_deref().or(self.script_id.as_deref());
+        named.or(self.script_hash.as_deref())
     }
 
     /// The last line of the loaded scripts with the requested URL (or
@@ -97,20 +131,11 @@ impl SetBreakpointTool {
             .max()
     }
 
-    /// Where Chrome bound the breakpoint: the first resolved location
-    /// (`locations` for by-URL breakpoints, `actualLocation` by script id),
-    /// else the requested one, unresolved until a matching script loads.
+    /// Where Chrome bound the breakpoint ([`Self::bound_at`]), else the
+    /// requested place, unresolved until a matching script loads.
     fn resolution(&self, reply: &Value, state: &crate::handler::DebuggerState) -> BreakpointSet {
-        let resolved = reply["locations"]
-            .as_array()
-            .and_then(|l| l.first())
-            .or_else(|| reply.get("actualLocation"));
-        let number = |key: &str| {
-            resolved
-                .and_then(|l| l.get(key))
-                .and_then(Value::as_u64)
-                .and_then(|n| u32::try_from(n).ok())
-        };
+        let resolved = self.bound_at(reply);
+        let number = |key: &str| resolved.and_then(|at| number(at, key));
         let script_url = resolved
             .and_then(|l| l["scriptId"].as_str())
             .or(self.script_id.as_deref())
@@ -150,8 +175,7 @@ impl SetBreakpointTool {
 
     /// The condition Chrome is given for `condition` and `log`.
     fn condition(&self) -> Option<String> {
-        let script = self.url.as_deref().or(self.script_id.as_deref());
-        self.condition_at(script.or(self.script_hash.as_deref()).unwrap_or("?"))
+        self.condition_at(self.script().unwrap_or("?"))
     }
 
     /// The breakpoint condition for `condition` and `log`, a logpoint
@@ -200,6 +224,11 @@ impl SetBreakpointTool {
         }
         Some((method, params))
     }
+}
+
+/// The number `key` of a CDP location.
+fn number(at: &Value, key: &str) -> Option<u32> {
+    at[key].as_u64().and_then(|n| u32::try_from(n).ok())
 }
 
 /// The `urlRegex` of the scripts whose URL path ends with `tail` (a file
@@ -469,6 +498,59 @@ mod tests {
         let args = json!({"url": "http://a/later.js", "line_number": 3});
         let reply = SetBreakpointTool::handle(call("set_breakpoint", args), &handler).await;
         assert!(reply.is_ok(), "{:?}", reply.err());
+    }
+
+    /// #372 (Chrome): a line without code fails, naming the next place with
+    /// code, and the breakpoint Chrome moved there is removed (it succeeded
+    /// on the later line), by URL and by script id; one bound on its line in
+    /// one of several scripts is set there.
+    #[tokio::test]
+    async fn a_line_without_code_fails() {
+        use crate::handler::cdp_domains::tests::{call, mock_handler, spawn_recording_mock};
+        let mock = spawn_recording_mock().await;
+        let moved = json!({"scriptId": "7", "lineNumber": 3, "columnNumber": 2});
+        let actual = moved.clone();
+        mock.respond_with(
+            "Debugger.setBreakpointByUrl",
+            move |_| json!({"breakpointId": "1:2:0:x", "locations": [moved]}),
+        );
+        mock.respond_with(
+            "Debugger.setBreakpoint",
+            move |_| json!({"breakpointId": "4:2:0:7", "actualLocation": actual}),
+        );
+        let handler = mock_handler(mock.http_port);
+        let session = handler.session(None).await.unwrap();
+        session.target(None).await.unwrap();
+        // Given line 2, a comment: Chrome binds line 3 instead
+        let (url, id) = ("http://a/app.js", "7");
+        for (args, script, native) in [
+            (json!({"url": url, "line_number": 2}), url, "1:2:0:x"),
+            (json!({"script_id": id, "line_number": 2}), id, "4:2:0:7"),
+        ] {
+            // When a breakpoint is asked there
+            let error = SetBreakpointTool::handle(call("set_breakpoint", args), &handler)
+                .await
+                .unwrap_err()
+                .to_string();
+            // Then it fails saying where the code is, and nothing stays set
+            assert_eq!(
+                error,
+                format!(
+                    "line_number 2 of {script} has no breakable position: nothing was set. The next one is at line_number 3, column_number 2."
+                )
+            );
+            let removed = mock.commands_named("Debugger.removeBreakpoint");
+            assert_eq!(removed.last().unwrap().params["breakpointId"], native);
+        }
+        let state = session.debugger_state(None).unwrap();
+        assert!(state.lock().await.breakpoints.is_empty());
+        // And the location on the line is the one told
+        let tool: SetBreakpointTool =
+            serde_json::from_value(json!({"url": url, "line_number": 2})).unwrap();
+        let at = |line: u32| json!({"scriptId": "7", "lineNumber": line, "columnNumber": 0});
+        let reply = json!({"locations": [at(3), at(2)]});
+        assert_eq!(tool.bound_at(&reply), Some(&at(2)));
+        assert_eq!(tool.no_code_there(&reply, &*state.lock().await), None);
     }
 
     /// ISSUE-87 (Chrome): a condition and a logpoint are sent as the

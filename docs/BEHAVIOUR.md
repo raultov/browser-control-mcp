@@ -288,6 +288,7 @@ Values that cannot be handed over: An invalid `Date` has no JSON form (`"descrip
 - Firefox: by URL only (no `script_id` / `script_hash`), and it also binds in the scripts of the tab's dedicated and service workers and pauses them (`call_stack`, `evaluate_on_call_frame`, the steps and `resume` act on the paused worker; `pause_on_exceptions` covers them too)
 - Firefox: `resolved` counts a script its thread lists before the watcher announces it, as the column does: right after `navigate`, about half the replies said a loaded script was not loaded (`resolved: false`), and it paused (Firefox 162, #343)
 - Chrome pauses no worker
+- a line without code in a loaded script fails on both browsers; Chrome's debugger binds such a breakpoint to the next line with code, so the server takes it out and names that line (#372), and one set before its script loads pauses there
 
 ## evaluate_on_call_frame
 
