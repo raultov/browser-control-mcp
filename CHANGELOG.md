@@ -10,6 +10,15 @@ from a copy of its code: entries describe the differences from that release.
 
 ## [Unreleased]
 
+## [1.17.0] - 2026-12-23
+
+Eleven fixes and no new tool. WebMCP works again on Chrome 158 and 159,
+`search_scripts` lists every match, and on Chrome `get_css_styles` reads an
+element in a frame of another origin. The others are mostly replies that
+said something else than what had happened: a breakpoint that could not
+pause, a browser said to be stopped or restarted that was not, a dialog
+nobody named.
+
 ### Fixed
 
 - `--enable-webmcp` (#367): the Chrome it launches has WebMCP on again.
