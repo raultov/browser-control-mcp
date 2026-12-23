@@ -1607,6 +1607,15 @@ pub(crate) async fn stop_browser(
     }))
 }
 
+/// Why `restart_browser` refuses a Firefox attached to on `port`
+/// (`--firefox-port`), as on Chrome: it only connected again, and said that
+/// it had restarted it.
+fn attached_restart_refused(port: u16) -> String {
+    format!(
+        "The Firefox on port {port} was already running when this instance connected to it: this server did not launch it, so restart_browser cannot stop or relaunch it, and a proxy cannot be applied. To connect to it again, call stop_browser (it only disconnects) and then any tool. The server launches a Firefox of its own when started without --firefox-port, or with open_instance."
+    )
+}
+
 /// `restart_browser` on a Firefox instance.
 pub(crate) async fn restart_browser(
     params: CallToolRequestParams,
@@ -1616,6 +1625,10 @@ pub(crate) async fn restart_browser(
         parse_args(params)?;
     let args = args.with_checked_proxy()?;
     let session = handler.firefox(args.instance_id.as_deref()).await?;
+    let attached = session.spec.lock().await.firefox.firefox_port;
+    if let Some(port) = attached {
+        return Err(CallToolError::from_message(attached_restart_refused(port)));
+    }
     session.stop().await?;
     if let Some(proxy) = &args.proxy_server {
         session.spec.lock().await.proxy = Some(proxy.clone());
@@ -3287,6 +3300,34 @@ mod tests {
             assert!(text.starts_with(&port), "{connected}: {text}");
             assert!(text.contains("keeps running"), "{connected}: {text}");
         }
+        ts::stop(&handler).await;
+    }
+
+    /// An attached Firefox is not restarted, as `restart_browser`'s
+    /// description says (it connected again and answered "restarted
+    /// successfully"): the call fails, the session and its tabs stay, and
+    /// a proxy asked for is not kept.
+    #[tokio::test]
+    async fn attached_firefox_is_not_restarted() {
+        // Given an attached Firefox in use
+        let mock = MockFirefox::start(false).await.unwrap();
+        let handler = ts::handler(&mock);
+        let session = handler.firefox(None).await.unwrap();
+        session.browser().await.unwrap();
+        // When it is restarted with a proxy
+        let args = json!({"proxy_server": "http://127.0.0.1:3128"});
+        let error = restart_browser(call("restart_browser", args), &handler)
+            .await
+            .unwrap_err()
+            .to_string();
+        // Then it fails saying whose it is and how to connect again
+        let port = format!("The Firefox on port {} was already", mock.bidi_port());
+        assert!(error.starts_with(&port), "{error}");
+        assert!(error.contains("call stop_browser"), "{error}");
+        // And nothing changed
+        assert!(session.connected());
+        assert!(!read(&session.tabs).tabs.is_empty());
+        assert_eq!(session.spec.lock().await.proxy, None);
         ts::stop(&handler).await;
     }
 

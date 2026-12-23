@@ -16,6 +16,10 @@ from a copy of its code: entries describe the differences from that release.
   Chrome 158 and 159 know the feature as `WebMCP`, a name the server did not
   give, so no page could register a tool. The older names stay for the
   Chromes that use them (checked on Chrome 148, 151, 158 and 159).
+- `restart_browser`: a Firefox attached with `--firefox-port` is not
+  restarted, as on Chrome and as its description says: the call fails and
+  says how to connect again. It only connected again, dropping the tabs' ids,
+  and answered "restarted successfully". Found while fixing #374.
 - `search_scripts` (#368): on both browsers every match is listed, not the
   first of each script only, which nothing said. At most 50, or one
   per script when more scripts than that have one: past that each script
