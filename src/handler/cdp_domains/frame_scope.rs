@@ -5,13 +5,14 @@
 //! (`Runtime.callFunctionOn`), the page's realm being out of reach.
 //!
 //! A [`CdpTarget`] entered into a frame ([`enter_frame`]) sends its script
-//! commands (`Runtime.*`, `DOM.*`) there and its mouse events to the tab,
-//! offset by where the frame shows in the page: the tools run unchanged,
-//! with their checks in the frame and their input where a user's would go.
+//! commands (`Runtime.*`, `DOM.*`, `CSS.*`) there and its mouse events to
+//! the tab, offset by where the frame shows in the page: the tools run
+//! unchanged, with their checks in the frame and their input where a user's
+//! would go.
 
 use crate::handler::cdp_domains::cdp_target::CdpTarget;
 use crate::handler::frames::{FrameReader, FrameTables, Route};
-use cdp_browser_lite::{BrowserClient, CdpError, CdpResult, Tab, WsResponse};
+use cdp_browser_lite::{BrowserClient, CdpError, CdpResult, EventFilter, Tab, WsResponse};
 use rust_mcp_sdk::schema::CallToolError;
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -392,6 +393,12 @@ impl FrameRoute {
         Ok(offset)
     }
 
+    /// The events of `domain` from where its commands go ([`Self::send`]):
+    /// the frame's session, or `None` for the tab's.
+    pub(crate) fn on_domain(&self, domain: &'static str) -> Option<EventFilter> {
+        in_the_frame(domain).then(|| self.scope.session.on_domain(domain))
+    }
+
     /// Sends `method` for a target entered into the frame: script commands
     /// to the frame, mouse events to `tab` offset into the frame, anything
     /// else (keys, page commands) to `tab`.
@@ -403,9 +410,7 @@ impl FrameRoute {
     ) -> CdpResult<WsResponse> {
         match method {
             "Runtime.evaluate" => self.scope.evaluate(params).await,
-            _ if method.starts_with("Runtime.") || method.starts_with("DOM.") => {
-                self.scope.send(method, params).await
-            }
+            _ if in_the_frame(method) => self.scope.send(method, params).await,
             "Input.dispatchMouseEvent" | "Input.dispatchDragEvent" => {
                 let (x, y) = self.offset().await?;
                 shift(&mut params, "x", x);
@@ -418,6 +423,16 @@ impl FrameRoute {
             _ => tab.send_raw_command(method, params).await,
         }
     }
+}
+
+/// The domains whose commands act on a frame's document, sent to the
+/// session it is in: `CSS` works only in one whose `DOM` is enabled.
+const FRAME_DOMAINS: [&str; 3] = ["Runtime", "DOM", "CSS"];
+
+/// Whether `name`, a command or a domain, is one of [`FRAME_DOMAINS`].
+fn in_the_frame(name: &str) -> bool {
+    let domain = name.split('.').next().unwrap_or(name);
+    FRAME_DOMAINS.contains(&domain)
 }
 
 /// Adds `by` to the number `params[key]`, if there is one.
@@ -716,6 +731,38 @@ mod tests {
         ];
         assert_eq!(events, expected);
         assert_eq!(seen.load(Ordering::SeqCst), 2);
+    }
+
+    /// `get_css_styles` in an out-of-process frame: its `CSS` commands go to
+    /// the frame's session, as its `DOM` ones do, and the stylesheets the
+    /// frame announces are heard there. They went to the tab's, where `DOM`
+    /// is not enabled: "DOM agent needs to be enabled first".
+    #[tokio::test]
+    async fn an_out_of_process_frame_answers_css() {
+        use tokio_stream::StreamExt;
+        // Given a call in the out-of-process frame f1
+        let mock = page_with_an_out_of_process_frame(Default::default()).await;
+        let handler = with_frame_one(mock).await;
+        let target = crate::handler::resolve_target_at(&handler, None, None, Some("f1e5"))
+            .await
+            .unwrap();
+        // When its DOM and CSS are enabled
+        let mut events = target.on_domain("CSS");
+        for method in ["DOM.enable", "CSS.enable"] {
+            target.send_raw_command(method, json!({})).await.unwrap();
+        }
+        // Then both went to one session, the frame's
+        let session = |method: &str| mock.commands_named(method)[0].session_id.clone();
+        let tab = target.page_tab().unwrap().session_id().to_string();
+        assert_eq!(session("CSS.enable"), session("DOM.enable"));
+        assert_ne!(session("CSS.enable").as_deref(), Some(tab.as_str()));
+        // And a stylesheet announced there is heard
+        let frame = session("CSS.enable");
+        let sheet = json!({"header": {"styleSheetId": "s1"}});
+        mock.emit("CSS.styleSheetAdded", sheet, frame.as_deref());
+        let heard = tokio::time::timeout(std::time::Duration::from_secs(1), events.next()).await;
+        let heard = heard.expect("heard").unwrap().unwrap();
+        assert_eq!(heard.method.as_deref(), Some("CSS.styleSheetAdded"));
     }
 
     /// ISSUE-27: a target entered into an in-process frame (found from its

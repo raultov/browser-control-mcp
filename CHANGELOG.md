@@ -16,6 +16,9 @@ from a copy of its code: entries describe the differences from that release.
   Chrome 158 and 159 know the feature as `WebMCP`, a name the server did not
   give, so no page could register a tool. The older names stay for the
   Chromes that use them (checked on Chrome 148, 151, 158 and 159).
+- `get_css_styles`: on Chrome an element in a frame of another origin
+  (`f1 >>> #price`, `f1e5`) has its styles. Every such call failed with "DOM
+  agent needs to be enabled first".
 - `restart_browser`: a Firefox attached with `--firefox-port` is not
   restarted, as on Chrome and as its description says: the call fails and
   says how to connect again. It only connected again, dropping the tabs' ids,

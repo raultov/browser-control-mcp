@@ -21,6 +21,11 @@ a constructed sheet's; Firefox does not tell which rules of a sheet the
 page changed are still those of its source, so it gives none for any rule
 of such a sheet (`{"chrome": ..., "firefox": None}`).
 
+On Chrome each cell runs again with its page in a frame of another origin
+(`fN >>> #t`), whose sheets a session of its own announces: every such call
+failed with "DOM agent needs to be enabled first". Firefox's inspector does
+not reach such a frame (docs/BEHAVIOUR.md).
+
 Usage (from the repository root):
     python3 -I tests/differential/sheet_matrix.py [--browser chrome|firefox]
         [--bin target/debug/browser-control-mcp] [--only cell]
@@ -30,6 +35,7 @@ Exits 1 when a cell fails.
 import argparse
 import json
 import os
+import re
 import sys
 import threading
 from collections import Counter
@@ -138,6 +144,9 @@ def serve():
 
         def do_GET(self):
             cell, _, path = self.path.lstrip("/").partition("/")
+            if cell == "framing":
+                return self.answer("<!doctype html><iframe src='http://127.0.0.1:%d/%s'></iframe>"
+                                   % (self.server.server_port, path), "text/html")
             sheets, head, _, script = CELLS.get(cell, ({}, "", [], ""))
             # Each cell's sheets are under its own path
             if path:
@@ -151,6 +160,9 @@ def serve():
                 self.send_response(404)
                 self.end_headers()
                 return
+            self.answer(body, kind)
+
+        def answer(self, body, kind):
             data = body.encode()
             self.send_response(200)
             self.send_header("Content-Type", kind)
@@ -163,12 +175,20 @@ def serve():
     return httpd
 
 
-def run_cell(server, base, cell, browser):
+def run_cell(server, base, cell, browser, framed):
     wanted = [(selector, sheet, position.get(browser) if isinstance(position, dict) else position)
               for selector, sheet, position in CELLS[cell][2]]
     page = "%s/%s" % (base, cell)
-    server.call("navigate", {"url": page})
-    reply = server.call("get_css_styles", {"selector": "#t"})
+    selector = "#t"
+    if framed:
+        server.call("navigate", {"url": "%s/framing/%s" % (OTHER["origin"], cell)})
+        frame = re.search(r"\[frame=(f\d+)\]", server.call("snapshot", {}).text)
+        if not frame:
+            return False, "the snapshot names no frame"
+        selector = "%s >>> #t" % frame.group(1)
+    else:
+        server.call("navigate", {"url": page})
+    reply = server.call("get_css_styles", {"selector": selector})
     if reply.is_error:
         return False, reply.short(160)
     styles = json.loads(reply.text[reply.text.index("{"):])
@@ -206,16 +226,18 @@ def main():
     server = Server(command, timeout=120)
     failures = count = 0
     try:
-        for cell in CELLS:
+        framings = (False, True) if args.browser == "chrome" else (False,)
+        for cell, framed in ((cell, framed) for framed in framings for cell in CELLS):
             if args.only and args.only != cell:
                 continue
             count += 1
             try:
-                ok, detail = run_cell(server, base, cell, args.browser)
+                ok, detail = run_cell(server, base, cell, args.browser, framed)
             except Exception as error:  # a cell that cannot run is a failure
                 ok, detail = False, str(error)[:220]
             failures += not ok
-            print("%s %-22s %s" % ("PASS" if ok else "FAIL", cell, "" if ok else detail), flush=True)
+            name = cell + (" (in a frame)" if framed else "")
+            print("%s %-34s %s" % ("PASS" if ok else "FAIL", name, "" if ok else detail), flush=True)
     finally:
         server.close()
         httpd.shutdown()

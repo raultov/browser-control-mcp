@@ -315,7 +315,13 @@ impl CdpTarget {
         Box::pin(tab.client().on_domain("Target").filter(ours))
     }
 
+    /// The events of `domain`, from where its commands go: in a frame of
+    /// another origin its document's are the frame's, the others the tab's.
     pub(crate) fn on_domain(&self, domain: &'static str) -> EventFilter {
+        let frame = self.frame.as_ref();
+        if let Some(events) = frame.and_then(|frame| frame.on_domain(domain)) {
+            return events;
+        }
         match &self.connection {
             Connection::Client(c) => c.on_domain(domain),
             Connection::Tab(t) => t.on_domain(domain),
