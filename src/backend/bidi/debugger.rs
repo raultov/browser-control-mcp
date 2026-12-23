@@ -1219,7 +1219,9 @@ pub(crate) async fn search_scripts(
         if args.query.is_empty() {
             return Ok(format!("Total cached scripts: {}", sources.len()));
         }
-        let mut report = SearchReport::default();
+        // An inline script without its span is the whole document, as is
+        // every other one of its page.
+        let mut report = SearchReport::once_per_place();
         let mut held = Vec::new();
         for source in sources {
             match entry.debugger.source_text(&source.actor).await {
@@ -1241,9 +1243,6 @@ pub(crate) async fn search_scripts(
                 Err(e) => report.add_error(&source.actor, e.to_string()),
             }
         }
-        // An inline script without its span is the whole document, as is
-        // every other one of its page.
-        report.drop_repeated_places();
         // An inline script that ran and that Firefox collected is gone from
         // the debugger, as on Chrome (ISSUE-62): it is searched in the
         // page's `<script>` elements, unless a source read holds its text

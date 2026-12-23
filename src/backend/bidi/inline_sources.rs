@@ -47,7 +47,7 @@ pub(crate) fn inline_spans(replies: &[Value]) -> HashMap<String, InlineSpan> {
 
 /// The text of the script `span` places in `document`, and where it
 /// starts there (0-based line and column, as
-/// [`crate::handler::find_line_column`] counts them); the whole document
+/// [`crate::handler::Place`] counts them); the whole document
 /// from its start without a span, or one the document does not hold.
 pub(crate) fn script_text<'a>(
     document: &'a str,
@@ -160,7 +160,7 @@ mod tests {
             .map(|n| format!("server1.conn1.watcher22.process8//source{n}"))
             .collect();
         let search = |query: &str, spans: &HashMap<String, InlineSpan>| {
-            let mut report = SearchReport::default();
+            let mut report = SearchReport::once_per_place();
             for actor in &actors {
                 let (source, start) = script_text(document, spans.get(actor));
                 let hash = "http://127.0.0.1:8000/inline.html";
@@ -172,8 +172,7 @@ mod tests {
                 };
                 report.add_source(query, &script);
             }
-            report.drop_repeated_places();
-            report.results
+            report.rows().cloned().collect::<Vec<_>>()
         };
         let spans = inline_spans(&[captured["sources"].clone()]);
         // When text outside the scripts and text in one are searched

@@ -16,6 +16,10 @@ from a copy of its code: entries describe the differences from that release.
   Chrome 158 and 159 know the feature as `WebMCP`, a name the server did not
   give, so no page could register a tool. The older names stay for the
   Chromes that use them (checked on Chrome 148, 151, 158 and 159).
+- `search_scripts` (#368): on both browsers every match is listed, not the
+  first of each script only, which nothing said. At most 50: past that each
+  script keeps its first ones, as many as leave room for the others', and a
+  note says that more were left out.
 - `webmcp_list_tools` (#367): on a page without the WebMCP API the empty
   list says so, and why it can be missing, instead of "WebMCP is active".
 

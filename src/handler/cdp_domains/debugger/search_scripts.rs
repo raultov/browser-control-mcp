@@ -1,4 +1,4 @@
-use crate::handler::{McpHandler, extract_from_value, find_line_column};
+use crate::handler::{McpHandler, Place, extract_from_value, places_of};
 use rust_mcp_sdk::{
     macros,
     schema::{CallToolError, CallToolRequestParams, CallToolResult},
@@ -96,27 +96,24 @@ pub(crate) struct ScriptText<'a> {
 /// match: a minified script is one line of megabytes.
 const PREVIEW_CONTEXT: usize = 100;
 
-/// The line of `query`'s first match in `source`: the whole line, trimmed,
-/// or for a line over `4 * PREVIEW_CONTEXT` characters the match with
-/// [`PREVIEW_CONTEXT`] characters on each side, `…` where it was cut.
-fn line_preview(source: &str, query: &str) -> String {
-    let at = source.find(query).unwrap_or_default();
-    let ends = crate::handler::is_line_end;
-    let start = source[..at].rfind(ends).map_or(0, |i| {
-        i + source[i..].chars().next().map_or(1, char::len_utf8)
-    });
-    let end = source[at..].find(ends).map_or(source.len(), |i| at + i);
-    let line = &source[start..end];
-    if line.chars().count() <= 4 * PREVIEW_CONTEXT {
-        return line.trim().to_string();
+/// The line of the match of `query` at `at` in `source`: the whole line,
+/// trimmed, or for a line over `4 * PREVIEW_CONTEXT` characters the match
+/// with [`PREVIEW_CONTEXT`] characters on each side, `…` where it was cut.
+/// No more of the line than that is read.
+fn line_preview(source: &str, at: Place, query: &str) -> String {
+    let rest = |from: usize| {
+        let rest = source.get(from..).unwrap_or_default().chars();
+        rest.take_while(|c| !crate::handler::is_line_end(*c))
+    };
+    let whole = 4 * PREVIEW_CONTEXT;
+    let line: Vec<char> = rest(at.line_start).take(whole + 1).collect();
+    if line.len() <= whole {
+        return line.iter().collect::<String>().trim().to_string();
     }
     let keep_after = query.chars().count() + PREVIEW_CONTEXT;
-    let ahead: Vec<char> = source[start..at]
-        .chars()
-        .rev()
-        .take(PREVIEW_CONTEXT + 1)
-        .collect();
-    let behind: Vec<char> = source[at..end].chars().take(keep_after + 1).collect();
+    let before = source.get(at.line_start..at.byte).unwrap_or_default();
+    let ahead: Vec<char> = before.chars().rev().take(PREVIEW_CONTEXT + 1).collect();
+    let behind: Vec<char> = rest(at.byte).take(keep_after + 1).collect();
     let mut preview = String::new();
     if ahead.len() > PREVIEW_CONTEXT {
         preview.push('…');
@@ -129,17 +126,69 @@ fn line_preview(source: &str, query: &str) -> String {
     preview
 }
 
+/// Most matches `search_scripts` lists (more only when more scripts than
+/// that have one: each script keeps its first). A short text matches
+/// thousands of times in a minified script.
+const MAX_MATCHES: usize = 50;
+
+/// Places in scripts: the script's URL or hash, the line and the column.
+type Places = std::collections::HashSet<(String, u32, u32)>;
+
 /// Matches and errors of one `search_scripts` call. The query language is
 /// shared by every browser: `@source` dumps the first 1000 characters of
 /// each script, `debug` lists lengths, anything else is a text search
-/// reporting the first match per script.
+/// reporting every match, up to [`MAX_MATCHES`] (#368: only the first of
+/// each script was, and nothing said so).
 #[derive(Default)]
 pub(crate) struct SearchReport {
-    pub(crate) results: Vec<serde_json::Value>,
+    /// The rows of each script that has any, in the order they were read.
+    scripts: Vec<Vec<serde_json::Value>>,
+    /// The most rows a script kept, once some were left out.
+    cut_at: Option<usize>,
+    /// The places listed, when each is listed once ([`Self::once_per_place`]).
+    places: Option<Places>,
     pub(crate) errors: Vec<String>,
 }
 
 impl SearchReport {
+    /// A report listing one match per place: the first. Firefox gives every
+    /// inline script of a page its whole document as source, so one read
+    /// without its span repeats the others' matches (#222).
+    pub(crate) fn once_per_place() -> Self {
+        Self {
+            places: Some(Places::new()),
+            ..Self::default()
+        }
+    }
+
+    /// Every row, script by script.
+    pub(crate) fn rows(&self) -> impl Iterator<Item = &serde_json::Value> {
+        self.scripts.iter().flatten()
+    }
+
+    /// Keeps the rows of one script. Past [`MAX_MATCHES`] in all, every
+    /// script keeps its first ones only, as many as leave room for the
+    /// others': a text one script is full of does not hide where another
+    /// has it.
+    fn keep(&mut self, rows: Vec<serde_json::Value>) {
+        if rows.is_empty() {
+            return;
+        }
+        self.scripts.push(rows);
+        let listed = |most: usize| -> usize {
+            let kept = self.scripts.iter().map(|rows| rows.len().min(most));
+            kept.sum()
+        };
+        let mut fewer = (1..=MAX_MATCHES).rev();
+        let most = fewer.find(|most| listed(*most) <= MAX_MATCHES).unwrap_or(1);
+        for rows in &mut self.scripts {
+            if rows.len() > most {
+                rows.truncate(most);
+                self.cut_at = Some(most);
+            }
+        }
+    }
+
     /// Applies `query` to one script's source.
     pub(crate) fn add_source(&mut self, query: &str, script: &ScriptText<'_>) {
         let ScriptText {
@@ -148,28 +197,39 @@ impl SearchReport {
             source,
             start: (start_line, start_column),
         } = *script;
-        let row = match query {
+        let rows = match query {
             "@source" => {
-                Some(json!({"id": id, "source": source.chars().take(1000).collect::<String>()}))
+                vec![json!({"id": id, "source": source.chars().take(1000).collect::<String>()})]
             }
-            "debug" => Some(json!({"id": id, "source_len": source.len()})),
-            _ => find_line_column(source, query).map(|(line, column)| {
-                let preview = line_preview(source, query);
-                let column = if line == 0 {
-                    column.saturating_add(start_column)
-                } else {
-                    column
-                };
-                json!({
-                    "scriptId": id,
-                    "scriptHash": hash,
-                    "lineNumber": line.saturating_add(start_line),
-                    "columnNumber": column,
-                    "linePreview": preview
-                })
-            }),
+            "debug" => vec![json!({"id": id, "source_len": source.len()})],
+            _ => {
+                let places = &mut self.places;
+                let found = places_of(source, query).take(MAX_MATCHES + 1);
+                let rows = found.filter_map(|at| {
+                    let (line, column) = at.line_column();
+                    let column = if line == 0 {
+                        column.saturating_add(start_column)
+                    } else {
+                        column
+                    };
+                    let line = line.saturating_add(start_line);
+                    let repeated = places
+                        .as_mut()
+                        .is_some_and(|seen| !seen.insert((hash.to_string(), line, column)));
+                    (!repeated).then(|| {
+                        json!({
+                            "scriptId": id,
+                            "scriptHash": hash,
+                            "lineNumber": line,
+                            "columnNumber": column,
+                            "linePreview": line_preview(source, at, query)
+                        })
+                    })
+                });
+                rows.collect()
+            }
         };
-        self.results.extend(row);
+        self.keep(rows);
     }
 
     /// Applies `query` to the source the debugger gave for a cached script
@@ -214,36 +274,22 @@ impl SearchReport {
             if held(text) {
                 continue;
             }
-            if let Some((line, column)) = find_line_column(text, query) {
-                self.results.push(json!({
+            let rows = places_of(text, query).take(MAX_MATCHES + 1).map(|at| {
+                let (line, column) = at.line_column();
+                json!({
                     "scriptId": null,
                     "url": url,
                     "lineInScript": line,
                     "columnNumber": column,
-                    "linePreview": line_preview(text, query),
+                    "linePreview": line_preview(text, at, query),
                     "note": RELEASED_NOTE,
-                }));
-            }
+                })
+            });
+            self.keep(rows.collect());
         }
     }
 
     /// Records a failed source fetch; a script that no longer exists is not an error.
-    /// Keeps one match per place (script URL or hash, line, column): the
-    /// first. Firefox gives every inline script of a page its whole
-    /// document as source, so one read without its span repeats the
-    /// others' matches (#222).
-    pub(crate) fn drop_repeated_places(&mut self) {
-        let mut seen = std::collections::HashSet::new();
-        self.results.retain(|row| match row.get("lineNumber") {
-            Some(line) => seen.insert((
-                row["scriptHash"].to_string(),
-                line.to_string(),
-                row["columnNumber"].to_string(),
-            )),
-            None => true,
-        });
-    }
-
     pub(crate) fn add_error(&mut self, id: &str, message: String) {
         if !message.contains("No script for id") {
             self.errors.push(format!("Err for {}: {}", id, message));
@@ -252,15 +298,23 @@ impl SearchReport {
 
     /// The tool's text output.
     pub(crate) fn text(&self, query: &str) -> String {
+        let rows: Vec<&serde_json::Value> = self.rows().collect();
         if query == "debug" {
-            let report = json!({"scripts": self.results, "errors": self.errors});
-            serde_json::to_string_pretty(&report).unwrap_or_default()
-        } else if self.results.is_empty() && self.errors.is_empty() {
-            "No matches found.".to_string()
-        } else if self.results.is_empty() {
-            format!("No matches found. Errors encountered: {:?}", self.errors)
-        } else {
-            serde_json::to_string_pretty(&self.results).unwrap_or_default()
+            let report = json!({"scripts": rows, "errors": self.errors});
+            return serde_json::to_string_pretty(&report).unwrap_or_default();
+        }
+        if rows.is_empty() && self.errors.is_empty() {
+            return "No matches found.".to_string();
+        }
+        if rows.is_empty() {
+            return format!("No matches found. Errors encountered: {:?}", self.errors);
+        }
+        let listed = serde_json::to_string_pretty(&rows).unwrap_or_default();
+        match self.cut_at {
+            Some(most) => format!(
+                "{listed}\n[Note] More matches were left out: at most {most} per script are listed, its first ones. Search a longer text to narrow them."
+            ),
+            None => listed,
         }
     }
 }
@@ -268,6 +322,99 @@ impl SearchReport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The `n`th row of `report`.
+    fn row(report: &SearchReport, n: usize) -> &serde_json::Value {
+        report.rows().nth(n).unwrap()
+    }
+
+    /// The report of a search for `needle` in `sources`, script ids `s0`,
+    /// `s1`...
+    fn searched(sources: &[&str]) -> SearchReport {
+        let mut report = SearchReport::default();
+        for (n, source) in sources.iter().enumerate() {
+            let script = ScriptText {
+                id: &format!("s{n}"),
+                hash: "h",
+                source,
+                start: (0, 0),
+            };
+            report.add_source("needle", &script);
+        }
+        report
+    }
+
+    /// #368: every match of a script is a row (only its first was, and
+    /// nothing said so): on another line, and twice on one.
+    #[test]
+    fn every_match_of_a_script_is_listed() {
+        // Given a script with the text on lines 0 and 2, twice on the last
+        let report = searched(&["needle();\n// filler\n  needle(needle);"]);
+        // Then each is listed where it is, with its line, and no note
+        let places: Vec<_> = report
+            .rows()
+            .map(|row| {
+                (
+                    &row["lineNumber"],
+                    &row["columnNumber"],
+                    &row["linePreview"],
+                )
+            })
+            .collect();
+        let (first, last) = (json!("needle();"), json!("needle(needle);"));
+        assert_eq!(
+            places,
+            [
+                (&json!(0), &json!(0), &first),
+                (&json!(2), &json!(2), &last),
+                (&json!(2), &json!(9), &last)
+            ]
+        );
+        assert!(!report.text("needle").contains("[Note]"));
+    }
+
+    /// #368: the matches are capped, and the reply says so: a script full
+    /// of them leaves room for the others', whichever is read first, and
+    /// each script keeps its first however many have one.
+    #[test]
+    fn many_matches_are_cut_and_the_reply_says_so() {
+        let full = "needle;".repeat(400);
+        let count = |report: &SearchReport, id: &str| {
+            report.rows().filter(|row| row["scriptId"] == id).count()
+        };
+        // Given one script full of matches: its first are listed
+        let report = searched(&[&full]);
+        assert_eq!(count(&report, "s0"), MAX_MATCHES);
+        assert_eq!(row(&report, 1)["columnNumber"], 7);
+        let text = report.text("needle");
+        assert!(text.contains("at most 50 per script"), "{text}");
+        // And with two other scripts, all of the short one's
+        for sources in [[&*full, "needle", &full], ["needle", &full, &full]] {
+            let report = searched(&sources);
+            let short = if sources[1] == "needle" { "s1" } else { "s0" };
+            assert_eq!((count(&report, short), count(&report, "s2")), (1, 24));
+            assert!(report.text("needle").contains("at most 24 per script"));
+        }
+        // And exactly as many as fit are not cut
+        let report = searched(&["needle;".repeat(MAX_MATCHES).as_str()]);
+        assert!(!report.text("needle").contains("[Note]"));
+        // And more scripts than that keep one each
+        let report = searched(&vec!["needle"; MAX_MATCHES + 10]);
+        assert_eq!(report.rows().count(), MAX_MATCHES + 10);
+        assert!(!report.text("needle").contains("[Note]"));
+    }
+
+    /// #368: a script of megabytes on one line, full of matches, is
+    /// searched reading it once.
+    #[test]
+    fn matches_in_a_long_line_are_found_at_once() {
+        let source = format!("{}{}", "é".repeat(3_000_000), "needle;".repeat(400));
+        let start = std::time::Instant::now();
+        let report = searched(&[&source]);
+        assert_eq!(report.rows().count(), MAX_MATCHES);
+        assert_eq!(row(&report, 49)["columnNumber"], 3_000_000 + 49 * 7);
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
+    }
 
     /// ISSUE-66: the `debug` report is JSON, as every other reply (it was
     /// Rust's `Debug` format: `Object {"id": String("5")}`).
@@ -571,18 +718,18 @@ mod tests {
         // When it is searched
         report.add_source("needle", &script);
         // Then the preview holds the match with PREVIEW_CONTEXT characters on each side
-        let preview = report.results[0]["linePreview"].as_str().unwrap();
+        let preview = row(&report, 0)["linePreview"].as_str().unwrap();
         let before = "é".repeat(PREVIEW_CONTEXT);
         let after = "é".repeat(PREVIEW_CONTEXT - 2);
         assert_eq!(preview, format!("…{before}needle(){after}…"));
-        assert_eq!(report.results[0]["columnNumber"], 800_000);
+        assert_eq!(row(&report, 0)["columnNumber"], 800_000);
         // And a short line is still shown whole
         let short = ScriptText {
             source: "a();\n  needle(1);\n",
             ..script
         };
         report.add_source("needle", &short);
-        assert_eq!(report.results[1]["linePreview"], "needle(1);");
+        assert_eq!(row(&report, 1)["linePreview"], "needle(1);");
     }
 
     /// #230: in a script whose lines end with a lone CR (or U+2028,
@@ -601,7 +748,7 @@ mod tests {
         // When it is searched
         report.add_source("return 22", &script);
         // Then the match is on line 2, column 2, previewed alone
-        let found = &report.results[0];
+        let found = row(&report, 0);
         assert_eq!(
             (&found["lineNumber"], &found["columnNumber"]),
             (&json!(2), &json!(2))
@@ -613,7 +760,7 @@ mod tests {
             ..script
         };
         report.add_source("needle", &separators);
-        let found = &report.results[1];
+        let found = row(&report, 1);
         assert_eq!(
             (&found["lineNumber"], &found["columnNumber"]),
             (&json!(3), &json!(2))
@@ -646,16 +793,16 @@ mod tests {
         // columns by the start column
         assert_eq!(
             (
-                &report.results[0]["lineNumber"],
-                &report.results[0]["columnNumber"]
+                &row(&report, 0)["lineNumber"],
+                &row(&report, 0)["columnNumber"],
             ),
             (&json!(16), &json!(2))
         );
-        assert_eq!(report.results[0]["linePreview"], "const w = v + 100;");
+        assert_eq!(row(&report, 0)["linePreview"], "const w = v + 100;");
         assert_eq!(
             (
-                &report.results[1]["lineNumber"],
-                &report.results[1]["columnNumber"]
+                &row(&report, 1)["lineNumber"],
+                &row(&report, 1)["columnNumber"],
             ),
             (&json!(3), &json!(12))
         );

@@ -2402,36 +2402,64 @@ pub(crate) fn extract_from_value<'a>(
         .and_then(|v| v.as_str())
 }
 
-/// The 0-based line and column of the first `pattern` in `source`, in the
-/// units the browsers' debuggers use: lines end where JavaScript ends them
-/// ([`is_line_end`], a CRLF once), columns count UTF-16 code units.
-pub(crate) fn find_line_column(source: &str, pattern: &str) -> Option<(u32, u32)> {
-    source.find(pattern).map(|at| line_column_at(source, at))
-}
-
 /// Whether JavaScript ends a line at `c`: LF, CR, U+2028 and U+2029 (#230:
 /// both debuggers count a lone CR as a line end).
 pub(crate) fn is_line_end(c: char) -> bool {
     matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}')
 }
 
-/// The 0-based line and column of byte `at` of `source`, counted as
-/// [`find_line_column`] counts them.
-pub(crate) fn line_column_at(source: &str, at: usize) -> (u32, u32) {
-    let prefix = source.get(..at).unwrap_or(source);
-    let (mut line, mut line_start) = (0usize, 0);
-    for (i, c) in prefix.char_indices() {
-        let crlf = c == '\r' && source.as_bytes().get(i + 1) == Some(&b'\n');
-        if is_line_end(c) && !crlf {
-            line += 1;
-            line_start = i + c.len_utf8();
+/// A place in a script's source, in the units the browsers' debuggers use:
+/// lines end where JavaScript ends them ([`is_line_end`], a CRLF once),
+/// columns count UTF-16 code units, both from 0.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Place {
+    /// The byte it is at.
+    pub(crate) byte: usize,
+    /// The byte its line starts at.
+    pub(crate) line_start: usize,
+    line: usize,
+    column: usize,
+}
+
+impl Place {
+    /// The place of byte `to` of `source`, counted on from this one: the
+    /// matches of a text are placed reading the source once (#368).
+    fn moved_to(mut self, source: &str, to: usize) -> Self {
+        let between = source.get(self.byte..to);
+        let between = between.or_else(|| source.get(self.byte..));
+        for (i, c) in between.unwrap_or_default().char_indices() {
+            let next = self.byte + i + c.len_utf8();
+            let crlf = c == '\r' && source.as_bytes().get(next) == Some(&b'\n');
+            if is_line_end(c) && !crlf {
+                (self.line, self.column, self.line_start) = (self.line + 1, 0, next);
+            } else {
+                self.column += c.len_utf16();
+            }
         }
+        self.byte = to;
+        self
     }
-    let column = prefix[line_start..].encode_utf16().count();
-    (
-        u32::try_from(line).unwrap_or(u32::MAX),
-        u32::try_from(column).unwrap_or(u32::MAX),
-    )
+
+    /// Its line and column.
+    pub(crate) fn line_column(self) -> (u32, u32) {
+        let number = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
+        (number(self.line), number(self.column))
+    }
+}
+
+/// Where each match of `pattern` in `source` starts, in order.
+pub(crate) fn places_of<'a>(source: &'a str, pattern: &'a str) -> impl Iterator<Item = Place> + 'a {
+    let mut last = Place::default();
+    source.match_indices(pattern).map(move |(at, _)| {
+        last = last.moved_to(source, at);
+        last
+    })
+}
+
+/// The 0-based line and column of byte `at` of `source`, counted as a
+/// [`Place`] counts them.
+pub(crate) fn line_column_at(source: &str, at: usize) -> (u32, u32) {
+    Place::default().moved_to(source, at).line_column()
 }
 
 #[async_trait]
@@ -2720,6 +2748,25 @@ mod tests {
         assert_eq!(extract_from_value(&val, "numKey"), None); // As string fails
         assert_eq!(extract_from_value(&val, "missing"), None);
         assert_eq!(extract_from_value(&None, "testKey"), None);
+    }
+
+    /// The line and column of the first match of `pattern` in `source`.
+    fn find_line_column(source: &str, pattern: &str) -> Option<(u32, u32)> {
+        places_of(source, pattern).next().map(Place::line_column)
+    }
+
+    /// #368: every match has its own line and column, counted on from the
+    /// one before: on its line, after line ends of each kind, and past
+    /// characters of 2 UTF-16 units.
+    #[test]
+    fn every_match_is_placed() {
+        let source = "x 😀x\r\n  x;x\rx\u{2028}\nyx";
+        let places: Vec<_> = places_of(source, "x").map(Place::line_column).collect();
+        assert_eq!(places, [(0, 0), (0, 4), (1, 2), (1, 4), (2, 0), (4, 1)]);
+        // And each is where a count from the start puts it
+        for at in places_of(source, "x") {
+            assert_eq!(line_column_at(source, at.byte), at.line_column());
+        }
     }
 
     #[test]

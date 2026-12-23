@@ -309,6 +309,8 @@ Values that cannot be handed over: An invalid `Date` has no JSON form (`"descrip
 
 - `debug` group
 - a long line's preview is 100 characters on each side of the match
+- every match is a row, two on one line too (#368: only the first of each script was, and nothing said so)
+- past 50 rows each script keeps its first ones, as many as leave room for the others' (one script full of a text does not hide where another has it), and a note says how many; more scripts than 50 with a match keep one each
 - inline scripts and modules included, the server's own evaluations left out (an inline script the debugger no longer holds is found in the page's `<script>` elements, with `scriptId: null`, `lineInScript` and a note to reload before setting a breakpoint in it: Chrome releases one while its page sits in the back-forward cache, and on Firefox one that ran can be gone from the debugger too; on Firefox not while the tab is paused)
 - `debug` answers `{scripts, errors}` as JSON
 - frames of another origin too (Chrome ids such as `2.17`)
