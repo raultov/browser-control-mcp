@@ -26,6 +26,9 @@ from a copy of its code: entries describe the differences from that release.
 - `step_over`, `step_into`, `step_out` (#373): on Chrome a step that ends
   `pause_on_load`'s pause with the page running takes its `debugger;` out of
   the tab's new documents, as `resume` does: a later `navigate` paused there.
+- `stop_browser` (#374): on a Firefox attached with `--firefox-port` the
+  reply says that the server only disconnected and that the browser keeps
+  running, as on Chrome; it said "stopped successfully".
 - `webmcp_list_tools` (#367): on a page without the WebMCP API the empty
   list says so, and why it can be missing, instead of "WebMCP is active".
 

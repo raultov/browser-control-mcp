@@ -1565,17 +1565,24 @@ pub(crate) async fn close_instance(
     Ok(text(reply.to_string()))
 }
 
-/// `stop_browser` on a Firefox instance (ends its BiDi session).
+/// `stop_browser` on a Firefox instance (ends its BiDi session); one
+/// attached to (`--firefox-port`) keeps running, and the reply says so
+/// (#374).
 pub(crate) async fn stop_browser(
     params: CallToolRequestParams,
     handler: &McpHandler,
 ) -> ToolResult {
     let ids: TargetArgs = parse_args(params)?;
     let session = handler.firefox(ids.instance_id.as_deref()).await?;
+    let attached = session.spec.lock().await.firefox.firefox_port;
     session.stop().await?;
-    Ok(text(
-        "Firefox instance stopped successfully (its automation session was ended).",
-    ))
+    Ok(text(match attached {
+        Some(port) => {
+            let left = crate::handler::chrome_instance::stop_chrome::left_running("Firefox", port);
+            format!("{left} Its automation session was ended.")
+        }
+        None => "Firefox instance stopped successfully (its automation session was ended).".into(),
+    }))
 }
 
 /// `restart_browser` on a Firefox instance.
@@ -3236,6 +3243,29 @@ mod tests {
             };
             evaluate_success(ts::remote(value))
         });
+    }
+
+    /// #374 (Firefox): stopping an attached Firefox says that it keeps
+    /// running, as on Chrome (it said "stopped successfully"), whether the
+    /// server had connected to it or not.
+    #[tokio::test]
+    async fn attached_firefox_is_disconnected_not_stopped() {
+        let mock = MockFirefox::start(false).await.unwrap();
+        let handler = ts::handler(&mock);
+        for connected in [false, true] {
+            if connected {
+                let session = handler.firefox(None).await.unwrap();
+                session.browser().await.unwrap();
+            }
+            let reply = stop_browser(call("stop_browser", json!({})), &handler)
+                .await
+                .unwrap();
+            let text = ts::text(&reply);
+            let port = format!("Disconnected from the Firefox on port {}", mock.bidi_port());
+            assert!(text.starts_with(&port), "{connected}: {text}");
+            assert!(text.contains("keeps running"), "{connected}: {text}");
+        }
+        ts::stop(&handler).await;
     }
 
     /// AUD-EV-05 (Firefox): an open prompt blocks page tools with its text;

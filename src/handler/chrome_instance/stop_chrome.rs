@@ -30,14 +30,19 @@ impl StopChromeTool {
             .map_err(|e| CallToolError::from_message(format!("Failed to stop Chrome: {}", e)))?;
 
         let text = if attached {
-            format!(
-                "Disconnected from the Chrome on port {port}: this server did not launch it (it was already running there), so it keeps running."
-            )
+            left_running("Chrome", port)
         } else {
             "Chrome instance stopped successfully.".to_string()
         };
         Ok(CallToolResult::text_content(vec![text.into()]))
     }
+}
+
+/// `stop_browser`'s reply on a `browser` the server attached to on `port`.
+pub(crate) fn left_running(browser: &str, port: u16) -> String {
+    format!(
+        "Disconnected from the {browser} on port {port}: this server did not launch it (it was already running there), so it keeps running."
+    )
 }
 
 /// What [`stop`] stopped.
