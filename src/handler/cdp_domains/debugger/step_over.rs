@@ -103,13 +103,27 @@ async fn step(
     }
     let watch = (debugging::STEP_WAIT, recorded);
     let location = super::wait_for_pause(&mut events, watch, &state).await;
-    // The step ended running: as after `resume`, the page's pauses are
-    // skipped again when the tab has nothing to pause on.
     if location.is_none() {
-        state.lock().await.stepping = false;
-        super::sync_pauses(&target, &state).await;
+        ended_running(&target, &state).await;
     }
     Ok(debugging::stepped(step, location.as_ref()))
+}
+
+/// A step that nothing stopped ends the pause as `resume` does:
+/// pause_on_load's statement is taken out of the tab's new documents (#373:
+/// a later navigation paused there), and the page's pauses are skipped
+/// again when the tab has nothing to pause on.
+async fn ended_running(
+    target: &super::CdpTarget,
+    state: &std::sync::Arc<tokio::sync::Mutex<crate::handler::DebuggerState>>,
+) {
+    let pause_script = {
+        let mut state = state.lock().await;
+        state.stepping = false;
+        state.pause_on_load_script.take()
+    };
+    super::resume::remove_pause_script(target, pause_script).await;
+    super::sync_pauses(target, state).await;
 }
 
 #[cfg(test)]
@@ -160,6 +174,42 @@ mod tests {
             assert!(text.starts_with(first), "{text}");
             assert!(text.contains("\"line_number\": 1"), "{text}");
             assert_eq!(mock.commands_named(method).len(), 1);
+        }
+    }
+
+    /// #373 (Chrome): a step that ends pause_on_load's pause with the page
+    /// running takes its `debugger;` out of the tab's new documents, as
+    /// `resume` does (the next navigation paused there); one that stops
+    /// again keeps it for the resume to come.
+    #[tokio::test]
+    async fn a_step_that_ends_running_removes_the_pause_on_load_script() {
+        use crate::handler::cdp_domains::tests::{
+            call, fire_after, mock_handler, spawn_recording_mock,
+        };
+        for stops in [false, true] {
+            // Given a page paused by pause_on_load
+            let mock = spawn_recording_mock().await;
+            let handler = mock_handler(mock.http_port);
+            let session = handler.session(None).await.unwrap();
+            let state = session.debugger_state(None).unwrap();
+            {
+                let mut state = state.lock().await;
+                state.paused_call_frame_id = Some("f1".into());
+                state.pause_on_load_script = Some("7".into());
+            }
+            if stops {
+                let paused = json!({"reason": "other", "callFrames": [{"callFrameId": "f2", "url": "http://a/app.js", "location": {"scriptId": "9", "lineNumber": 0, "columnNumber": 0}}]});
+                fire_after(mock, "Debugger.stepOut", "Debugger.paused", paused);
+            }
+            // When step_out ends with no pause, or stops in a script
+            StepOutTool::handle(call("step_out", json!({})), &handler)
+                .await
+                .unwrap();
+            // Then the script is removed only once the page runs
+            let removed = mock.commands_named("Page.removeScriptToEvaluateOnNewDocument");
+            assert_eq!(removed.len(), usize::from(!stops), "{stops}");
+            assert!(removed.iter().all(|c| c.params["identifier"] == "7"));
+            assert_eq!(state.lock().await.pause_on_load_script.is_some(), stops);
         }
     }
 

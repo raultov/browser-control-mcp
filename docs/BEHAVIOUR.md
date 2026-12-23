@@ -306,6 +306,12 @@ Values that cannot be handed over: An invalid `Date` has no JSON form (`"descrip
 - its reply says so (measured on Chrome 158 and Firefox 162)
 - `call_stack` names what was thrown as the browser describes it; `undefined` and `null` are told apart on both (#369)
 
+## pause_on_load
+
+- `debug` group, Chrome only
+- its `debugger;` is in every document the tab loads until its pause ends: with `resume`, or with a step that answers `paused: false` (#373: after such a step it stayed, and the next `navigate` paused there once an `evaluate_js` had run, 4 times out of 4 on Chrome 159)
+- a step that stops in one of the page's scripts keeps it until then
+
 ## search_scripts
 
 - `debug` group

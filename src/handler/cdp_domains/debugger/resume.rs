@@ -85,8 +85,9 @@ async fn refused(
 }
 
 /// Removes the `debugger;` script `pause_on_load` installed, if any, once
-/// its pause was resumed: later navigations must not pause again.
-async fn remove_pause_script(target: &CdpTarget, script: Option<String>) {
+/// its pause ended (a resume, or a step nothing stopped): later
+/// navigations must not pause again.
+pub(super) async fn remove_pause_script(target: &CdpTarget, script: Option<String>) {
     if let Some(identifier) = script {
         let params = serde_json::json!({ "identifier": identifier });
         let _ = target
