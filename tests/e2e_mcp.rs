@@ -5631,17 +5631,6 @@ mod e2e {
         assert!(failures.is_empty(), "{args:?}: failed steps {failures:?}");
     }
 
-    /// What `stop_browser` answers in the attach suite of `variable`: Chrome
-    /// only disconnects from a browser it did not launch and says so;
-    /// Firefox ends its automation session.
-    fn stop_reply(variable: &str) -> &'static str {
-        if variable.contains("CHROME") {
-            "keeps running"
-        } else {
-            "stopped successfully"
-        }
-    }
-
     /// The attach suite's steps on the default instance (`chrome`: the
     /// attached browser is Chrome).
     fn attach_steps(base: &str, chrome: bool) -> Vec<Step> {
@@ -5695,7 +5684,7 @@ mod e2e {
         mcp.attached_steps(attach_steps(&base, variable.contains("CHROME")))
             .await;
         let stop = json!({"instance_id": "default"});
-        mcp.step(("stop_browser", "stop_browser"), stop, stop_reply(variable))
+        mcp.step(("stop_browser", "stop_browser"), stop, "keeps running")
             .await;
         let mut failures = mcp.finish().await;
 
