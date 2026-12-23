@@ -20,6 +20,9 @@ from a copy of its code: entries describe the differences from that release.
   first of each script only, which nothing said. At most 50: past that each
   script keeps its first ones, as many as leave room for the others', and a
   note says that more were left out.
+- `call_stack` (#369): a pause on `throw undefined` has `"exception":
+  "undefined"` on both browsers. Chrome had no `exception` field, and Firefox
+  said `null`, as for `throw null`.
 - `webmcp_list_tools` (#367): on a page without the WebMCP API the empty
   list says so, and why it can be missing, instead of "WebMCP is active".
 

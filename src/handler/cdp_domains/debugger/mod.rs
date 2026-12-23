@@ -251,7 +251,8 @@ fn call_stack(params: &serde_json::Value) -> (Vec<debugging::PausedFrame>, debug
 }
 
 /// What a pause on an exception or a rejection says was thrown: its
-/// description's first line (the rest is its stack), else its value.
+/// description's first line (the rest is its stack), else its value
+/// (`undefined` has neither, only its type, #369).
 fn thrown_text(reason: &str, data: Option<&serde_json::Value>) -> Option<String> {
     if !matches!(reason, "exception" | "promiseRejection") {
         return None;
@@ -259,6 +260,7 @@ fn thrown_text(reason: &str, data: Option<&serde_json::Value>) -> Option<String>
     let data = data?;
     match data["description"].as_str() {
         Some(description) => description.lines().next().map(str::to_string),
+        None if data["type"] == "undefined" => Some("undefined".to_string()),
         None => data
             .get("value")
             .map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_string)),
@@ -583,6 +585,28 @@ pub(crate) mod tests {
         process_debugger_event(&make_event("Debugger.resumed", json!({})), &state).await;
         let st = state.lock().await;
         assert!(st.paused_stack.is_none() && st.paused_frames.is_empty());
+    }
+
+    /// #369: `throw undefined` is named: Chrome gives its type only, with no
+    /// value and no description (the field was missing).
+    #[test]
+    fn a_thrown_undefined_is_named() {
+        for (data, named) in [
+            (json!({"type": "undefined", "uncaught": true}), "undefined"),
+            (
+                json!({"type": "object", "subtype": "null", "value": null}),
+                "null",
+            ),
+            (json!({"type": "string", "value": "boom"}), "boom"),
+        ] {
+            for reason in ["exception", "promiseRejection"] {
+                assert_eq!(thrown_text(reason, Some(&data)).as_deref(), Some(named));
+            }
+        }
+        assert_eq!(
+            thrown_text("other", Some(&json!({"type": "undefined"}))),
+            None
+        );
     }
 
     /// #341: a pause deeper than call_stack lists keeps every frame's id,

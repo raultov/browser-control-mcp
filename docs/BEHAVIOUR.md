@@ -304,6 +304,7 @@ Values that cannot be handed over: An invalid `Date` has no JSON form (`"descrip
 - Chrome's `uncaught` also pauses on an unhandled promise rejection (reason `promise_rejection`), and its `all` on every rejection
 - Firefox pauses only where a value is thrown: `uncaught` on a throw nothing catches (in a `then` callback too, not inside an async function, whose promise takes it), `all` on every throw, and neither on a promise rejected without a throw (`Promise.reject()`, an executor's `reject()`), which Firefox's debugger has no pause for
 - its reply says so (measured on Chrome 158 and Firefox 162)
+- `call_stack` names what was thrown as the browser describes it; `undefined` and `null` are told apart on both (#369)
 
 ## search_scripts
 

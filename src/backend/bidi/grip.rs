@@ -181,13 +181,18 @@ fn node_description(preview: Option<&Value>) -> String {
     description
 }
 
-/// What an `evaluationResult` packet says was thrown.
+/// What an `evaluationResult` packet, or a pause's exception grip (`raw`
+/// null), says was thrown.
 pub(crate) fn thrown(raw: &Value, exception: &Value) -> String {
     if let Some(message) = raw.get("exceptionMessage").and_then(Value::as_str) {
         return message
             .strip_prefix("uncaught exception: ")
             .unwrap_or(message)
             .to_string();
+    }
+    // It has no JSON form: as one it was `null`, another value (#369).
+    if exception["type"] == "undefined" {
+        return "undefined".to_string();
     }
     let evaluation = evaluation(exception);
     match evaluation.description {
@@ -374,6 +379,19 @@ mod tests {
         let raw = json!({"exceptionMessage": "uncaught exception: boom"});
         assert_eq!(thrown(&raw, &json!("boom")), "boom");
         assert_eq!(thrown(&json!({}), &json!("boom")), "boom");
+    }
+
+    /// #369: a pause on `throw undefined` names it, apart from `throw null`
+    /// (both were `null`).
+    #[test]
+    fn a_thrown_undefined_is_not_null() {
+        for (exception, named) in [
+            (json!({"type": "undefined"}), "undefined"),
+            (json!({"type": "null"}), "null"),
+            (Value::Null, "null"),
+        ] {
+            assert_eq!(thrown(&Value::Null, &exception), named, "{exception}");
+        }
     }
 
     /// RDP-08: Grips become plain JSON.
