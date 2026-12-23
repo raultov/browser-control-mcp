@@ -11,6 +11,11 @@ nothing behind: `evaluate_js` then answers. A step with somewhere to stop
 alone and with another breakpoint set, in code that never runs: Chrome
 kept such a step armed while a breakpoint was left (#289).
 
+On Chrome `pause_on_load` pauses at a statement in each new document; the
+steps that end its pause with the page running must take that statement out
+too, as `resume` does (#373): after an `evaluate_js`, a later `navigate`
+must load its page without a pause.
+
 Usage (from the repository root):
     python3 -I tests/differential/step_matrix.py [--browser chrome|firefox]
         [--bin target/debug/browser-control-mcp] [--only way|way+bp]
@@ -39,6 +44,12 @@ WAYS = {
     "out-to-caller": ("caller", 1, "step_out", True),
     "over-await": ("waits", 9, "step_over", True),
 }
+
+# The tools that end pause_on_load's pause (Chrome only).
+LOAD_ENDS = ("resume", "step_out", "step_over", "step_into")
+
+# How many steps may go through the scripts of a page that loads.
+MAX_LOAD_STEPS = 80
 
 # How many steps a way that must not stop may take to leave the frame.
 MAX_STEPS = 4
@@ -109,6 +120,37 @@ def check_stepping(server, site, function, line, step, stops):
     return not stopped or stops, "; ".join(seen) + "; then " + json.dumps(body(reply).get("value"))
 
 
+def check_load(server, site, tool, other):
+    """Ends pause_on_load's pause with `tool`; whether the next page loads
+    without a pause, and what was seen."""
+    url = site.url("/steps.html")
+    server.call("navigate", {"url": url})
+    idle = None
+    if other:
+        idle = server.call("set_breakpoint", {"url": site.url("/steps.js"), "line_number": IDLE_LINE})
+        if idle.is_error:
+            return False, "set_breakpoint in idle: " + idle.short(120)
+    try:
+        if not body(server.call("pause_on_load", {}))["paused"]:
+            return False, "pause_on_load did not pause"
+        for steps in range(1, MAX_LOAD_STEPS + 1):
+            reply = server.call(tool, {})
+            if reply.is_error:
+                return False, "%s: %s" % (tool, reply.short(120))
+            if not body(reply)["paused"]:
+                break
+        else:
+            return False, "still paused after %d %s" % (MAX_LOAD_STEPS, tool)
+        server.call("evaluate_js", {"expression": "1"})
+        reply = server.call("navigate", {"url": url + "?next"})
+        if reply.is_error:
+            server.call("resume", {})
+        return not reply.is_error, "%d %s; then navigate: %s" % (steps, tool, reply.short(110))
+    finally:
+        if idle:
+            server.call("remove_breakpoint", {"breakpoint_id": body(idle)["breakpoint_id"]})
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--browser", default="chrome", choices=["chrome", "firefox"])
@@ -136,6 +178,18 @@ def main():
                 ok, detail = False, str(error)[:220]
             failures += not ok
             print("%s %-19s %s" % ("PASS" if ok else "FAIL", cell, detail), flush=True)
+        for tool in LOAD_ENDS if args.browser == "chrome" else ():
+            for other in (False, True):
+                cell = "load-" + tool + ("+bp" if other else "")
+                if args.only and args.only not in ("load-" + tool, cell):
+                    continue
+                count += 1
+                try:
+                    ok, detail = check_load(server, site, tool, other)
+                except Exception as error:  # a cell that cannot run is a failure
+                    ok, detail = False, str(error)[:220]
+                failures += not ok
+                print("%s %-19s %s" % ("PASS" if ok else "FAIL", cell, detail), flush=True)
     finally:
         server.close()
         site.stop()
