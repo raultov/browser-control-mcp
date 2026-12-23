@@ -67,6 +67,25 @@ fn compact(row: &mut serde_json::Map<String, Value>, shared_frame: bool) {
     }
 }
 
+/// Whether the page has the API it registers its tools with.
+const HAS_API: &str = "Boolean(document.modelContext || navigator.modelContext)";
+
+/// What an empty list says when the page has no WebMCP API: Chrome answers
+/// `WebMCP.enable` with the feature off too, so the domain being on does
+/// not say that a page can register a tool (#367).
+const NO_API: &str = "\n\n[Warning] No tools registered: this page has no WebMCP API (document.modelContext), so it cannot register any. The page is not a secure context (https or localhost), or this Chrome does not have the feature on (attached to without it, or a version --enable-webmcp does not turn it on in).";
+
+/// Whether the tab's page says that it has no WebMCP API; `false` when it
+/// does not answer.
+async fn lacks_api(session: &crate::handler::BrowserSession, tab_id: Option<String>) -> bool {
+    // Errors are dropped at once: the tool error type is not `Send`.
+    let Some(target) = session.target(tab_id).await.ok() else {
+        return false;
+    };
+    let answer = crate::handler::snippet_value(&target, HAS_API).await.ok();
+    answer == Some(Value::Bool(false))
+}
+
 impl ListWebmcpToolsTool {
     pub async fn handle(
         params: CallToolRequestParams,
@@ -79,14 +98,16 @@ impl ListWebmcpToolsTool {
         let session = handler.session(tool.instance_id.clone()).await?;
 
         let webmcp_state = session.webmcp_state(tool.tab_id.clone())?;
-        let st = webmcp_state.lock().await;
         let mut all_tools = Vec::new();
-
-        for frame_tools in st.tools.values() {
-            for tool in frame_tools.values() {
-                all_tools.push(tool.clone());
+        let availability = {
+            let st = webmcp_state.lock().await;
+            for frame_tools in st.tools.values() {
+                for tool in frame_tools.values() {
+                    all_tools.push(tool.clone());
+                }
             }
-        }
+            st.availability
+        };
         all_tools.sort_by(|a, b| (&a.frame_id, &a.name).cmp(&(&b.frame_id, &b.name)));
 
         let content = match all_tools.is_empty() {
@@ -97,7 +118,7 @@ impl ListWebmcpToolsTool {
         let mut content_list = vec![content.into()];
 
         if all_tools.is_empty() {
-            let warn_text = match st.availability {
+            let warn_text = match availability {
                 WebmcpAvailability::NotRequested => {
                     "\n\n[Warning] No tools registered. WebMCP testing features are not active. Make sure the server was started with --enable-webmcp."
                 }
@@ -107,6 +128,7 @@ impl ListWebmcpToolsTool {
                 WebmcpAvailability::Unsupported => {
                     "\n\n[Warning] No tools registered. WebMCP was enabled via --enable-webmcp, but this Chrome instance does not support or expose the WebMCP CDP domain."
                 }
+                WebmcpAvailability::Enabled if lacks_api(&session, tool.tab_id).await => NO_API,
                 WebmcpAvailability::Enabled => {
                     "\n\n[Note] WebMCP is active, but this page has not registered any tools yet. Pages often register tools shortly after load or after client-side navigation: retry in a moment. If it stays empty, the page may not expose WebMCP tools."
                 }
@@ -355,5 +377,35 @@ mod tests {
             !warn_text.contains("knot.kz"),
             "warning message must not reference hardcoded URL knot.kz: {warn_text}"
         );
+    }
+
+    /// #367: a page without the WebMCP API is said to have none, though
+    /// Chrome turned its `WebMCP` domain on; one with it may still register
+    /// its tools.
+    #[tokio::test]
+    async fn a_page_without_the_api_is_told() {
+        use crate::handler::cdp_domains::tests::{call, mock_handler, spawn_recording_mock};
+        for (has_api, says) in [
+            (false, "this page has no WebMCP API"),
+            (true, "has not registered any tools yet"),
+        ] {
+            // Given a tab whose WebMCP domain is on, and its page's answer
+            let mock = spawn_recording_mock().await;
+            mock.respond_with("Runtime.evaluate", move |params| {
+                let asked = params["expression"] == HAS_API;
+                let value = json!({"type": "boolean", "value": !asked || has_api});
+                json!({"result": {"result": value}})
+            });
+            let handler = mock_handler(mock.http_port);
+            let session = handler.session(None).await.unwrap();
+            session.target(None).await.unwrap();
+            session.webmcp_state.lock().await.availability = WebmcpAvailability::Enabled;
+            // When its tools are listed
+            let params = call("webmcp_list_tools", json!({}));
+            let reply = ListWebmcpToolsTool::handle(params, &handler).await.unwrap();
+            // Then the empty list says why
+            let text = format!("{:?}", reply.content);
+            assert!(text.contains(says), "{has_api}: {text}");
+        }
     }
 }

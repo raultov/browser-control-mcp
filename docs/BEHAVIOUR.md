@@ -314,6 +314,10 @@ Values that cannot be handed over: An invalid `Date` has no JSON form (`"descrip
 - frames of another origin too (Chrome ids such as `2.17`)
 - Firefox: the tab's workers' scripts too
 
+## webmcp_list_tools
+
+- an empty list on a page without the API (`document.modelContext`) says so: Chrome answers `WebMCP.enable` with the feature off too, so its WebMCP domain being on does not say that a page can register a tool (#367: the server's switch named the feature as Chrome 151 and before do, and Chrome 158 and 159 have it as `WebMCP` only)
+
 ## Input actions
 
 After `click_element`, `hover`, `drag`, `fill_input`, `fill_form` and

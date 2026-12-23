@@ -8,6 +8,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 `browser-control-mcp` is the successor of `chrome-debug-mcp` 1.5.6 and starts
 from a copy of its code: entries describe the differences from that release.
 
+## [Unreleased]
+
+### Fixed
+
+- `--enable-webmcp` (#367): the Chrome it launches has WebMCP on again.
+  Chrome 158 and 159 know the feature as `WebMCP`, a name the server did not
+  give, so no page could register a tool. The older names stay for the
+  Chromes that use them (checked on Chrome 148, 151, 158 and 159).
+- `webmcp_list_tools` (#367): on a page without the WebMCP API the empty
+  list says so, and why it can be missing, instead of "WebMCP is active".
+
 ## [1.16.0] - 2026-12-22
 
 `emulate` on Firefox takes the colour scheme, reduced motion, print media

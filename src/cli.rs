@@ -236,7 +236,7 @@ pub struct ServerFlags {
     #[arg(long)]
     pub allow_cookie_import: bool,
 
-    /// Enables WebMCP testing features in Chrome (--enable-features=WebMCPTesting,DevToolsWebMCPSupport) and exposes WebMCP tools.
+    /// Enables WebMCP testing features in Chrome (--enable-features=WebMCP,WebMCPTesting,DevToolsWebMCPSupport) and exposes WebMCP tools.
     #[arg(long, alias = "webmcp")]
     pub enable_webmcp: bool,
 }

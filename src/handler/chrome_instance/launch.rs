@@ -49,6 +49,12 @@ impl ChromeFeature {
 /// usual debugging port.
 pub(crate) const DEFAULT_PORT: u16 = 9222;
 
+/// What `--enable-webmcp` starts Chrome with. Chrome renamed the feature:
+/// Chrome 158 and 159 have `WebMCP` only, and Chrome 148 needs the older
+/// names too for its DevTools side (#367). A Chrome ignores the names it
+/// does not have.
+const WEBMCP_SWITCH: &str = "--enable-features=WebMCP,WebMCPTesting,DevToolsWebMCPSupport";
+
 /// The page a launched Chrome's first tab opens, as on Firefox.
 const START_PAGE: &str = "about:blank";
 
@@ -162,7 +168,7 @@ impl LaunchParams {
             vec!["--disable-infobars".to_string()]
         };
         if self.enable_webmcp {
-            let switch = "--enable-features=WebMCPTesting,DevToolsWebMCPSupport".to_string();
+            let switch = WEBMCP_SWITCH.to_string();
             if !extra_args.contains(&switch) {
                 extra_args.push(switch);
             }
@@ -461,6 +467,8 @@ mod tests {
         assert_eq!(config.port(), 9222);
     }
 
+    /// #367: `WebMCP` is the name Chrome 158 and later know the feature by;
+    /// the older ones stay for the Chromes that use them.
     #[test]
     fn given_enable_webmcp_when_planning_then_switches_are_appended() {
         let mut params = default_params();
@@ -469,7 +477,7 @@ mod tests {
             params.plan().extra_args,
             vec![
                 "--disable-infobars".to_string(),
-                "--enable-features=WebMCPTesting,DevToolsWebMCPSupport".to_string(),
+                "--enable-features=WebMCP,WebMCPTesting,DevToolsWebMCPSupport".to_string(),
             ]
         );
     }
