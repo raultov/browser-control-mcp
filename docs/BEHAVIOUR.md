@@ -651,6 +651,14 @@ when none is known to be open. #363: on Firefox the next dialog was
 forgotten as the last closed, when its event was read before the answer to
 `handle_dialog`, and the next call closed it saying `"dialog": null`; a call
 sent at once was told that no dialog was open.
+The reply also names the one open now, as `next_dialog` (#370: it read as if
+the page were free). It is looked for until the page answers a script, at
+most 1 s, and 50 ms more: the answer of a page whose handler is still
+running can come up to 10 ms before the dialog it opens is announced, so
+closing a page's last dialog takes about 100 ms. `dialog_matrix.py` has a
+handler that works for 300 ms between two dialogs, and one in a frame of
+another origin. Not promised: a dialog opened later than that, which the
+next call names.
 
 Accepting a `beforeunload` completes a move whose call already ended, with
 the dialog as its error. With `--local` the accept checks where the tab

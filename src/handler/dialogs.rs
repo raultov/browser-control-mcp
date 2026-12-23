@@ -87,9 +87,9 @@ pub(crate) async fn left_to<I>(
 
 /// `handle_dialog`'s reply once an accepted `beforeunload` let the page
 /// go, naming the URL its navigation committed to (`None`: it did not
-/// within `wait`).
+/// within `wait`), and the dialog the new page opened (`next`).
 pub(crate) fn handled_leaving(
-    dialog: Option<&OpenDialog>,
+    (dialog, next): (Option<&OpenDialog>, Option<&OpenDialog>),
     reached: Option<&str>,
     wait: std::time::Duration,
 ) -> rust_mcp_sdk::schema::CallToolResult {
@@ -100,7 +100,7 @@ pub(crate) fn handled_leaving(
             wait.as_secs()
         ),
     };
-    let mut reply = handled(true, dialog);
+    let mut reply = handled(true, (dialog, next));
     let first = reply.content.iter_mut().find_map(|block| match block {
         rust_mcp_sdk::schema::ContentBlock::TextContent(text) => Some(text),
         _ => None,
@@ -192,6 +192,48 @@ impl Asked {
         if state.closings == self.closings {
             state.open = None;
         }
+    }
+}
+
+/// How long `handle_dialog` looks for the page's next dialog, before it
+/// asks the page whether it is free and again after the answer. Firefox 162
+/// runs a script while a dialog closes and while the next one opens, so its
+/// answer comes before the handler goes on, or 10 ms before the dialog is
+/// announced (one opened at once is, 16 to 20 ms after the last closed); and
+/// a frame of another origin has a process of its own, which the page's
+/// answer says nothing of.
+const NEXT_WAIT: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// The most `handle_dialog` waits for the handler the dialog held to end,
+/// or to open its next dialog.
+const HANDLER_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The dialog open once the one `handle_dialog` closed is forgotten in
+/// `state` ([`Asked::forget`]): the next one of a handler that opens
+/// several (#370: the reply read as if the page were free). `free` is done
+/// when the page answers a script, which it does not while its handler
+/// runs.
+pub(crate) async fn opened_next(
+    state: &Mutex<DialogState>,
+    free: impl Future<Output = ()>,
+) -> Option<OpenDialog> {
+    let opened = async {
+        loop {
+            if let Some(dialog) = state.lock().await.open.clone() {
+                return dialog;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    };
+    let ended = async {
+        tokio::time::sleep(NEXT_WAIT).await;
+        let _ = tokio::time::timeout(HANDLER_WAIT, free).await;
+        tokio::time::sleep(NEXT_WAIT).await;
+    };
+    tokio::select! {
+        biased;
+        dialog = opened => Some(dialog),
+        () = ended => None,
     }
 }
 
@@ -289,20 +331,25 @@ pub(crate) async fn unless_blocked<T, I, B>(
     }
 }
 
-/// The reply of `handle_dialog`.
+/// The reply of `handle_dialog`: the `dialog` it closed, and the `next`
+/// one, open now ([`opened_next`]).
 pub(crate) fn handled(
     accepted: bool,
-    dialog: Option<&OpenDialog>,
+    (dialog, next): (Option<&OpenDialog>, Option<&OpenDialog>),
 ) -> rust_mcp_sdk::schema::CallToolResult {
-    let first = if accepted {
-        "Dialog accepted."
+    let mut first = if accepted {
+        "Dialog accepted.".to_string()
     } else {
-        "Dialog dismissed."
+        "Dialog dismissed.".to_string()
     };
-    let body = json!({
+    let mut body = json!({
         "accepted": accepted,
         "dialog": dialog.map(OpenDialog::to_json),
     });
+    if let Some(next) = next {
+        first = format!("{first} {}", next.opened_note());
+        body["next_dialog"] = next.to_json();
+    }
     let body = serde_json::to_string_pretty(&body).unwrap_or_default();
     rust_mcp_sdk::schema::CallToolResult::text_content(vec![format!("{first}\n{body}").into()])
 }
@@ -374,6 +421,54 @@ mod tests {
         state.lock().await.announced(None);
         state.lock().await.announced(named("third"));
         assert_eq!(Asked::read(&state).await.dialog, named("third"));
+    }
+
+    /// #370: the reply names the dialog the page opened as the one before
+    /// closed, and nothing when it opened none.
+    #[test]
+    fn the_reply_names_the_next_dialog() {
+        let (one, two) = (named("one"), named("two"));
+        let text = |next: Option<&OpenDialog>| {
+            let reply = serde_json::to_value(handled(true, (one.as_ref(), next))).unwrap();
+            reply["content"][0]["text"].as_str().unwrap().to_string()
+        };
+        let body = |text: &str| -> Value {
+            serde_json::from_str(&text[text.find('{').unwrap()..]).unwrap()
+        };
+        let with = text(two.as_ref());
+        assert!(
+            with.starts_with("Dialog accepted. The page opened a JavaScript alert dialog (\"two\"), which blocks it"),
+            "{with}"
+        );
+        assert_eq!(body(&with)["dialog"]["message"], "one");
+        assert_eq!(body(&with)["next_dialog"]["message"], "two");
+        let without = text(None);
+        assert!(without.starts_with("Dialog accepted.\n"), "{without}");
+        assert!(body(&without).get("next_dialog").is_none(), "{without}");
+    }
+
+    /// #370: the next dialog is waited for while the handler runs (the page
+    /// answers no script), and not once the page is free; a page that never
+    /// answers does not hold the reply.
+    #[tokio::test(start_paused = true)]
+    async fn the_next_dialog_is_waited_for_while_the_handler_runs() {
+        let state = Mutex::new(DialogState::default());
+        let start = tokio::time::Instant::now();
+        // Given a page free at once: no dialog, after the shortest look
+        assert_eq!(opened_next(&state, async {}).await, None);
+        assert!(start.elapsed() < NEXT_WAIT * 3, "{:?}", start.elapsed());
+        // And one busy for good: given up
+        assert_eq!(opened_next(&state, std::future::pending()).await, None);
+        // When its handler opens the next one after 300 ms, announced once
+        // the page answered
+        let opening = async {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            state.lock().await.announced(named("two"));
+        };
+        let answered = tokio::time::sleep(std::time::Duration::from_millis(270));
+        let (next, ()) = tokio::join!(opened_next(&state, answered), opening);
+        // Then it is named
+        assert_eq!(next, named("two"));
     }
 
     /// #363: a dialog whose event is not read yet is waited for a moment;

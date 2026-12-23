@@ -27,6 +27,10 @@ from a copy of its code: entries describe the differences from that release.
   empty line) fails, as on Firefox and as its description says, and names the
   next line with code. Chrome set it there, and only the changed
   `line_number` told.
+- `handle_dialog` (#370): on both browsers the reply names the dialog the
+  page opened as the one before it closed, in its first line and as
+  `next_dialog`; it read as if the page were free. Closing the last dialog
+  now takes about 100 ms.
 - `set_breakpoint` (#371): on Firefox a breakpoint set before its script
   loads says that it pauses only if `column_number` is a breakable position:
   0 on an indented line was reported as set and never paused. Firefox takes

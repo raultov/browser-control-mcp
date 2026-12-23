@@ -30,7 +30,10 @@ A handler that opens several dialogs, one as the last closes, must have
 handle_dialog name each as it closes it, with a call between or none, and
 though they say the same: on Firefox the next dialog was forgotten as the
 last closed, and closed later as `"dialog": null` (#363; it depends on
-which event is read first, so each chain runs several times).
+which event is read first, so each chain runs several times). Each reply
+must also name the dialog that is open now, `next_dialog`, and the last one
+none (#370): also when the handler works for 300 ms between two, and in a
+frame of another origin, whose process the page's own answers say nothing of.
 
 Usage (from the repository root):
     python3 -I tests/differential/dialog_matrix.py [--browser chrome|firefox]
@@ -72,6 +75,7 @@ body { margin: 0 } .c { position: absolute; width: 120px; height: 30px }
 <div class=c id=ld style="left: 400px; top: 210px; background: #ccc" onmousedown="setTimeout(() => alert('late drag'), 150)">ld</div>
 <input class=c id=lk style="left: 200px; top: 260px" onkeydown="if (event.key === 'b') setTimeout(() => alert('late key'), 0)">
 <button class=c id=ch style="left: 10px; top: 310px" onclick="alert('one'); const ok = confirm('two'); chained = ok + ':' + prompt('three', 'dflt')">ch</button>
+<button class=c id=cb style="left: 400px; top: 310px" onclick="alert('one'); for (const t = Date.now(); Date.now() - t < 300;); chained = String(confirm('two'))">cb</button>
 <button class=c id=cs style="left: 200px; top: 310px" onclick="alert('same'); alert('same'); alert('same'); chained = 'done'">cs</button>
 <script>window.seen = []; window.chained = '';
 const note = e => seen.push(e.type + ':' + (e.target.id || e.target.tagName));
@@ -79,6 +83,11 @@ for (const k of ['mouseover', 'click', 'keydown', 'change', 'drop']) addEventLis
 document.getElementById('dz').addEventListener('dragover', e => e.preventDefault());
 const value = id => document.getElementById(id).value;
 </script></body></html>"""
+
+# A page holding PAGE in a frame of another origin (`localhost`), at its
+# own corner.
+FRAMING = b"""<!doctype html><html><head><link rel=icon href=data:,></head><body style="margin: 0">
+<iframe id=framed style="border: 0; width: 700px; height: 400px" src="http://localhost:%d/page.html"></iframe></body></html>"""
 
 # Each cell: the tool, its arguments, whether the action completed (a
 # success) or stopped part-way (an error), and an expression true once the
@@ -119,14 +128,18 @@ SAYS = {
     "fill-form-first": "#f3",
 }
 
-# Each chain: the button, the answers, the dialogs they must name, and what
-# the page then holds.
+# Each chain: the page, what is clicked, the answers, the dialogs they must
+# name, and what the page then holds (None: it is in a frame).
 CHAINS = {
-    "chain": ("#ch", [{"accept": True}, {"accept": True}, {"accept": True, "prompt_text": "abc"}],
+    "chain": ("/page.html", {"selector": "#ch"}, [{"accept": True}, {"accept": True}, {"accept": True, "prompt_text": "abc"}],
               [("alert", "one"), ("confirm", "two"), ("prompt", "three")], "true:abc"),
-    "chain-dismissed": ("#ch", [{"accept": True}, {"accept": False}, {"accept": False}],
+    "chain-dismissed": ("/page.html", {"selector": "#ch"}, [{"accept": True}, {"accept": False}, {"accept": False}],
                         [("alert", "one"), ("confirm", "two"), ("prompt", "three")], "false:null"),
-    "chain-same-text": ("#cs", [{"accept": True}] * 3, [("alert", "same")] * 3, "done"),
+    "chain-same-text": ("/page.html", {"selector": "#cs"}, [{"accept": True}] * 3, [("alert", "same")] * 3, "done"),
+    "chain-busy": ("/page.html", {"selector": "#cb"}, [{"accept": True}] * 2, [("alert", "one"), ("confirm", "two")],
+                   "true"),
+    "chain-frame": ("/framing.html", {"x": 40, "y": 325}, [{"accept": True}] * 3,
+                    [("alert", "one"), ("confirm", "two"), ("prompt", "three")], None),
 }
 CHAIN_ROUNDS = 6
 
@@ -141,17 +154,19 @@ SKIPS = {
 
 
 def serve():
-    """PAGE, at any path, on 127.0.0.1 and a free port."""
+    """PAGE at any path but FRAMING's, on 127.0.0.1 and a free port."""
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass
 
         def do_GET(self):
+            framing = self.path == "/framing.html"
+            body = FRAMING % self.server.server_port if framing else PAGE
             self.send_response(200)
             self.send_header("Content-Type", "text/html")
-            self.send_header("Content-Length", str(len(PAGE)))
+            self.send_header("Content-Length", str(len(body)))
             self.end_headers()
-            self.wfile.write(PAGE)
+            self.wfile.write(body)
 
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
@@ -199,25 +214,29 @@ def run_cell(server, base, browser, cell, background):
 
 
 def run_chain(server, base, cell, between):
-    """The rounds of the chain `cell` that named a dialog wrong."""
-    button, answers, wanted, holds = CHAINS[cell]
+    """The rounds of the chain `cell` that named a dialog wrong, the one
+    closed or the one open next."""
+    path, clicked, answers, wanted, holds = CHAINS[cell]
     wrong = []
     for turn in range(CHAIN_ROUNDS):
-        tab = tab_of(server.call("open_tab", {"url": base + "/page.html"}))
+        tab = tab_of(server.call("open_tab", {"url": base + path}))
         try:
-            server.call("click_element", {"tab_id": tab, "selector": button})
-            named = []
+            time.sleep(0.3 if holds is None else 0)
+            server.call("click_element", dict(clicked, tab_id=tab))
+            named, following = [], []
             for answer in answers:
                 reply = server.call("handle_dialog", dict(answer, tab_id=tab))
                 if reply.is_error:
                     raise RuntimeError("handle_dialog: " + reply.short(120))
-                dialog = json.loads(reply.text[reply.text.index("{"):])["dialog"] or {}
-                named.append((dialog.get("type"), dialog.get("message")))
+                body = json.loads(reply.text[reply.text.index("{"):])
+                for found, key in ((named, "dialog"), (following, "next_dialog")):
+                    dialog = body.get(key) or {}
+                    found.append((dialog.get("type"), dialog.get("message")))
                 if between:
                     server.call("evaluate_js", {"tab_id": tab, "expression": "1"})
-            held = evaluate(server, tab, "chained")
-            if named != wanted or held != holds:
-                wrong.append("round %d named %s, the page holds %r" % (turn, named, held))
+            held = holds and evaluate(server, tab, "chained")
+            if named != wanted or following != wanted[1:] + [(None, None)] or held != holds:
+                wrong.append("round %d named %s, then %s, the page holds %r" % (turn, named, following, held))
         finally:
             server.call("close_tab", {"tab_id": tab})
     return wrong

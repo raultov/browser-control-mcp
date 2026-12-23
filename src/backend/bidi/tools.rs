@@ -111,29 +111,51 @@ pub(crate) async fn handle_dialog(
     let events = tab.tab.on_module("browsingContext");
     let reply = page::command(&tab.tab, "browsingContext.handleUserPrompt", prompt).await;
     asked.forget(&tab.dialog).await;
-    match reply {
-        Ok(_) if leaving => {
-            let local = handler.flags.local;
-            let wait = crate::handler::dialogs::leave_wait(local);
-            let reached = left_to(&tab.tab, events, before.as_deref(), wait).await;
-            let on = Replacing {
-                id: &id,
-                tab: &tab.tab,
-                local,
-            };
-            arrived(&session, on, reached.as_deref()).await?;
-            Ok(crate::handler::dialogs::handled_leaving(
-                dialog.as_ref(),
-                reached.as_deref(),
-                wait,
-            ))
-        }
-        Ok(_) => Ok(crate::handler::dialogs::handled(
-            args.accept,
-            dialog.as_ref(),
-        )),
-        Err(e) => Err(prompt_refused(e)),
+    if let Err(e) = reply {
+        return Err(prompt_refused(e));
     }
+    let on = Replacing {
+        id: &id,
+        tab: &tab.tab,
+        local: handler.flags.local,
+    };
+    let left = match leaving {
+        true => Some(left(&session, on, events, before.as_deref()).await?),
+        false => None,
+    };
+    let next = next_dialog(&tab).await;
+    let named = (dialog.as_ref(), next.as_ref());
+    Ok(match left {
+        Some((reached, wait)) => {
+            crate::handler::dialogs::handled_leaving(named, reached.as_deref(), wait)
+        }
+        None => crate::handler::dialogs::handled(args.accept, named),
+    })
+}
+
+/// Where tab `on`, at URL `before`, ended once an accepted `beforeunload`
+/// let it go ([`left_to`], [`arrived`]), and the wait for it.
+async fn left(
+    session: &FirefoxSession,
+    on: Replacing<'_>,
+    events: impl tokio_stream::Stream<
+        Item = bidi_browser_lite::BidiResult<bidi_browser_lite::WsResponse>,
+    > + Unpin,
+    before: Option<&str>,
+) -> Result<(Option<String>, std::time::Duration), BackendError> {
+    let wait = crate::handler::dialogs::leave_wait(on.local);
+    let reached = left_to(on.tab, events, before, wait).await;
+    arrived(session, on, reached.as_deref()).await?;
+    Ok((reached, wait))
+}
+
+/// The dialog `tab` opened as the one before it closed, if any
+/// (`dialogs::opened_next`).
+async fn next_dialog(
+    tab: &super::session::FirefoxTab,
+) -> Option<crate::handler::dialogs::OpenDialog> {
+    let page = crate::handler::settle::Page::Firefox(tab.tab.clone());
+    crate::handler::dialogs::opened_next(&tab.dialog, page.answers()).await
 }
 
 /// Why Firefox refused `browsingContext.handleUserPrompt`.

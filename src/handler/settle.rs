@@ -126,6 +126,12 @@ impl Page {
         }
     }
 
+    /// Waits until the page runs a script, or refuses to: it is not in one
+    /// of its own.
+    pub(crate) async fn answers(&self) {
+        let _ = self.value("0").await;
+    }
+
     /// Starts counting the DOM's changes ([`WATCH`]); whether it answered.
     async fn watch(&self) -> bool {
         self.value(WATCH).await == Some(json!(true))

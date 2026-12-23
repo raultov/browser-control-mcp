@@ -1,6 +1,8 @@
 use super::navigate::stay_local;
 use crate::handler::McpHandler;
+use crate::handler::cdp_domains::cdp_target::CdpTarget;
 use crate::handler::dialogs::{self, NO_DIALOG};
+use crate::handler::settle::Page;
 use rust_mcp_sdk::{
     macros,
     schema::{CallToolError, CallToolRequestParams, CallToolResult},
@@ -47,30 +49,51 @@ impl HandleDialogTool {
             .send_raw_command("Page.handleJavaScriptDialog", params)
             .await;
         asked.forget(&state).await;
-        match reply {
-            Ok(_) if dialogs::leaving(args.accept, dialog.as_ref()) => {
-                // Chrome answers before the navigation commits; a navigation
-                // started meanwhile would meet the dialog again (ISSUE-76).
-                let local = handler.flags.local;
-                let wait = dialogs::leave_wait(local);
-                let reached = dialogs::left_to(events, main_frame_url, wait).await;
-                let reached = reached.as_deref();
-                // The call the dialog held (`navigate`, `reload`) ended
-                // without checking where the tab does (#360).
-                stay_local(&target, local, reached.unwrap_or_default()).await?;
-                Ok(dialogs::handled_leaving(dialog.as_ref(), reached, wait))
-            }
-            Ok(_) => Ok(dialogs::handled(args.accept, dialog.as_ref())),
-            Err(cdp_browser_lite::CdpError::ProtocolError { message, .. })
-                if message.contains("No dialog is showing") =>
-            {
-                Err(CallToolError::from_message(NO_DIALOG))
-            }
-            Err(e) => Err(CallToolError::from_message(crate::handler::cdp_failure(
-                "Failed to close the dialog",
-                &e,
-            ))),
+        if let Err(e) = reply {
+            return Err(refused(&e));
         }
+        let left = match dialogs::leaving(args.accept, dialog.as_ref()) {
+            true => Some(left(&target, events, handler.flags.local).await?),
+            false => None,
+        };
+        let next = dialogs::opened_next(&state, Page::Chrome(target).answers()).await;
+        let named = (dialog.as_ref(), next.as_ref());
+        Ok(match left {
+            Some((reached, wait)) => dialogs::handled_leaving(named, reached.as_deref(), wait),
+            None => dialogs::handled(args.accept, named),
+        })
+    }
+}
+
+/// Where the page an accepted `beforeunload` let go ended, and the wait
+/// for it. Chrome answers before the navigation commits (`events`); a
+/// navigation started meanwhile would meet the dialog again (ISSUE-76).
+/// With `local` it fails where the call the dialog held (`navigate`,
+/// `reload`) would have: that one ended without checking (#360).
+async fn left(
+    target: &CdpTarget,
+    events: impl tokio_stream::Stream<Item = cdp_browser_lite::CdpResult<cdp_browser_lite::WsResponse>>
+    + Unpin,
+    local: bool,
+) -> Result<(Option<String>, std::time::Duration), CallToolError> {
+    let wait = dialogs::leave_wait(local);
+    let reached = dialogs::left_to(events, main_frame_url, wait).await;
+    stay_local(target, local, reached.as_deref().unwrap_or_default()).await?;
+    Ok((reached, wait))
+}
+
+/// Why Chrome refused `Page.handleJavaScriptDialog`.
+fn refused(error: &cdp_browser_lite::CdpError) -> CallToolError {
+    match error {
+        cdp_browser_lite::CdpError::ProtocolError { message, .. }
+            if message.contains("No dialog is showing") =>
+        {
+            CallToolError::from_message(NO_DIALOG)
+        }
+        e => CallToolError::from_message(crate::handler::cdp_failure(
+            "Failed to close the dialog",
+            e,
+        )),
     }
 }
 
