@@ -451,13 +451,14 @@ pub(crate) async fn enter_frame(
     let frames = ChromeFrames {
         page: FrameScope::page(tab.clone()),
     };
-    let route = crate::handler::frames::TabFrames {
+    let tab_frames = crate::handler::frames::TabFrames {
         reader: &frames,
         tables,
         tab: tab.target_id(),
-    }
-    .enter(number)
-    .await?;
+    };
+    let entering = tab_frames.enter(number);
+    let call = format!("the look for frame f{number}");
+    let route = target.reading(&call, entering).await?;
     Ok(target.in_frame(FrameRoute::new(route, &frames.page)))
 }
 

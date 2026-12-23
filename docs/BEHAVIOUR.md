@@ -660,6 +660,15 @@ handler that works for 300 ms between two dialogs, and one in a frame of
 another origin. Not promised: a dialog opened later than that, which the
 next call names.
 
+A dialog that opens while a tool reads the page ends the read at once on
+Chrome, naming it, as it ends any command the page must answer. The reads
+that go through the page's frames (`snapshot`, `find_in_snapshot`, and any
+tool given a selector in a frame of another origin) sent theirs to the tab
+itself, and waited 10 to 30 s for a page busy before its dialog, the last
+then saying that the frame was not known (Chrome 158). `dialog_matrix.py`
+has eleven reads of such a page. Firefox answers the read while the dialog is
+open.
+
 Accepting a `beforeunload` completes a move whose call already ended, with
 the dialog as its error. With `--local` the accept checks where the tab
 ends, as `navigate` and `reload` do, whoever started the move (a call, or

@@ -76,13 +76,13 @@ impl FindInSnapshotTool {
         let outcome = match frames_of(&target) {
             Some((frames, tab)) => {
                 let search = (args.text.as_deref(), args.regex.as_deref());
-                crate::handler::frames::TabFrames {
+                let tab_frames = crate::handler::frames::TabFrames {
                     reader: &frames,
                     tables: &session.frames,
                     tab: &tab,
-                }
-                .find(search)
-                .await?
+                };
+                let found = tab_frames.find(search);
+                target.reading("find_in_snapshot", found).await?
             }
             None => crate::handler::snippet_value(&target, &args.expression()).await?,
         };

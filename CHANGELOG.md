@@ -43,6 +43,11 @@ from a copy of its code: entries describe the differences from that release.
 - `stop_browser` (#374): on a Firefox attached with `--firefox-port` the
   reply says that the server only disconnected and that the browser keeps
   running, as on Chrome; it said "stopped successfully".
+- `snapshot`, `find_in_snapshot` and any tool given a selector in a frame of
+  another origin: on Chrome, a dialog the page opened while they read it was
+  waited for 10 to 30 s, and the last said that the frame was not known. They
+  now fail at once naming the dialog, as the other tools do. Found while
+  fixing #370.
 - `webmcp_list_tools` (#367): on a page without the WebMCP API the empty
   list says so, and why it can be missing, instead of "WebMCP is active".
 

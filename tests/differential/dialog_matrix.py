@@ -35,6 +35,12 @@ must also name the dialog that is open now, `next_dialog`, and the last one
 none (#370): also when the handler works for 300 ms between two, and in a
 frame of another origin, whose process the page's own answers say nothing of.
 
+A tool that reads the page while it is busy, which then opens a dialog,
+must answer within 2 s too: on Chrome failing with the dialog named (its
+command waits for the page: snapshot, find_in_snapshot and a selector in a
+frame of another origin waited 10 to 30 s, the last then saying that the
+frame was not known); Firefox answers the read while the dialog is open.
+
 Usage (from the repository root):
     python3 -I tests/differential/dialog_matrix.py [--browser chrome|firefox]
         [--bin target/debug/browser-control-mcp] [--only cell]
@@ -44,6 +50,7 @@ Exits 1 when a cell fails.
 import argparse
 import json
 import os
+import re
 import sys
 import threading
 import time
@@ -87,7 +94,9 @@ const value = id => document.getElementById(id).value;
 # A page holding PAGE in a frame of another origin (`localhost`), at its
 # own corner.
 FRAMING = b"""<!doctype html><html><head><link rel=icon href=data:,></head><body style="margin: 0">
-<iframe id=framed style="border: 0; width: 700px; height: 400px" src="http://localhost:%d/page.html"></iframe></body></html>"""
+<iframe id=framed style="border: 0; width: 700px; height: 400px" src="http://localhost:%d/page.html"></iframe>
+<script>function late() { setTimeout(() => { for (const t = Date.now(); Date.now() - t < 400;); alert('late') }, 30); return 1 }</script>
+</body></html>"""
 
 # Each cell: the tool, its arguments, whether the action completed (a
 # success) or stopped part-way (an error), and an expression true once the
@@ -142,6 +151,22 @@ CHAINS = {
                     [("alert", "one"), ("confirm", "two"), ("prompt", "three")], None),
 }
 CHAIN_ROUNDS = 6
+
+# Each read of FRAMING while it is busy, before its dialog: the tool and its
+# arguments ({frame}: the frame's ref).
+READS = {
+    "read-snapshot": ("snapshot", {}),
+    "read-snapshot-element": ("snapshot", {"selector": "#framed"}),
+    "read-snapshot-frame": ("snapshot", {"selector": "{frame}"}),
+    "read-find": ("find_in_snapshot", {"text": "bc"}),
+    "read-evaluate": ("evaluate_js", {"expression": "1"}),
+    "read-css": ("get_css_styles", {"selector": "#framed"}),
+    "read-screenshot": ("capture_screenshot", {}),
+    "read-audit": ("audit_page", {}),
+    "read-scroll": ("scroll", {"selector": "#framed"}),
+    "read-scroll-frame": ("scroll", {"selector": "{frame} >>> #bc"}),
+    "read-wait-frame": ("wait_for", {"selector": "{frame} >>> #bc"}),
+}
 
 LIMIT_MS = 2000
 
@@ -242,6 +267,29 @@ def run_chain(server, base, cell, between):
     return wrong
 
 
+def run_read(server, base, browser, cell):
+    """Whether the read `cell` answered in time, and what it said."""
+    tool, args = READS[cell]
+    tab = tab_of(server.call("open_tab", {"url": base + "/framing.html"}))
+    try:
+        time.sleep(0.3)
+        frame = re.search(r"\[frame=(f\d+)\]", server.call("snapshot", {"tab_id": tab}).text)
+        if not frame:
+            return False, "the snapshot names no frame"
+        args = {key: value.replace("{frame}", frame.group(1)) for key, value in args.items()}
+        server.call("evaluate_js", {"tab_id": tab, "expression": "late()"})
+        time.sleep(0.1)
+        reply = server.call(tool, dict(args, tab_id=tab), timeout=60)
+        named = reply.is_error and '"late"' in reply.text
+        ok = reply.ms < LIMIT_MS and (named or browser == "firefox" and not reply.is_error)
+        time.sleep(0.5)
+        closed = server.call("handle_dialog", {"tab_id": tab, "accept": True})
+        return ok and not closed.is_error, "%d ms, error %s: %s; dialog closed: %s" % (
+            reply.ms, reply.is_error, reply.short(140), not closed.is_error)
+    finally:
+        server.call("close_tab", {"tab_id": tab})
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--browser", default="chrome", choices=["chrome", "firefox"])
@@ -250,7 +298,7 @@ def main():
     parser.add_argument("--visible", action="store_true")
     args = parser.parse_args()
 
-    command = [args.bin, "--browser", args.browser] + ([] if args.visible else ["--headless"])
+    command = [args.bin, "--browser", args.browser, "--tool-groups", "perf"] + ([] if args.visible else ["--headless"])
     httpd = serve()
     base = "http://127.0.0.1:%d" % httpd.server_port
     server = Server(command, timeout=120)
@@ -284,6 +332,16 @@ def main():
                     wrong = [str(error)[:220]]
                 failures += bool(wrong)
                 print("%s %-34s %s" % ("FAIL" if wrong else "PASS", name, "; ".join(wrong)), flush=True)
+        for cell in READS:
+            if args.only and args.only != cell:
+                continue
+            count += 1
+            try:
+                ok, detail = run_read(server, base, args.browser, cell)
+            except Exception as error:  # a cell that cannot run is a failure
+                ok, detail = False, str(error)[:220]
+            failures += not ok
+            print("%s %-30s %s" % ("PASS" if ok else "FAIL", cell, "" if ok else detail), flush=True)
     finally:
         server.close()
         httpd.shutdown()

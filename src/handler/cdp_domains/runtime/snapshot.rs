@@ -69,13 +69,13 @@ impl SnapshotTool {
         let outcome = match frames_of(&target) {
             Some((frames, tab)) => {
                 let (selector, depth) = (args.selector.as_deref(), args.depth);
-                crate::handler::frames::TabFrames {
+                let tab_frames = crate::handler::frames::TabFrames {
                     reader: &frames,
                     tables: &session.frames,
                     tab: &tab,
-                }
-                .snapshot(selector, depth)
-                .await?
+                };
+                let outline = tab_frames.snapshot(selector, depth);
+                target.reading("snapshot", outline).await?
             }
             None => crate::handler::snippet_value(&target, &args.expression()).await?,
         };

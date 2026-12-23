@@ -4,6 +4,7 @@ use crate::handler::debugging::{PauseLocation, Paused};
 use crate::handler::dialogs::{DialogState, OpenDialog, unless_blocked};
 use crate::handler::interruption::Interruption;
 use cdp_browser_lite::{CdpClient, CdpResult, EventFilter, Tab, WsResponse};
+use rust_mcp_sdk::schema::CallToolError;
 use serde::Serialize;
 use std::future::Future;
 use std::sync::Arc;
@@ -230,6 +231,25 @@ impl CdpTarget {
     ) -> Result<T, Interruption> {
         let events = self.interruptions().await;
         self.raced(call, work, events).await
+    }
+
+    /// Runs `work`, a `call` that sends its commands to the tab's session
+    /// itself and not through this target (the frames' reads, `frame_scope`),
+    /// failing as a command sent here does: at once, naming what blocks the
+    /// page. A dialog that opened meanwhile was waited for until the command
+    /// timeout, up to three times (30 s).
+    pub(crate) async fn reading<T>(
+        &self,
+        call: &str,
+        work: impl Future<Output = Result<T, CallToolError>>,
+    ) -> Result<T, CallToolError> {
+        // Listening first: a dialog that opens from here on is an event.
+        let events = self.interruptions().await;
+        if let Some(open) = self.open_dialog().await {
+            return Err(CallToolError::from_message(open.blocking()));
+        }
+        let outcome = self.raced(call, work, events).await;
+        outcome.unwrap_or_else(|stopped| Err(CallToolError::from_message(stopped.during(call))))
     }
 
     /// The events that say the page stopped answering, from now on: a
@@ -791,6 +811,53 @@ mod tests {
         };
         assert_eq!(at.url.as_deref(), Some("http://a/cart.js"));
         assert_eq!(at.script_id.as_deref(), Some("35"));
+    }
+
+    /// A read that goes to the tab's session itself (`snapshot`, a frame's
+    /// lookup) ends at once when the page opens a dialog, naming it (it
+    /// waited 30 s), is not started while one is open, and else answers.
+    #[tokio::test]
+    async fn a_dialog_ends_a_read_of_the_frames() {
+        use crate::handler::cdp_domains::tests::{mock_handler, spawn_recording_mock};
+        // Given a tab, and a read its page will not answer
+        let mock = spawn_recording_mock().await;
+        let handler = mock_handler(mock.http_port);
+        let session = handler.session(None).await.unwrap();
+        let target = session.target(None).await.unwrap();
+        let answered = target.reading("snapshot", async { Ok(7) }).await;
+        assert_eq!(answered.unwrap(), 7);
+        let blocked = || std::future::pending::<Result<u32, CallToolError>>();
+        // When the page opens a dialog meanwhile
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let opening = json!({"type": "confirm", "message": "late"});
+            mock.emit("Page.javascriptDialogOpening", opening, None);
+        });
+        let run = target.reading("snapshot", blocked());
+        let outcome = tokio::time::timeout(Duration::from_secs(2), run).await;
+        // Then it fails then, naming the dialog and the tool
+        let error = outcome.expect("ended at once").unwrap_err().to_string();
+        assert!(
+            error.starts_with(
+                "The page opened a JavaScript confirm dialog (\"late\") while running snapshot"
+            ),
+            "{error}"
+        );
+        // And with the dialog still open the next one is refused unsent
+        let state = session.dialog_state(None).unwrap();
+        for _ in 0..100 {
+            if state.lock().await.open.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let run = target.reading("snapshot", blocked());
+        let outcome = tokio::time::timeout(Duration::from_secs(2), run).await;
+        let error = outcome.expect("refused at once").unwrap_err().to_string();
+        assert!(
+            error.starts_with("A JavaScript confirm dialog is open"),
+            "{error}"
+        );
     }
 
     /// AUD-EV-05: a dialog still interrupts a command, quoting it.
