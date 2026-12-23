@@ -758,7 +758,9 @@ injects (`browser-control-mcp://pause_on_load`, reason `pause_on_load` in
 run; `resume` continues the load. Firefox notes: breakpoints by URL only; without `column_number` the
 breakpoint binds to the first breakable column of the line, in whichever of
 the page's scripts with that URL has one (inline `<script>` blocks share the
-page's URL), and needs the script loaded; the debugger needs the RDP port.
+page's URL), and needs the script loaded; before that it needs `column_number`,
+and pauses only if that exact column is a breakable one; the debugger needs
+the RDP port.
 
 ## Migration from chrome-debug-mcp
 

@@ -111,6 +111,9 @@ pub(crate) struct BreakpointSet {
     pub(crate) condition: Option<String>,
     /// What it logs, as a logpoint that never pauses (ISSUE-87).
     pub(crate) log: Option<String>,
+    /// What the browser needs for it to bind, when the reply must say so
+    /// (Firefox before the script loads, #371).
+    pub(crate) note: Option<String>,
 }
 
 impl BreakpointSet {
@@ -149,7 +152,10 @@ impl BreakpointSet {
                 "Breakpoint set, but not bound yet: no loaded script has this URL, so it pauses nothing until one loads (check the URL with search_scripts)."
             }
         };
-        text(first, &self.to_json())
+        match &self.note {
+            Some(note) => text(&format!("{first} {note}"), &self.to_json()),
+            None => text(first, &self.to_json()),
+        }
     }
 }
 
@@ -684,6 +690,7 @@ mod tests {
             resolved: true,
             condition: None,
             log: None,
+            note: None,
         };
         assert_eq!(
             set.to_json(),

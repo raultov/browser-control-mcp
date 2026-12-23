@@ -27,6 +27,11 @@ from a copy of its code: entries describe the differences from that release.
   empty line) fails, as on Firefox and as its description says, and names the
   next line with code. Chrome set it there, and only the changed
   `line_number` told.
+- `set_breakpoint` (#371): on Firefox a breakpoint set before its script
+  loads says that it pauses only if `column_number` is a breakable position:
+  0 on an indented line was reported as set and never paused. Firefox takes
+  no breakpoint without a column, so it is said, not moved as on Chrome; the
+  error for a missing column says which one to give.
 - `step_over`, `step_into`, `step_out` (#373): on Chrome a step that ends
   `pause_on_load`'s pause with the page running takes its `debugger;` out of
   the tab's new documents, as `resume` does: a later `navigate` paused there.

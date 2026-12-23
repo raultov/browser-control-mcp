@@ -150,6 +150,7 @@ impl SetBreakpointTool {
             resolved: resolved.is_some(),
             condition: self.condition.clone(),
             log: self.log.clone(),
+            note: None,
         }
     }
 

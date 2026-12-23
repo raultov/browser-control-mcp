@@ -827,10 +827,29 @@ pub(crate) async fn set_breakpoint(
             resolved: bound.resolved || loaded,
             condition: args.condition.clone(),
             log: args.log.clone(),
+            note: (!loaded).then(|| exact_column(column)),
         })
     })
     .await?;
     Ok(set.reply())
+}
+
+/// What the reply says of a breakpoint at `column` of a script not loaded
+/// yet: Firefox pauses at that exact column or never, and its breakpoint
+/// list takes none without a column (#371; Chrome pauses at the first
+/// breakable one from there).
+fn exact_column(column: u32) -> String {
+    format!(
+        "Firefox pauses only if column_number {column} is a breakable position of the line, such as where its code starts (0 is not on an indented line): if it does not pause, set it again once the script is loaded, without column_number."
+    )
+}
+
+/// Why a breakpoint without a column is refused before a script with `url`
+/// loads.
+fn needs_column(url: &str) -> String {
+    format!(
+        "no loaded script has the URL {url}: give the column_number where the line's code starts (Firefox pauses at no other before the script loads), or set the breakpoint once the script is loaded"
+    )
 }
 
 /// The URL of the loaded source a breakpoint `url` names: itself when
@@ -878,7 +897,8 @@ struct BreakpointTarget<'a> {
 /// at a column it cannot break on, so once a script with the URL is loaded
 /// the column is the first breakable one at or after the asked one (as
 /// Chrome does), or the first of the line when none is asked. Without a
-/// loaded script a given column is kept (it binds when the script loads).
+/// loaded script a given column is kept (it binds when the script loads,
+/// if it can break there: [`exact_column`]).
 /// `sources` are the loaded ones ([`every_source`]).
 async fn bound_column(
     debugger: &Debugger,
@@ -892,9 +912,7 @@ async fn bound_column(
     let columns = breakable_columns(debugger, sources, url, target.line).await?;
     match (columns, asked) {
         (None, Some(asked)) => Ok(asked),
-        (None, None) => Err(BackendError::InvalidArgument(format!(
-            "no loaded script has the URL {url}: give column_number, or set the breakpoint once the script is loaded"
-        ))),
+        (None, None) => Err(BackendError::InvalidArgument(needs_column(url))),
         (Some(columns), asked) => {
             let from = asked.unwrap_or(0);
             columns
@@ -955,9 +973,7 @@ fn breakpoint_error(error: &BidiError, url: &str, line: u32) -> BackendError {
             let reason = if message.contains("no breakable position") {
                 debugging::no_position(url, line, None)
             } else if message.contains("no loaded source") {
-                format!(
-                    "no loaded script has the URL {url}: give column_number, or set the breakpoint once the script is loaded"
-                )
+                needs_column(url)
             } else {
                 message.clone()
             };
@@ -1960,6 +1976,29 @@ mod tests {
         ts::stop(&handler).await;
     }
 
+    /// #371: a breakpoint set before its script loads says that Firefox
+    /// needs the exact column (0 on an indented line never paused, and the
+    /// reply said it was set); one in a loaded script does not.
+    #[tokio::test]
+    async fn an_unloaded_script_needs_the_exact_column() {
+        let mock = ts::firefox_with_debugger().await;
+        let handler = ts::handler(&mock);
+        let later = "https://example.com/later.js";
+        for (url, line, says) in [(later, 1, true), (SCRIPT, 6, false)] {
+            // When a breakpoint is set at column 0
+            let args = json!({"url": url, "line_number": line, "column_number": 0});
+            let reply = set_breakpoint(ts::call("set_breakpoint", args), &handler)
+                .await
+                .unwrap();
+            // Then only the unbound one says what column pauses
+            let text = ts::text(&reply);
+            let noted = text.contains("only if column_number 0 is a breakable position");
+            assert_eq!(noted, says, "{text}");
+            assert_eq!(ts::json_of(&reply)["resolved"], !says);
+        }
+        ts::stop(&handler).await;
+    }
+
     /// AUD-DB-04: Firefox keeps one breakpoint per location, so a second
     /// one there is refused naming the first (removing either used to
     /// remove both).
@@ -2035,7 +2074,7 @@ mod tests {
             .await
             .unwrap_err()
             .to_string();
-        assert!(error.contains("give column_number"), "{error}");
+        assert!(error.contains("give the column_number where"), "{error}");
         let nowhere = json!({"url": page, "line_number": 4});
         let error = set_breakpoint(ts::call("set_breakpoint", nowhere), &handler)
             .await
