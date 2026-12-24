@@ -2896,6 +2896,41 @@ The page reacted (the DOM changed) and settled after ",
         &rest[..rest.find("\n## ").unwrap_or(rest.len())]
     }
 
+    /// #377: the text `--help` gives for a tool group, and its row in the
+    /// README, name the tools the group adds: `perf` left out
+    /// `lighthouse_report`, and `emulation` `virtual_authenticator`. The
+    /// debugger's are counted in the help, the raw protocols' described.
+    #[test]
+    fn groups_name_their_tools_in_the_help_and_the_readme() {
+        use clap::ValueEnum;
+        let readme = readme_section(include_str!("../../README.md"), "## Tool groups");
+        for group in ToolGroup::value_variants() {
+            // Given the tools the group adds
+            let of_group = |entry: &ToolEntry| entry.gate == Gate::Group(*group);
+            let added = table().into_iter().filter(of_group);
+            let added: Vec<String> = added.map(|entry| (entry.tool)().name).collect();
+            // When its text in --help and its row in the README are read
+            let help = group.to_possible_value().unwrap();
+            let help = help.get_help().unwrap().to_string();
+            let row = format!("| `{}` |", group.name());
+            let row = readme.lines().find(|line| line.starts_with(&row));
+            for tool in &added {
+                // Then both name the tool
+                let quoted = format!("`{tool}`");
+                let told = match group {
+                    ToolGroup::Debug => help.contains(&format!("{} tools", added.len())),
+                    ToolGroup::Raw => tool.starts_with("send_") || help.contains(&quoted),
+                    _ => help.contains(&quoted),
+                };
+                assert!(told, "--help, {}: {tool} is not in {help}", group.name());
+                assert!(
+                    row.is_some_and(|row| row.contains(&quoted)),
+                    "{row:?}: {tool}"
+                );
+            }
+        }
+    }
+
     /// DOC-02: The README feature matrix matches the tool table, and every
     /// tool Firefox cannot serve is listed under "Limitations and TODO".
     #[test]

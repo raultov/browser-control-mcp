@@ -10,6 +10,12 @@ from a copy of its code: entries describe the differences from that release.
 
 ## [Unreleased]
 
+
+### Fixed
+
+- `--help` (#377): the `perf` tool group names `lighthouse_report`, and
+  `emulation` `virtual_authenticator`, as the README does.
+
 ## [1.17.0] - 2026-12-23
 
 Eleven fixes and no new tool. WebMCP works again on Chrome 158 and 159,

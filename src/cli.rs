@@ -92,10 +92,10 @@ pub enum ToolGroup {
     Files,
     /// The raw protocol tools and `get_custom_events`: anything goes.
     Raw,
-    /// `get_performance_metrics`, `profile_page_performance` and
-    /// `audit_page`.
+    /// `get_performance_metrics`, `profile_page_performance`, `audit_page`
+    /// and `lighthouse_report`.
     Perf,
-    /// `emulate`.
+    /// `emulate` and `virtual_authenticator`.
     Emulation,
     /// `mock_route`, `list_routes`, `remove_route` and `set_offline`: they
     /// change what the page receives.
