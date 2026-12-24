@@ -37,6 +37,9 @@ from a copy of its code: entries describe the differences from that release.
   code. One set there before the page loads was said to wait for the script and
   was never bound: it is now, as the script comes. What the script runs at once
   may have run by then, on that first load.
+- `get_css_styles` (#379): on Firefox it takes an element in a frame of
+  another origin (`f2e5`, `f2 >>> css`), as the input tools and Chrome do. It
+  said "Element not found".
 
 ## [1.17.0] - 2026-12-23
 

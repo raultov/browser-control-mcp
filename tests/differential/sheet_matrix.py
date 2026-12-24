@@ -21,10 +21,11 @@ a constructed sheet's; Firefox does not tell which rules of a sheet the
 page changed are still those of its source, so it gives none for any rule
 of such a sheet (`{"chrome": ..., "firefox": None}`).
 
-On Chrome each cell runs again with its page in a frame of another origin
-(`fN >>> #t`), whose sheets a session of its own announces: every such call
-failed with "DOM agent needs to be enabled first". Firefox's inspector does
-not reach such a frame (docs/BEHAVIOUR.md).
+Each cell runs again with its page in a frame of another origin
+(`fN >>> #t`), which Chrome reads in a session of its own and Firefox
+through a target of its own: every such call failed with "DOM agent needs to
+be enabled first" on Chrome, and with "Element not found" on Firefox (#379).
+`FRAMES` holds the ways a frame is inside others.
 
 Usage (from the repository root):
     python3 -I tests/differential/sheet_matrix.py [--browser chrome|firefox]
@@ -132,8 +133,22 @@ CELLS = {
 }
 
 
-# The same server under another origin (set by main).
-OTHER = {"origin": None}
+# Where the framed page is, in a page of http://127.0.0.1 (the frames down
+# to it): in one frame of another host, of another port of the same host
+# (one process on both browsers), in a frame of another origin inside
+# another, through a same-origin iframe, and in a same-origin iframe of a
+# frame of another origin, whose elements are the frame's by `iframe >>> #t`.
+FRAMES = {
+    "another-host": ["host"],
+    "another-port": ["port"],
+    "nested": ["host", "back"],
+    "nested-same-host": ["host", "port"],
+    "through-a-same-origin-iframe": ["same", "host"],
+    "its-own-iframe": ["host", "same"],
+}
+
+# The same server under another origin (set by main), and on another port.
+OTHER = {"origin": None, "port": None}
 
 
 def serve():
@@ -147,6 +162,15 @@ def serve():
             if cell == "framing":
                 return self.answer("<!doctype html><iframe src='http://127.0.0.1:%d/%s'></iframe>"
                                    % (self.server.server_port, path), "text/html")
+            if cell == "frames":  # /frames/<kind>/<kind>/.../<cell>
+                kind, _, rest = path.partition("/")
+                if kind not in ("host", "port", "back", "same"):
+                    self.path = "/" + path
+                    return self.do_GET()
+                here = "http://" + self.headers["Host"]
+                origin = {"host": OTHER["origin"], "port": OTHER["port"], "same": here,
+                          "back": "http://127.0.0.1:%d" % self.server.server_port}[kind]
+                return self.answer("<!doctype html><iframe src='%s/frames/%s'></iframe>" % (origin, rest), "text/html")
             sheets, head, _, script = CELLS.get(cell, ({}, "", [], ""))
             # Each cell's sheets are under its own path
             if path:
@@ -211,6 +235,32 @@ def run_cell(server, base, cell, browser, framed):
     return ok, "named %s, wanted %s" % (sorted(shown.elements(), key=str), sorted(wanted, key=str))
 
 
+def run_frames(server, base, way):
+    """The element of the innermost frame has the rule and the colour its
+    page's sheet gives it, and a selector that names nothing there says so."""
+    server.call("navigate", {"url": "%s/frames/%s/one-sheet" % (base, "/".join(FRAMES[way]))})
+    lines = []
+    for _ in range(50):
+        lines = server.call("snapshot", {}).text.splitlines()
+        if any("text: x" in line or '"x"' in line for line in lines):
+            break
+    frames = [m.group(1) for m in (re.search(r"\[frame=(f\d+)\]", line) for line in lines) if m]
+    if not frames:
+        return False, "the snapshot names no frame: %s" % lines
+    inside = "iframe >>> #t" if FRAMES[way][-1] == "same" else "#t"
+    selector = "%s >>> %s" % (frames[-1], inside)
+    reply = server.call("get_css_styles", {"selector": selector, "include_inherited": True})
+    if reply.is_error:
+        return False, reply.short(200)
+    styles = json.loads(reply.text[reply.text.index("{"):])
+    named = [(r["selector"], r["stylesheet"].rpartition("/")[2]) for r in styles["matched"]]
+    if named != [(".card", "a.css")] or styles.get("computed", {}).get("color") != "rgb(255, 0, 0)":
+        return False, "%s: %s" % (selector, reply.text[:300])
+    gone = server.call("get_css_styles", {"selector": "%s >>> #none" % frames[-1]})
+    ok = gone.is_error and gone.text.startswith("Element not found: %s >>> #none" % frames[-1])
+    return ok, "a selector that names nothing: %s" % gone.short(200)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--browser", default="chrome", choices=["chrome", "firefox"])
@@ -222,25 +272,29 @@ def main():
     command = [args.bin, "--browser", args.browser] + ([] if args.visible else ["--headless"])
     httpd = serve()
     base = "http://127.0.0.1:%d" % httpd.server_port
+    beside = serve()
     OTHER["origin"] = "http://localhost:%d" % httpd.server_port
+    OTHER["port"] = "http://127.0.0.1:%d" % beside.server_port
     server = Server(command, timeout=120)
     failures = count = 0
     try:
-        framings = (False, True) if args.browser == "chrome" else (False,)
-        for cell, framed in ((cell, framed) for framed in framings for cell in CELLS):
-            if args.only and args.only != cell:
+        cells = [(cell + (" (in a frame)" if framed else ""), run_cell, (cell, args.browser, framed))
+                 for framed in (False, True) for cell in CELLS]
+        cells += [(way, run_frames, (way,)) for way in FRAMES]
+        for name, run, of in cells:
+            if args.only and args.only != of[0]:
                 continue
             count += 1
             try:
-                ok, detail = run_cell(server, base, cell, args.browser, framed)
+                ok, detail = run(server, base, *of)
             except Exception as error:  # a cell that cannot run is a failure
                 ok, detail = False, str(error)[:220]
             failures += not ok
-            name = cell + (" (in a frame)" if framed else "")
             print("%s %-34s %s" % ("PASS" if ok else "FAIL", name, "" if ok else detail), flush=True)
     finally:
         server.close()
         httpd.shutdown()
+        beside.shutdown()
     print("Sheet matrix (%s): %d cells, %d failure(s)" % (args.browser, count, failures))
     return 1 if failures else 0
 

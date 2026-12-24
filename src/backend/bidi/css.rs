@@ -5,14 +5,23 @@
 //! left alone. The element is found by the same snippet as on Chrome, run
 //! in that target's console, and handed to the inspector by its content DOM
 //! reference: refs and open shadow roots work as in the other tools.
+//!
+//! That target covers the page and its same-origin iframes. A frame of
+//! another origin (`f2e5`) is read through its document's own target, which
+//! only a watcher gives ([`Documents`], #379).
 
 use super::tools::{ids, target};
 use crate::handler::McpHandler;
 use crate::handler::css_styles::{self, CssStyles, GetCssStylesTool};
-use bidi_browser_lite::RdpClient;
+use crate::handler::frames::{InFrame, in_frame};
+use bidi_browser_lite::bidi_lite::error::BidiResult;
+use bidi_browser_lite::bidi_lite::rdp::client::TabDescriptor;
+use bidi_browser_lite::bidi_lite::rdp::protocol::RdpPacket;
 use bidi_browser_lite::bidi_lite::rdp::thread::TargetThread;
+use bidi_browser_lite::{Browser, RdpClient};
 use rust_mcp_sdk::schema::{CallToolError, CallToolRequestParams, CallToolResult};
 use serde_json::{Value, json};
+use tokio::sync::broadcast::{self, error::TryRecvError};
 
 /// Why `get_css_styles` cannot run on a Firefox without its debugger port.
 pub(crate) const NO_DEBUGGER: &str = "get_css_styles on Firefox reads styles with its inspector, which needs its debugger port (the server runs with --no-firefox-debugger, or the attached Firefox has no --firefox-rdp-port)";
@@ -23,15 +32,48 @@ pub(crate) async fn css_styles(
     handler: &McpHandler,
 ) -> Result<CallToolResult, CallToolError> {
     let args: GetCssStylesTool = crate::handler::parse_args(params)?;
-    let (session, _, tab) = target(handler, &ids(&args.instance_id, &args.tab_id)).await?;
+    let (session, id, tab) = target(handler, &ids(&args.instance_id, &args.tab_id)).await?;
     let browser = session.browser().await?;
     let rdp = browser
         .rdp_client()
         .await
         .map_err(|_| CallToolError::from_message(NO_DEBUGGER))?;
-    let page = session.url_now(&tab).await;
-    let styles = read(&rdp, tab.tab.context_id(), &page, &args).await;
+    let context = tab.tab.context_id().to_string();
+    let styles = match in_frame(&args.selector) {
+        None => {
+            let page = session.url_now(&tab).await;
+            read(&rdp, &context, &page, &args).await
+        }
+        Some(inside) => {
+            let owners = owners(&inside, &args.selector, (&session, &id, tab)).await?;
+            read_in_frame(&browser, &context, &owners, &args).await
+        }
+    };
     Ok(args.answer(styles.map_err(CallToolError::from_message)?))
+}
+
+/// The refs of the `<iframe>`s from the page down to the frame that
+/// `selector` is `inside`, each in the document holding it. The frame is
+/// entered as the other tools do, so it answers to its number and one that
+/// is gone fails with their error.
+async fn owners(
+    inside: &InFrame,
+    selector: &str,
+    (session, id, tab): (
+        &super::session::FirefoxSession,
+        &str,
+        super::session::FirefoxTab,
+    ),
+) -> Result<Vec<String>, CallToolError> {
+    inside.element(selector)?;
+    let reader = super::frames::FirefoxFrames { page: tab.tab };
+    let frames = crate::handler::frames::TabFrames {
+        reader: &reader,
+        tables: &session.frames,
+        tab: id,
+    };
+    let route = frames.enter(inside.frame).await?;
+    Ok(route.levels.into_iter().map(|(_, owner)| owner).collect())
 }
 
 /// The styles through a target of the tab of `context`, detached after.
@@ -41,34 +83,165 @@ async fn read(
     page: &str,
     args: &GetCssStylesTool,
 ) -> Result<CssStyles, String> {
-    let descriptor = rdp
-        .tab_for_context(context)
-        .await
-        .map_err(|e| format!("Firefox's debugger could not find the tab: {e}"))?
-        .ok_or("Firefox's debugger does not know this tab (closed, or still opening): try again, or call list_tabs")?;
+    let descriptor = descriptor_of(rdp.tab_for_context(context).await)?;
     let form = request(rdp, &descriptor.actor, "getTarget", json!({})).await?["frame"].clone();
-    let read = read_in(rdp, &form, page, args).await;
+    let place = Place {
+        rdp,
+        form: &form,
+        documents: &[],
+        url: page,
+    };
+    let read = read_in(&place, args).await;
     if let Some(actor) = form["actor"].as_str() {
         let _ = rdp.request(actor, "detach", json!({})).await;
     }
     read
 }
 
-/// The styles through the target `form` describes.
-async fn read_in(
-    rdp: &RdpClient,
-    form: &Value,
-    page: &str,
+/// The tab's descriptor a lookup answered (`found`), or why there is none.
+fn descriptor_of(found: BidiResult<Option<TabDescriptor>>) -> Result<TabDescriptor, String> {
+    let found = found.map_err(|e| format!("Firefox's debugger could not find the tab: {e}"))?;
+    let missing = "Firefox's debugger does not know this tab (closed, or still opening): try again, or call list_tabs";
+    found.ok_or_else(|| missing.to_string())
+}
+
+/// The styles of an element in a frame of another origin of the tab of
+/// `context`, `owners` the refs of the `<iframe>`s down to it: each one's
+/// node names the browsing context it shows, and that one's document has a
+/// target of its own.
+async fn read_in_frame(
+    browser: &Browser,
+    context: &str,
+    owners: &[String],
     args: &GetCssStylesTool,
 ) -> Result<CssStyles, String> {
-    let actor = |key: &str| {
-        let found = form[key].as_str().map(str::to_string);
-        found.ok_or_else(|| format!("Firefox's target has no {key}"))
-    };
-    let inspector = actor("inspectorActor")?;
-    let node = node_of(rdp, form, &inspector, &args.selector).await?;
+    let documents = Documents::of_tab(browser, context).await?;
+    let mut place = documents.place(|form| form["isTopLevelTarget"] == true)?;
+    for owner in owners {
+        let (iframe, _) = node_of(&place, owner).await?;
+        let shown = &iframe["node"]["browsingContextID"];
+        place = documents.place(|form| form["browsingContextID"] == *shown)?;
+    }
+    read_in(&place, args).await
+}
+
+/// How long a request over a connection of [`Documents`] may take.
+const DOCUMENTS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The targets of a tab's documents, its frames' of another origin too,
+/// each with the actors of its own inspector and console. Only a watcher
+/// gives them, and only as it starts watching; on one connection a tab has
+/// one watcher, the debugger's, which already did. So these are watched
+/// over a connection of their own, which ends with this value and its
+/// watcher and targets with it.
+struct Documents {
+    rdp: RdpClient,
+    forms: Vec<Value>,
+}
+
+impl Documents {
+    /// The targets of the documents the tab of `context` shows.
+    async fn of_tab(browser: &Browser, context: &str) -> Result<Self, String> {
+        let lookup = browser.rdp_client().await.map_err(|e| e.to_string())?;
+        let id = lookup.browser_id_of_context(context).await;
+        let (host, port) = browser.rdp_address().await.ok_or(NO_DEBUGGER)?;
+        let address = match host.contains(':') && !host.starts_with('[') {
+            true => format!("[{host}]:{port}"),
+            false => format!("{host}:{port}"),
+        };
+        let rdp = RdpClient::connect(&address, DOCUMENTS_TIMEOUT).await;
+        let rdp = rdp.map_err(|e| format!("Firefox's debugger port refused a connection: {e}"))?;
+        let tabs = rdp.list_tabs().await;
+        let tab = id.and_then(|id| {
+            let mut tabs = tabs?.into_iter();
+            Ok(id.and_then(|id| tabs.find(|tab| tab.browser_id == Some(id))))
+        });
+        let tab = descriptor_of(tab)?;
+        // Subscribed first: Firefox gives the targets, then the reply.
+        let mut events = rdp.subscribe();
+        let kind =
+            json!({"isServerTargetSwitchingEnabled": true, "isPopupDebuggingEnabled": false});
+        let watcher = request(&rdp, &tab.actor, "getWatcher", kind).await?;
+        let watcher = watcher["actor"].as_str().unwrap_or_default();
+        request(
+            &rdp,
+            watcher,
+            "watchTargets",
+            json!({"targetType": "frame"}),
+        )
+        .await?;
+        let forms = target_forms(&mut events);
+        Ok(Self { rdp, forms })
+    }
+
+    /// The last document given whose target is the one `wanted`.
+    fn place(&self, wanted: impl Fn(&Value) -> bool) -> Result<Place<'_>, String> {
+        let form = self.forms.iter().rfind(|form| wanted(form));
+        let form = form.ok_or("Firefox's inspector does not list the document of this frame (it is loading, or gone): try again, or take a new snapshot")?;
+        Ok(Place {
+            rdp: &self.rdp,
+            form,
+            documents: &self.forms,
+            url: form["url"].as_str().unwrap_or_default(),
+        })
+    }
+}
+
+/// The forms of the targets a watcher announced so far in `events`.
+fn target_forms(events: &mut broadcast::Receiver<RdpPacket>) -> Vec<Value> {
+    let mut forms = Vec::new();
+    loop {
+        match events.try_recv() {
+            Ok(packet) if packet.r#type.as_deref() == Some("target-available-form") => {
+                forms.push(packet.body["target"].clone());
+            }
+            Ok(_) | Err(TryRecvError::Lagged(_)) => {}
+            Err(_) => return forms,
+        }
+    }
+}
+
+/// Where an element is looked for, and its styles read.
+#[derive(Clone, Copy)]
+struct Place<'a> {
+    rdp: &'a RdpClient,
+    /// The target whose console finds the element.
+    form: &'a Value,
+    /// The targets of the tab's documents, when each covers its own alone
+    /// ([`Documents`]); none when `form` covers its same-origin iframes.
+    documents: &'a [Value],
+    /// The URL of the document.
+    url: &'a str,
+}
+
+impl<'a> Place<'a> {
+    /// The thread (and console) that finds the element.
+    fn thread(&self) -> TargetThread {
+        TargetThread::new(
+            self.rdp,
+            self.form["threadActor"].as_str().unwrap_or_default(),
+            self.form["consoleActor"].as_str().unwrap_or_default(),
+        )
+    }
+
+    /// The inspector of the document holding the element an evaluation
+    /// answered, by its content DOM `reference`: a same-origin iframe of a
+    /// frame has one of its own.
+    fn inspector(&self, reference: &Value) -> Result<&'a str, String> {
+        let id = &reference["browsingContextId"];
+        let mut documents = self.documents.iter();
+        let holder = documents.rfind(|form| form["browsingContextID"] == *id);
+        let inspector = holder.unwrap_or(self.form)["inspectorActor"].as_str();
+        inspector.ok_or_else(|| "Firefox's target has no inspectorActor".to_string())
+    }
+}
+
+/// The styles of the element `args` names in `place`.
+async fn read_in(place: &Place<'_>, args: &GetCssStylesTool) -> Result<CssStyles, String> {
+    let rdp = place.rdp;
+    let (node, inspector) = node_of(place, &args.selector).await?;
     let node_actor = node["node"]["actor"].clone();
-    let page_style = request(rdp, &inspector, "getPageStyle", json!({})).await?;
+    let page_style = request(rdp, inspector, "getPageStyle", json!({})).await?;
     let page_style = page_style["pageStyle"]["actor"]
         .as_str()
         .unwrap_or_default()
@@ -87,9 +260,9 @@ async fn read_in(
         label: node_label(&node["node"]),
         ancestors: ancestors(&node),
     };
-    let thread = thread_of(rdp, form);
+    let thread = place.thread();
     let sheets = css_styles::Sheets {
-        page: page.to_string(),
+        page: place.url.to_string(),
         by_id: sheet_urls(&thread, &args.selector, &rules).await,
     };
     let mut styles = css_styles::from_firefox(&element, &rules, &computed, &sheets);
@@ -143,26 +316,13 @@ async fn sheet_urls(
         .collect()
 }
 
-/// The thread (and console) of the target `form` describes.
-fn thread_of(rdp: &RdpClient, form: &Value) -> TargetThread {
-    TargetThread::new(
-        rdp,
-        form["threadActor"].as_str().unwrap_or_default(),
-        form["consoleActor"].as_str().unwrap_or_default(),
-    )
-}
-
-/// The inspector's form of the element `selector` names, `{node,
-/// newParents}`.
-async fn node_of(
-    rdp: &RdpClient,
-    form: &Value,
-    inspector: &str,
-    selector: &str,
-) -> Result<Value, String> {
-    let thread = thread_of(rdp, form);
+/// The inspector's form of the element `selector` names in `place`,
+/// `{node, newParents}`, and that inspector.
+async fn node_of<'a>(place: &Place<'a>, selector: &str) -> Result<(Value, &'a str), String> {
+    let rdp = place.rdp;
     let expression = crate::util::js::element(selector);
-    let evaluation = thread
+    let evaluation = place
+        .thread()
         .evaluate(&expression)
         .await
         .map_err(|e| format!("Firefox could not look for the element: {e}"))?;
@@ -171,6 +331,7 @@ async fn node_of(
     }
     let reference = evaluation.result.get("contentDomReference").cloned();
     let reference = reference.ok_or_else(|| css_styles::not_found(selector))?;
+    let inspector = place.inspector(&reference)?;
     let walker = request(rdp, inspector, "getWalker", json!({"options": {}})).await?;
     let walker = walker["walker"]["actor"]
         .as_str()
@@ -179,14 +340,15 @@ async fn node_of(
     let found = json!({"contentDomReference": reference});
     let reply = request(rdp, &walker, "getNodeActorFromContentDomReference", found).await?;
     if let Some(node) = node_in(&reply, "nodeFront") {
-        return Ok(node);
+        return Ok((node, inspector));
     }
     // Some Firefox instances' walkers do not resolve a reference to an
     // element that is there (ISSUE-93): the evaluation's object actor
     // holds the element itself, which the walker takes too.
     let held = held_element(&evaluation.result).ok_or_else(|| css_styles::not_found(selector))?;
     let reply = request(rdp, &walker, "getNodeFromActor", held).await?;
-    node_in(&reply, "node").ok_or_else(|| css_styles::not_found(selector))
+    let node = node_in(&reply, "node").ok_or_else(|| css_styles::not_found(selector))?;
+    Ok((node, inspector))
 }
 
 /// The `disconnectedNode` (`{node, newParents}`) a walker reply holds under
@@ -302,6 +464,63 @@ mod tests {
         assert_eq!(ancestors(&found), ["i", "host", "html"]);
         // And a node whose parents are not told has none
         assert!(ancestors(&json!({"node": node("b", "i", 1)})).is_empty());
+    }
+
+    /// #379 (Firefox): an element in a frame of another origin was "not
+    /// found": it was looked for in the page. Its document has a target of
+    /// its own, which a watcher gives only as it starts, so it is watched
+    /// over a connection of its own (the tab's has the debugger's watcher).
+    #[tokio::test]
+    async fn a_frame_s_document_has_a_target_of_its_own() {
+        // Given a tab, its debugger attached, with a frame of another origin
+        let mock = ts::firefox_with_debugger().await;
+        let rdp = mock.rdp().unwrap();
+        rdp.add_frame("http://localhost:8765/inner.html");
+        let handler = ts::handler(&mock);
+        let session = handler.firefox(None).await.unwrap();
+        let browser = session.browser().await.unwrap();
+        let (_, tab) = session.tab(None).await.unwrap();
+        browser.rdp_client().await.unwrap();
+        let before = rdp.connection_count();
+        // When the tab's documents are asked for
+        let documents = Documents::of_tab(&browser, tab.tab.context_id()).await;
+        let documents = documents.unwrap();
+        // Then another connection gives the page's and the frame's
+        assert_eq!(rdp.connection_count(), before + 1);
+        let page = documents.place(|form| form["isTopLevelTarget"] == true);
+        let page = page.unwrap();
+        assert_eq!(page.url, "https://example.com/test.html");
+        let shown = |id: u64| documents.place(move |form| form["browsingContextID"] == id);
+        let frame = shown(23_622_320_129).unwrap();
+        assert_eq!(frame.url, "http://localhost:8765/inner.html");
+        // And an element is its own document's inspector's, whoever finds it
+        let inspector = "server1.conn1.watcher3.process12//inspectorActor4";
+        let held_in = |id: u64| json!({"browsingContextId": id, "id": 0.5});
+        assert_eq!(page.inspector(&held_in(23_622_320_129)), Ok(inspector));
+        assert_eq!(frame.inspector(&held_in(9)), Ok(inspector));
+        // And a frame without a document is told
+        let gone = shown(1).err().unwrap();
+        assert!(gone.contains("take a new snapshot"), "{gone}");
+        ts::stop(&handler).await;
+    }
+
+    /// #379 (Firefox): a selector into a frame fails as the other tools'
+    /// does when the frame is not known, or names the frame alone.
+    #[tokio::test]
+    async fn a_selector_into_an_unknown_frame_says_so() {
+        let mock = ts::firefox_with_debugger().await;
+        let handler = ts::handler(&mock);
+        for (selector, expected) in [
+            ("f1e1", "Frame f1 is not known in this tab"),
+            ("f1 >>> #b", "Frame f1 is not known in this tab"),
+            ("f1", "'f1' names a frame, not an element"),
+        ] {
+            let args = json!({"selector": selector});
+            let error = css_styles(ts::call("get_css_styles", args), &handler).await;
+            let error = error.unwrap_err().to_string();
+            assert!(error.starts_with(expected), "{selector}: {error}");
+        }
+        ts::stop(&handler).await;
     }
 
     /// ISSUE-59 (Firefox): without the debugger port, the call fails saying
