@@ -1,7 +1,7 @@
 use super::frames::{ChromeBreakpoint, frame_script_id, split_script_id};
 use crate::handler::cdp_domains::cdp_target::CdpTarget;
 use crate::handler::debugging::BreakpointSet;
-use crate::handler::{DebuggerState, McpHandler};
+use crate::handler::{DebuggerState, McpHandler, ScriptInfo};
 use rust_mcp_sdk::{
     macros,
     schema::{CallToolError, CallToolRequestParams, CallToolResult},
@@ -52,13 +52,7 @@ impl SetBreakpointTool {
         let target = session.target(args.tab_id.clone()).await?;
         let state = session.debugger_state(args.tab_id.clone())?;
         let url_regex = args.resolve_url(&*state.lock().await)?;
-        let (method, params) = args.command(url_regex.as_deref()).ok_or_else(|| {
-            CallToolError::from_message("Either script_id, url or script_hash must be provided")
-        })?;
-        let placed = match &args.script_id {
-            Some(id) => place_in_script(&target, &state, id, params).await?,
-            None => place_everywhere(&target, &state, method, params).await?,
-        };
+        let placed = args.place(&target, &state, url_regex.as_deref()).await?;
         let reply = placed.reply;
         let no_code = args.no_code_there(&reply, &*state.lock().await);
         if let Some(why) = no_code {
@@ -68,11 +62,75 @@ impl SetBreakpointTool {
         let set = {
             let mut state = state.lock().await;
             let mut set = args.resolution(&reply, &state);
-            set.id = state.breakpoints.add(placed.breakpoint);
+            let mut breakpoint = placed.breakpoint;
+            (breakpoint.url, breakpoint.on_line) = (args.url.clone(), set.resolved);
+            set.id = state.breakpoints.add(breakpoint);
             set
         };
         super::sync_pauses(&target, &state).await;
         Ok(set.reply())
+    }
+
+    /// Sets the breakpoint in Chrome (`url_regex`: see
+    /// [`Self::resolve_url`]). Chrome reads no column as 0 and binds nothing
+    /// before a script's start, so on the line an inline script starts on,
+    /// after its `<script>` tag, it goes to that start (#381): at once in
+    /// the script an id names, else when Chrome did not bind it on that line
+    /// in another one (a script that ends there).
+    async fn place(
+        &self,
+        target: &CdpTarget,
+        state: &Arc<Mutex<DebuggerState>>,
+        url_regex: Option<&str>,
+    ) -> Result<Placed, CallToolError> {
+        let (method, mut params) = self.command(url_regex).ok_or_else(|| {
+            CallToolError::from_message("Either script_id, url or script_hash must be provided")
+        })?;
+        let start = self.start_on_line(&*state.lock().await);
+        if let Some(id) = &self.script_id {
+            if let Some(column) = start {
+                params["location"]["columnNumber"] = json!(column);
+            }
+            return place_in_script(target, state, id, params).await;
+        }
+        let placed = place_everywhere(target, state, method, params.clone()).await?;
+        let line = self
+            .bound_at(&placed.reply)
+            .and_then(|at| number(at, "lineNumber"));
+        let Some(column) = start.filter(|_| line != Some(self.line_number)) else {
+            return Ok(placed);
+        };
+        remove_everywhere(target, state, &placed.breakpoint).await;
+        params["columnNumber"] = json!(column);
+        place_everywhere(target, state, method, params).await
+    }
+
+    /// The column where the first script named starts on the requested line,
+    /// when that is past the column asked for (0 without one).
+    fn start_on_line(&self, state: &DebuggerState) -> Option<u32> {
+        let from = self.column_number.unwrap_or(0);
+        let on_line = |script: &&ScriptInfo| {
+            u32::try_from(script.start_line).is_ok_and(|line| line == self.line_number)
+        };
+        self.scripts_named(state)
+            .filter(on_line)
+            .filter_map(|script| u32::try_from(script.start_column).ok())
+            .filter(|column| *column > from)
+            .min()
+    }
+
+    /// The loaded scripts the arguments name: by id, by URL, or by hash.
+    fn scripts_named<'a>(
+        &'a self,
+        state: &'a DebuggerState,
+    ) -> impl Iterator<Item = &'a ScriptInfo> {
+        let named = move |(id, script): &(&String, &ScriptInfo)| match (&self.script_id, &self.url)
+        {
+            (Some(named), _) => *id == named,
+            (None, Some(url)) => &script.url == url,
+            (None, None) => self.script_hash.as_ref() == Some(&script.hash),
+        };
+        state.scripts.iter().filter(named).map(|(_, script)| script)
     }
 
     /// Why the breakpoint Chrome set (`reply`) is refused: the line has no
@@ -91,8 +149,13 @@ impl SetBreakpointTool {
         let why =
             crate::handler::debugging::no_position(script, self.line_number, self.column_number);
         let column = number(next, "columnNumber").unwrap_or_default();
+        // Past the last one of its script, Chrome goes back to it.
+        let which = match line > self.line_number {
+            true => "next",
+            false => "previous",
+        };
         Some(format!(
-            "{why}: nothing was set. The next one is at line_number {line}, column_number {column}."
+            "{why}: nothing was set. The {which} one is at line_number {line}, column_number {column}."
         ))
     }
 
@@ -119,16 +182,7 @@ impl SetBreakpointTool {
         if bound(reply) || self.script_id.is_some() {
             return None;
         }
-        state
-            .scripts
-            .values()
-            .filter(|s| match (&self.url, &self.script_hash) {
-                (Some(url), _) => &s.url == url,
-                (None, Some(hash)) => &s.hash == hash,
-                (None, None) => false,
-            })
-            .map(|s| s.end_line)
-            .max()
+        self.scripts_named(state).map(|s| s.end_line).max()
     }
 
     /// Where Chrome bound the breakpoint ([`Self::bound_at`]), else the
@@ -294,7 +348,7 @@ async fn place_in_script(
         .map(|frame| frame.session_id().to_string());
     let breakpoint = ChromeBreakpoint {
         natives: vec![(session, native)],
-        by_url: None,
+        ..Default::default()
     };
     Ok(Placed { breakpoint, reply })
 }
@@ -313,6 +367,7 @@ async fn place_everywhere(
     let mut breakpoint = ChromeBreakpoint {
         natives: vec![(None, native_of(&reply)?)],
         by_url: Some(params.clone()),
+        ..Default::default()
     };
     let frames = state.lock().await.debugged_frames();
     for frame in frames {
@@ -335,6 +390,48 @@ async fn place_everywhere(
         }
     }
     Ok(Placed { breakpoint, reply })
+}
+
+/// Sets the breakpoints by URL that wait for a script on the line `script`
+/// (just parsed in the session of `on`, `frame` its id, `None` for the
+/// tab's) starts on at its start, where Chrome binds none
+/// ([`ChromeBreakpoint::at_start_of`], #381): from then on Chrome binds them
+/// there itself as the page loads again.
+pub(crate) async fn bind_at_start(
+    on: &CdpTarget,
+    script: &ScriptInfo,
+    state: &Arc<Mutex<DebuggerState>>,
+    frame: Option<&str>,
+) {
+    let waiting: Vec<(String, Value)> = {
+        let mut state = state.lock().await;
+        let breakpoints = state.breakpoints.iter_mut();
+        breakpoints
+            .filter_map(|(id, breakpoint)| {
+                let params = breakpoint.at_start_of(script)?;
+                // Only the first script of the line, as on a loaded page.
+                breakpoint.on_line = true;
+                Some((id.clone(), params))
+            })
+            .collect()
+    };
+    for (id, params) in waiting {
+        let sent = on.send_raw_command("Debugger.setBreakpointByUrl", params);
+        let reply = sent.await.ok().and_then(|response| response.result);
+        let Some(native) = reply.as_ref().and_then(super::frames::breakpoint_id) else {
+            continue;
+        };
+        if let Some(breakpoint) = state.lock().await.breakpoints.get_mut(&id) {
+            let native = (frame.map(str::to_string), native);
+            breakpoint.natives.push(native);
+            continue;
+        }
+        // Removed meanwhile.
+        let remove = json!({ "breakpointId": native });
+        let _ = on
+            .send_raw_command("Debugger.removeBreakpoint", remove)
+            .await;
+    }
 }
 
 /// Removes `breakpoint` wherever it was set (best effort).
@@ -363,7 +460,12 @@ const FAILURE: &str = "Failed to set breakpoint";
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::handler::cdp_domains::tests::{
+        call, mock_handler, reply_text, spawn_recording_mock,
+    };
     use rust_mcp_sdk::schema::CallToolRequestParams;
+
+    type MockDevTools = cdp_browser_lite::test_support::mock_devtools::MockDevTools;
 
     #[tokio::test]
     async fn test_set_breakpoint_validation() {
@@ -392,9 +494,6 @@ mod tests {
     #[tokio::test]
     async fn breakpoints_get_mcp_ids_and_resolved_locations() {
         use crate::handler::cdp_domains::debugger::remove_breakpoint::RemoveBreakpointTool;
-        use crate::handler::cdp_domains::tests::{
-            call, mock_handler, reply_text, spawn_recording_mock,
-        };
         // Given a Chrome that binds app.js:3 to column 2
         let mock = spawn_recording_mock().await;
         mock.respond_with("Debugger.setBreakpointByUrl", |_| {
@@ -433,7 +532,6 @@ mod tests {
     #[tokio::test]
     async fn pauses_are_skipped_without_breakpoints() {
         use crate::handler::cdp_domains::debugger::remove_breakpoint::RemoveBreakpointTool;
-        use crate::handler::cdp_domains::tests::{call, mock_handler, spawn_recording_mock};
         let mock = spawn_recording_mock().await;
         mock.respond_with(
             "Debugger.setBreakpointByUrl",
@@ -467,7 +565,6 @@ mod tests {
     /// already). With no such script loaded the breakpoint waits for one.
     #[tokio::test]
     async fn line_past_a_loaded_script_fails() {
-        use crate::handler::cdp_domains::tests::{call, mock_handler, spawn_recording_mock};
         let mock = spawn_recording_mock().await;
         mock.respond_with(
             "Debugger.setBreakpointByUrl",
@@ -507,7 +604,6 @@ mod tests {
     /// one of several scripts is set there.
     #[tokio::test]
     async fn a_line_without_code_fails() {
-        use crate::handler::cdp_domains::tests::{call, mock_handler, spawn_recording_mock};
         let mock = spawn_recording_mock().await;
         let moved = json!({"scriptId": "7", "lineNumber": 3, "columnNumber": 2});
         let actual = moved.clone();
@@ -554,14 +650,219 @@ mod tests {
         assert_eq!(tool.no_code_there(&reply, &*state.lock().await), None);
     }
 
+    /// Where a Chrome showing `http://a/` binds a breakpoint at `line` and
+    /// `column`: line 1 has two inline scripts, at columns 8 and 60, line 4
+    /// the tag of one whose code is on line 5, and line 7 the end of that
+    /// one, without code, and another at column 18.
+    fn binds(line: &Value, column: &Value) -> Option<Value> {
+        let at = |script: &str, line: u64, column: u64| json!({"scriptId": script, "lineNumber": line, "columnNumber": column});
+        match (line.as_u64(), column.as_u64()) {
+            (Some(1), Some(8..60)) => Some(at("7", 1, 25)),
+            (Some(4), Some(8..)) => Some(at("9", 5, 2)),
+            (Some(7), None) => Some(at("9", 6, 11)),
+            (Some(7), Some(18..)) => Some(at("10", 7, 35)),
+            _ => None,
+        }
+    }
+
+    /// A handler on a Chrome that shows the page of [`binds`], its scripts
+    /// loaded.
+    async fn inline_scripts() -> (&'static MockDevTools, McpHandler) {
+        let mock = spawn_recording_mock().await;
+        mock.respond_with("Debugger.setBreakpointByUrl", |params| {
+            let (line, column) = (&params["lineNumber"], &params["columnNumber"]);
+            let id = format!("1:{line}:{}:x", column.as_u64().unwrap_or(0));
+            let locations: Vec<Value> = binds(line, column).into_iter().collect();
+            json!({"breakpointId": id, "locations": locations})
+        });
+        mock.respond_with("Debugger.setBreakpoint", |params| {
+            let at = &params["location"];
+            let refusal = json!({"code": -32000, "message": "Could not resolve breakpoint"});
+            binds(&at["lineNumber"], &at["columnNumber"]).map_or_else(
+                || json!({"error": refusal}),
+                |actual| json!({"breakpointId": "4:1:8:7", "actualLocation": actual}),
+            )
+        });
+        let handler = mock_handler(mock.http_port);
+        let session = handler.session(None).await.unwrap();
+        session.target(None).await.unwrap();
+        let state = session.debugger_state(None).unwrap();
+        for (id, line, column) in [("7", 1, 8), ("8", 1, 60), ("9", 4, 8), ("10", 7, 18)] {
+            let script = ScriptInfo {
+                hash: format!("h{id}"),
+                start_line: line,
+                start_column: column,
+                end_line: line,
+                url: "http://a/".into(),
+            };
+            state.lock().await.scripts.insert(id.into(), script);
+        }
+        (mock, handler)
+    }
+
+    /// The ids of the breakpoints Chrome was told to remove.
+    fn removed(mock: &MockDevTools) -> Vec<Value> {
+        let sent = mock.commands_named("Debugger.removeBreakpoint");
+        sent.iter()
+            .map(|c| c.params["breakpointId"].clone())
+            .collect()
+    }
+
+    /// What `set_breakpoint` with `args` answers: the line and column it was
+    /// set at, or the error.
+    async fn set_at(handler: &McpHandler, args: Value) -> Result<(Value, Value), String> {
+        let reply = SetBreakpointTool::handle(call("set_breakpoint", args), handler).await;
+        let text = reply_text(&reply.map_err(|e| e.to_string())?);
+        let body: Value = serde_json::from_str(&text[text.find('{').unwrap()..]).unwrap();
+        Ok((body["line_number"].clone(), body["column_number"].clone()))
+    }
+
+    /// #381 (Chrome): on the line where an inline script starts, after its
+    /// `<script>` tag, a breakpoint without a column (or with one before the
+    /// script) goes to the script's start. Chrome reads no column as 0,
+    /// binds nothing before a script's start, and the tool said that the
+    /// line had no code. When only a later line has code, the error names it.
+    #[tokio::test]
+    async fn a_breakpoint_on_the_line_an_inline_script_starts_on() {
+        // Given a page with inline scripts
+        let (mock, handler) = inline_scripts().await;
+        // When a breakpoint is asked on line 1 by URL, by hash, by script
+        // id, or from a column before the script
+        for args in [
+            json!({"url": "http://a/", "line_number": 1}),
+            json!({"script_hash": "h7", "line_number": 1}),
+            json!({"script_id": "7", "line_number": 1}),
+            json!({"url": "http://a/", "line_number": 1, "column_number": 3}),
+        ] {
+            // Then it is set where the first script's code is
+            let set = set_at(&handler, args.clone()).await;
+            assert_eq!(set, Ok((json!(1), json!(25))), "{args}");
+        }
+        // And the ones Chrome bound nowhere were removed
+        assert_eq!(removed(mock), ["1:1:0:x", "1:1:0:x", "1:1:3:x"]);
+        // And on line 7, where Chrome binds the end of another script on its
+        // line 6, it goes to the script that starts there
+        let on = |line: u32| json!({"url": "http://a/", "line_number": line});
+        assert_eq!(set_at(&handler, on(7)).await, Ok((json!(7), json!(35))));
+        // And on line 4, whose code is on the next one, the error says where
+        let error = set_at(&handler, on(4)).await.unwrap_err();
+        assert_eq!(
+            error,
+            "line_number 4 of http://a/ has no breakable position: nothing was set. The next one is at line_number 5, column_number 2."
+        );
+    }
+
+    /// A handler with a breakpoint set by `args` before its page loads,
+    /// which Chrome binds in no script, and what loads scripts of
+    /// `http://a/page.html`: `(id, first line, first column)` each.
+    async fn waiting_breakpoint(
+        args: Value,
+    ) -> (
+        &'static MockDevTools,
+        McpHandler,
+        impl Fn(&[(&str, i32, i32)]),
+    ) {
+        let mock = spawn_recording_mock().await;
+        mock.respond_with("Debugger.setBreakpointByUrl", |params| {
+            let (line, column) = (&params["lineNumber"], &params["columnNumber"]);
+            let id = format!("1:{line}:{}:x", column.as_u64().unwrap_or(0));
+            json!({"breakpointId": id, "locations": []})
+        });
+        let handler = mock_handler(mock.http_port);
+        let reply = SetBreakpointTool::handle(call("set_breakpoint", args), &handler).await;
+        let text = reply_text(&reply.unwrap());
+        assert!(
+            text.starts_with("Breakpoint set, but not bound yet"),
+            "{text}"
+        );
+        let load = |scripts: &[(&str, i32, i32)]| {
+            for (id, line, column) in scripts {
+                let parsed = json!({"scriptId": id, "hash": "h", "url": "http://a/page.html", "startLine": line, "startColumn": column, "endLine": line});
+                emit(mock, "Debugger.scriptParsed", parsed);
+            }
+        };
+        (mock, handler, load)
+    }
+
+    /// Emits `event` on the tab's session.
+    fn emit(mock: &MockDevTools, event: &str, params: Value) {
+        let session = mock.commands_named("Debugger.enable")[0].session_id.clone();
+        mock.emit(event, params, session.as_deref());
+    }
+
+    /// The columns Chrome was told to set breakpoints at, once the tab knows
+    /// script `id` (waited for at most 2 s): what the scripts before it have
+    /// Chrome do is told by then, as they are taken in turn.
+    async fn columns_once_known(mock: &MockDevTools, handler: &McpHandler, id: &str) -> Vec<Value> {
+        let state = handler.default_session.debugger_state(None).unwrap();
+        for _ in 0..100 {
+            if state.lock().await.scripts.get(id).is_some() {
+                let sent = mock.commands_named("Debugger.setBreakpointByUrl");
+                return sent
+                    .iter()
+                    .map(|c| c.params["columnNumber"].clone())
+                    .collect();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        panic!("script {id} was not recorded");
+    }
+
+    /// #381 (Chrome): a breakpoint set before the page loads, on the line an
+    /// inline script starts on, goes to that script's start as it loads:
+    /// Chrome bound it nowhere, though the reply said that it waited for
+    /// one. It goes to the first of that line only, once per document, and
+    /// `remove_breakpoint` removes it there too.
+    #[tokio::test]
+    async fn a_waiting_breakpoint_goes_to_the_script_starting_on_its_line() {
+        use crate::handler::cdp_domains::debugger::remove_breakpoint::RemoveBreakpointTool;
+        for url in ["http://a/page.html", "page.html"] {
+            // Given a breakpoint on line 1 of a page not loaded yet
+            let args = json!({"url": url, "line_number": 1});
+            let (mock, handler, load) = waiting_breakpoint(args).await;
+            // When the page's scripts load: one on line 0, two on line 1
+            load(&[("5", 0, 40), ("7", 1, 8), ("8", 1, 60), ("9", 2, 8)]);
+            // Then it is set at the start of the first one on its line
+            let columns = columns_once_known(mock, &handler, "9").await;
+            assert_eq!(columns, [Value::Null, json!(8)], "{url}");
+            // And a new document, whose script starts elsewhere, gets it too
+            emit(mock, "Runtime.executionContextsCleared", json!({}));
+            load(&[("15", 0, 40), ("17", 1, 20), ("18", 1, 60), ("19", 2, 8)]);
+            let columns = columns_once_known(mock, &handler, "19").await;
+            assert_eq!(columns, [Value::Null, json!(8), json!(20)], "{url}");
+            // And removing it removes each
+            let remove = call("remove_breakpoint", json!({"breakpoint_id": "bp-1"}));
+            RemoveBreakpointTool::handle(remove, &handler)
+                .await
+                .unwrap();
+            assert_eq!(removed(mock), ["1:1:0:x", "1:1:8:x", "1:1:20:x"], "{url}");
+        }
+    }
+
+    /// #381 (Chrome): a waiting breakpoint Chrome bound on its line as a
+    /// script loaded stays there, though another script starts on it too.
+    #[tokio::test]
+    async fn a_breakpoint_chrome_bound_on_its_line_stays_there() {
+        // Given a breakpoint on line 3, waiting for its page
+        let args = json!({"url": "http://a/page.html", "line_number": 3});
+        let (mock, handler, load) = waiting_breakpoint(args).await;
+        // When Chrome binds it in the script that ends on that line, and
+        // another one starts there
+        load(&[("7", 1, 8)]);
+        let location = json!({"scriptId": "7", "lineNumber": 3, "columnNumber": 7});
+        let resolved = json!({"breakpointId": "1:3:0:x", "location": location});
+        emit(mock, "Debugger.breakpointResolved", resolved);
+        load(&[("8", 3, 8), ("9", 4, 8)]);
+        // Then it is set once
+        let columns = columns_once_known(mock, &handler, "9").await;
+        assert_eq!(columns, [Value::Null]);
+    }
+
     /// ISSUE-87 (Chrome): a condition and a logpoint are sent as the
     /// breakpoint's condition (the logpoint logs and never pauses), and the
     /// reply says what was set.
     #[tokio::test]
     async fn conditions_and_logpoints_are_sent() {
-        use crate::handler::cdp_domains::tests::{
-            call, mock_handler, reply_text, spawn_recording_mock,
-        };
         let mock = spawn_recording_mock().await;
         mock.respond_with("Debugger.setBreakpointByUrl", |_| {
             json!({"breakpointId": "1:3:0:http://a/app.js", "locations": [{"scriptId": "7", "lineNumber": 3, "columnNumber": 2}]})
@@ -595,9 +896,6 @@ mod tests {
     /// and the reply says it is not bound yet (it was silently never bound).
     #[tokio::test]
     async fn relative_urls_are_resolved() {
-        use crate::handler::cdp_domains::tests::{
-            call, mock_handler, reply_text, spawn_recording_mock,
-        };
         let mock = spawn_recording_mock().await;
         // (a loaded script binds it; a URL regex no loaded script matches does not)
         mock.respond_with("Debugger.setBreakpointByUrl", |params| {

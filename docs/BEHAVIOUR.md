@@ -289,7 +289,8 @@ Values that cannot be handed over: An invalid `Date` has no JSON form (`"descrip
 - Firefox: `resolved` counts a script its thread lists before the watcher announces it, as the column does: right after `navigate`, about half the replies said a loaded script was not loaded (`resolved: false`), and it paused (Firefox 162, #343)
 - Firefox: set before its script loads, a breakpoint pauses at that exact column or never, and its breakpoint list refuses one without a column (`Breakpoints expect to have column number`, Firefox 162): `column_number: 0` on an indented line never paused, where Chrome pauses at the first breakable column from there (#371). The reply says so, and setting it again once the script is loaded finds the column
 - Chrome pauses no worker
-- a line without code in a loaded script fails on both browsers; Chrome's debugger binds such a breakpoint to the next line with code, so the server takes it out and names that line (#372), and one set before its script loads pauses there
+- a line without code in a loaded script fails on both browsers; Chrome's debugger binds such a breakpoint to the next line with code (to the previous one past its script's last), so the server takes it out and names that line (#372), and one set before its script loads pauses there
+- the line an inline script starts on, after its `<script>` tag: Chrome reads a missing column as 0 and binds nothing before a script's own column (`"locations": []`, Chrome 158 and 159), so the server sets it at that column, in the first script that starts on the line when no script that ends there has code on it (#381). One set before the page loads goes there as the script is parsed: code of its own that runs at once may have run by then. `breakpoint_matrix.py`: 18 cells on Chrome (11 failed on 1.17.0), 16 on Firefox
 
 ## evaluate_on_call_frame
 
@@ -576,6 +577,12 @@ run once, and a frame's navigation or a `pushState` must not count, and
 `console_matrix.py`: each console method, called with and without
 arguments, must be listed with the text Chrome's console gives it, or not
 at all when it prints nothing, and
+`breakpoint_matrix.py`: a breakpoint must be set on the line asked for and
+pause there, also after a reload, however a script is on it (an inline
+script on a line of its own, on the line of its tag, after an element,
+after or before another script, a module, a file, a same- or cross-origin
+iframe's, by id or by hash, or loaded later), and fail, leaving nothing
+set, on a line without code, and
 `pipelined_matrix.py`: calls sent at once to `emulate`, `set_offline`,
 `mock_route`, `remove_route`, `open_tab`, `close_tab` and `cookies` must
 each answer and each hold, `close_tab` calls sent at once for one tab

@@ -68,7 +68,9 @@ status=$?
 # the page while it awaits must say so and run once
 # (eval_navigation_matrix.py), a debugger step that leaves the outermost
 # frame must leave nothing armed, and one with somewhere to stop must stop
-# there (step_matrix.py),
+# there (step_matrix.py), a breakpoint must bind on the line asked for,
+# however a script is on it, and pause there, or fail when the line has no
+# code (breakpoint_matrix.py),
 # every console method, with and without arguments, must be listed with
 # Chrome's text or not at all (console_matrix.py),
 # calls sent at once against a tab's state must each hold, and input
@@ -128,6 +130,7 @@ for check in "fuzz_tla.py:top-level await" "ws_matrix.py:WebSocket closes" "targ
     "navigation_matrix.py:navigation status" \
     "eval_navigation_matrix.py:navigation while evaluating" \
     "step_matrix.py:debugger steps" \
+    "breakpoint_matrix.py:breakpoint places" \
     "console_matrix.py:console calls" \
     "pipelined_matrix.py:calls sent at once" \
     "inert_matrix.py:inert content" \

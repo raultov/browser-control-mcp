@@ -993,6 +993,7 @@ mod tests {
         let breakpoint = ChromeBreakpoint {
             natives: vec![(None, "B0".into())],
             by_url: Some(by_url.clone()),
+            ..Default::default()
         };
         watched
             .sinks

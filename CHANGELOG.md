@@ -31,6 +31,12 @@ from a copy of its code: entries describe the differences from that release.
   tab's last event, and Firefox sends none for that move; it now asks the
   browser, as on Chrome. `get_css_styles` and `lighthouse_report` (without
   `url`) read the same URL.
+- `set_breakpoint` (#381): on Chrome the line an inline script starts on,
+  after its `<script>` tag, takes a breakpoint without a `column_number`, by
+  URL, hash or script id, as on Firefox; the call said that the line had no
+  code. One set there before the page loads was said to wait for the script and
+  was never bound: it is now, as the script comes. What the script runs at once
+  may have run by then, on that first load.
 
 ## [1.17.0] - 2026-12-23
 

@@ -82,6 +82,9 @@ pub(crate) async fn process_debugger_event_in(
     };
     match method {
         Some("Debugger.scriptParsed") => on_script_parsed(&event.params, &mut st, number),
+        Some("Debugger.breakpointResolved") => {
+            on_breakpoint_resolved(&event.params, &mut st, frame);
+        }
         Some("Runtime.executionContextsCleared") => on_contexts_cleared(&mut st, number, frame),
         Some("Debugger.paused") => on_paused(&event.params, &mut st, frame),
         Some("Debugger.resumed") if st.paused_frame.as_deref() == frame => {
@@ -120,6 +123,10 @@ fn stray_step(params: &Option<serde_json::Value>, st: &DebuggerState) -> bool {
 /// its frames) went with it: Chrome sends no `Debugger.resumed` then, and
 /// a kept pause would block input tools (ISSUE-83).
 fn on_contexts_cleared(st: &mut DebuggerState, number: Option<u32>, frame: Option<&str>) {
+    // The breakpoints by URL wait for the new document's scripts.
+    for (_, breakpoint) in st.breakpoints.iter_mut() {
+        breakpoint.on_line = false;
+    }
     st.scripts
         .retain(|id, _| frames::split_script_id(id).0 != number);
     st.pause_on_load_sources
@@ -128,6 +135,26 @@ fn on_contexts_cleared(st: &mut DebuggerState, number: Option<u32>, frame: Optio
         st.clear_pause();
         st.paused_frame = None;
         st.stepping = false;
+    }
+}
+
+/// Notes the breakpoint by URL that Chrome bound, in the session `frame`
+/// (`None`: the tab's), as a script loaded, when it did on the line asked
+/// for (`ChromeBreakpoint::on_line`).
+fn on_breakpoint_resolved(
+    params: &Option<serde_json::Value>,
+    st: &mut DebuggerState,
+    frame: Option<&str>,
+) {
+    let (Some(params), Some(id)) = (params, extract_from_value(params, "breakpointId")) else {
+        return;
+    };
+    let native = (frame.map(str::to_string), id.to_string());
+    for (_, breakpoint) in st.breakpoints.iter_mut() {
+        let line = breakpoint.by_url.as_ref().map(|asked| &asked["lineNumber"]);
+        if line == Some(&params["location"]["lineNumber"]) && breakpoint.natives.contains(&native) {
+            breakpoint.on_line = true;
+        }
     }
 }
 
@@ -163,14 +190,30 @@ fn on_script_parsed(
         }
         return;
     }
-    let info = ScriptInfo {
+    st.scripts.insert(id, script_info(params, hash, url));
+}
+
+/// The place in its resource `url` of the script a `Debugger.scriptParsed`
+/// announces.
+fn script_info(params: &Option<serde_json::Value>, hash: &str, url: &str) -> ScriptInfo {
+    ScriptInfo {
         hash: hash.to_string(),
         start_line: position(params, "startLine"),
         start_column: position(params, "startColumn"),
         end_line: position(params, "endLine"),
         url: url.to_string(),
-    };
-    st.scripts.insert(id, info);
+    }
+}
+
+/// The page's script with a URL that `event` (`Debugger.scriptParsed`)
+/// announces.
+fn parsed_script(event: &WsResponse) -> Option<ScriptInfo> {
+    if event.method.as_deref() != Some("Debugger.scriptParsed") {
+        return None;
+    }
+    let text = |key: &str| extract_from_value(&event.params, key);
+    let url = text("url").filter(|url| !url.is_empty() && *url != pause_on_load::PAUSE_ON_LOAD_URL);
+    Some(script_info(&event.params, text("hash")?, url?))
 }
 
 /// Records the pause a `Debugger.paused` announces, in `frame` (`None`:
@@ -517,6 +560,8 @@ pub(crate) fn start_debugger_listener_in(
                 let _ = page
                     .send_raw_command("Debugger.resume", serde_json::json!({}))
                     .await;
+            } else if let Some(script) = parsed_script(&event) {
+                set_breakpoint::bind_at_start(&page, &script, &state, frame.as_deref()).await;
             }
         }
     };

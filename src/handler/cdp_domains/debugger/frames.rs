@@ -9,8 +9,9 @@
 //! `evaluate_on_call_frame` then go, and is announced to whoever waits on
 //! the tab ([`FrameEvents`]), also for frames that attached meanwhile.
 
-use crate::handler::DebuggerState;
 use crate::handler::cdp_domains::cdp_target::CdpTarget;
+use crate::handler::debugging::resolve_script_url;
+use crate::handler::{DebuggerState, ScriptInfo};
 use cdp_browser_lite::{CdpResult, Tab, WsResponse};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -65,15 +66,38 @@ pub(crate) struct ChromeBreakpoint {
     pub(crate) natives: Vec<(Option<String>, String)>,
     /// The `Debugger.setBreakpointByUrl` params, when set by URL or hash.
     pub(crate) by_url: Option<Value>,
+    /// The script's URL as the agent gave it, relative ones included.
+    pub(crate) url: Option<String>,
+    /// Whether it is bound on the line asked for in a script of the page
+    /// shown: one that is not goes to the first script that starts on that
+    /// line ([`Self::at_start_of`]).
+    pub(crate) on_line: bool,
 }
 
 impl ChromeBreakpoint {
+    /// The command that sets it at the start of `script`, when Chrome does
+    /// not: a script that starts on its line after its column (none is 0),
+    /// as an inline one does after its `<script>` tag (#381).
+    pub(crate) fn at_start_of(&self, script: &ScriptInfo) -> Option<Value> {
+        let mut params = self.by_url.clone().filter(|_| !self.on_line)?;
+        let named = self.url.as_deref().is_some_and(|url| {
+            let loaded = std::iter::once(script.url.as_str());
+            matches!(resolve_script_url(url, loaded), Ok(Some(found)) if found == script.url)
+        });
+        let from = params["columnNumber"].as_i64().unwrap_or(0);
+        let starts = (named || params["scriptHash"] == script.hash.as_str())
+            && params["lineNumber"] == script.start_line
+            && from < i64::from(script.start_column);
+        params["columnNumber"] = json!(script.start_column);
+        starts.then_some(params)
+    }
+
     /// A breakpoint set in the tab's session only, as `native`.
     #[cfg(test)]
     pub(crate) fn on_tab(native: impl Into<String>) -> Self {
         Self {
             natives: vec![(None, native.into())],
-            by_url: None,
+            ..Default::default()
         }
     }
 }
