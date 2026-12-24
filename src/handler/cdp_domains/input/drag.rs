@@ -17,9 +17,9 @@ pub struct DragTool {
     pub instance_id: Option<String>,
     /// Default: the active tab.
     pub tab_id: Option<String>,
-    /// Element to drag: a snapshot ref (e12) or a CSS selector.
+    /// Element to drag (a ref or CSS).
     pub from: String,
-    /// Element to drop onto, same forms as 'from'.
+    /// Element to drop onto.
     pub to: String,
 }
 

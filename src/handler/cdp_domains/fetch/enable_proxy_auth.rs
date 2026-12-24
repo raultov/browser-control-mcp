@@ -18,7 +18,7 @@ use tokio_stream::StreamExt;
 pub struct EnableProxyAuthTool {
     /// Default: 'default'.
     pub instance_id: Option<String>,
-    /// Default: the active tab.
+    /// Default: the active tab. On Chrome an isolated tab needs a call of its own.
     pub tab_id: Option<String>,
     /// Default: --proxy-username.
     #[serde(default, skip_serializing_if = "Option::is_none")]

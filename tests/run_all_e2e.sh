@@ -74,7 +74,9 @@ status=$?
 # every console method, with and without arguments, must be listed with
 # Chrome's text or not at all (console_matrix.py),
 # calls sent at once against a tab's state must each hold, and input
-# actions sent at once must each act (pipelined_matrix.py), snapshot must
+# actions sent at once must each act (pipelined_matrix.py), an isolated tab
+# must keep its cookies, storage and cache to itself, work as any other and
+# leave nothing behind (isolation_matrix.py), snapshot must
 # list a button exactly when the browser lets it take the focus, wherever
 # a modal dialog or `inert` makes it inert (inert_matrix.py), a control its
 # own attribute or a fieldset disables must be disabled for each tool that
@@ -135,6 +137,7 @@ for check in "fuzz_tla.py:top-level await" "ws_matrix.py:WebSocket closes" "targ
     "breakpoint_matrix.py:breakpoint places" \
     "console_matrix.py:console calls" \
     "pipelined_matrix.py:calls sent at once" \
+    "isolation_matrix.py:isolated tabs" \
     "inert_matrix.py:inert content" \
     "disabled_matrix.py:disabled controls" \
     "contrast_matrix.py:contrast backgrounds" \

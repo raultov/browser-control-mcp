@@ -6,13 +6,29 @@ use rust_mcp_sdk::{
 
 #[macros::mcp_tool(
     name = "list_tabs",
-    description = "Lists the instance's tabs: {active_tab_id, tabs: [{tab_id, label, target_id, url}]}.",
+    description = "Lists the instance's tabs: {active_tab_id, tabs: [{tab_id, label, target_id, url, isolated?}]}.",
     read_only_hint = true
 )]
 #[derive(Debug, ::serde::Deserialize, ::serde::Serialize, macros::JsonSchema)]
 pub struct ListTabsTool {
     /// Default: 'default'.
     pub instance_id: Option<String>,
+}
+
+/// A tab as `list_tabs` lists it, both browsers: `isolated` only on one that
+/// is (#384).
+pub(crate) fn listed_tab(
+    id: &str,
+    label: Option<&str>,
+    (target_id, url): (&str, &str),
+    isolated: bool,
+) -> serde_json::Value {
+    let mut tab =
+        serde_json::json!({"tab_id": id, "label": label, "target_id": target_id, "url": url});
+    if isolated {
+        tab["isolated"] = serde_json::json!(true);
+    }
+    tab
 }
 
 impl ListTabsTool {
@@ -33,12 +49,14 @@ impl ListTabsTool {
             .in_order()
             .into_iter()
             .map(|(id, entry)| {
-                serde_json::json!({
-                    "tab_id": id,
-                    "label": entry.label,
-                    "target_id": entry.tab.target_id(),
-                    "url": current.get(entry.tab.target_id()).unwrap_or(&entry.url),
-                })
+                let target_id = entry.tab.target_id();
+                let url = current.get(target_id).unwrap_or(&entry.url);
+                listed_tab(
+                    id,
+                    entry.label.as_deref(),
+                    (target_id, url),
+                    entry.context.is_some(),
+                )
             })
             .collect();
 

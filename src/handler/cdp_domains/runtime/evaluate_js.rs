@@ -20,7 +20,7 @@ pub struct EvaluateJsTool {
     pub instance_id: Option<String>,
     /// Default: the active tab.
     pub tab_id: Option<String>,
-    /// A JavaScript expression or IIFE.
+    /// The code to run.
     pub expression: String,
     /// Run it as if the user had just interacted, for APIs that need it
     /// (fullscreen, clipboard, popups). Default: false.

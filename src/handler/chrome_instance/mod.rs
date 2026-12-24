@@ -1,3 +1,4 @@
+pub(crate) mod browser_context;
 pub mod cdp_browser_manager;
 pub mod close_tab;
 pub(crate) mod cookie_seed;

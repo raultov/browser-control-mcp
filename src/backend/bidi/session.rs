@@ -5,6 +5,8 @@ use super::{lifecycle_error, protocol_error};
 use crate::backend::error::BackendError;
 use crate::handler::cdp_domains::event_pump::ListenerHandles;
 use crate::handler::cdp_domains::log::LogState;
+use crate::handler::chrome_instance::tab_registry::NewTab;
+use crate::handler::isolation::Contexts;
 use crate::handler::{CustomState, NetworkState};
 use crate::util::sync::{read, write};
 use bidi_browser_lite::{Browser, Tab};
@@ -41,11 +43,14 @@ async fn leave_start_page(browser: &Browser, start: Tab, url: &str) -> (Tab, Str
     }
 }
 
-/// The URL of each top-level context of `browser`, by its id
+/// Each top-level context of `browser`, by its id
 /// (`browsingContext.getTree`); empty when Firefox does not answer.
-async fn context_urls(browser: &Browser) -> HashMap<String, String> {
+async fn open_contexts(browser: &Browser) -> HashMap<String, bidi_browser_lite::ContextInfo> {
     let contexts = browser.list_tabs().await.unwrap_or_default();
-    contexts.into_iter().map(|c| (c.context, c.url)).collect()
+    contexts
+        .into_iter()
+        .map(|c| (c.context.clone(), c))
+        .collect()
 }
 
 /// How long `stop` waits for the debuggers to detach.
@@ -72,6 +77,9 @@ pub(crate) struct FirefoxTab {
     pub(crate) label: Option<String>,
     /// Last URL its events gave ([`FirefoxSession::url_now`] asks Firefox).
     pub(crate) url: String,
+    /// The user context the tab is isolated in (#384); `None` for the
+    /// profile's own, whose cookies and storage its tabs share.
+    pub(crate) user_context: Option<String>,
     /// Console messages.
     pub(crate) log: Arc<Mutex<LogState>>,
     /// What its workers' console needs remembered (#213).
@@ -91,6 +99,21 @@ pub(crate) struct FirefoxTab {
     pub(crate) emulation: Arc<Mutex<crate::handler::cdp_domains::page::emulate::Emulation>>,
     /// The script `navigate` or `reload` set for its new documents.
     pub(crate) init_script: Arc<Mutex<crate::handler::init_script::InitScript>>,
+}
+
+impl FirefoxTab {
+    /// What `permissions.setPermission` is sent to put the geolocation
+    /// permission of `origin` in `state` for the tab: Firefox keeps it by
+    /// user context (#384: an isolated tab's page waited at the prompt).
+    pub(crate) fn geolocation_permission(&self, state: &str, origin: &str) -> serde_json::Value {
+        let descriptor = serde_json::json!({"name": "geolocation"});
+        let mut params =
+            serde_json::json!({"descriptor": descriptor, "state": state, "origin": origin});
+        if let Some(user_context) = &self.user_context {
+            params["userContext"] = serde_json::json!(user_context);
+        }
+        params
+    }
 }
 
 /// Most origins [`GeolocationGrants`] remembers; one past it is granted
@@ -160,7 +183,6 @@ impl GeolocationGrants {
     }
 }
 
-/// Tabs by MCP id, plus the context tree used to route iframe events.
 /// Brings the active tab to the browser's front. Firefox shows one tab per
 /// window: the others are hidden (`visibilityState`) and throttle
 /// `requestAnimationFrame` and timers to about 1 s. The browser picks its
@@ -179,6 +201,18 @@ pub(crate) async fn front_active(tabs: &RwLock<FirefoxTabs>) {
 /// How long [`front_active`] waits for Firefox.
 const FRONT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// What follows `closed`, a tab just forgotten (closed by close_tab, the
+/// page or the user): the user context of an isolated one goes with its
+/// last tab (#384), and the active tab, maybe another one now, comes to
+/// the front.
+pub(crate) async fn tab_closed(tabs: &RwLock<FirefoxTabs>, closed: Option<FirefoxTab>) {
+    if let Some(closed) = closed {
+        super::user_context::tab_closed(tabs, &closed).await;
+    }
+    front_active(tabs).await;
+}
+
+/// Tabs by MCP id, plus the context tree used to route iframe events.
 #[derive(Default)]
 pub(crate) struct FirefoxTabs {
     pub(crate) tabs: BTreeMap<String, FirefoxTab>,
@@ -198,6 +232,9 @@ pub(crate) struct FirefoxTabs {
     /// The tabs' frames and ref numbering (`FirefoxSession::frames`), by
     /// tab id: a tab's goes with it (#273).
     pub(crate) frames: Arc<crate::handler::frames::FrameTables>,
+    /// Firefox's user contexts, the profile's own and those of isolated
+    /// tabs.
+    pub(crate) contexts: Contexts,
 }
 
 impl FirefoxTabs {
@@ -219,28 +256,24 @@ impl FirefoxTabs {
     }
 
     /// Registers a tab (or returns the id it already has, updating its label).
-    pub(crate) fn register(
-        &mut self,
-        tab: Tab,
-        label: Option<String>,
-        url: &str,
-    ) -> Result<String, String> {
+    pub(crate) fn register(&mut self, tab: Tab, info: NewTab) -> Result<String, String> {
         if let Some(id) = self.tab_of_top(tab.context_id()) {
-            if label.is_some() {
-                self.check_label(label.as_deref(), Some(&id))?;
+            if info.label.is_some() {
+                self.check_label(info.label.as_deref(), Some(&id))?;
                 if let Some(entry) = self.tabs.get_mut(&id) {
-                    entry.label = label;
+                    entry.label = info.label;
                 }
             }
             return Ok(id);
         }
-        self.check_new(label.as_deref())?;
+        self.check_new(info.label.as_deref())?;
         self.counter += 1;
         let id = format!("tab-{}", self.counter);
         let entry = FirefoxTab {
             tab,
-            label,
-            url: url.to_string(),
+            label: info.label,
+            url: info.url,
+            user_context: info.context,
             log: Arc::new(Mutex::new(LogState::of_firefox())),
             workers: Default::default(),
             network: Default::default(),
@@ -266,11 +299,18 @@ impl FirefoxTabs {
     }
 
     /// Registers a tab Firefox announced (opened by a page, or there when
-    /// the session started), counting it in `untracked` when the instance
-    /// is at [`MAX_TABS`] (ISSUE-95: it was dropped without a word).
-    pub(crate) fn adopt(&mut self, tab: Tab, url: &str) -> Option<String> {
+    /// the session started), at `url` in `user_context`, counting it in
+    /// `untracked` when the instance is at [`MAX_TABS`] (ISSUE-95: it was
+    /// dropped without a word).
+    pub(crate) fn adopt(
+        &mut self,
+        tab: Tab,
+        url: &str,
+        user_context: Option<&str>,
+    ) -> Option<String> {
         let known = self.tab_of_top(tab.context_id()).is_some();
-        match self.register(tab, None, url) {
+        let isolated = self.contexts.isolating(user_context);
+        match self.register(tab, NewTab::new(None, url).isolated_in(isolated)) {
             Ok(id) => (!known).then_some(id),
             Err(_) => {
                 self.untracked += 1;
@@ -281,23 +321,25 @@ impl FirefoxTabs {
 
     /// Registers a tab open when the session started, as [`Self::adopt`],
     /// remembering it in [`Self::initial`].
-    pub(crate) fn adopt_initial(&mut self, tab: Tab, url: &str) {
+    pub(crate) fn adopt_initial(&mut self, tab: Tab, url: &str, user_context: Option<&str>) {
         let context = tab.context_id().to_string();
-        self.adopt(tab, url);
+        self.adopt(tab, url, user_context);
         if let Some(id) = self.tab_of_top(&context) {
             self.initial.insert(id);
         }
     }
 
     /// The instance's start tab (#180), if it may still be it: the only
-    /// tab, open when the session started, without a label and on
-    /// about:blank as far as the events told, and not taken yet
-    /// ([`Self::take_start_tab`]).
+    /// tab, open when the session started, without a label, not isolated
+    /// (one is among them when the session is a new one after a lost
+    /// connection), on about:blank as far as the events told, and not taken
+    /// yet ([`Self::take_start_tab`]).
     pub(crate) fn start_tab(&self) -> Option<Tab> {
         let mut tabs = self.tabs.iter();
         let (id, entry) = tabs.next()?;
         let start = tabs.next().is_none()
             && entry.label.is_none()
+            && entry.user_context.is_none()
             && entry.url == "about:blank"
             && self.initial.contains(id);
         start.then(|| entry.tab.clone())
@@ -338,6 +380,15 @@ impl FirefoxTabs {
         self.parents.clear();
         self.recent.clear();
         self.active = None;
+        self.contexts = Contexts::default();
+    }
+
+    /// The user context `closed`, a tab just removed, leaves without tabs
+    /// ([`Contexts::left_empty`]).
+    pub(crate) fn left_empty(&self, closed: &FirefoxTab) -> Option<String> {
+        let others = self.tabs.values().map(|tab| tab.user_context.as_deref());
+        self.contexts
+            .left_empty(closed.user_context.as_deref(), others)
     }
 
     fn tab_of_top(&self, context: &str) -> Option<String> {
@@ -367,8 +418,9 @@ impl FirefoxTabs {
         removed
     }
 
-    /// Forgets the tab showing `context`, if it is a top-level one.
-    pub(crate) fn remove_context(&mut self, context: &str) {
+    /// Forgets the tab showing `context`, if it is a top-level one, and
+    /// answers it.
+    pub(crate) fn remove_context(&mut self, context: &str) -> Option<FirefoxTab> {
         self.parents.remove(context);
         // Its iframes go too (BiDi may report only the top one destroyed).
         let mut gone = vec![context.to_string()];
@@ -384,9 +436,8 @@ impl FirefoxTabs {
                 gone.push(child);
             }
         }
-        if let Some(id) = self.tab_of_top(context) {
-            self.remove(&id);
-        }
+        let id = self.tab_of_top(context)?;
+        self.remove(&id)
     }
 
     /// Looks a tab up by MCP id (`None` = the active tab).
@@ -652,7 +703,10 @@ impl FirefoxSession {
     /// Registers the tabs already open (moving a launched Firefox off its
     /// privileged start page).
     async fn register_initial_tabs(&self, browser: &Browser) -> Result<(), BackendError> {
-        let urls = context_urls(browser).await;
+        write(&self.tabs)
+            .contexts
+            .learn_own(Some(super::user_context::OWN));
+        let mut open = open_contexts(browser).await;
         let launched = self.spec.lock().await.firefox.firefox_port.is_none();
         for tab in browser
             .attach_to_all_tabs()
@@ -662,7 +716,10 @@ impl FirefoxSession {
             if !is_tab_id(tab.context_id()) {
                 continue;
             }
-            let url = urls.get(tab.context_id()).cloned().unwrap_or_default();
+            let (url, user_context) = open
+                .remove(tab.context_id())
+                .map(|context| (context.url, context.user_context))
+                .unwrap_or_default();
             // A fresh Firefox opens about:home, a privileged page where BiDi
             // refuses scripts without -remote-allow-system-access: start
             // from a blank tab instead (only in instances we launched).
@@ -671,7 +728,7 @@ impl FirefoxSession {
             } else {
                 (tab, url)
             };
-            write(&self.tabs).adopt_initial(tab, &url);
+            write(&self.tabs).adopt_initial(tab, &url, user_context.as_deref());
         }
         Ok(())
     }
@@ -684,7 +741,11 @@ impl FirefoxSession {
     /// answers, and its event's URL is the newer one.
     pub(crate) async fn urls_now(&self) -> HashMap<String, String> {
         match self.browser().await {
-            Ok(browser) => context_urls(&browser).await,
+            Ok(browser) => open_contexts(&browser)
+                .await
+                .into_iter()
+                .map(|(id, context)| (id, context.url))
+                .collect(),
             Err(_) => HashMap::new(),
         }
     }
@@ -695,10 +756,15 @@ impl FirefoxSession {
         now.unwrap_or_else(|| tab.url.clone())
     }
 
-    /// Detaches the debuggers, stops the pump, ends the session and stops (or
-    /// releases) the browser. Safe to call when nothing runs.
+    /// Removes what isolated tabs had, detaches the debuggers, stops the
+    /// pump, ends the session and stops (or releases) the browser. Safe to
+    /// call when nothing runs.
     pub(crate) async fn stop(&self) -> Result<(), BackendError> {
         self.crashed.store(false, Ordering::SeqCst);
+        let client = read(&self.pump_client).clone();
+        if let Some(client) = client {
+            super::user_context::remove_all(&client, &self.tabs).await;
+        }
         self.reset().await;
         let browser = self.browser.lock().await.take();
         match browser {
@@ -708,8 +774,12 @@ impl FirefoxSession {
     }
 
     /// Replaces a dead session's pump, subscription and tabs with new ones.
+    /// The user contexts of isolated tabs are still in Firefox, theirs to
+    /// go with.
     async fn restart_session(&self, browser: &Arc<Browser>) -> Result<(), BackendError> {
+        let contexts = std::mem::take(&mut write(&self.tabs).contexts);
         self.reset().await;
+        write(&self.tabs).contexts = contexts;
         self.start(browser).await
     }
 
@@ -968,10 +1038,11 @@ pub(crate) mod tests {
         .unwrap();
         let mut tabs = FirefoxTabs::default();
         let first = client.attach("ctx-1").await.unwrap();
-        tabs.register(first, Some("x".into()), "about:blank")
+        tabs.register(first, NewTab::new(Some("x".into()), "about:blank"))
             .unwrap();
         let second = client.attach("ctx-2").await.unwrap();
-        tabs.register(second, None, "about:blank").unwrap();
+        tabs.register(second, NewTab::new(None, "about:blank"))
+            .unwrap();
         (client, tabs)
     }
 
@@ -984,7 +1055,7 @@ pub(crate) mod tests {
         let (client, mut tabs) = two_tabs(&mock).await;
         // When open_tab registers ctx-2 again with the label "x"
         let again = client.attach("ctx-2").await.unwrap();
-        let taken = tabs.register(again, Some("x".into()), "about:blank");
+        let taken = tabs.register(again, NewTab::new(Some("x".into()), "about:blank"));
         // Then it is refused, and so is a new tab with that label
         assert!(taken.is_err());
         assert!(tabs.check_new(Some("x")).is_err());
@@ -1011,11 +1082,13 @@ pub(crate) mod tests {
         for n in 0..70 {
             let context = format!("ctx-other-{n}");
             let tab = client.attach(&context).await.unwrap();
-            let id = tabs.register(tab, None, "about:blank").unwrap();
+            let id = tabs
+                .register(tab, NewTab::new(None, "about:blank"))
+                .unwrap();
             refs(&tabs, &id, Some(5));
             match n % 2 {
                 0 => drop(tabs.remove(&id)),
-                _ => tabs.remove_context(&context),
+                _ => drop(tabs.remove_context(&context)),
             }
             assert_eq!(refs(&tabs, &id, None), 0, "{id} kept its table");
         }
@@ -1036,19 +1109,20 @@ pub(crate) mod tests {
         let (client, mut tabs) = two_tabs(&mock).await;
         for n in 3..=MAX_TABS {
             let tab = client.attach(&format!("ctx-{n}")).await.unwrap();
-            tabs.adopt(tab, "about:blank");
+            tabs.adopt(tab, "about:blank", None);
         }
         assert_eq!((tabs.tabs.len(), tabs.untracked), (MAX_TABS, 0));
         // When the page opens one more
         let extra = client.attach("ctx-extra").await.unwrap();
-        tabs.adopt(extra, "http://a/");
+        tabs.adopt(extra, "http://a/", None);
         // Then it is counted, not registered
         assert_eq!((tabs.tabs.len(), tabs.untracked), (MAX_TABS, 1));
     }
 
     /// #180: the only tab, open when the session started, unlabelled and
     /// blank, is the start tab open_tab takes; a tab an action opened, a
-    /// labelled one, one that left about:blank or one among others is not.
+    /// labelled one, one that left about:blank, an isolated one (#384) or
+    /// one among others is not.
     #[tokio::test]
     async fn only_an_untouched_initial_tab_is_the_start_tab() {
         let mock = MockBidi::start(MockBidiBehavior::Ready).await.unwrap();
@@ -1060,7 +1134,7 @@ pub(crate) mod tests {
         .unwrap();
         // Given the tab the session found open
         let mut tabs = FirefoxTabs::default();
-        tabs.adopt_initial(client.attach("ctx-1").await.unwrap(), "about:blank");
+        tabs.adopt_initial(client.attach("ctx-1").await.unwrap(), "about:blank", None);
         // Then it is the start tab
         assert_eq!(
             tabs.start_tab().map(|t| t.context_id().to_string()),
@@ -1073,9 +1147,16 @@ pub(crate) mod tests {
         tabs.tabs.get_mut("tab-1").unwrap().label = Some("x".into());
         assert!(tabs.start_tab().is_none());
         tabs.tabs.get_mut("tab-1").unwrap().label = None;
+        tabs.tabs.get_mut("tab-1").unwrap().user_context = Some("U1".into());
+        assert!(tabs.start_tab().is_none());
+        tabs.tabs.get_mut("tab-1").unwrap().user_context = None;
+        assert!(tabs.start_tab().is_some());
         // Nor beside another tab
-        tabs.register(client.attach("ctx-2").await.unwrap(), None, "about:blank")
-            .unwrap();
+        tabs.register(
+            client.attach("ctx-2").await.unwrap(),
+            NewTab::new(None, "about:blank"),
+        )
+        .unwrap();
         assert!(tabs.start_tab().is_none());
         // And a blank tab an action opened never is
         tabs.remove("tab-1");
@@ -1091,7 +1172,9 @@ pub(crate) mod tests {
         // When the tabs are cleared (restart) and a tab registers
         tabs.clear();
         let tab = client.attach("ctx-3").await.unwrap();
-        let id = tabs.register(tab, None, "about:blank").unwrap();
+        let id = tabs
+            .register(tab, NewTab::new(None, "about:blank"))
+            .unwrap();
         // Then it gets a new id
         assert_eq!(id, "tab-3");
         assert!(tabs.tabs.len() == 1 && tabs.parents.is_empty());

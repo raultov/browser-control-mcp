@@ -884,23 +884,42 @@ impl EmulateTool {
 }
 
 /// The command of a reset that takes back the permissions `emulate`
-/// granted: those of the browser, every origin's (`Browser.grantPermissions`
-/// without an origin), so a reset sends it only when no other tab
-/// emulates a position ([`position_emulated_elsewhere`]).
+/// granted: those of the browser context, every origin's
+/// (`Browser.grantPermissions` without an origin), so a reset sends it only
+/// when no other tab of it emulates a position
+/// ([`position_emulated_elsewhere`]).
 const RESET_PERMISSIONS: &str = "Browser.resetPermissions";
 
+/// Names `context`, an isolated tab's (#384), in the commands that change
+/// the permissions of a browser context: the browser's own otherwise.
+fn in_context(commands: &mut [(&'static str, Value)], context: Option<&str>) {
+    let Some(context) = context else {
+        return;
+    };
+    for (method, params) in commands {
+        if method.starts_with("Browser.") {
+            params["browserContextId"] = json!(context);
+        }
+    }
+}
+
 /// Whether a tab of `session` other than the one whose emulation is `own`
-/// emulates a position: the geolocation permission Chrome grants for one
-/// is the browser's, and a reset of another tab took it back from it
-/// (#306: its page was refused its position).
+/// emulates a position in the browser context `context`: the geolocation
+/// permission Chrome grants for one is the context's, and a reset of
+/// another tab took it back from it (#306: its page was refused its
+/// position).
 async fn position_emulated_elsewhere(
     session: &crate::handler::BrowserSession,
+    context: Option<&str>,
     own: &std::sync::Arc<tokio::sync::Mutex<Emulation>>,
 ) -> bool {
     let states: Vec<_> = {
         let tabs = crate::util::sync::read(&session.tabs);
-        let tabs = tabs.tabs.values().map(|tab| tab.emulation_state.clone());
-        tabs.chain([session.emulation_state.clone()]).collect()
+        let tabs = tabs.tabs.values();
+        let sharing = tabs.filter(|tab| tab.context.as_deref() == context);
+        let sharing = sharing.map(|tab| tab.emulation_state.clone());
+        let page = context.is_none().then(|| session.emulation_state.clone());
+        sharing.chain(page).collect()
     };
     for state in states {
         if !std::sync::Arc::ptr_eq(&state, own) && state.lock().await.identity.geolocation.is_some()
@@ -1065,12 +1084,15 @@ impl EmulateTool {
             Self::names_error(&crate::handler::snippet_value(&target, &check).await?)?;
         }
         let own = session.emulation_state(args.tab_id.clone())?;
-        let shared = args.resets() && position_emulated_elsewhere(&session, &own).await;
+        let context = session.context_of(&target);
+        let shared =
+            args.resets() && position_emulated_elsewhere(&session, context.as_deref(), &own).await;
         let elsewhere = Elsewhere::for_call(&args, &session, &own).await;
         let merged = change(&session, args.tab_id.clone(), &target, |emulated| {
             let next = emulated.merged(&args);
             let mut commands = args.cdp_commands(&next);
             commands.retain(|(method, _)| !(shared && *method == RESET_PERMISSIONS));
+            in_context(&mut commands, context.as_deref());
             Change {
                 next,
                 commands,
@@ -1376,6 +1398,53 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(mock.commands_named("Browser.resetPermissions").len(), 1);
+    }
+
+    /// #384 (Chrome): the permission of an isolated tab's position is
+    /// granted in its browser context, and taken back there though a tab of
+    /// another one emulates a position too.
+    #[tokio::test]
+    async fn a_position_is_granted_in_the_context_of_the_tab() {
+        use crate::handler::cdp_domains::tests::{call, mock_handler, spawn_recording_mock};
+        // Given a tab, and an isolated one
+        let mock = spawn_recording_mock().await;
+        mock.respond_with(
+            "Runtime.evaluate",
+            |_| json!({"result": {"result": {"type": "object", "value": {}}}}),
+        );
+        let handler = mock_handler(mock.http_port);
+        let session = handler.session(None).await.unwrap();
+        let tab = |id| {
+            crate::handler::cdp_domains::tests::register_target_on(&session, mock.http_port, id)
+        };
+        let (normal, isolated) = (tab("T-page-1").await, tab("T-page-2").await);
+        if let Some(entry) = crate::util::sync::write(&session.tabs)
+            .tabs
+            .get_mut(&isolated)
+        {
+            entry.context = Some("C1".into());
+        }
+        // When both emulate a position, and the isolated one is reset
+        let emulate = |args: Value| EmulateTool::handle(call("emulate", args), &handler);
+        let place = json!({"latitude": -33.9, "longitude": 151.2});
+        for tab in [&normal, &isolated] {
+            emulate(json!({"tab_id": tab, "geolocation": place}))
+                .await
+                .unwrap();
+        }
+        emulate(json!({"tab_id": isolated, "reset": true}))
+            .await
+            .unwrap();
+        // Then each was granted in its context, and that one taken back
+        let contexts = |method: &str| -> Vec<Value> {
+            let sent = mock.commands_named(method).into_iter();
+            sent.map(|c| c.params["browserContextId"].clone()).collect()
+        };
+        assert_eq!(
+            contexts("Browser.grantPermissions"),
+            [Value::Null, json!("C1")]
+        );
+        assert_eq!(contexts(RESET_PERMISSIONS), [json!("C1")]);
     }
 
     /// #351 (Chrome): a locale and a time zone are a renderer process's: a

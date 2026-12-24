@@ -41,7 +41,7 @@ pub(crate) async fn start_download_listener(
     };
     // Subscribed first: a download may begin right after.
     let mut events = browser.client().on_domain("Browser");
-    let behavior = json!({"behavior": "allowAndName", "downloadPath": dir, "eventsEnabled": true});
+    let behavior = saved_in(&dir);
     let set = browser
         .client()
         .send_raw_command("Browser.setDownloadBehavior", behavior)
@@ -60,6 +60,32 @@ pub(crate) async fn start_download_listener(
             }
         }
     }))
+}
+
+/// The behaviour that saves each download in `dir` and reports it.
+fn saved_in(dir: &Path) -> Value {
+    json!({"behavior": "allowAndName", "downloadPath": dir, "eventsEnabled": true})
+}
+
+/// Sets up the downloads of `context`, an isolated tab's (#384), as its
+/// instance's (`state`): Chrome keeps the behaviour by context, and cancels
+/// those of one it was told nothing about.
+pub(crate) async fn set_up_context(
+    browser: &BrowserClient,
+    state: &Mutex<DownloadState>,
+    context: &str,
+) {
+    let mut behavior = match state.lock().await.dir() {
+        Some(dir) => saved_in(dir),
+        None => json!({"behavior": "deny"}),
+    };
+    behavior["browserContextId"] = json!(context);
+    let set = browser
+        .client()
+        .send_raw_command("Browser.setDownloadBehavior", behavior);
+    if set.await.is_err() {
+        tracing::warn!("Chrome refused the download behaviour of an isolated tab");
+    }
 }
 
 /// Records one `Browser.download*` event.

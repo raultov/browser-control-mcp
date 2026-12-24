@@ -146,6 +146,14 @@ implementation uses its own protocol.
   in a task of its own, in no set order: an order the calls must keep is
   noted as the transport reads them (`ordered_stdio.rs`, `handler::arrivals`
   for the input actions, #324).
+- **What a browser keeps by context is the tab's.** An isolated tab
+  (`open_tab` with `isolated`, #384) is in a browser context of its own
+  (`TabEntry::context`, `FirefoxTab::user_context`), and a command that
+  acts on the browser (`Browser.*`, `Storage.*`, `permissions.*`) means the
+  default one unless it names another: `cookies` with `domain` listed the
+  normal tabs' cookies. A tool that sends one names the tab's context
+  (`BrowserSession::context_of`), or asks in the tab's own session, and adds
+  its cell to `tests/differential/isolation_matrix.py` in the same commit.
 - **One event, several feeds.** A browser reports one console message or
   request over several feeds (a CDP session per frame and worker, a parent's
   copy of its worker's messages; BiDi and the RDP watcher). A buffer lists it

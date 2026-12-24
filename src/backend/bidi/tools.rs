@@ -38,7 +38,10 @@ use crate::handler::cdp_domains::runtime::find_in_snapshot::FindInSnapshotTool;
 use crate::handler::cdp_domains::runtime::inspect_dom::InspectDomTool;
 use crate::handler::cdp_domains::runtime::snapshot::SnapshotTool;
 use crate::handler::chrome_instance::registry::InstanceDescriptor;
-use crate::handler::chrome_instance::{close_instance, open_instance, open_tab, switch_tab};
+use crate::handler::chrome_instance::tab_registry::NewTab;
+use crate::handler::chrome_instance::{
+    close_instance, list_tabs, open_instance, open_tab, switch_tab,
+};
 use crate::handler::interruption::{Blockable, Interruption};
 use crate::handler::navigation::NavigationOutcome;
 use crate::handler::{McpHandler, NetworkRequest, TargetArgs, parse_args};
@@ -560,7 +563,7 @@ async fn emulate_identity(
         page::command(&tab.tab, method, params).await?;
     }
     if args.geolocation.is_some() || args.resets() {
-        let held = held_elsewhere(session, id).await;
+        let held = held_elsewhere(session, (id, tab)).await;
         geolocation_permission(tab, args.geolocation.is_some(), &held).await?;
     }
     Ok(())
@@ -568,13 +571,20 @@ async fn emulate_identity(
 
 /// The origins the tabs of `session` other than `own` hold the geolocation
 /// permission for while they emulate a position: a reset of `own` leaves
-/// them, as the permission is the origin's, which those tabs share (a
-/// page's popup of its site: its position was refused once its opener was
-/// reset, found by `emulate_matrix.py`, the family of #306 and #351).
-async fn held_elsewhere(session: &super::session::FirefoxSession, own: &str) -> Vec<String> {
+/// them, as the permission is the origin's in their user context, which
+/// those tabs share (a page's popup of its site: its position was refused
+/// once its opener was reset, found by `emulate_matrix.py`, the family of
+/// #306 and #351).
+async fn held_elsewhere(
+    session: &super::session::FirefoxSession,
+    (own, own_tab): (&str, &super::session::FirefoxTab),
+) -> Vec<String> {
     let others: Vec<_> = {
         let tabs = read(&session.tabs);
-        let others = tabs.tabs.iter().filter(|(id, _)| id.as_str() != own);
+        let others = tabs
+            .tabs
+            .iter()
+            .filter(|(id, tab)| id.as_str() != own && tab.user_context == own_tab.user_context);
         others.map(|(_, tab)| tab.geolocation.clone()).collect()
     };
     let mut held = Vec::new();
@@ -611,8 +621,7 @@ async fn geolocation_permission(
         ("prompt", taken)
     };
     for origin in origins {
-        let params =
-            json!({"descriptor": {"name": "geolocation"}, "state": state, "origin": origin});
+        let params = tab.geolocation_permission(state, &origin);
         page::command(&tab.tab, "permissions.setPermission", params).await?;
     }
     Ok(())
@@ -1383,12 +1392,9 @@ pub(crate) async fn open_tab(params: CallToolRequestParams, handler: &McpHandler
 }
 
 /// The blank tab `open_tab` loads `url` in, registered (its id and tab):
-/// created blank and registered before navigating (as on Chrome), so the
-/// page's first events reach its buffers; made the active tab, in front,
-/// unless asked for in the background while a tab is active, behind it
-/// (#340). The label is checked before the page is created, and a page
-/// that still fails to register is closed, so none is left open without a
-/// tab id.
+/// made the active tab, in front, unless asked for in the background while
+/// a tab is active, behind it (#340). With `isolated`, in a user context of
+/// its own (#384), which a tab that fails to open does not leave behind.
 async fn registered_tab(
     session: &FirefoxSession,
     args: &open_tab::OpenTabTool,
@@ -1399,18 +1405,19 @@ async fn registered_tab(
         .check_new(args.label.as_deref())
         .map_err(CallToolError::from_message)?;
     let behind = args.background == Some(true) && read(&session.tabs).active.is_some();
-    let tab = match behind {
-        true => background_tab(&browser).await?,
-        false => blank_tab(session, &browser).await?,
+    let client = browser.client().await.map_err(super::lifecycle_error)?;
+    let user_context = match args.isolated {
+        Some(true) => Some(super::user_context::create(&client, &session.tabs).await?),
+        _ => None,
     };
-    let registered = write(&session.tabs).register(tab.clone(), args.label.clone(), url);
-    let tab_id = match registered {
-        Ok(id) => id,
-        Err(e) => {
-            let _ = tab.close().await;
-            return Err(CallToolError::from_message(e));
-        }
-    };
+    let info = NewTab::new(args.label.clone(), url).isolated_in(user_context.clone());
+    // As text: the error type is not `Send` across the next await.
+    let opened = opened_tab(session, &browser, behind, info).await;
+    let opened = opened.map_err(|e| e.to_string());
+    if let (Err(_), Some(user_context)) = (&opened, &user_context) {
+        super::user_context::remove(&client, &session.tabs, user_context).await;
+    }
+    let (tab_id, tab) = opened.map_err(CallToolError::from_message)?;
     // The browser shows the new tab: it becomes the tab the tools act on.
     if !behind {
         write(&session.tabs).activate(&tab_id);
@@ -1424,17 +1431,46 @@ async fn registered_tab(
     Ok((tab_id, tab))
 }
 
-/// A blank tab Firefox opens behind the one it shows
-/// (`browsingContext.create` with `background`, which the lifecycle
-/// crate's `new_tab` does not send) (#340).
-async fn background_tab(
+/// The blank tab of `info`, `behind` the one shown or not, and its id:
+/// created blank and registered before navigating (as on Chrome), so the
+/// page's first events reach its buffers. A page that fails to register is
+/// closed, so none is left open without a tab id.
+async fn opened_tab(
+    session: &FirefoxSession,
     browser: &bidi_browser_lite::Browser,
+    behind: bool,
+    info: NewTab,
+) -> Result<(String, bidi_browser_lite::Tab), CallToolError> {
+    let tab = match (behind, info.context.as_deref()) {
+        (false, None) => blank_tab(session, browser).await?,
+        (_, user_context) => created_tab(browser, behind, user_context).await?,
+    };
+    let registered = write(&session.tabs).register(tab.clone(), info);
+    match registered {
+        Ok(id) => Ok((id, tab)),
+        Err(e) => {
+            let _ = tab.close().await;
+            Err(CallToolError::from_message(e))
+        }
+    }
+}
+
+/// A blank tab Firefox opens `behind` the one it shows (#340), or in
+/// `user_context` (`browsingContext.create`'s parameters, which the
+/// lifecycle crate's `new_tab` does not send).
+async fn created_tab(
+    browser: &bidi_browser_lite::Browser,
+    behind: bool,
+    user_context: Option<&str>,
 ) -> Result<bidi_browser_lite::Tab, CallToolError> {
     let client = browser
         .client()
         .await
         .map_err(|e| CallToolError::from(super::lifecycle_error(e)))?;
-    let create = json!({"type": "tab", "background": true});
+    let mut create = json!({"type": "tab", "background": behind});
+    if let Some(user_context) = user_context {
+        create["userContext"] = json!(user_context);
+    }
     let created = client
         .send_raw_command("browsingContext.create", create)
         .await
@@ -1497,8 +1533,8 @@ pub(crate) async fn close_tab(params: CallToolRequestParams, handler: &McpHandle
         .await
         .map_err(|e| super::protocol_error("browsingContext.close", &e))?;
     super::debugger::detach_tab(&session, &id).await;
-    write(&session.tabs).remove(&id);
-    super::session::front_active(&session.tabs).await;
+    let closed = write(&session.tabs).remove(&id);
+    super::session::tab_closed(&session.tabs, closed).await;
     let active = read(&session.tabs).active.clone();
     Ok(text(
         json!({"closed_tab_id": id, "active_tab_id": active}).to_string(),
@@ -1519,7 +1555,8 @@ pub(crate) async fn list_tabs(params: CallToolRequestParams, handler: &McpHandle
         .map(|(id, t)| {
             let context = t.tab.context_id();
             let url = current.get(context).unwrap_or(&t.url);
-            json!({"tab_id": id, "label": t.label, "target_id": context, "url": url})
+            let isolated = t.user_context.is_some();
+            list_tabs::listed_tab(id, t.label.as_deref(), (context, url), isolated)
         })
         .collect();
     Ok(text(
@@ -3164,14 +3201,8 @@ mod tests {
         ts::stop(&handler).await;
     }
 
-    /// Firefox (`emulate_matrix.py`, the family of #306 and #351): the
-    /// permission is the origin's, which two tabs share (a page's popup of
-    /// its site): a reset of one leaves the origin another tab emulates a
-    /// position for, and the last reset takes it back.
-    #[tokio::test]
-    async fn a_reset_leaves_the_origin_another_tab_needs() {
-        // Given two tabs on http://a:1
-        let mock = MockFirefox::start(false).await.unwrap();
+    /// A handler on `mock` with two tabs on http://a:1, which can emulate.
+    async fn two_tabs_on_an_origin(mock: &MockFirefox) -> McpHandler {
         mock.bidi().respond_with(
             "browsingContext.getTree",
             |_| json!({"contexts": [{"context": "ctx-0", "url": "about:blank", "children": null}]}),
@@ -3190,36 +3221,88 @@ mod tests {
         for method in emulation.iter().map(String::as_str).chain(others) {
             mock.bidi().respond_with(method, |_| json!({}));
         }
-        let handler = ts::handler(&mock);
+        let handler = ts::handler(mock);
         for _ in 0..2 {
             open_tab(call("open_tab", json!({})), &handler)
                 .await
                 .unwrap();
         }
-        let run = |args: Value| emulate(call("emulate", args), &handler);
-        // When both emulate a position, and the first is reset
+        handler
+    }
+
+    /// The state and the user context of each geolocation permission set on
+    /// `mock`, after both tabs of `handler` emulated a position and
+    /// `resets` were reset.
+    async fn permissions_set(
+        mock: &MockFirefox,
+        handler: &McpHandler,
+        resets: &[&str],
+    ) -> Vec<(String, Option<String>)> {
         let place = json!({"latitude": 10.0, "longitude": 20.0});
-        for tab in ["tab-1", "tab-2"] {
-            run(json!({"tab_id": tab, "geolocation": place}))
-                .await
-                .unwrap();
+        let granted = ["tab-1", "tab-2"].map(|tab| json!({"tab_id": tab, "geolocation": place}));
+        let reset = resets
+            .iter()
+            .map(|tab| json!({"tab_id": tab, "reset": true}));
+        for args in granted.into_iter().chain(reset) {
+            emulate(call("emulate", args), handler).await.unwrap();
         }
-        run(json!({"tab_id": "tab-1", "reset": true}))
-            .await
-            .unwrap();
-        let states = || -> Vec<Value> {
-            let sent = mock.bidi().commands_named("permissions.setPermission");
-            sent.into_iter()
-                .map(|c| c.params["state"].clone())
-                .collect()
-        };
+        let sent = mock.bidi().commands_named("permissions.setPermission");
+        let text = |value: &Value| value.as_str().map(str::to_string);
+        sent.iter()
+            .map(|c| {
+                let state = text(&c.params["state"]).unwrap_or_default();
+                (state, text(&c.params["userContext"]))
+            })
+            .collect()
+    }
+
+    /// Firefox (`emulate_matrix.py`, the family of #306 and #351): the
+    /// permission is the origin's, which two tabs share (a page's popup of
+    /// its site): a reset of one leaves the origin another tab emulates a
+    /// position for, and the last reset takes it back.
+    #[tokio::test]
+    async fn a_reset_leaves_the_origin_another_tab_needs() {
+        // Given two tabs on http://a:1
+        let mock = MockFirefox::start(false).await.unwrap();
+        let handler = two_tabs_on_an_origin(&mock).await;
+        // When both emulate a position, and the first is reset
+        let set = permissions_set(&mock, &handler, &["tab-1"]).await;
         // Then the origin stays granted for the second
-        assert_eq!(states(), [json!("granted"), json!("granted")]);
+        let granted = ("granted".to_string(), None);
+        assert_eq!(set, [granted.clone(), granted]);
         // And the second's reset takes it back
-        run(json!({"tab_id": "tab-2", "reset": true}))
-            .await
-            .unwrap();
-        assert_eq!(states().last(), Some(&json!("prompt")));
+        let set = permissions_set(&mock, &handler, &["tab-1", "tab-2"]).await;
+        assert_eq!(set.last(), Some(&("prompt".to_string(), None)));
+        ts::stop(&handler).await;
+    }
+
+    /// #384 (Firefox): the geolocation permission of an isolated tab is set
+    /// in its user context, and a reset takes it back there though a tab of
+    /// another one emulates a position on the same origin.
+    #[tokio::test]
+    async fn a_position_is_granted_in_the_user_context_of_the_tab() {
+        // Given two tabs on http://a:1, the second isolated
+        let mock = MockFirefox::start(false).await.unwrap();
+        let handler = two_tabs_on_an_origin(&mock).await;
+        let session = handler.firefox(None).await.unwrap();
+        if let Some(tab) = write(&session.tabs).tabs.get_mut("tab-2") {
+            tab.user_context = Some("U1".into());
+        }
+        // When both emulate a position, and the second is reset
+        let set = permissions_set(&mock, &handler, &["tab-2"]).await;
+        // Then each was granted in its own, and that one taken back
+        let set: Vec<_> = set
+            .iter()
+            .map(|(state, context)| (state.as_str(), context.as_deref()))
+            .collect();
+        assert_eq!(
+            set,
+            [
+                ("granted", None),
+                ("granted", Some("U1")),
+                ("prompt", Some("U1"))
+            ]
+        );
         ts::stop(&handler).await;
     }
 

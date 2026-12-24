@@ -285,13 +285,12 @@ impl CookiesTool {
                 .await?;
         let page = crate::handler::snippet_value(&target, "location.href").await?;
         let url = args.url_or(page.as_str().unwrap_or_default());
+        let stored = chrome_cookies(&target, &args, &url);
         match args.action {
-            CookieAction::Get => {
-                Ok(args.listed(&chrome_cookies(&target, &args, &url).await?, &url))
-            }
+            CookieAction::Get => Ok(args.listed(&stored.await?, &url)),
             CookieAction::Set => chrome_set(&target, &args, &url).await,
             CookieAction::Delete => {
-                let found = chrome_cookies(&target, &args, &url).await?;
+                let found = stored.await?;
                 for cookie in &found {
                     let params = chrome_delete(cookie);
                     crate::handler::send_or(&target, "Network.deleteCookies", params, "CDP Error")
@@ -315,17 +314,18 @@ fn chrome_delete(cookie: &Cookie) -> Value {
 }
 
 /// The cookies `args` select on Chrome: those sent to `url`
-/// (`Network.getCookies`), or all the browser's for a 'domain'
-/// (`Storage.getCookies`).
+/// (`Network.getCookies`), or for a 'domain' all the tab can have
+/// (`Network.getAllCookies`). Its successor, `Storage.getCookies`, lists
+/// the browser's own when asked in an isolated tab, and knows no incognito
+/// window of the user's by the id of its context (#384, Chrome 158).
 async fn chrome_cookies(
     target: &CdpTarget,
     args: &CookiesTool,
     url: &str,
 ) -> Result<Vec<Cookie>, CallToolError> {
-    let (method, params) = if args.domain.is_some() {
-        ("Storage.getCookies", json!({}))
-    } else {
-        ("Network.getCookies", json!({ "urls": [url] }))
+    let (method, params) = match args.domain {
+        None => ("Network.getCookies", json!({ "urls": [url] })),
+        Some(_) => ("Network.getAllCookies", json!({})),
     };
     let reply = crate::handler::send_or(target, method, params, "CDP Error").await?;
     let raw = reply.result.unwrap_or_default();
@@ -607,6 +607,44 @@ mod tests {
             (sent["url"].clone(), sent["path"].clone()),
             (json!("https://example.com/a"), json!("/"))
         );
+    }
+
+    /// #384 (Chrome): a domain's cookies are asked in the tab itself, which
+    /// may be an isolated one: `Storage.getCookies` lists the browser's own
+    /// there too, which `delete` then deleted.
+    #[tokio::test]
+    async fn the_cookies_of_a_domain_are_asked_in_the_tab() {
+        use crate::handler::cdp_domains::tests::{call, reply_text, spawn_recording_mock};
+        // Given two tabs
+        let mock = spawn_recording_mock().await;
+        mock.respond_with(
+            "Runtime.evaluate",
+            |_| json!({"result": {"result": {"type": "string", "value": "http://a.test/"}}}),
+        );
+        mock.respond_with("Network.getAllCookies", |_| {
+            let cookie =
+                |name, domain| json!({"name": name, "value": "1", "domain": domain, "path": "/"});
+            json!({"cookies": [cookie("mine", ".a.test"), cookie("theirs", "b.test")]})
+        });
+        let handler = crate::handler::cdp_domains::tests::mock_handler(mock.http_port);
+        let session = handler.session(None).await.unwrap();
+        for target in ["T-page-1", "T-page-2"] {
+            let register = crate::handler::cdp_domains::tests::register_target_on;
+            let tab = register(&session, mock.http_port, target).await;
+            // When the domain's cookies are listed in one
+            let args = json!({"action": "get", "domain": "a.test", "tab_id": tab});
+            let reply = CookiesTool::handle(call("cookies", args), &handler).await;
+            // Then they are asked in that tab, and the others left out
+            let reply = reply_text(&reply.unwrap());
+            assert!(reply.starts_with("1 cookie(s) of a.test"), "{reply}");
+            assert!(reply.contains("\"name\": \"mine\""), "{reply}");
+            let asked = mock.commands_named("Network.getAllCookies");
+            let there = crate::util::sync::read(&session.tabs).tabs[&tab]
+                .tab
+                .session_id()
+                .to_string();
+            assert_eq!(asked.last().unwrap().session_id, Some(there));
+        }
     }
 
     /// #316 (Chrome): delete names a Partitioned (CHIPS) cookie with the

@@ -3,6 +3,7 @@ use crate::handler::cdp_domains::log::LogState;
 use crate::handler::cdp_domains::tracing::TracingState;
 use crate::handler::cdp_domains::webmcp::{WebmcpAvailability, WebmcpState};
 use crate::handler::dialogs::DialogState;
+use crate::handler::isolation::Contexts;
 use crate::handler::{CustomState, DebuggerState, NetworkState};
 use cdp_browser_lite::Tab;
 use std::collections::{HashMap, HashSet};
@@ -28,6 +29,9 @@ pub(crate) struct TabEntry {
     pub(crate) tab: Tab,
     pub(crate) label: Option<String>,
     pub(crate) url: String,
+    /// The browser context the tab is isolated in (#384); `None` for the
+    /// browser's own, whose cookies and storage its tabs share.
+    pub(crate) context: Option<String>,
     pub(crate) debugger_state: Arc<Mutex<DebuggerState>>,
     pub(crate) network_state: Arc<Mutex<NetworkState>>,
     pub(crate) log_state: Arc<Mutex<LogState>>,
@@ -57,6 +61,7 @@ impl TabEntry {
             tab,
             label: info.label,
             url: info.url,
+            context: info.context,
             debugger_state: Default::default(),
             network_state: Arc::new(Mutex::new(network)),
             log_state: Default::default(),
@@ -94,6 +99,8 @@ pub(crate) struct NewTab {
     pub(crate) label: Option<String>,
     /// URL at registration time.
     pub(crate) url: String,
+    /// The context it is isolated in ([`TabEntry::context`]).
+    pub(crate) context: Option<String>,
 }
 
 impl NewTab {
@@ -101,7 +108,13 @@ impl NewTab {
         Self {
             label,
             url: url.into(),
+            context: None,
         }
+    }
+
+    /// The tab, isolated in `context` unless `None`.
+    pub(crate) fn isolated_in(self, context: Option<String>) -> Self {
+        Self { context, ..self }
     }
 }
 
@@ -144,6 +157,8 @@ pub(crate) struct TabRegistry {
     pub(crate) frames: Arc<crate::handler::frames::FrameTables>,
     /// The tabs a `close_tab` call is closing ([`Self::claim_close`]).
     closing: HashSet<TabId>,
+    /// The browser's contexts, its own and those of isolated tabs.
+    pub(crate) contexts: Contexts,
 }
 
 /// Most page ids [`TabRegistry`] keeps in each of its sets of pages.
@@ -229,6 +244,7 @@ impl TabRegistry {
             recent: Vec::new(),
             frames: Arc::default(),
             closing: HashSet::new(),
+            contexts: Contexts::default(),
         }
     }
 
@@ -251,7 +267,6 @@ impl TabRegistry {
         info: NewTab,
         enable_webmcp: bool,
     ) -> Result<TabId, String> {
-        let NewTab { label, url } = info;
         // A page registered needs no announcement: on a browser connection
         // whose discovery was on before the listener started (the last tab
         // closed), Chrome replays none, and every action waited for it.
@@ -264,15 +279,15 @@ impl TabRegistry {
             .find(|(_, entry)| entry.tab.target_id() == tab.target_id())
             .map(|(id, _)| id.clone());
         if let Some(id) = existing {
-            if label.is_some() {
-                self.check_label(label.as_deref(), Some(&id))?;
+            if info.label.is_some() {
+                self.check_label(info.label.as_deref(), Some(&id))?;
                 if let Some(entry) = self.tabs.get_mut(&id) {
-                    entry.label = label;
+                    entry.label = info.label;
                 }
             }
             return Ok(id);
         }
-        self.check_new(label.as_deref())?;
+        self.check_new(info.label.as_deref())?;
 
         let tab_id = format!("tab-{}", self.counter);
         self.counter += 1;
@@ -283,12 +298,12 @@ impl TabRegistry {
         };
 
         // A web page open before the connection sent requests unseen (#304).
-        let web = url.starts_with("http://") || url.starts_with("https://");
+        let web = info.url.starts_with("http://") || info.url.starts_with("https://");
         let network = NetworkState {
             loaded_before_connection: web && self.was_open(tab.target_id()),
             ..NetworkState::default()
         };
-        let entry = TabEntry::new(tab, NewTab { label, url }, network, webmcp_st);
+        let entry = TabEntry::new(tab, info, network, webmcp_st);
 
         self.tabs.insert(tab_id.clone(), entry);
         if self.active_tab_id.is_none() {
@@ -370,6 +385,15 @@ impl TabRegistry {
         self.start_tab_taken = false;
         self.untracked_pages.clear();
         self.closing.clear();
+        // Those created went with the connection (`disposeOnDetach`).
+        self.contexts = Contexts::default();
+    }
+
+    /// The context `closed`, a tab just removed, leaves without tabs
+    /// ([`Contexts::left_empty`]).
+    pub(crate) fn left_empty(&self, closed: &TabEntry) -> Option<String> {
+        let others = self.tabs.values().map(|tab| tab.context.as_deref());
+        self.contexts.left_empty(closed.context.as_deref(), others)
     }
 }
 

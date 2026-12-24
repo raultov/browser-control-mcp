@@ -23,7 +23,7 @@ pub struct NavigateTool {
     pub instance_id: Option<String>,
     /// Default: the active tab.
     pub tab_id: Option<String>,
-    /// Absolute URL (http, https or file); omit it to use 'history'.
+    /// Absolute URL (http, https or file).
     pub url: Option<String>,
     /// 'back' or 'forward' in the tab's history, instead of a 'url'.
     pub history: Option<HistoryStep>,

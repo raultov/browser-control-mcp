@@ -10,6 +10,18 @@ describe. A note that no longer holds is corrected here; it is a bug of the
 server only when a sentence of the README is broken too (see the README's
 "Reporting issues").
 
+## open_tab
+
+- `isolated: true` (#384) opens the tab in a context of its own: Chrome's `Target.createBrowserContext`, Firefox's `browser.createUserContext` (what its interface calls a container). Cookies, `localStorage`, `sessionStorage`, IndexedDB, the Cache API, the HTTP cache, service workers and `BroadcastChannel` are its own, against the normal tabs and other isolated ones (`isolation_matrix.py`, Chrome 158 and Firefox 162)
+- 20 loads of a local page one after another, each with nothing kept from another: an isolated tab each (`open_tab`, `close_tab`) took 2.2 s on Chrome 158 and 3.1 s on Firefox 162, an instance each (`open_instance`, `open_tab`, `close_instance`) 6.8 s and 40.5 s (headless, Linux)
+- the pages it opens, also with `noopener`, are in its context, which goes when the last of them closes. One past the tab limit, which no tool can close, keeps it until the server leaves the browser
+- Chrome shows each context in a window of its own, of the size of the others, headless too: so the page is visible also with `background: true`, and `switch_tab` brings its window to the front. Firefox opens it in the same window, as any tab
+- a position `emulate` sets is granted, and a reset takes it back, in the tab's context alone. Downloads are saved and listed with the instance's
+- behind a proxy that asks for credentials, Chrome keeps them by context: open the tab without `url`, call `enable_proxy_auth` with its `tab_id`, then `navigate`. On Firefox one call serves every tab
+- it works in a browser the server attached to (`--port`, `--firefox-port`) and with `--user-profile`, where it opens in the user's own browser. With `stop_browser`, `close_instance` or the server's end its tabs close and what they kept is removed. When the server is killed, or stops after its connection to the browser was lost, Chrome removes them too, and Firefox keeps the container and its tabs
+- a tab in a context someone else made (an incognito window, a container of the user's) is marked `isolated` in `list_tabs` as well, and that context is never removed
+- Chrome forgets its own session cookies when its last normal tab closes, whether an isolated one is open or not (1.17.0 did so without isolated tabs)
+
 ## navigate
 
 - `url` must be absolute (a `javascript:` URL is refused, pointing to `evaluate_js`; `localhost:8080` or `example.com:8080` without a scheme suggests `http://`)
@@ -613,7 +625,15 @@ must close it once (one success, the others fail), and clicks and keys
 sent at once must each reach the page, and `pause_on_exceptions` sent as
 soon as `open_tab` answered must hold (1.17.0 lost it on Chrome 158 on two
 new tabs of three), and an `evaluate_js` awaiting past 10 s must get its
-value while quick ones sent with it end, and `inert_matrix.py`: `snapshot` must list a button
+value while quick ones sent with it end, and `isolation_matrix.py`: a
+normal tab and two isolated ones on one site must each see only their own
+cookies, storage of every kind, cached responses and service worker, the
+browser must have no context left once the last tab of one closed (by
+`close_tab`, by its page, or a popup that outlived its opener) or failed to
+open, downloads, mocked routes, logs, the debugger, an init script, an
+emulated position, input and captures must work in an isolated tab, and in
+a browser the server did not start, `stop_browser`, `close_instance` and
+its exit must leave none of them behind (29 cells, #384), and `inert_matrix.py`: `snapshot` must list a button
 exactly when the browser lets it (and each `<iframe>` it is in) take the
 focus, wherever a modal `<dialog>` or `inert` makes it inert (the
 document, an open shadow root, a nested one, a slot, a same-origin

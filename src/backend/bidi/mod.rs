@@ -27,6 +27,7 @@ pub(crate) mod storage;
 #[cfg(test)]
 pub(crate) mod test_support;
 pub(crate) mod tools;
+pub(crate) mod user_context;
 pub(crate) mod watch;
 pub(crate) mod workers;
 

@@ -25,7 +25,7 @@ pub struct FillFormTool {
 /// One field of `fill_form`.
 #[derive(Debug, Clone, ::serde::Deserialize, ::serde::Serialize, macros::JsonSchema)]
 pub struct FormField {
-    /// A snapshot ref (e12) or a CSS selector.
+    /// A ref or CSS.
     pub selector: String,
     /// Text, option value or label, or 'true' / 'false' for a checkbox or radio.
     pub value: String,

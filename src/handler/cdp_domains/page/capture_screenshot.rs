@@ -22,7 +22,7 @@ pub struct CaptureScreenshotTool {
     pub quality: Option<u32>,
     /// Capture the whole scrollable page. Default: false.
     pub full_page: Option<bool>,
-    /// Only this element's box: a snapshot ref (e12) or a CSS selector.
+    /// Only this element's box (a ref or CSS).
     pub selector: Option<String>,
 }
 

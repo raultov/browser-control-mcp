@@ -197,6 +197,27 @@ def tabs_background(server, browser, site):
     return ok, "opened %s, listed %s, active %s (was %s)" % (ids, tabs_listed, listed["active_tab_id"], active)
 
 
+def tabs_isolated(server, browser, site):
+    """Isolated tabs opened at once each have cookies of their own, and
+    closed at once they are all gone (#384)."""
+    opened = at_once(server, [("open_tab", {"url": site.url("/basic.html"), "isolated": True})
+                              for _ in range(BATCH - 1)])
+    if failed(opened):
+        return False, "; ".join(failed(opened))
+    ids = [json.loads(r.text[r.text.index("{"):])["tab_id"] for r in opened]
+
+    def each(expression):
+        replies = at_once(server, [("evaluate_js", {"expression": expression % i, "tab_id": i}) for i in ids])
+        return [json.loads(r.text[r.text.index("{"):]).get("value") for r in replies]
+    each("document.cookie = 'who=%s'")
+    seen = each("document.cookie || '%s has none'")
+    closed = at_once(server, [("close_tab", {"tab_id": i}) for i in ids])
+    if failed(closed):
+        return False, "; ".join(failed(closed))
+    left = [t["tab_id"] for t in json.loads(server.call("list_tabs", {}).text)["tabs"] if t.get("isolated")]
+    return seen == ["who=" + i for i in ids] and not left, "cookies %s, left %s" % (seen, left)
+
+
 def background_close_active(server, browser, site):
     """Tabs opened in the background sent with a close_tab of the active
     tab: the tab active afterwards is the one shown (#342: on Firefox the
@@ -326,6 +347,7 @@ CASES = {
     "routes": routes,
     "tabs": tabs,
     "tabs-background": tabs_background,
+    "tabs-isolated": tabs_isolated,
     "background-close-active": background_close_active,
     "close-same-tab": close_same_tab,
     "debugger-on-new-tabs": debugger_on_new_tabs,

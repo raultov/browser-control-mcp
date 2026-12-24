@@ -14,6 +14,7 @@ pub(crate) mod idle;
 pub(crate) mod init_script;
 pub(crate) mod insights;
 pub(crate) mod interruption;
+pub(crate) mod isolation;
 pub(crate) mod issues;
 pub(crate) mod lighthouse;
 pub(crate) mod navigation;
@@ -1649,6 +1650,17 @@ impl BrowserSession {
         }
     }
 
+    /// The browser context the tab `target` is isolated in (#384); `None`
+    /// for the browser's own. Told by the target the call acts on: another
+    /// call may have made another tab the active one meanwhile.
+    pub(crate) fn context_of(&self, target: &cdp_domains::cdp_target::CdpTarget) -> Option<String> {
+        let shown = target.page_tab()?.target_id();
+        let registry = crate::util::sync::read(&self.tabs);
+        let mut tabs = registry.tabs.values();
+        let tab = tabs.find(|tab| tab.tab.target_id() == shown)?;
+        tab.context.clone()
+    }
+
     /// A session with empty per-domain states, launched lazily by `chrome_manager`.
     pub(crate) fn new(
         chrome_manager: Arc<Mutex<dyn chrome_instance::ChromeManager>>,
@@ -2659,7 +2671,7 @@ mod tests {
     /// The most bytes the default tool list may take as `tools/list`
     /// answers it (compact JSON). Lowered with every change that shortens
     /// it, never raised: the curve is in `docs/specs/13-roadmap.md`.
-    const DEFAULT_TOOL_LIST_BUDGET: usize = 19_558;
+    const DEFAULT_TOOL_LIST_BUDGET: usize = 19_553;
 
     /// CTX-01: the default tool list fits its budget.
     #[test]

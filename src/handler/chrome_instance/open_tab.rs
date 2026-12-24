@@ -1,3 +1,4 @@
+use super::browser_context;
 use crate::handler::McpHandler;
 use rust_mcp_sdk::{
     macros,
@@ -19,6 +20,8 @@ pub struct OpenTabTool {
     pub label: Option<String>,
     /// Open it behind the active tab, which stays active and shown. Default: false.
     pub background: Option<bool>,
+    /// As a new visitor: cookies, storage and cache of its own, gone when it closes. Default: false.
+    pub isolated: Option<bool>,
 }
 
 /// The page a new tab is created on.
@@ -29,52 +32,76 @@ fn deferred_navigation(url: &str) -> Option<&str> {
     (url != BLANK).then_some(url)
 }
 
-/// Creates a blank tab, behind the one shown with `background` (#340), and
-/// registers it with its listeners. The label and the tab limit are
-/// checked first, and a tab that still fails to register is closed: no
-/// page is left open that no tab id reaches.
+/// How `open_tab` creates a tab.
+#[derive(Clone, Copy, Default)]
+struct Opening {
+    /// Behind the one shown (#340).
+    background: bool,
+    /// In a browser context of its own (#384).
+    isolated: bool,
+}
+
+/// Creates a blank tab as `opening` says and registers it with its
+/// listeners. The label and the tab limit are checked first, and a tab that
+/// still fails to register is closed: no page is left open that no tab id
+/// reaches, nor a context that no page is in.
 async fn create_tab(
     session: &crate::handler::BrowserSession,
     label: Option<String>,
     url: &str,
-    background: bool,
+    opening: Opening,
 ) -> Result<(String, String), CallToolError> {
     crate::util::sync::read(&session.tabs)
         .check_new(label.as_deref())
         .map_err(CallToolError::from_message)?;
     let browser_client = session.browser_client().await?;
-    // The tab starts blank and navigates only once its listeners are
-    // enabled: created straight on `url`, the page's first requests (and
-    // their network events) were already gone.
-    let created = match background {
-        false => browser_client.new_tab(BLANK).await,
-        true => new_background_tab(&browser_client).await,
+    let context = match opening.isolated {
+        true => Some(browser_context::create(session, &browser_client).await?),
+        false => None,
     };
-    let tab = created
-        .map_err(|e| CallToolError::from_message(format!("Failed to create new tab: {}", e)))?;
-    let target_id = tab.target_id().to_string();
-    let info = super::tab_registry::NewTab::new(label, url);
-    let registered =
-        super::tab_lifecycle::register_and_listen(&session.tabs, &tab, info, session.enable_webmcp)
-            .await;
-    match registered {
-        Ok(tab_id) => Ok((tab_id, target_id)),
-        Err(e) => {
-            let _ = browser_client.close_tab(&target_id).await;
-            Err(CallToolError::from_message(format!(
-                "Failed to register tab in registry: {e}"
-            )))
+    let info = super::tab_registry::NewTab::new(label, url).isolated_in(context.clone());
+    let tab = blank_tab(&browser_client, opening.background, context.as_deref());
+    let created = match tab.await {
+        Err(e) => Err(format!("Failed to create new tab: {e}")),
+        Ok(tab) => {
+            let target_id = tab.target_id().to_string();
+            let webmcp = session.enable_webmcp;
+            let register = super::tab_lifecycle::register_and_listen;
+            match register(&session.tabs, &tab, info, webmcp).await {
+                Ok(tab_id) => Ok((tab_id, target_id)),
+                Err(e) => {
+                    let _ = browser_client.close_tab(&target_id).await;
+                    Err(format!("Failed to register tab in registry: {e}"))
+                }
+            }
         }
+    };
+    if let (Err(_), Some(context)) = (&created, context) {
+        browser_context::discard(browser_client.client(), &session.tabs, &context).await;
     }
+    created.map_err(CallToolError::from_message)
 }
 
-/// A blank tab Chrome opens behind the one it shows (`Target.createTarget`
-/// with `background`, which the lifecycle crate's `new_tab` does not
-/// send), attached as `new_tab` attaches one.
-async fn new_background_tab(
+/// A blank tab. It navigates only once its listeners are enabled: created
+/// straight on a URL, the page's first requests (and their network events)
+/// were already gone. In `context` unless `None`, and with `background`
+/// behind the one shown (`Target.createTarget`'s parameters, which the
+/// lifecycle crate's `new_tab` does not send), attached as `new_tab`
+/// attaches one.
+async fn blank_tab(
     browser_client: &cdp_browser_lite::BrowserClient,
+    background: bool,
+    context: Option<&str>,
 ) -> cdp_browser_lite::CdpResult<cdp_browser_lite::Tab> {
-    let params = serde_json::json!({"url": BLANK, "background": true});
+    let mut params = serde_json::json!({"url": BLANK});
+    match (background, context) {
+        (false, None) => return browser_client.new_tab(BLANK).await,
+        (true, _) => params["background"] = serde_json::json!(true),
+        (false, Some(_)) => {}
+    }
+    if let Some(context) = context {
+        params["browserContextId"] = serde_json::json!(context);
+    }
     let created = browser_client
         .client()
         .send_raw_command("Target.createTarget", params)
@@ -175,7 +202,7 @@ fn is_blank_history(history: &serde_json::Value) -> bool {
 /// instead of opening a tab beside it (#180: a fresh instance kept its
 /// empty about:blank tab open next to the one the agent opened): the only
 /// tab, open before the session tracked the browser (no action opened it),
-/// without a label and still blank. Taken once (#187): an `open_tab`
+/// without a label, with the browser's own cookies and still blank. Taken once (#187): an `open_tab`
 /// without a label or a URL leaves it looking untouched, and the next one
 /// must open a tab of its own. Never after a new connection to a browser
 /// that lived on (#190, see [`TabRegistry::start_tab_taken`]).
@@ -194,6 +221,7 @@ async fn start_tab(
         let target_id = entry.tab.target_id();
         let start = tabs.next().is_none()
             && entry.label.is_none()
+            && entry.context.is_none()
             && registry.was_open(target_id)
             && !registry.start_tab_taken;
         start.then(|| (id.clone(), target_id.to_string()))?
@@ -222,8 +250,8 @@ async fn start_tab(
 /// Connects the session, then takes the instance's untouched start tab
 /// ([`start_tab`]) or creates a tab; with `background`, while a tab is
 /// active, creates one behind it, never taking the start tab (the one
-/// shown). Answers whether the tab was opened in the background. The
-/// session connection
+/// shown), nor for an isolated tab (it has the instance's cookies). Answers
+/// whether the tab was opened in the background. The session connection
 /// starts target discovery (popups, tabs the page or the user closes, the
 /// browser's first page): without it a session whose first call is
 /// open_tab would never track them. It connects to a page: with none left
@@ -232,12 +260,16 @@ async fn connect_and_create(
     session: &crate::handler::BrowserSession,
     label: Option<String>,
     url: &str,
-    background: bool,
+    opening: Opening,
 ) -> Result<((String, String), bool), CallToolError> {
     // Asked only before the session connects: one round trip, not one per tab.
     let connected = session.client.lock().await.is_some();
     if !connected && session.page_count().await == Some(0) {
-        let (tab_id, target_id) = create_tab(session, label, url, false).await?;
+        let shown = Opening {
+            background: false,
+            ..opening
+        };
+        let (tab_id, target_id) = create_tab(session, label, url, shown).await?;
         // As text: the error type is not `Send` across the await.
         let connecting = session
             .get_or_connect()
@@ -257,16 +289,23 @@ async fn connect_and_create(
     drop(session.get_or_connect().await?);
     // With no tab active (all closed), the new one is the active tab
     // anyway: the registry activates its first entry.
-    let behind = background && {
+    let behind = opening.background && {
         super::tab_lifecycle::registrations_done(&session.tabs, DISCOVERY_WAIT).await;
         crate::util::sync::read(&session.tabs)
             .active_tab_id
             .is_some()
     };
-    if !behind && let Some(start) = start_tab(session, label.as_deref()).await {
+    if !behind
+        && !opening.isolated
+        && let Some(start) = start_tab(session, label.as_deref()).await
+    {
         return Ok((start, false));
     }
-    Ok((create_tab(session, label, url, behind).await?, behind))
+    let opening = Opening {
+        background: behind,
+        ..opening
+    };
+    Ok((create_tab(session, label, url, opening).await?, behind))
 }
 
 impl OpenTabTool {
@@ -297,9 +336,13 @@ impl OpenTabTool {
                 ))
             })?;
         }
-        let background = args.background == Some(true);
+        let opening = Opening {
+            background: args.background == Some(true),
+            isolated: args.isolated == Some(true),
+        };
         let ((tab_id, target_id), behind) =
-            connect_and_create(&session, args.label.clone(), &url, background).await?;
+            connect_and_create(&session, args.label.clone(), &url, opening).await?;
+        browser_context::set_up_downloads(&session, &tab_id).await;
         // The browser shows the new tab: it becomes the tab the tools act on.
         if !behind {
             super::tab_lifecycle::make_active(&session.tabs, &tab_id)
@@ -335,6 +378,9 @@ impl OpenTabTool {
         });
         if self.background == Some(true) {
             reply["active"] = serde_json::json!(active);
+        }
+        if self.isolated == Some(true) {
+            reply["isolated"] = serde_json::json!(true);
         }
         reply
     }
@@ -398,6 +444,27 @@ mod tests {
         // Then only the first call got it
         assert_eq!(first, Some((tab_id, "T-page-1".to_string())));
         assert_eq!(second, None);
+    }
+
+    /// #384: a blank tab found open in a context of someone else's (an
+    /// incognito window) is not the start tab: its cookies are not the
+    /// browser's own.
+    #[tokio::test]
+    async fn open_tab_takes_no_isolated_start_tab() {
+        use crate::handler::cdp_domains::tests::spawn_recording_mock;
+        // Given an instance whose only tab is blank, in another context
+        let mock = spawn_recording_mock().await;
+        mock.respond_with("Page.getNavigationHistory", |_| {
+            serde_json::json!({"currentIndex": 0, "entries": [{"id": 1, "url": "about:blank"}]})
+        });
+        let (_handler, session, _browser, tab_id) = loading_tab(mock).await;
+        {
+            let mut registry = crate::util::sync::write(&session.tabs);
+            registry.set_preexisting(vec!["T-page-1".into()], vec![]);
+            registry.tabs.get_mut(&tab_id).unwrap().context = Some("incognito".into());
+        }
+        // When open_tab looks for a tab to use, Then there is none
+        assert_eq!(start_tab(&session, None).await, None);
     }
 
     /// #180: a tab an action opened, or a start tab that left its blank
@@ -532,7 +599,7 @@ mod tests {
         let mock = spawn_recording_mock().await;
         let (_handler, session, browser, front) = loading_tab(mock).await;
         // When a tab is created in the background
-        let tab = new_background_tab(&browser).await.unwrap();
+        let tab = blank_tab(&browser, true, None).await.unwrap();
         // Then Chrome is asked for it in the background, attached, and the
         // tab active before stays so, in front
         let created = mock.commands_named("Target.createTarget");
@@ -557,6 +624,7 @@ mod tests {
             url: None,
             label: None,
             background,
+            isolated: None,
         };
         let reply =
             |background, active| args(background).reply(("tab-2", "T2"), "about:blank", active);

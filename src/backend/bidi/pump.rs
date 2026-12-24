@@ -2,13 +2,13 @@
 //! subscription, every event routed by browsing context into the state of
 //! the tab that owns it (iframes included).
 
-use super::session::{FirefoxTabs, GeolocationGrants};
+use super::session::FirefoxTabs;
 use crate::handler::NetworkRequest;
 use crate::handler::cdp_domains::log::{ConsoleMessage, bare_call_text, format};
 use crate::util::json::{opt_string, str_field, string_or_empty};
 use crate::util::sync::{read, write};
 use bidi_browser_lite::{BrowserClient, WsResponse};
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use tokio::sync::broadcast::{self, error::RecvError};
@@ -342,7 +342,8 @@ async fn on_context_created(params: &Value, client: &BrowserClient, state: &Pump
             // A tab opened by the page (or by `open_tab`, which dedupes).
             if let Ok(tab) = client.attach(context).await {
                 let url = string_or_empty(params, "url");
-                let adopted = write(&state.tabs).adopt(tab, &url);
+                let user_context = str_field(params, "userContext");
+                let adopted = write(&state.tabs).adopt(tab, &url, user_context);
                 if let (Some(id), Some(watcher)) = (adopted, &state.watcher) {
                     watcher.watch(&state.tabs, id);
                 }
@@ -368,21 +369,15 @@ fn navigated_tab(params: &Value, state: &PumpState) -> Option<super::session::Fi
 }
 
 async fn on_navigation(method: &str, params: &Value, state: &PumpState) {
-    let Some(super::session::FirefoxTab {
-        network,
-        log,
-        geolocation,
-        tab,
-        ..
-    }) = navigated_tab(params, state)
-    else {
+    let Some(tab) = navigated_tab(params, state) else {
         return;
     };
     if method != "browsingContext.load"
         && let Some(url) = str_field(params, "url")
     {
-        grant_position(&tab, &mut *geolocation.lock().await, url).await;
+        grant_position(&tab, url).await;
     }
+    let super::session::FirefoxTab { network, log, .. } = tab;
     follow_navigation(method, params, &mut *network.lock().await);
     match method {
         "browsingContext.navigationStarted" => {
@@ -426,18 +421,18 @@ fn follow_navigation(method: &str, params: &Value, network: &mut crate::handler:
 /// granted yet (#225): before the page runs, as the navigation starts, and
 /// again where it ended after a redirect. Best effort: a failure is
 /// logged, and the page asks.
-async fn grant_position(tab: &bidi_browser_lite::Tab, grants: &mut GeolocationGrants, url: &str) {
+async fn grant_position(tab: &super::session::FirefoxTab, url: &str) {
+    let mut grants = tab.geolocation.lock().await;
     let Some(origin) = grants.admit(url) else {
         return;
     };
-    let params =
-        json!({"descriptor": {"name": "geolocation"}, "state": "granted", "origin": origin});
-    if super::page::command(tab, "permissions.setPermission", params)
+    let params = tab.geolocation_permission("granted", &origin);
+    if super::page::command(&tab.tab, "permissions.setPermission", params)
         .await
         .is_err()
     {
         tracing::debug!(
-            context = tab.context_id(),
+            context = tab.tab.context_id(),
             "could not grant the emulated position"
         );
     }
@@ -876,13 +871,9 @@ async fn on_context_destroyed(params: &Value, state: &PumpState) {
     let Some(context) = str_field(params, "context") else {
         return;
     };
-    let tab = read(&state.tabs)
-        .tabs
-        .values()
-        .any(|t| t.tab.context_id() == context);
-    write(&state.tabs).remove_context(context);
-    if tab {
-        super::session::front_active(&state.tabs).await;
+    let closed = write(&state.tabs).remove_context(context);
+    if closed.is_some() {
+        super::session::tab_closed(&state.tabs, closed).await;
     }
 }
 
@@ -994,6 +985,7 @@ mod tests {
     }
 
     use super::*;
+    use crate::handler::chrome_instance::tab_registry::NewTab;
     use bidi_browser_lite::test_support::{MockBidi, MockBidiBehavior};
     use serde_json::json;
 
@@ -1053,7 +1045,7 @@ mod tests {
         };
         let tab = client.attach("ctx-0").await.unwrap();
         write(&state.tabs)
-            .register(tab, None, "about:home")
+            .register(tab, NewTab::new(None, "about:home"))
             .unwrap();
         (client, state)
     }

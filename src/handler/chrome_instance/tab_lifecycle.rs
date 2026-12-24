@@ -53,10 +53,14 @@ pub(crate) async fn make_active(tabs: &RwLock<TabRegistry>, tab_id: &str) -> Res
 }
 
 /// Forgets tab `tab_id` (closed by close_tab, the page or the user) and
-/// brings the active tab, maybe another one now, to the front. Returns the
-/// active tab id.
+/// brings the active tab, maybe another one now, to the front. The context
+/// of an isolated tab goes with its last one (#384). Returns the active tab
+/// id.
 pub(crate) async fn forget_tab(tabs: &RwLock<TabRegistry>, tab_id: &str) -> Option<String> {
-    crate::util::sync::write(tabs).remove_tab(tab_id);
+    let closed = crate::util::sync::write(tabs).remove_tab(tab_id);
+    if let Some(closed) = closed {
+        super::browser_context::tab_closed(tabs, &closed).await;
+    }
     front_active(tabs).await;
     crate::util::sync::read(tabs).active_tab_id.clone()
 }
@@ -82,6 +86,10 @@ pub(crate) fn start_tab_lifecycle_listener(
         // ISSUE-97: the pages open before discovery are not opened by any
         // action; those open once it is on are each announced (Chrome's
         // replay) or closed on `target_events`, and actions wait for that.
+        let own = super::browser_context::own(&bc).await;
+        crate::util::sync::write(&tabs_clone)
+            .contexts
+            .learn_own(own.as_deref());
         let before = open_pages(&bc).await;
         // Enable target discovery to receive targetCreated/targetDestroyed events
         let _ = bc.set_discover_targets(true).await;
@@ -135,12 +143,12 @@ async fn process_target_event(
     };
     match method {
         "Target.targetCreated" => {
-            if let Some((target_id, url)) = page_target(params) {
+            if let Some(page) = Page::of_target(params) {
                 crate::util::sync::write(tabs).opening += 1;
-                on_page_created(browser_client, tabs, (target_id, url), enable_webmcp).await;
+                on_page_created(browser_client, tabs, page, enable_webmcp).await;
                 let mut registry = crate::util::sync::write(tabs);
                 registry.opening = registry.opening.saturating_sub(1);
-                registry.replayed(target_id);
+                registry.replayed(page.target_id);
             }
         }
         "Target.targetDestroyed" => {
@@ -161,16 +169,27 @@ async fn process_target_event(
     Ok(())
 }
 
-/// `(target id, url)` of a created page target, ignoring extension pages.
-fn page_target(params: &serde_json::Value) -> Option<(&str, &str)> {
-    let info = params.get("targetInfo")?;
-    let target_id = info.get("targetId").and_then(|v| v.as_str())?;
-    let url = info.get("url").and_then(|v| v.as_str())?;
-    let kind = info
-        .get("type")
-        .and_then(|v| v.as_str())
-        .unwrap_or_default();
-    is_page(kind, url).then_some((target_id, url))
+/// A page Chrome announced.
+#[derive(Clone, Copy)]
+struct Page<'a> {
+    target_id: &'a str,
+    url: &'a str,
+    /// The browser context it is in.
+    context: Option<&'a str>,
+}
+
+impl<'a> Page<'a> {
+    /// The page of a created target, ignoring extension pages.
+    fn of_target(params: &'a serde_json::Value) -> Option<Self> {
+        let info = params.get("targetInfo")?;
+        let part = |key: &str| info.get(key).and_then(|v| v.as_str());
+        let page = Self {
+            target_id: part("targetId")?,
+            url: part("url")?,
+            context: part("browserContextId"),
+        };
+        is_page(part("type").unwrap_or_default(), page.url).then_some(page)
+    }
 }
 
 /// Whether a target of `kind` showing `url` is a page the server tracks
@@ -184,9 +203,10 @@ fn is_page(kind: &str, url: &str) -> bool {
 async fn on_page_created(
     browser_client: &BrowserClient,
     tabs: &Arc<RwLock<TabRegistry>>,
-    (target_id, url): (&str, &str),
+    page: Page<'_>,
     enable_webmcp: bool,
 ) {
+    let target_id = page.target_id;
     let already_exists = crate::util::sync::read(tabs)
         .tabs
         .values()
@@ -197,7 +217,10 @@ async fn on_page_created(
     let Ok(tab) = browser_client.attach(target_id).await else {
         return;
     };
-    let info = super::tab_registry::NewTab::new(None, url);
+    let context = crate::util::sync::read(tabs)
+        .contexts
+        .isolating(page.context);
+    let info = super::tab_registry::NewTab::new(None, page.url).isolated_in(context);
     // Enabled in the background: a page that does not answer (closed while
     // its domains are enabled) would hold up every target event after it,
     // a popup it opened among them (#202).
@@ -312,6 +335,15 @@ mod tests {
     use crate::handler::chrome_instance::tab_registry::NewTab;
     use std::time::Duration;
 
+    /// A page in the browser's own context.
+    fn page<'a>(target_id: &'a str, url: &'a str) -> Page<'a> {
+        Page {
+            target_id,
+            url,
+            context: None,
+        }
+    }
+
     /// TAB-RACE1: `open_tab` and the `Target.targetCreated` listener attach
     /// the same page twice (two sessions). The losing registration must not
     /// replace the winner's listeners: commands go through the winner's
@@ -370,7 +402,7 @@ mod tests {
         let tabs = Arc::new(RwLock::new(TabRegistry::new(8)));
         // When the browser announces it
         let started = std::time::Instant::now();
-        on_page_created(&browser, &tabs, ("T-page-1", "about:blank"), false).await;
+        on_page_created(&browser, &tabs, page("T-page-1", "about:blank"), false).await;
         // Then it is registered at once, its domains enabled meanwhile
         assert!(
             started.elapsed() < Duration::from_millis(1000),
@@ -406,7 +438,7 @@ mod tests {
             .unwrap();
         let opened = browser.attach("T-page-1").await.unwrap();
         let tabs = Arc::new(RwLock::new(TabRegistry::new(8)));
-        on_page_created(&browser, &tabs, ("T-page-1", "about:blank"), false).await;
+        on_page_created(&browser, &tabs, page("T-page-1", "about:blank"), false).await;
         assert!(mock.commands_named("WebMCP.enable").is_empty());
         // When open_tab registers it
         let info = NewTab::new(None, "about:blank");
@@ -432,7 +464,7 @@ mod tests {
             .unwrap();
         let opened = browser.attach("T-page-1").await.unwrap();
         let tabs = Arc::new(RwLock::new(TabRegistry::new(8)));
-        on_page_created(&browser, &tabs, ("T-page-1", "about:blank"), false).await;
+        on_page_created(&browser, &tabs, page("T-page-1", "about:blank"), false).await;
         // When it is forgotten while open_tab waits for it (from a thread:
         // the mock's sleep may hold the runtime's timers)
         let started = std::time::Instant::now();
@@ -516,7 +548,7 @@ mod tests {
             .await
             .expect("registration");
         // When Chrome announces a page the instance's page opened
-        on_page_created(&browser, &tabs, ("T-popup", "http://a/"), false).await;
+        on_page_created(&browser, &tabs, page("T-popup", "http://a/"), false).await;
         // Then it is counted, not registered, and its session released
         let registry = crate::util::sync::read(&tabs);
         assert_eq!((registry.tabs.len(), registry.untracked), (1, 1));
@@ -542,9 +574,9 @@ mod tests {
         let old = vec!["T-old".to_string()];
         crate::util::sync::write(&tabs).set_preexisting(old.clone(), old);
         // When Chrome announces T-old, then T-popup twice
-        on_page_created(&browser, &tabs, ("T-old", "http://a/"), false).await;
-        on_page_created(&browser, &tabs, ("T-popup", "http://a/"), false).await;
-        on_page_created(&browser, &tabs, ("T-popup", "http://a/"), false).await;
+        on_page_created(&browser, &tabs, page("T-old", "http://a/"), false).await;
+        on_page_created(&browser, &tabs, page("T-popup", "http://a/"), false).await;
+        on_page_created(&browser, &tabs, page("T-popup", "http://a/"), false).await;
         // Then only T-popup is counted, once
         assert_eq!(crate::util::sync::read(&tabs).untracked, 1);
     }

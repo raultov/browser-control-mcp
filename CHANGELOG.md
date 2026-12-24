@@ -29,6 +29,12 @@ from a copy of its code: entries describe the differences from that release.
   scripts of each page the tab loads, from this one on, and of its frames,
   until another replaces it or `""` removes it. What it logs and throws is
   listed at its own URL, `browser-control-mcp://init_script`.
+- `open_tab` (#384): `isolated: true` opens the tab as a new visitor, with
+  cookies, storage, cache and service workers of its own, which go when it
+  closes, without starting another browser: 20 clean loads one after another
+  take 2.2 s on Chrome and 3.1 s on Firefox, against 6.8 s and 40.5 s with an
+  instance each. The pages it opens share them, and `list_tabs` marks such a
+  tab. On Chrome `enable_proxy_auth` needs a call with its `tab_id`.
 
 ### Changed
 

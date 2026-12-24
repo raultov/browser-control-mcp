@@ -338,10 +338,11 @@ const BROWSER_DOMAINS: [&str; 6] = [
 /// The commands of the other domains the browser process answers itself:
 /// closing a dialog, reading the tab's history (where it committed),
 /// bringing the tab to the front, the cookies and the emulated position.
-const BROWSER_COMMANDS: [&str; 9] = [
+const BROWSER_COMMANDS: [&str; 10] = [
     "Emulation.clearGeolocationOverride",
     "Emulation.setGeolocationOverride",
     "Network.deleteCookies",
+    "Network.getAllCookies",
     "Network.getCookies",
     "Network.setCookie",
     "Page.bringToFront",

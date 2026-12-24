@@ -54,11 +54,12 @@ pub(crate) struct Stopped {
 }
 
 /// Forgets the instance's connections and tabs, then stops its browser
-/// (or leaves one it attached to): `stop_browser`, and `--idle-timeout`
-/// (#260). The connections go before the manager is taken: a first
-/// connection holds the client slot while it waits for the manager (one
-/// lock order everywhere).
+/// (or leaves one it attached to, without the isolated tabs opened in it):
+/// `stop_browser`, `close_instance` and `--idle-timeout` (#260). The
+/// connections go before the manager is taken: a first connection holds the
+/// client slot while it waits for the manager (one lock order everywhere).
 pub(crate) async fn stop(session: &BrowserSession) -> super::ManagerResult<Stopped> {
+    super::browser_context::discard_all(session).await;
     session.reset_connection_state().await;
     let mut manager = session.chrome_manager.lock().await;
     let attached = manager.is_attached().await;
