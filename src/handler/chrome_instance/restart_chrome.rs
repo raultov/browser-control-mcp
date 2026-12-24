@@ -13,11 +13,11 @@ use rust_mcp_sdk::{
 pub struct RestartChromeTool {
     /// Default: 'default'.
     pub instance_id: Option<String>,
-    /// Proxy URL; credentials go to enable_proxy_auth. Default: the instance's current proxy.
+    /// Proxy URL; credentials go to enable_proxy_auth. Default: the current one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub proxy_server: Option<String>,
 
-    /// Presets, as open_instance's: WEBGL_SOFTWARE. Default: none.
+    /// Presets: WEBGL_SOFTWARE. Default: the current ones; [] clears them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub features: Option<Vec<ChromeFeature>>,
 
@@ -285,6 +285,40 @@ mod tests {
         // Then the relaunch keeps that proxy
         let manager = handler.default_session.chrome_manager.lock().await;
         assert_eq!(manager.proxy(), Some("http://own-proxy:3128"));
+    }
+
+    /// #380: a restart without `features` keeps the instance's presets and
+    /// `[]` clears them, as the schema says ("Default: none" was not what
+    /// happened).
+    #[tokio::test]
+    async fn restart_without_features_keeps_the_instance_presets() {
+        // Given an instance launched with the software WebGL preset
+        let mut handler = McpHandler::new_test();
+        let mut manager = MockChromeManager::new(9999);
+        manager.set_features(vec![ChromeFeature::WebglSoftware]);
+        Arc::get_mut(&mut handler.default_session)
+            .unwrap()
+            .chrome_manager = Arc::new(Mutex::new(manager));
+        let restart = async |arguments: serde_json::Value| {
+            let params = json!({"name": "restart_browser", "arguments": arguments});
+            let params = serde_json::from_value(params).unwrap();
+            let reply = RestartChromeTool::handle(params, &handler).await.unwrap();
+            format!("{:?}", reply.content)
+        };
+        // When it is restarted without features, Then it keeps them
+        let kept = restart(json!({})).await;
+        assert!(kept.contains("Features: WEBGL_SOFTWARE"), "{kept}");
+        // And an empty list clears them
+        let cleared = restart(json!({"features": []})).await;
+        assert!(cleared.contains("Features: none"), "{cleared}");
+        // And the argument's description says both
+        let schema = serde_json::to_value(RestartChromeTool::tool().input_schema).unwrap();
+        let said = schema["properties"]["features"]["description"].as_str();
+        let said = said.unwrap_or_default();
+        assert!(
+            said.contains("Default: the current ones") && said.contains("[]"),
+            "{said}"
+        );
     }
 
     #[tokio::test]

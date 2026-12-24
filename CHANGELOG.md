@@ -15,6 +15,9 @@ from a copy of its code: entries describe the differences from that release.
 
 - `--help` (#377): the `perf` tool group names `lighthouse_report`, and
   `emulation` `virtual_authenticator`, as the README does.
+- `restart_browser` (#380): the description of `features` says that a restart
+  without it keeps the instance's presets, and that `[]` clears them; it said
+  "Default: none".
 
 ## [1.17.0] - 2026-12-23
 
