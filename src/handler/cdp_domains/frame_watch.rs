@@ -9,8 +9,8 @@
 //! there, feeds the tab's buffers and debugger state from it (see
 //! `debugger::frames`: its breakpoints set before it runs), has it pause
 //! the requests of the tab's mocked routes (#199: the tab's `Fetch` does
-//! not see them) and auto-attaches to its own frames, then releases the
-//! frame. A dedicated worker reports its console and requests the same
+//! not see them) and run the tab's init script (#382), and auto-attaches to
+//! its own frames, then releases the frame. A dedicated worker reports its console and requests the same
 //! way (ISSUE-75), and so does the tab's service worker (#211), released
 //! before its domains are enabled. A frame is
 //! released on every path, errors included: one left waiting would never
@@ -21,6 +21,7 @@ use crate::handler::cdp_domains::debugger;
 use crate::handler::cdp_domains::event_pump::ListenerHandles;
 use crate::handler::cdp_domains::log::LogState;
 use crate::handler::cdp_domains::network::FRAME_GONE;
+use crate::handler::init_script::InitScript;
 use crate::handler::routes::RouteState;
 use crate::handler::{DebuggerState, NetworkState};
 use cdp_browser_lite::{BrowserClient, NoParams, Tab, WsResponse};
@@ -76,6 +77,9 @@ pub(crate) struct FrameSinks {
     /// What the tab emulates, which its frames of another origin get too
     /// (#227: Chrome emulates each target apart).
     pub(crate) emulation: Arc<Mutex<crate::handler::cdp_domains::page::emulate::Emulation>>,
+    /// The tab's init script, which its frames of another origin run too
+    /// (#382: Chrome runs it in the target it was added to).
+    init_script: Arc<Mutex<InitScript>>,
     watched: Arc<AtomicUsize>,
     /// The targets of the watched frames the session lives in, outermost
     /// first (none for the tab): the frames its sockets go with (#167).
@@ -101,6 +105,7 @@ impl FrameSinks {
             debugger,
             routes,
             emulation: Arc::default(),
+            init_script: Arc::default(),
             watched: Arc::default(),
             frames: Vec::new(),
             parent: None,
@@ -113,6 +118,14 @@ impl FrameSinks {
         emulation: Arc<Mutex<crate::handler::cdp_domains::page::emulate::Emulation>>,
     ) -> Self {
         Self { emulation, ..self }
+    }
+
+    /// These sinks, with the tab's init script `init_script`.
+    pub(crate) fn with_init_script(self, init_script: Arc<Mutex<InitScript>>) -> Self {
+        Self {
+            init_script,
+            ..self
+        }
     }
 
     /// The sinks of the frame `target_id`, nested in this session.
@@ -179,6 +192,7 @@ async fn watch(session: Tab, mut events: cdp_browser_lite::EventFilter, sinks: F
                 if let Some(target_id) = params["targetId"].as_str() {
                     sinks.debugger.lock().await.forget_frame_target(target_id);
                     sinks.routes.lock().await.frames.remove(target_id);
+                    sinks.init_script.lock().await.ids.remove(target_id);
                     let mut network = sinks.network.lock().await;
                     network.close_ws_connections_in(target_id, FRAME_GONE);
                 }
@@ -325,6 +339,8 @@ async fn watch_frame(session: &Tab, target_id: &str, sinks: FrameSinks) -> Liste
         let _ = frame.send_raw_command(method, params).await;
     }
     drop(emulation);
+    let init_script = crate::handler::cdp_domains::page::init_script::watch_frame;
+    init_script(&sinks.init_script, target_id, &target).await;
     let routes = crate::handler::cdp_domains::fetch::mock_route::watch_frame;
     routes(&sinks.routes, target_id, target).await;
     listeners.push(start_frame_watcher(&frame, sinks));
@@ -1036,6 +1052,44 @@ mod tests {
             breakpoint.natives[1],
             (Some(frame.clone()), "B1".to_string())
         );
+    }
+
+    /// #382: a frame of another origin runs the tab's init script, added in
+    /// its session before it runs; its id goes with the frame. Without one,
+    /// nothing is added.
+    #[tokio::test]
+    async fn frames_run_the_init_script_from_their_first_document() {
+        let add = "Page.addScriptToEvaluateOnNewDocument";
+        // Given a tab with an init script
+        let watched = watched_tab().await;
+        let mock = watched.mock;
+        mock.respond_with(add, |_| json!({"identifier": "S1"}));
+        let script = &watched.sinks.init_script;
+        script.lock().await.source = Some("window.a = 1".into());
+        // When an iframe attaches and is released
+        attach(&watched, "AUTO-F", "iframe");
+        let release = "Runtime.runIfWaitingForDebugger";
+        eventually(|| !mock.commands_named(release).is_empty()).await;
+        // Then the script was added there before
+        let frame = frame_session(&watched).await;
+        let order = mock.commands().into_iter();
+        let order = order.filter(|c| c.method == add || c.method == release);
+        let order: Vec<_> = order.map(|c| (c.method, c.session_id)).collect();
+        assert_eq!(order[0], (add.to_string(), Some(frame)));
+        assert_eq!(order[1].0, release);
+        assert_eq!(script.lock().await.ids["T-iframe"], "S1");
+        // When the frame goes, Then so does its script's id
+        let gone = json!({"sessionId": "AUTO-F", "targetId": "T-iframe"});
+        let tab = Some(watched.tab.session_id());
+        mock.emit("Target.detachedFromTarget", gone, tab);
+        let forgotten = || script.try_lock().is_ok_and(|s| s.ids.is_empty());
+        eventually(forgotten).await;
+        // When the tab has none, Then a frame gets none
+        script.lock().await.source = None;
+        mock.clear_commands();
+        attach(&watched, "AUTO-F", "iframe");
+        eventually(|| !mock.commands_named(release).is_empty()).await;
+        assert!(mock.commands_named(add).is_empty());
     }
 
     /// ISSUE-36: a detached frame leaves its tab's debugger.

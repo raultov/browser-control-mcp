@@ -1,18 +1,19 @@
 //! `mock_route`, `list_routes` and `remove_route`: the shared arguments and
 //! replies, and the Chrome implementation (`Fetch` domain: a paused request
 //! is fulfilled from the tab's routes, failed as a route asks (#212), or
-//! continued; failed when Chrome refuses the route's response). A frame of another origin pauses its
+//! continued; failed when Chrome refuses the route's response, or its file
+//! cannot be read). A frame of another origin pauses its
 //! requests in its own session, so `Fetch` is enabled there too, and each
 //! session has its own answering task (#199).
 
 use crate::handler::McpHandler;
 use crate::handler::cdp_domains::cdp_target::CdpTarget;
 use crate::handler::cdp_domains::event_pump::{Answering, ListenerHandles, error_kind};
+use crate::handler::cdp_domains::input::upload_file::InputFile;
 use crate::handler::routes::{
-    AbortReason, MAX_BODY, MockResponse, ResourceType, RouteAction, RouteMatch, RouteState,
-    reason_phrase,
+    AbortReason, MAX_BODY, MAX_BODY_FILE, MockBody, MockResponse, ResourceType, RouteAction,
+    RouteMatch, RouteState, reason_phrase,
 };
-use base64::Engine;
 use cdp_browser_lite::NoParams;
 use rust_mcp_sdk::{
     macros,
@@ -25,7 +26,7 @@ use tokio_stream::StreamExt;
 
 #[macros::mcp_tool(
     name = "mock_route",
-    description = "Answers the tab's requests whose URL matches the 'url_pattern' glob (* any characters, ? one, \\ escapes) with a mocked response instead of the network, or with 'abort' fails them with a network error (fetch() rejects; get_network_logs says failed); the latest matching route wins, until remove_route or the tab closes. A response the browser refuses fails the request (list_routes shows the browser's error). Returns the route id. On Chrome it cannot run while enable_proxy_auth is active; Firefox cannot choose 'error_reason' (only 'failed').",
+    description = "Answers the tab's requests whose URL matches the 'url_pattern' glob (* any characters, ? one, \\ escapes) with a mocked response instead of the network, or with 'abort' fails them with a network error (fetch() rejects; get_network_logs says failed); the latest matching route wins, until remove_route or the tab closes. A response the browser refuses, or whose body_file cannot be read, fails the request (list_routes shows why). Returns the route id. On Chrome it cannot run while enable_proxy_auth is active; Firefox cannot choose 'error_reason' (only 'failed').",
     destructive_hint = false
 )]
 #[derive(Debug, ::serde::Deserialize, ::serde::Serialize, macros::JsonSchema)]
@@ -40,6 +41,9 @@ pub struct MockRouteTool {
     pub status: Option<u16>,
     /// Response body as text, at most 1 MB. Default: empty.
     pub body: Option<String>,
+    /// Instead of 'body': absolute path of a file under the upload roots
+    /// (any bytes, at most 10 MB), read again for each request.
+    pub body_file: Option<String>,
     /// Content-Type header, e.g. 'application/json'.
     pub content_type: Option<String>,
     /// Other response headers, in order.
@@ -65,7 +69,7 @@ pub struct Header {
 
 #[macros::mcp_tool(
     name = "list_routes",
-    description = "Lists the tab's mocked routes: {routes: [{route_id, url_pattern, status (or error, for a route that aborts), hits, errors?, last_error?}]}, oldest first; hits counts the requests each matched; errors (how many of them failed because the browser refused the route's response) and last_error appear once that happened.",
+    description = "Lists the tab's mocked routes: {routes: [{route_id, url_pattern, status (or error, for a route that aborts), body_file?, hits, errors?, last_error?}]}, oldest first; hits counts the requests each matched; errors (how many of them failed because the browser refused the route's response, or its body_file could not be read) and last_error appear once that happened.",
     read_only_hint = true
 )]
 #[derive(Debug, ::serde::Deserialize, ::serde::Serialize, macros::JsonSchema)]
@@ -92,42 +96,56 @@ pub struct RemoveRouteTool {
 }
 
 impl MockRouteTool {
-    /// The checked route (before any browser work): a response, or a
-    /// failure with `abort`, which takes no response's arguments.
-    pub(crate) fn action(&self) -> Result<RouteAction, CallToolError> {
+    /// The checked route (before any browser work): a response, whose
+    /// `body_file` is under the upload `roots`, or a failure with `abort`,
+    /// which takes no response's arguments.
+    pub(crate) fn action(
+        &self,
+        roots: &[std::path::PathBuf],
+    ) -> Result<RouteAction, CallToolError> {
         let fail = |message: String| Err(CallToolError::from_message(message));
         if self.url_pattern.is_empty() {
             return fail("'url_pattern' is empty: use '*' to match every request".into());
         }
         let responds = self.status.is_some()
             || self.body.is_some()
+            || self.body_file.is_some()
             || self.content_type.is_some()
             || self.headers.is_some();
         match (self.abort == Some(true), self.error_reason) {
             (true, _) if responds => fail(
-                "'abort' fails the requests: it takes no 'status', 'body', 'content_type' or 'headers'"
+                "'abort' fails the requests: it takes no 'status', 'body', 'body_file', 'content_type' or 'headers'"
                     .into(),
             ),
             (true, reason) => Ok(RouteAction::Abort(reason.unwrap_or_default())),
             (false, Some(_)) => fail("'error_reason' needs 'abort': true".into()),
-            (false, None) => self.response().map(RouteAction::Respond),
+            (false, None) => self.response(roots).map(RouteAction::Respond),
+        }
+    }
+
+    /// The checked body.
+    fn body(&self, roots: &[std::path::PathBuf]) -> Result<MockBody, String> {
+        match (self.body.as_deref(), self.body_file.as_deref()) {
+            (Some(_), Some(_)) => Err("pass either 'body' or 'body_file', not both".into()),
+            (Some(text), None) if text.len() > MAX_BODY => Err(format!(
+                "'body' has {} bytes; at most {MAX_BODY} (a larger one goes in a 'body_file')",
+                text.len()
+            )),
+            (text, None) => Ok(text.unwrap_or_default().into()),
+            (None, Some(path)) => {
+                InputFile::checked(path, roots, MAX_BODY_FILE).map(MockBody::File)
+            }
         }
     }
 
     /// The checked response.
-    fn response(&self) -> Result<MockResponse, CallToolError> {
+    fn response(&self, roots: &[std::path::PathBuf]) -> Result<MockResponse, CallToolError> {
         let fail = |message: String| Err(CallToolError::from_message(message));
         let status = self.status.unwrap_or(200);
         if !(100..=599).contains(&status) {
             return fail(format!("'status' must be 100 to 599, got {status}"));
         }
-        let body = self.body.clone().unwrap_or_default();
-        if body.len() > MAX_BODY {
-            return fail(format!(
-                "'body' has {} bytes; at most {MAX_BODY}",
-                body.len()
-            ));
-        }
+        let body = self.body(roots).map_err(CallToolError::from_message)?;
         let content_type = self.content_type.iter().map(|ct| ("Content-Type", ct));
         let others = self.headers.iter().flatten().filter(|header| {
             self.content_type.is_none() || !header.name.eq_ignore_ascii_case("content-type")
@@ -167,9 +185,9 @@ impl MockRouteTool {
         let (first, mut body) = match action {
             RouteAction::Respond(response) => (
                 format!(
-                    "Route {id} added: requests matching '{pattern}' get {} with {} bytes, without reaching the network.",
+                    "Route {id} added: requests matching '{pattern}' get {} with {}",
                     response.status,
-                    response.body.len()
+                    with_body(response)
                 ),
                 json!({"route_id": id, "url_pattern": self.url_pattern, "status": response.status}),
             ),
@@ -183,7 +201,31 @@ impl MockRouteTool {
         if let Some(kind) = self.resource_type {
             body["resource_type"] = json!(kind.name());
         }
+        if let Some(path) = &self.body_file {
+            body["body_file"] = json!(path);
+        }
         text(&first, &body)
+    }
+}
+
+/// What `mock_route`'s reply says of the body of `response`; of a file,
+/// also that it has no type when none was given: it is not guessed from
+/// the file's name.
+fn with_body(response: &MockResponse) -> String {
+    match &response.body {
+        MockBody::Text(text) => {
+            format!("{} bytes, without reaching the network.", text.len())
+        }
+        MockBody::File(file) => {
+            let untyped = match response.has_content_type() {
+                true => "",
+                false => " It has no Content-Type, as no 'content_type' was given.",
+            };
+            format!(
+                "the file '{}' ({} bytes now), read again for each request, without reaching the network.{untyped}",
+                file.path, file.size
+            )
+        }
     }
 }
 
@@ -215,7 +257,7 @@ impl MockRouteTool {
         handler: &McpHandler,
     ) -> Result<CallToolResult, CallToolError> {
         let args: MockRouteTool = crate::handler::parse_args(params)?;
-        let action = args.action()?;
+        let action = args.action(&handler.upload_roots)?;
         let session = handler.session(args.instance_id.clone()).await?;
         if session.proxy_auth_running().await {
             return Err(CallToolError::from_message(PROXY_AUTH_ACTIVE));
@@ -476,8 +518,9 @@ async fn answer_requests(
 
 /// Answers a request Chrome `paused`: fulfilled from the latest matching
 /// route, failed as it asks (#212), or continued. A response Chrome
-/// refuses fails the request instead of leaving it paused (#194), and the
-/// route keeps Chrome's error for `list_routes` (never for the log).
+/// refuses fails the request instead of leaving it paused (#194), as one
+/// whose file cannot be read does (#382), and the route keeps the error for
+/// `list_routes` (never for the log).
 async fn answer(target: &CdpTarget, routes: &Mutex<RouteState>, paused: &Paused) {
     let request = paused.request.as_str();
     let kind = paused.resource_type.as_deref();
@@ -493,21 +536,37 @@ async fn answer(target: &CdpTarget, routes: &Mutex<RouteState>, paused: &Paused)
         }
         Some((route, RouteAction::Respond(response))) => (route, response),
     };
-    let fulfilled = target.send_raw_command("Fetch.fulfillRequest", fulfill(request, &response));
-    let Err(error) = fulfilled.await else {
+    let Err(said) = fulfilled(target, request, &response).await else {
         return;
     };
-    tracing::warn!(
-        error = error_kind(&error),
-        "Chrome refused a mocked response"
-    );
-    let said = match &error {
-        cdp_browser_lite::CdpError::ProtocolError { message, .. } => message.as_str(),
-        other => error_kind(other),
-    };
-    routes.lock().await.note_error(&route, said);
+    routes.lock().await.note_error(&route, &said);
     let failed = json!({"requestId": request, "errorReason": "Failed"});
     let _ = target.send_raw_command("Fetch.failRequest", failed).await;
+}
+
+/// Has Chrome answer the paused `request` with `response`; or why it did
+/// not: its file cannot be read, or Chrome refused it.
+async fn fulfilled(
+    target: &CdpTarget,
+    request: &str,
+    response: &MockResponse,
+) -> Result<(), String> {
+    let _turn = response.body.turn().await;
+    let body = response.body.base64().await.inspect_err(|_| {
+        tracing::warn!("a mocked response's file cannot be read");
+    })?;
+    let params = fulfill(request, response, &body);
+    let answered = target.send_raw_command("Fetch.fulfillRequest", params);
+    answered.await.map(drop).map_err(|error| {
+        tracing::warn!(
+            error = error_kind(&error),
+            "Chrome refused a mocked response"
+        );
+        match error {
+            cdp_browser_lite::CdpError::ProtocolError { message, .. } => message,
+            other => error_kind(&other).to_string(),
+        }
+    })
 }
 
 /// Lets a paused request go on or fails it (`method`); a refusal is only
@@ -544,15 +603,14 @@ struct Paused {
     resource_type: Option<String>,
 }
 
-/// `Fetch.fulfillRequest`'s params for `response` (the body in base64),
-/// with the status's reason phrase, which Chrome needs.
-fn fulfill(request: &str, response: &MockResponse) -> Value {
+/// `Fetch.fulfillRequest`'s params for `response`, whose `body` is given in
+/// base64, with the status's reason phrase, which Chrome needs.
+fn fulfill(request: &str, response: &MockResponse, body: &str) -> Value {
     let headers: Vec<Value> = response
         .headers
         .iter()
         .map(|(name, value)| json!({"name": name, "value": value}))
         .collect();
-    let body = base64::engine::general_purpose::STANDARD.encode(&response.body);
     json!({"requestId": request, "responseCode": response.status,
            "responsePhrase": reason_phrase(response.status),
            "responseHeaders": headers, "body": body})
@@ -577,7 +635,7 @@ mod tests {
         let typed = typed.unwrap();
         assert_eq!(typed.matching().resource_type, Some(ResourceType::Xhr));
         // When its reply is built, Then it names the kind
-        let action = typed.action().unwrap();
+        let action = typed.action(&[]).unwrap();
         let text = reply_text(&typed.reply("route-1", &action, "net::ERR_FAILED"));
         assert!(
             text.starts_with(
@@ -609,7 +667,7 @@ mod tests {
     #[test]
     fn arguments_are_checked() {
         let tool = |args: Value| -> MockRouteTool { serde_json::from_value(args).unwrap() };
-        let fails = |args: Value| tool(args).action().unwrap_err().to_string();
+        let fails = |args: Value| tool(args).action(&[]).unwrap_err().to_string();
         assert!(fails(json!({"url_pattern": ""})).contains("'*'"));
         assert!(fails(json!({"url_pattern": "*", "status": 99})).contains("100 to 599"));
         let huge = "x".repeat(MAX_BODY + 1);
@@ -621,7 +679,7 @@ mod tests {
             json!({"url_pattern": "*", "content_type": "application/json",
             "headers": [{"name": "content-type", "value": "text/html"}, {"name": "X-Mock", "value": "1"}]}),
         )
-        .action()
+        .action(&[])
         .unwrap();
         assert_eq!(
             response,
@@ -631,11 +689,11 @@ mod tests {
                     ("Content-Type".into(), "application/json".into()),
                     ("X-Mock".into(), "1".into())
                 ],
-                body: String::new(),
+                body: "".into(),
             })
         );
         // #212: 'abort' fails the requests, with no response's arguments
-        let abort = |args: Value| tool(args).action();
+        let abort = |args: Value| tool(args).action(&[]);
         assert_eq!(
             abort(json!({"url_pattern": "*", "abort": true})).unwrap(),
             RouteAction::Abort(AbortReason::Failed)
@@ -657,6 +715,170 @@ mod tests {
             fails(json!({"url_pattern": "*", "abort": false, "error_reason": "failed"}))
                 .contains("needs 'abort': true")
         );
+    }
+
+    /// #382: `body_file` is checked before any browser work, as the other
+    /// files are: under the upload roots, not with `body` nor `abort`; the
+    /// reply says what file answers, and that no type was given for it (it
+    /// is not guessed from the file's name).
+    #[test]
+    fn a_body_file_is_checked_and_named() {
+        // Given a page under an upload root, and a file outside it
+        let root = tempfile::tempdir().unwrap();
+        let page = root.path().join("page.html");
+        std::fs::write(&page, "<p>x").unwrap();
+        let page = page.to_string_lossy().to_string();
+        let roots = [root.path().to_path_buf()];
+        let route = |args: Value| {
+            let mut all = json!({"url_pattern": "*"});
+            all.as_object_mut()
+                .unwrap()
+                .extend(args.as_object().unwrap().clone());
+            let tool: MockRouteTool = serde_json::from_value(all).unwrap();
+            let action = tool.action(&roots).map_err(|e| e.to_string())?;
+            Ok::<_, String>(reply_text(&tool.reply("route-1", &action, "")))
+        };
+        // When a route answers with it, Then the reply says so
+        let typed = route(json!({"body_file": page, "content_type": "text/html"})).unwrap();
+        assert_eq!(
+            typed.lines().next().unwrap(),
+            format!(
+                "Route route-1 added: requests matching '*' get 200 with the file '{page}' (4 bytes now), read again for each request, without reaching the network."
+            )
+        );
+        assert!(typed.contains("\"body_file\": "), "{typed}");
+        // And that it has no type, unless a header gives one
+        let untyped = "It has no Content-Type, as no 'content_type' was given.";
+        assert!(route(json!({"body_file": page})).unwrap().contains(untyped));
+        let headers = json!([{"name": "content-type", "value": "text/html"}]);
+        let by_header = route(json!({"body_file": page, "headers": headers})).unwrap();
+        assert!(!by_header.contains(untyped), "{by_header}");
+        // And what cannot be is refused
+        let outside = format!("{}/Cargo.toml", env!("CARGO_MANIFEST_DIR"));
+        for (args, says) in [
+            (json!({"body_file": page, "body": "x"}), "not both"),
+            (json!({"body_file": page, "abort": true}), "'body_file'"),
+            (json!({"body_file": outside}), "is outside the upload roots"),
+            (json!({"body_file": "page.html"}), "not an absolute path"),
+            (
+                json!({"body_file": format!("{page}.gone")}),
+                "does not exist",
+            ),
+        ] {
+            let refused = route(args).unwrap_err();
+            assert!(refused.contains(says), "{refused}");
+        }
+    }
+
+    /// #382 (Chrome): a paused request gets the file's bytes as they are
+    /// then, any bytes; one that cannot be read any more fails the request,
+    /// and list_routes says why.
+    #[tokio::test]
+    async fn chrome_answers_with_the_file_as_it_is_at_each_request() {
+        let _alone = crate::handler::routes::TURNS_TESTED.lock().await;
+        // Given a route that answers with a binary file
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("font.woff2");
+        std::fs::write(&file, [0u8, 0xff, 0x80]).unwrap();
+        let mock = spawn_recording_mock().await;
+        let mut handler = mock_handler(mock.http_port);
+        handler.upload_roots = vec![root.path().to_path_buf()];
+        let args = json!({"url_pattern": "*", "body_file": file});
+        MockRouteTool::handle(call("mock_route", args), &handler)
+            .await
+            .unwrap();
+        let pause = |id: &str| {
+            let paused =
+                json!({"requestId": id, "request": {"url": "http://a/f", "method": "GET"}});
+            mock.emit("Fetch.requestPaused", paused, None);
+        };
+        // When it is requested, edited and requested again, then deleted
+        pause("R1");
+        until_sent(mock, "Fetch.fulfillRequest").await;
+        std::fs::write(&file, "new").unwrap();
+        pause("R2");
+        for _ in 0..100 {
+            if mock.commands_named("Fetch.fulfillRequest").len() == 2 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        std::fs::remove_file(&file).unwrap();
+        pause("R3");
+        until_sent(mock, "Fetch.failRequest").await;
+        // Then each got what the file held
+        let bodies: Vec<Value> = mock
+            .commands_named("Fetch.fulfillRequest")
+            .iter()
+            .map(|c| c.params["body"].clone())
+            .collect();
+        assert_eq!(bodies, ["AP+A", "bmV3"]);
+        // And the last failed, saying why
+        let failed = &mock.commands_named("Fetch.failRequest")[0].params;
+        assert_eq!(*failed, json!({"requestId": "R3", "errorReason": "Failed"}));
+        let listed = ListRoutesTool::handle(call("list_routes", json!({})), &handler).await;
+        let text = reply_text(&listed.unwrap());
+        let listed: Value = serde_json::from_str(text.split_once('\n').unwrap().1).unwrap();
+        let route = &listed["routes"][0];
+        assert_eq!(route["body_file"], json!(file));
+        assert_eq!((&route["hits"], &route["errors"]), (&json!(3), &json!(1)));
+        assert_eq!(route["last_error"], "the file does not exist");
+    }
+
+    /// #382 (Chrome): a route answers with a few files at a time, as each
+    /// is in memory until Chrome has it; a text waits for no file.
+    #[tokio::test]
+    async fn chrome_gets_a_few_files_at_a_time() {
+        use crate::handler::routes::{FILE_ANSWERS, MAX_FILE_ANSWERS, TURNS_TESTED};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let _alone = TURNS_TESTED.lock().await;
+        // Given a route with a file and one with a text
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("big.bin");
+        std::fs::write(&file, "x").unwrap();
+        let mock = spawn_recording_mock().await;
+        let held = std::sync::Arc::new(AtomicBool::new(false));
+        let noted = held.clone();
+        mock.respond_with("Fetch.fulfillRequest", move |params| {
+            let free = FILE_ANSWERS.available_permits() == MAX_FILE_ANSWERS as usize;
+            if params["requestId"] == "R1" {
+                noted.store(!free, Ordering::SeqCst);
+            }
+            json!({})
+        });
+        let mut handler = mock_handler(mock.http_port);
+        handler.upload_roots = vec![root.path().to_path_buf()];
+        for args in [
+            json!({"url_pattern": "*/file", "body_file": file}),
+            json!({"url_pattern": "*/text", "body": "x"}),
+        ] {
+            let added = MockRouteTool::handle(call("mock_route", args), &handler).await;
+            added.unwrap();
+        }
+        // When both are requested while other files have every turn
+        let others = FILE_ANSWERS.acquire_many(MAX_FILE_ANSWERS).await.unwrap();
+        for (id, url) in [("R1", "http://a/file"), ("R2", "http://a/text")] {
+            let paused = json!({"requestId": id, "request": {"url": url, "method": "GET"}});
+            mock.emit("Fetch.requestPaused", paused, None);
+        }
+        until_sent(mock, "Fetch.fulfillRequest").await;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        // Then the text is answered, and the file once there is one free
+        let answered = || -> Vec<Value> {
+            let answers = mock.commands_named("Fetch.fulfillRequest").into_iter();
+            answers.map(|c| c.params["requestId"].clone()).collect()
+        };
+        assert_eq!(answered(), ["R2"]);
+        drop(others);
+        for _ in 0..100 {
+            if answered().len() == 2 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(answered(), ["R2", "R1"]);
+        // And it kept its turn until Chrome answered
+        assert!(held.load(Ordering::SeqCst));
     }
 
     /// NET-05 (Chrome): a route makes Chrome pause the requests it
@@ -909,7 +1131,7 @@ mod tests {
         let respond = RouteAction::Respond(MockResponse {
             status: 200,
             headers: Vec::new(),
-            body: "m".to_string(),
+            body: "m".into(),
         });
         add_route(&tab, &state, "*/api/*".into(), respond)
             .await

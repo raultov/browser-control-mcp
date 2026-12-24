@@ -89,6 +89,8 @@ pub(crate) struct FirefoxTab {
     /// What `emulate` set so far, for its replies; held while a call sets
     /// more, so that calls sent at once add up.
     pub(crate) emulation: Arc<Mutex<crate::handler::cdp_domains::page::emulate::Emulation>>,
+    /// The script `navigate` or `reload` set for its new documents.
+    pub(crate) init_script: Arc<Mutex<crate::handler::init_script::InitScript>>,
 }
 
 /// Most origins [`GeolocationGrants`] remembers; one past it is granted
@@ -247,6 +249,7 @@ impl FirefoxTabs {
             routes: Default::default(),
             geolocation: Default::default(),
             emulation: Default::default(),
+            init_script: Default::default(),
         };
         self.tabs.insert(id.clone(), entry);
         if self.active.is_none() {

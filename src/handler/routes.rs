@@ -3,11 +3,14 @@
 //! pauses (`Fetch`) from it, Firefox the ones its intercept blocks
 //! (`network.addIntercept`). Every request the browser holds for a route is
 //! answered: with the route's response, failed as the route asks (#212),
-//! let through, or failed when the browser refuses the response (#194),
-//! whose error the route then keeps.
+//! let through, or failed when the browser refuses the response (#194) or
+//! its file cannot be read (#382), whose error the route then keeps.
 
 use crate::handler::cdp_domains::event_pump::ListenerHandles;
+use crate::handler::cdp_domains::input::upload_file::InputFile;
+use base64::Engine;
 use serde_json::{Value, json};
+use tokio::sync::{Semaphore, SemaphorePermit};
 
 /// Most routes one tab keeps.
 pub(crate) const MAX_ROUTES: usize = 50;
@@ -21,6 +24,26 @@ pub(crate) const MAX_RETIRED: usize = 8;
 /// Largest mocked body, in bytes: a route is held in memory for the tab's life.
 pub(crate) const MAX_BODY: usize = 1_000_000;
 
+/// Largest file a route answers with, in bytes. It crosses the connection
+/// in base64, in one message: 10 MB took 0.1 s on Chrome 158 and 0.2 s on
+/// Firefox 162, and Chrome closes the connection on one of 100 MB (a file
+/// of 75).
+pub(crate) const MAX_BODY_FILE: u64 = 10_000_000;
+
+/// Most files given to the browsers at once: until its browser has it, each
+/// takes up to four times its size in memory (its bytes, in base64, in the
+/// message). A page that asked for a file of 10 MB 40 times at once had the
+/// server take 1.2 GB on Chrome and 1.8 GB on Firefox.
+pub(crate) const MAX_FILE_ANSWERS: u32 = 4;
+
+/// The turns of the files being given to the browsers, of every tab.
+pub(crate) static FILE_ANSWERS: Semaphore = Semaphore::const_new(MAX_FILE_ANSWERS as usize);
+
+/// Held by each test whose routes answer with files: at once, one's turns
+/// would hide that another's answer holds none.
+#[cfg(test)]
+pub(crate) static TURNS_TESTED: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// The response a route answers with.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct MockResponse {
@@ -28,8 +51,58 @@ pub(crate) struct MockResponse {
     pub(crate) status: u16,
     /// Response headers, in order.
     pub(crate) headers: Vec<(String, String)>,
-    /// Response body (text).
-    pub(crate) body: String,
+    /// Response body.
+    pub(crate) body: MockBody,
+}
+
+impl MockResponse {
+    /// Whether it says what its body is.
+    pub(crate) fn has_content_type(&self) -> bool {
+        let mut names = self.headers.iter().map(|(name, _)| name);
+        names.any(|name| name.eq_ignore_ascii_case("content-type"))
+    }
+}
+
+/// What a route's response has as its body.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum MockBody {
+    /// The text the call gave.
+    Text(String),
+    /// A file, read for each request (#382): an edit of it is served from
+    /// the next one on, and the route holds no bytes.
+    File(InputFile),
+}
+
+impl From<&str> for MockBody {
+    fn from(text: &str) -> Self {
+        Self::Text(text.to_string())
+    }
+}
+
+impl MockBody {
+    /// A file's turn to be given to a browser, among [`MAX_FILE_ANSWERS`]:
+    /// taken before it is read, and held until the browser has it. A text
+    /// needs none.
+    pub(crate) async fn turn(&self) -> Option<SemaphorePermit<'static>> {
+        match self {
+            Self::Text(_) => None,
+            Self::File(_) => FILE_ANSWERS.acquire().await.ok(),
+        }
+    }
+
+    /// Its bytes now, in base64 (as both protocols take any bytes); or why
+    /// the file cannot be read, without its path: the route lists it
+    /// (`body_file`), and a long one would leave no room for the reason.
+    pub(crate) async fn base64(&self) -> Result<String, String> {
+        let encode = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+        match self {
+            Self::Text(text) => Ok(encode(text.as_bytes())),
+            Self::File(file) => match file.read().await {
+                Ok(bytes) => Ok(encode(&bytes)),
+                Err(why) => Err(why.replacen(&format!("'{}'", file.path), "the file", 1)),
+            },
+        }
+    }
 }
 
 /// Why a route fails the requests it matches (`mock_route` with `abort`),
@@ -175,9 +248,10 @@ struct Route {
     matching: RouteMatch,
     action: RouteAction,
     hits: u64,
-    /// Requests failed because the browser refused the route's response.
+    /// Requests failed because the browser refused the route's response, or
+    /// its file could not be read.
     errors: u64,
-    /// The browser's error for the last of them, cut.
+    /// The error for the last of them (the browser's, or the file's), cut.
     last_error: Option<String>,
 }
 
@@ -286,8 +360,9 @@ impl RouteState {
     }
 
     /// Notes that the browser refused route `id`'s response with `error`
-    /// (its own words, cut): `list_routes` shows it, since the request then
-    /// fails. A route removed meanwhile is left alone.
+    /// (its own words, cut), or that its file could not be read:
+    /// `list_routes` shows it, since the request then fails. A route removed
+    /// meanwhile is left alone.
     pub(crate) fn note_error(&mut self, id: &str, error: &str) {
         if let Some(route) = self.routes.iter_mut().find(|r| r.id == id) {
             route.errors += 1;
@@ -309,9 +384,10 @@ impl RouteState {
     }
 
     /// `{routes: [{route_id, url_pattern, resource_type?, status (or
-    /// error), hits, errors?, last_error?}]}`, oldest first; `error` names
-    /// how a route that aborts fails its requests; `errors` and
-    /// `last_error` once the browser refused a route's response.
+    /// error), body_file?, hits, errors?, last_error?}]}`, oldest first;
+    /// `error` names how a route that aborts fails its requests; `errors`
+    /// and `last_error` once the browser refused a route's response, or its
+    /// file could not be read.
     pub(crate) fn to_json(&self) -> Value {
         let routes: Vec<Value> = self
             .routes
@@ -322,7 +398,12 @@ impl RouteState {
                     route["resource_type"] = json!(kind.name());
                 }
                 match &r.action {
-                    RouteAction::Respond(response) => route["status"] = json!(response.status),
+                    RouteAction::Respond(response) => {
+                        route["status"] = json!(response.status);
+                        if let MockBody::File(file) = &response.body {
+                            route["body_file"] = json!(file.path);
+                        }
+                    }
                     RouteAction::Abort(reason) => route["error"] = json!(reason.name()),
                 }
                 route["hits"] = json!(r.hits);

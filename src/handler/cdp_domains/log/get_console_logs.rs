@@ -26,7 +26,7 @@ pub struct GetConsoleLogsTool {
     #[serde(default)]
     pub limit: Option<u32>,
 
-    /// Every field (source, timestamp...) as JSON. Default: false (one line each).
+    /// Every field (source, timestamp...) as JSON. Default: false.
     #[serde(default)]
     pub include_details: Option<bool>,
 }

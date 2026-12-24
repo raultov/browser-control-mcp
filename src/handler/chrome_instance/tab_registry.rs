@@ -21,6 +21,7 @@ pub(crate) struct TabDomainStates {
     pub(crate) dialog: Arc<Mutex<DialogState>>,
     pub(crate) routes: Arc<Mutex<crate::handler::routes::RouteState>>,
     pub(crate) emulation: Arc<Mutex<crate::handler::cdp_domains::page::emulate::Emulation>>,
+    pub(crate) init_script: Arc<Mutex<crate::handler::init_script::InitScript>>,
 }
 
 pub(crate) struct TabEntry {
@@ -37,6 +38,8 @@ pub(crate) struct TabEntry {
     pub(crate) route_state: Arc<Mutex<crate::handler::routes::RouteState>>,
     /// What `emulate` set on the tab so far.
     pub(crate) emulation_state: Arc<Mutex<crate::handler::cdp_domains::page::emulate::Emulation>>,
+    /// The script `navigate` or `reload` set for the tab's new documents.
+    pub(crate) init_script_state: Arc<Mutex<crate::handler::init_script::InitScript>>,
     /// The virtual authenticator `virtual_authenticator` added (#349),
     /// forgotten with the tab.
     pub(crate) webauthn_state: Arc<Mutex<crate::handler::cdp_domains::webauthn::WebauthnState>>,
@@ -47,6 +50,29 @@ pub(crate) struct TabEntry {
 }
 
 impl TabEntry {
+    /// The entry of a new tab, its other states those of a tab nothing was
+    /// done to yet.
+    fn new(tab: Tab, info: NewTab, network: NetworkState, webmcp: WebmcpState) -> Self {
+        Self {
+            tab,
+            label: info.label,
+            url: info.url,
+            debugger_state: Default::default(),
+            network_state: Arc::new(Mutex::new(network)),
+            log_state: Default::default(),
+            tracing_state: Default::default(),
+            custom_state: Default::default(),
+            webmcp_state: Arc::new(Mutex::new(webmcp)),
+            dialog_state: Default::default(),
+            route_state: Default::default(),
+            emulation_state: Default::default(),
+            init_script_state: Default::default(),
+            webauthn_state: Default::default(),
+            listeners: None,
+            enabled: Default::default(),
+        }
+    }
+
     pub(crate) fn domain_states(&self) -> TabDomainStates {
         TabDomainStates {
             debugger: self.debugger_state.clone(),
@@ -57,6 +83,7 @@ impl TabEntry {
             dialog: self.dialog_state.clone(),
             routes: self.route_state.clone(),
             emulation: self.emulation_state.clone(),
+            init_script: self.init_script_state.clone(),
         }
     }
 }
@@ -261,23 +288,7 @@ impl TabRegistry {
             loaded_before_connection: web && self.was_open(tab.target_id()),
             ..NetworkState::default()
         };
-        let entry = TabEntry {
-            tab,
-            label,
-            url,
-            debugger_state: Arc::new(Mutex::new(DebuggerState::default())),
-            network_state: Arc::new(Mutex::new(network)),
-            log_state: Arc::new(Mutex::new(LogState::default())),
-            tracing_state: Arc::new(Mutex::new(TracingState::default())),
-            custom_state: Arc::new(Mutex::new(CustomState::default())),
-            webmcp_state: Arc::new(Mutex::new(webmcp_st)),
-            dialog_state: Default::default(),
-            route_state: Default::default(),
-            emulation_state: Default::default(),
-            webauthn_state: Default::default(),
-            listeners: None,
-            enabled: Default::default(),
-        };
+        let entry = TabEntry::new(tab, NewTab { label, url }, network, webmcp_st);
 
         self.tabs.insert(tab_id.clone(), entry);
         if self.active_tab_id.is_none() {

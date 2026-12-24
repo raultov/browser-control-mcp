@@ -11,6 +11,7 @@ pub(crate) mod downloads;
 pub(crate) mod evaluation;
 pub(crate) mod frames;
 pub(crate) mod idle;
+pub(crate) mod init_script;
 pub(crate) mod insights;
 pub(crate) mod interruption;
 pub(crate) mod issues;
@@ -1578,6 +1579,8 @@ pub(crate) struct BrowserSession {
     pub(crate) route_state: Arc<Mutex<routes::RouteState>>,
     /// What `emulate` set on the session-level page so far.
     pub(crate) emulation_state: Arc<Mutex<cdp_domains::page::emulate::Emulation>>,
+    /// The session-level page's init script.
+    pub(crate) init_script_state: Arc<Mutex<init_script::InitScript>>,
     /// The session-level page's virtual authenticator (none: the tool
     /// needs a tab).
     pub(crate) webauthn_state: Arc<Mutex<cdp_domains::webauthn::WebauthnState>>,
@@ -1669,6 +1672,7 @@ impl BrowserSession {
             dialog_state: Default::default(),
             route_state: Default::default(),
             emulation_state: Default::default(),
+            init_script_state: Default::default(),
             webauthn_state: Default::default(),
             chrome_manager,
             tabs: Arc::new(std::sync::RwLock::new(tabs)),
@@ -1709,6 +1713,7 @@ impl BrowserSession {
             .store(false, std::sync::atomic::Ordering::SeqCst);
         self.proxy_auth_tasks.lock().await.clear();
         *self.route_state.lock().await = Default::default();
+        *self.init_script_state.lock().await = Default::default();
         cdp_domains::custom::clear_custom_listeners(&self.custom_state).await;
         crate::util::sync::write(&self.tabs).clear();
         // A relaunched browser may have another profile (#77).
@@ -2157,6 +2162,7 @@ impl BrowserSession {
     state_accessor!(dialog_state, dialogs::DialogState);
     state_accessor!(route_state, routes::RouteState);
     state_accessor!(emulation_state, cdp_domains::page::emulate::Emulation);
+    state_accessor!(init_script_state, init_script::InitScript);
     state_accessor!(webauthn_state, cdp_domains::webauthn::WebauthnState);
 
     /// Whether an `enable_proxy_auth` handler still runs: it owns Chrome's
@@ -2653,7 +2659,7 @@ mod tests {
     /// The most bytes the default tool list may take as `tools/list`
     /// answers it (compact JSON). Lowered with every change that shortens
     /// it, never raised: the curve is in `docs/specs/13-roadmap.md`.
-    const DEFAULT_TOOL_LIST_BUDGET: usize = 19_593;
+    const DEFAULT_TOOL_LIST_BUDGET: usize = 19_558;
 
     /// CTX-01: the default tool list fits its budget.
     #[test]

@@ -11,6 +11,7 @@ pub(crate) mod emulation;
 pub(crate) mod frame_value;
 pub(crate) mod frames;
 pub(crate) mod grip;
+pub(crate) mod init_script;
 pub(crate) mod inline_sources;
 pub(crate) mod launch;
 pub(crate) mod lighthouse;

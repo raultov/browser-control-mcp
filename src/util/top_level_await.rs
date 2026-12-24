@@ -191,9 +191,49 @@ struct Parsed {
     prologue: usize,
 }
 
-/// The parse of `code`, in a thread whose stack fits its length; `None`
-/// when it is too long, does not parse, or the thread could not run.
+/// The parse of `code` ([`parse`]).
 fn parsed(code: &str) -> Option<Parsed> {
+    on_parse_stack(code, parse)
+}
+
+/// The names `code`, a script, declares at its top level that an `eval` of
+/// it keeps to itself: `let`, `const` and `class`, and in strict mode `var`
+/// and functions too. `None` when they are not known: the code is not parsed
+/// (too long, or not a script).
+pub fn eval_local_names(code: &str) -> Option<Vec<String>> {
+    on_parse_stack(code, local_names)
+}
+
+/// [`eval_local_names`] of code that parses.
+fn local_names(code: &str) -> Option<Vec<String>> {
+    let allocator = Allocator::default();
+    let parsed = Parser::new(&allocator, code, SourceType::script()).parse();
+    if parsed.fatal_error || parsed.diagnostics.has_errors() {
+        return None;
+    }
+    let directives = parsed.program.directives.iter();
+    let strict = directives
+        .map(|d| d.directive.as_str())
+        .any(|d| d == "use strict");
+    let mut names = Vec::new();
+    for statement in &parsed.program.body {
+        let declared = match statement {
+            Statement::VariableDeclaration(it) if strict || declares_lexically(statement) => {
+                let patterns = it.declarations.iter().map(|d| &d.id);
+                patterns.flat_map(|p| p.get_binding_identifiers()).collect()
+            }
+            Statement::ClassDeclaration(it) => it.id.iter().collect(),
+            Statement::FunctionDeclaration(it) if strict => it.id.iter().collect(),
+            _ => Vec::new(),
+        };
+        names.extend(declared.into_iter().map(|id| id.name.to_string()));
+    }
+    Some(names)
+}
+
+/// Runs `parse` on `code` in a thread whose stack fits its length; `None`
+/// when it is too long, does not parse, or the thread could not run.
+fn on_parse_stack<T: Send>(code: &str, parse: fn(&str) -> Option<T>) -> Option<T> {
     if code.len() > MAX_PARSED_LEN {
         return None;
     }
@@ -373,6 +413,28 @@ mod tests {
             let wrapped = with_top_level_await(code);
             // Then it runs as is in the async function
             assert_eq!(wrapped, format!("(async () => {{ {code}\n}})()"));
+        }
+    }
+
+    /// #382: the names an `eval` of a script keeps to itself, whatever the
+    /// pattern that declares them: `let`, `const` and `class`, and `var`
+    /// and functions too in strict mode; none in a nested block. Code that
+    /// is not a script, or is too long to parse, says that it is not known.
+    #[test]
+    fn the_names_an_eval_keeps_are_found() {
+        for (code, names) in [
+            ("var v = 1; function f() {} async function g() {}", ""),
+            ("let l = 1, m; const {a, b: [c], ...d} = x", "l m a c d"),
+            ("class K {} { let inner } for (const i of x) {}", "K"),
+            ("'use strict'; var v = 1; function f() {} let l", "v f l"),
+            ("x = class Named {}; (function g() {})", ""),
+        ] {
+            let found = eval_local_names(code).map(|found| found.join(" "));
+            assert_eq!(found.as_deref(), Some(names), "{code}");
+        }
+        let long = format!("let l;{}", " ".repeat(MAX_PARSED_LEN));
+        for code in ["let = = 3", "await 1; let l", long.as_str()] {
+            assert_eq!(eval_local_names(code), None);
         }
     }
 

@@ -727,11 +727,7 @@ pub(crate) fn console_message(kind: &str, resource: &Value) -> Option<ConsoleMes
             .get("timeStamp")
             .and_then(Value::as_f64)
             .unwrap_or(0.0),
-        url: error
-            .get("sourceName")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string),
+        url: error_url(error).map(str::to_string),
         // Firefox counts lines from 1; the console reports CDP's 0-based lines.
         line_number: error
             .get("lineNumber")
@@ -747,6 +743,20 @@ pub(crate) fn console_message(kind: &str, resource: &Value) -> Option<ConsoleMes
         commit: 0,
         target_type: None,
     })
+}
+
+/// Where the page error `error` is: its script's URL, or the name the
+/// script gives itself (its sourceURL), as Chrome has it. Firefox puts that
+/// name in the stack only, and calls the script of an `eval`
+/// `<url> line 7 > eval` (#382: an error of `init_script` was listed at the
+/// page's URL).
+fn error_url(error: &Value) -> Option<&str> {
+    let first = error.pointer("/stacktrace/0");
+    let same_line = first.filter(|frame| frame["lineNumber"] == error["lineNumber"]);
+    let named = same_line.map(|frame| str_of(frame, "filename"));
+    [named.unwrap_or_default(), str_of(error, "sourceName")]
+        .into_iter()
+        .find(|url| !url.is_empty())
 }
 
 /// Most stack frames kept with an uncaught error (`get_console_logs`
@@ -823,9 +833,11 @@ pub(crate) struct StackFrame<'a> {
 /// `\n    at function (url:line:column)` per frame (`at url:line:column`
 /// for one without a name), at most [`MAX_STACK_FRAMES`], without
 /// Firefox's own frames (`chrome://`, `resource://`: its Remote Agent
-/// running `evaluate_js`), as Chrome leaves out its own.
+/// running `evaluate_js`), as Chrome leaves out its own, nor those of the
+/// function around the `init_script`.
 pub(crate) fn v8_stack<'a>(frames: impl Iterator<Item = StackFrame<'a>>) -> String {
-    let page = |frame: &StackFrame<'_>| !is_firefox_own(frame.url);
+    use super::init_script::RUNNER_URL;
+    let page = |frame: &StackFrame<'_>| !is_firefox_own(frame.url) && frame.url != RUNNER_URL;
     let lines = frames.filter(page).take(MAX_STACK_FRAMES).map(|frame| {
         let place = format!("{}:{}:{}", frame.url, frame.line, frame.column);
         match frame.function {
@@ -1119,6 +1131,38 @@ mod tests {
         // And another such close, with no handshake left, records nothing
         on_websocket(&mut network, &failed);
         assert_eq!(network.ws_connections.len(), 2);
+    }
+
+    /// #382: an error thrown in code that names itself (the init script,
+    /// any with a sourceURL) is at that name, which Firefox puts in its
+    /// stack only; one its stack does not start at keeps the source Firefox
+    /// gives. The frames of the function around the init script are left
+    /// out of the stack.
+    #[test]
+    fn errors_are_at_the_name_their_code_gives_itself() {
+        // Given an error of the init script, as Firefox 162 reports it
+        let name = "browser-control-mcp://init_script";
+        let frame = |url: &str, line: u32| json!({"filename": url, "functionName": null, "lineNumber": line, "columnNumber": 3});
+        let runner = super::super::init_script::RUNNER_URL;
+        let mut errors = resources(fixtures::RDP_RESOURCES_ERROR_MESSAGE);
+        let error = &mut errors[0]["pageError"];
+        error["errorMessage"] = json!("TypeError: x is null");
+        error["sourceName"] = json!("http://a/ line 4 > eval");
+        error["lineNumber"] = json!(3);
+        error["stacktrace"] = json!([frame(name, 3), frame(runner, 11)]);
+        // When it is read, Then it is listed at the script's own URL
+        let read = |errors: &[Value]| console_message("error-message", &errors[0]).unwrap();
+        let thrown = read(&errors);
+        assert_eq!(thrown.url.as_deref(), Some(name));
+        let stack = format!("TypeError: x is null\n    at {name}:3:3");
+        assert_eq!(thrown.text, stack);
+        // When its stack starts on another line, or it has none
+        let source = Some("http://a/ line 4 > eval");
+        errors[0]["pageError"]["stacktrace"][0]["lineNumber"] = json!(9);
+        assert_eq!(read(&errors).url.as_deref(), source);
+        errors[0]["pageError"]["stacktrace"] = Value::Null;
+        // Then it is at the source Firefox gives
+        assert_eq!(read(&errors).url.as_deref(), source);
     }
 
     /// A WebSocket handshake the server refused (`status`) or that failed

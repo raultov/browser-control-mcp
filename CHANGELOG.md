@@ -21,6 +21,20 @@ from a copy of its code: entries describe the differences from that release.
   still is where the browser gives none: a close without a closing handshake,
   and an opening, on Firefox, and on Chrome the close of a socket whose page or
   frame went away.
+- `mock_route` (#382): `body_file` answers with a file under the upload roots,
+  any bytes, at most 10 MB, read again for each request, so an edit is served
+  on the next load. A file that cannot be read then fails the request, and
+  `list_routes` says why.
+- `navigate` and `reload` (#382): `init_script` is JavaScript to run before the
+  scripts of each page the tab loads, from this one on, and of its frames,
+  until another replaces it or `""` removes it. What it logs and throws is
+  listed at its own URL, `browser-control-mcp://init_script`.
+
+### Changed
+
+- `tools/list`: an optional switch that is off by default no longer says so
+  (`Default: false.`), which makes room for the new arguments; one that is on
+  says it (`Default: true.`).
 
 ### Fixed
 

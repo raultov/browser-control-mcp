@@ -13,6 +13,7 @@ pub(crate) fn normalize_tool_with_options(mut tool: Tool, allow_cookie_import: b
         }
     }
     drop_shared_descriptions(&mut tool);
+    drop_off_by_default(&mut tool);
     tool
 }
 
@@ -44,6 +45,25 @@ fn drop_shared_descriptions(tool: &mut Tool) {
 /// The arguments tools/list hides without `--allow-cookie-import`.
 pub(crate) const COOKIE_IMPORT_ARGS: [&str; 3] =
     ["copy_cookies", "source_profile", "confirm_restart"];
+
+/// What the description of an optional switch that is off by default ends
+/// with, in its tool's own docs. tools/list leaves it out (CTX-01): no
+/// model takes a boolean it may omit for one that is on, unless its
+/// description says so ("Default: true.").
+const OFF_BY_DEFAULT: &str = " Default: false.";
+
+fn drop_off_by_default(tool: &mut Tool) {
+    let properties = tool.input_schema.properties.iter_mut();
+    for property in properties.flat_map(|properties| properties.values_mut()) {
+        let boolean = property.get("type").and_then(Value::as_str) == Some("boolean");
+        if let Some(Value::String(said)) = property.get_mut("description")
+            && boolean
+            && let Some(rest) = said.strip_suffix(OFF_BY_DEFAULT)
+        {
+            *said = rest.to_string();
+        }
+    }
+}
 
 fn filter_cookie_import(tool: &mut Tool) {
     if let Some(properties) = tool.input_schema.properties.as_mut() {
@@ -225,6 +245,23 @@ mod tests {
         let shot =
             crate::handler::cdp_domains::page::capture_screenshot::CaptureScreenshotTool::tool();
         assert!(listed_description(shot, "selector").is_some());
+    }
+
+    /// CTX-01 (#382): an optional switch that is off by default does not say
+    /// so in tools/list; the rest of its description is kept, and so is
+    /// another default.
+    #[test]
+    fn switches_off_by_default_do_not_say_so() {
+        // Given get_console_logs, whose clear is off by default
+        let logs = crate::handler::cdp_domains::log::get_console_logs::GetConsoleLogsTool::tool();
+        // Then tools/list says what it does only
+        let clear = listed_description(logs, "clear");
+        assert_eq!(clear.as_deref(), Some("Remove the returned messages."));
+        // Given switch_tab, whose activate is on by default
+        let switch = crate::handler::chrome_instance::switch_tab::SwitchTabTool::tool();
+        // Then it says so
+        let activate = listed_description(switch, "activate").unwrap_or_default();
+        assert!(activate.ends_with(" Default: true."), "{activate}");
     }
 
     #[test]

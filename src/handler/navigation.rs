@@ -289,6 +289,12 @@ impl NavigationOutcome {
         self
     }
 
+    /// The outcome with `note`, if any.
+    pub(crate) fn noting(mut self, note: Option<String>) -> Self {
+        self.notes.extend(note);
+        self
+    }
+
     /// The reply object: `{url, tab_id, browser}` plus `status` and `notes`
     /// when known.
     pub(crate) fn to_json(&self, tab_id: Option<&str>) -> Value {

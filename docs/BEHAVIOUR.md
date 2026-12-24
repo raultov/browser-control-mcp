@@ -20,6 +20,12 @@ server only when a sentence of the README is broken too (see the README's
 - a page behind HTTP authentication (401) fails at once naming its scheme and realm and how to log in (credentials in the URL, `http://user:password@host/path`, which the browser keeps for the session), also one a `history` move reaches (a page Chrome restores from its back-forward cache is not asked again)
 - that is a 401 with a `Basic`, `Digest` or `NTLM` challenge: with only others (`Bearer`, `Negotiate`, a scheme of an API's own) it is a page with its status, as both browsers show it, and Chrome reads only the first challenge of each `WWW-Authenticate` header (`Bearer realm="api", Basic realm="c"` in one header is a page on Chrome, a login on Firefox; `navigation_matrix.py`, Chrome 158 and Firefox 162)
 - a page that pauses at a breakpoint or opens a dialog while loading fails at once naming it (see `resume`, `handle_dialog`)
+- `init_script` (also `reload`'s) runs once in each new document of the tab before the document's own scripts (Chrome `Page.addScriptToEvaluateOnNewDocument`, Firefox `script.addPreloadScript`): after a reload, a redirect, a link, a move to another site, and on a page whose CSP or Trusted Types would refuse it. What it declares at its top level is there for the page and for `evaluate_js`. It stays until another takes its place, `""` removes it or the tab closes (a crash of the page does not remove it), and each `navigate` and `reload` notes it meanwhile. A load that fails (a refused connection) has set it all the same: the next one runs it. A page restored from the back-forward cache is no new document: it keeps what it had
+- it runs in the tab's frames too: of the page's origin, of another one, nested, sandboxed with `allow-scripts`, `srcdoc`, `blob:`, `data:`, an `<object>` (on Chrome in the first 50 frames of another origin, as mocked routes). A page the tab opens (a popup) is a tab of its own, without it. Firefox 162 keeps for a frame of the page's origin the window of the blank page it starts with, and runs the script there: the frame's scripts find what it declared, but its `location` was still `about:blank` as it ran. A frame whose URL at another origin redirects back to the page's own gets none on Firefox
+- what it logs and throws is listed at `browser-control-mcp://init_script` and its own line, so it is not taken for the page's. One that does not compile is refused with the browser's error and its line and column, with nothing loaded and the one before kept
+- its `let`, `const` and `class` are the page's as if a script of the page had declared them on Chrome (a page's script that declares the same name fails), and getters of the global object on Firefox (the page may declare the name). There the page does not see those of a script that throws midway, nor of one whose names the server cannot read (over 64 KiB, or syntax its parser does not know), which the reply says; its `var`, its functions and what it assigns to `window` it does
+- the debugger pauses in it on Chrome from its first line (`set_breakpoint` with that URL, `pause_on_exceptions`, and `pause_on_load` still pauses at its own statement). Firefox 162 attaches its debugger to a document after the script ran there: it pauses only in its functions the page calls later
+- setting it needs the page shown to answer: one a script keeps busy fails the call after 10 s, and on Chrome a crashed one is refused at once, to be loaded again without it first. `""` waits as long and goes on: the browser takes the script back as the page answers, before it loads another (`load_matrix.py` holds all this)
 
 ## emulate
 
@@ -228,6 +234,7 @@ Values that cannot be handed over: An invalid `Date` has no JSON form (`"descrip
 - Firefox routes no request of a shared worker (it is no target of a tab), with or without `resource_type`; Chrome routes its script
 - the latest matching route wins
 - a response the browser refuses fails the request instead of leaving it pending, and `list_routes` shows the browser's error
+- `body_file` answers with a file instead of `body`: the route keeps its path and reads it for each request, so an edit is served on the next load. The path is checked when the route is made (absolute, a file, under the upload roots once resolved, at most 10 MB) and again at each request: a file that is gone, has grown too large, or is reached by a symlink that now leaves the roots fails that request, and `list_routes` says why. At most 4 files are given to the browsers at a time, each held in memory until its browser has it: a page that asked for one of 10 MB 40 times at once had the server take 1.2 GB on Chrome and 1.8 GB on Firefox, and takes 0.4 GB. Its type is not guessed: without a `content_type` (or a `Content-Type` in `headers`) the reply says that it has none. It crosses the connection as base64 in one message: 10 MB took 0.13 s on Chrome 158 and 0.19 s on Firefox 162, and Chrome closes the connection at 100 MB, a file of about 75 (`load_matrix.py`, on both browsers: 1.1 MB of HTML in place of a page, whose scripts run, and random bytes compared by their hash)
 - at most 50 routes per tab, kept until `remove_route` or the tab closes (Chrome `Fetch`, not while `enable_proxy_auth` is active; Firefox a `network` intercept)
 
 ## set_offline
@@ -436,6 +443,13 @@ module or shared worker's own script, `importScripts`, a module worker's
 import, a worker's `fetch()`), where the loads a browser does not tell
 as the kind (Chrome: a worker's own script and a module worker's
 imports; Firefox: a shared worker's script) must not be taken, and
+`load_matrix.py`: an `init_script` that declares every kind of name must
+have run once, before the first script, in each document a tab gets and in
+each kind of frame, be replaced and removed, list what it throws at its own
+URL and line and be refused, with none of it run, when it does not compile,
+and a route's `body_file` must arrive byte for byte, as the file is at each
+request, also to 40 at once, and fail one that cannot be read, saying why,
+and
 `cookie_matrix.py`: a cookie of each kind (set by the page's script, by
 a header, with a path, a `Domain`, `Max-Age`, `Secure`, `HttpOnly`,
 `SameSite=None`, `Partitioned`) must be listed by `cookies` `get`,

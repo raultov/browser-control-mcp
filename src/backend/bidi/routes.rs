@@ -2,7 +2,8 @@
 //! a `beforeRequestSent` intercept on the tab blocks its requests while it
 //! has routes; a blocked request gets `network.provideResponse` from the
 //! latest matching route (`network.failRequest` when Firefox refuses that
-//! response, or when the route aborts, #212), or `network.continueRequest`. The answering task outlives
+//! response, its file cannot be read, #382, or the route aborts, #212), or
+//! `network.continueRequest`. The answering task outlives
 //! the intercept: a request blocked just before `remove_route` took it away
 //! is still let through (#195). Offline is
 //! `emulation.setNetworkConditions`, which fails the mocked requests too:
@@ -18,7 +19,8 @@ use crate::handler::cdp_domains::fetch::mock_route::{
 };
 use crate::handler::cdp_domains::network::set_offline::{self, SetOfflineTool};
 use crate::handler::routes::{
-    AbortReason, MAX_RETIRED, MockResponse, RouteAction, RouteMatch, RouteState, reason_phrase,
+    AbortReason, MAX_RETIRED, MockBody, MockResponse, RouteAction, RouteMatch, RouteState,
+    reason_phrase,
 };
 use crate::handler::{McpHandler, parse_args};
 use bidi_browser_lite::{BidiClient, WsResponse};
@@ -33,7 +35,7 @@ type ToolResult = Result<CallToolResult, CallToolError>;
 /// `mock_route`.
 pub(crate) async fn mock_route(params: CallToolRequestParams, handler: &McpHandler) -> ToolResult {
     let args: MockRouteTool = parse_args(params)?;
-    let action = args.action()?;
+    let action = args.action(&handler.upload_roots)?;
     if args.error_reason.is_some_and(|r| r != AbortReason::Failed) {
         return Err(CallToolError::from_message(NO_ERROR_REASON));
     }
@@ -247,8 +249,9 @@ fn blocker(routes: &RouteState, intercepts: &[String]) -> Option<Blocker> {
 /// given is noted in the tab's request log `network`, as Firefox reports
 /// none for it (#198: a mocked redirect's hop had no status); a failed
 /// request has none. A response Firefox refuses fails the request instead
-/// of leaving it blocked (#194), and the route keeps Firefox's error for
-/// `list_routes` (never for the log).
+/// of leaving it blocked (#194), as one whose file cannot be read does
+/// (#382), and the route keeps the error for `list_routes` (never for the
+/// log).
 async fn answer(
     client: &BidiClient,
     routes: &Mutex<RouteState>,
@@ -265,25 +268,41 @@ async fn answer(
         }
         Some((route, RouteAction::Respond(response))) => (route, response),
     };
-    let noted = &response.headers;
-    network
-        .lock()
-        .await
-        .note_mocked_response(request, response.status, noted);
-    let provided = client.send_raw_command("network.provideResponse", provide(request, &response));
-    let Err(error) = provided.await else {
+    let Err(said) = provided(client, network, request, &response).await else {
         return;
-    };
-    tracing::warn!("Firefox refused a mocked response");
-    let said = match &error {
-        bidi_browser_lite::BidiError::ProtocolError { error, message, .. } => {
-            format!("{error}: {message}")
-        }
-        other => other.to_string(),
     };
     routes.lock().await.note_error(&route, &said);
     let failed = json!({"request": request});
     let _ = client.send_raw_command("network.failRequest", failed).await;
+}
+
+/// Has Firefox answer the blocked `request` with `response`, noted in the
+/// request log `network`; or why it did not: its file cannot be read, or
+/// Firefox refused it.
+async fn provided(
+    client: &BidiClient,
+    network: &Mutex<crate::handler::NetworkState>,
+    request: &str,
+    response: &MockResponse,
+) -> Result<(), String> {
+    let _turn = response.body.turn().await;
+    let params = provide(request, response).await.inspect_err(|_| {
+        tracing::warn!("a mocked response's file cannot be read");
+    })?;
+    network
+        .lock()
+        .await
+        .note_mocked_response(request, response.status, &response.headers);
+    let answered = client.send_raw_command("network.provideResponse", params);
+    answered.await.map(drop).map_err(|error| {
+        tracing::warn!("Firefox refused a mocked response");
+        match error {
+            bidi_browser_lite::BidiError::ProtocolError { error, message, .. } => {
+                format!("{error}: {message}")
+            }
+            other => other.to_string(),
+        }
+    })
 }
 
 /// Lets a blocked `request` go on or fails it (`method`); a refusal is
@@ -330,16 +349,21 @@ fn blocked_request(event: &WsResponse) -> Option<Blocked> {
 }
 
 /// `network.provideResponse`'s params for `response`, with the status's
-/// reason phrase (as on Chrome, which needs one; Firefox gave none).
-fn provide(request: &str, response: &MockResponse) -> Value {
+/// reason phrase (as on Chrome, which needs one; Firefox gave none); or why
+/// its file cannot be read.
+async fn provide(request: &str, response: &MockResponse) -> Result<Value, String> {
+    let body = match &response.body {
+        MockBody::Text(text) => json!({"type": "string", "value": text}),
+        file => json!({"type": "base64", "value": file.base64().await?}),
+    };
     let headers: Vec<Value> = response
         .headers
         .iter()
         .map(|(name, value)| json!({"name": name, "value": {"type": "string", "value": value}}))
         .collect();
-    json!({"request": request, "statusCode": response.status,
+    Ok(json!({"request": request, "statusCode": response.status,
            "reasonPhrase": reason_phrase(response.status), "headers": headers,
-           "body": {"type": "string", "value": response.body}})
+           "body": body}))
 }
 
 #[cfg(test)]
@@ -427,6 +451,123 @@ mod tests {
         assert!(ts::text(&reply).contains("0 left"));
         let removed = &mock.bidi().commands_named("network.removeIntercept")[0].params;
         assert_eq!(*removed, json!({"intercept": "i1"}));
+        ts::stop(&handler).await;
+    }
+
+    /// A Firefox that blocks what the routes match as the intercept `i1`,
+    /// and the directory the server on it takes files from.
+    async fn with_files() -> (
+        bidi_browser_lite::test_support::MockFirefox,
+        McpHandler,
+        tempfile::TempDir,
+    ) {
+        let root = tempfile::tempdir().unwrap();
+        let mock = bidi_browser_lite::test_support::MockFirefox::start(false)
+            .await
+            .unwrap();
+        mock.bidi()
+            .respond_with("network.addIntercept", |_| json!({"intercept": "i1"}));
+        let mut handler = ts::handler(&mock);
+        handler.upload_roots = vec![root.path().to_path_buf()];
+        (mock, handler, root)
+    }
+
+    /// #382 (Firefox): a blocked request gets the file's bytes as they are
+    /// then, any bytes; one that cannot be read any more fails the request,
+    /// and list_routes says why.
+    #[tokio::test]
+    async fn firefox_answers_with_the_file_as_it_is_at_each_request() {
+        let _alone = crate::handler::routes::TURNS_TESTED.lock().await;
+        // Given a route that answers with a binary file
+        let (mock, handler, root) = with_files().await;
+        let file = root.path().join("font.woff2");
+        std::fs::write(&file, [0u8, 0xff, 0x80]).unwrap();
+        let args = json!({"url_pattern": "*", "body_file": file});
+        mock_route(ts::call("mock_route", args), &handler)
+            .await
+            .unwrap();
+        // When it is requested, then deleted and requested again
+        let block = |id: &str| {
+            let event = blocked(id, "http://a/f", "i1");
+            mock.bidi().emit("network.beforeRequestSent", event);
+        };
+        block("R1");
+        until_sent(&mock, "network.provideResponse").await;
+        std::fs::remove_file(&file).unwrap();
+        block("R2");
+        until_sent(&mock, "network.failRequest").await;
+        // Then the first got what the file held
+        let provided = mock.bidi().commands_named("network.provideResponse");
+        assert_eq!(provided.len(), 1);
+        assert_eq!(
+            provided[0].params["body"],
+            json!({"type": "base64", "value": "AP+A"})
+        );
+        // And the second failed, saying why
+        let failed = &mock.bidi().commands_named("network.failRequest")[0].params;
+        assert_eq!(*failed, json!({"request": "R2"}));
+        let listed = list_routes(ts::call("list_routes", json!({})), &handler).await;
+        let route = ts::json_of(&listed.unwrap())["routes"][0].clone();
+        assert_eq!((&route["hits"], &route["errors"]), (&json!(2), &json!(1)));
+        assert_eq!(route["last_error"], "the file does not exist");
+        ts::stop(&handler).await;
+    }
+
+    /// #382 (Firefox): a route answers with a few files at a time, as each
+    /// is in memory until Firefox has it; a text waits for no file.
+    #[tokio::test]
+    async fn firefox_gets_a_few_files_at_a_time() {
+        use crate::handler::routes::{FILE_ANSWERS, MAX_FILE_ANSWERS, TURNS_TESTED};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let _alone = TURNS_TESTED.lock().await;
+        // Given a route with a file and one with a text
+        let (mock, handler, root) = with_files().await;
+        let file = root.path().join("big.bin");
+        std::fs::write(&file, "x").unwrap();
+        let held = Arc::new(AtomicBool::new(false));
+        let noted = held.clone();
+        mock.bidi()
+            .respond_with("network.provideResponse", move |params| {
+                let free = FILE_ANSWERS.available_permits() == MAX_FILE_ANSWERS as usize;
+                if params["request"] == "R1" {
+                    noted.store(!free, Ordering::SeqCst);
+                }
+                json!({})
+            });
+        for args in [
+            json!({"url_pattern": "*/file", "body_file": file}),
+            json!({"url_pattern": "*/text", "body": "x"}),
+        ] {
+            let added = mock_route(ts::call("mock_route", args), &handler).await;
+            added.unwrap();
+        }
+        // When both are requested while other files have every turn
+        let others = FILE_ANSWERS.acquire_many(MAX_FILE_ANSWERS).await.unwrap();
+        for (id, url) in [("R1", "http://a/file"), ("R2", "http://a/text")] {
+            let event = blocked(id, url, "i1");
+            mock.bidi().emit("network.beforeRequestSent", event);
+        }
+        until_sent(&mock, "network.provideResponse").await;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        // Then the text is answered, and the file once there is one free
+        let answered = || -> Vec<Value> {
+            let answers = mock.bidi().commands_named("network.provideResponse");
+            answers
+                .iter()
+                .map(|c| c.params["request"].clone())
+                .collect()
+        };
+        assert_eq!(answered(), ["R2"]);
+        drop(others);
+        for _ in 0..100 {
+            if answered().len() == 2 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(answered(), ["R2", "R1"]);
+        // And it kept its turn until Firefox answered
+        assert!(held.load(Ordering::SeqCst));
         ts::stop(&handler).await;
     }
 

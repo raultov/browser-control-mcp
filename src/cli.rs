@@ -120,11 +120,11 @@ impl ToolGroup {
     }
 }
 
-/// The directories `upload_file` may read files from: a page given a file
-/// gets its contents, so the agent cannot hand it any file of the machine.
+/// The directories files may be read from for a page (`upload_file`, the
+/// `body_file` of `mock_route`): a page given a file gets its contents, so the agent cannot hand it any file of the machine.
 #[derive(clap::Args, Debug, Clone, Default, PartialEq, Eq)]
 pub struct UploadArgs {
-    /// Directory `upload_file` may read files from and `save_pdf` may write PDFs to (repeatable). Default: the server's working directory and the system temp directory.
+    /// Directory `upload_file` and the `body_file` of `mock_route` may read files from and `save_pdf` may write PDFs to (repeatable). Default: the server's working directory and the system temp directory.
     #[arg(long = "upload-root")]
     pub upload_roots: Vec<std::path::PathBuf>,
 

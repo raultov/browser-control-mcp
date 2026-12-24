@@ -27,6 +27,8 @@ pub struct NavigateTool {
     pub url: Option<String>,
     /// 'back' or 'forward' in the tab's history, instead of a 'url'.
     pub history: Option<HistoryStep>,
+    /// JavaScript to run before the scripts of each page the tab loads, from this one on, until replaced ('' removes it).
+    pub init_script: Option<String>,
     /// Import the user's Chrome cookies (needs --allow-cookie-import; Chrome only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub copy_cookies: Option<bool>,
@@ -120,6 +122,8 @@ impl NavigateTool {
             args.import_cookies(handler, &session).await?;
         }
         let target = session.target_to_load(args.tab_id.clone()).await?;
+        let script = args.init_script.as_deref();
+        super::init_script::set(&session, args.tab_id.as_ref(), &target, script).await?;
         let network = session.network_state(args.tab_id.clone())?;
         let navigation = async {
             Ok::<_, CallToolError>(match destination {
@@ -152,6 +156,8 @@ impl NavigateTool {
         // a dialog the page opens while the tab is sent back to about:blank
         // must not end the call before that is done.
         stay_local(&target, handler.flags.local, &outcome.url).await?;
+        let state = session.init_script_state(args.tab_id.clone())?;
+        let outcome = outcome.noting(state.lock().await.note(script));
         let tab_id = session.tab_id_of(args.tab_id.as_deref());
         Ok(outcome.reply(&format!("{went} {}.", outcome.url), tab_id.as_deref()))
     }

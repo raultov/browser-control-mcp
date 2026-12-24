@@ -2,7 +2,7 @@
 //! implementation (`Page.printToPDF`).
 
 use crate::handler::McpHandler;
-use crate::handler::cdp_domains::input::upload_file::allowed_roots;
+use crate::handler::cdp_domains::input::upload_file::{allowed_roots, outside_roots};
 use base64::Engine;
 use rust_mcp_sdk::{
     macros,
@@ -298,13 +298,7 @@ pub(crate) fn output_path(
             relative: relative.to_path_buf(),
         })
     });
-    under.ok_or_else(|| {
-        let shown: Vec<String> = roots.iter().map(|r| r.display().to_string()).collect();
-        format!(
-            "'{path}' is outside the upload roots ({}); start the server with --upload-root <dir> to allow another directory",
-            shown.join(", ")
-        )
-    })
+    under.ok_or_else(|| outside_roots(path, &roots))
 }
 
 /// Writes `bytes` to `file`: from a handle on its upload root, it opens the

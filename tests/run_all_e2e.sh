@@ -95,7 +95,9 @@ status=$?
 # get_network_logs clear must remove what it returns and nothing else,
 # whatever the filters (clear_matrix.py),
 # a mock_route narrowed to a kind of request must take that kind alone
-# (route_type_matrix.py), cookies must list, replace and delete each kind
+# (route_type_matrix.py), an init_script must run once, first, in each
+# document and frame of its tab, and a route's body_file arrive byte for
+# byte, as the file is then (load_matrix.py), cookies must list, replace and delete each kind
 # of cookie as the page's own requests show, and select it by its domain,
 # not by a part of an IP address (cookie_matrix.py),
 # wait_for must see a shown text wherever it is, and no hidden one
@@ -151,6 +153,7 @@ for check in "fuzz_tla.py:top-level await" "ws_matrix.py:WebSocket closes" "targ
     "emulate_matrix.py:emulation per tab" \
     "wait_text_matrix.py:wait_for text" \
     "route_type_matrix.py:typed routes" \
+    "load_matrix.py:prepared loads" \
     "cookie_matrix.py:cookie kinds" \
     "headers.py:header redaction" "secrets.py:secret masking"; do
   for browser in chrome firefox; do

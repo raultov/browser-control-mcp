@@ -15,6 +15,8 @@ pub struct ReloadTool {
     pub instance_id: Option<String>,
     /// Default: the active tab.
     pub tab_id: Option<String>,
+    /// As navigate's.
+    pub init_script: Option<String>,
 }
 
 impl ReloadTool {
@@ -22,9 +24,11 @@ impl ReloadTool {
         params: CallToolRequestParams,
         handler: &McpHandler,
     ) -> Result<CallToolResult, CallToolError> {
-        let ids: crate::handler::TargetArgs = crate::handler::parse_args(params)?;
-        let session = handler.session(ids.instance_id.clone()).await?;
-        let target = session.target_to_load(ids.tab_id.clone()).await?;
+        let args: ReloadTool = crate::handler::parse_args(params)?;
+        let session = handler.session(args.instance_id.clone()).await?;
+        let target = session.target_to_load(args.tab_id.clone()).await?;
+        let script = args.init_script.as_deref();
+        super::init_script::set(&session, args.tab_id.as_ref(), &target, script).await?;
         // Subscribed first: `load` can fire before the reply is read.
         let mut page_events = target.on_domain("Page");
         let reload = async {
@@ -54,12 +58,14 @@ impl ReloadTool {
             }
         };
         let browser = resp.result.unwrap_or_else(|| json!({}));
-        let network = session.network_state(ids.tab_id.clone())?;
+        let network = session.network_state(args.tab_id.clone())?;
         let outcome = super::navigate::finish(&target, "", browser, loaded).await;
         let outcome = super::navigate::with_status(outcome, &target, &network).await?;
         // The page's server may now redirect elsewhere.
         super::navigate::stay_local(&target, handler.flags.local, &outcome.url).await?;
-        let tab_id = session.tab_id_of(ids.tab_id.as_deref());
+        let state = session.init_script_state(args.tab_id.clone())?;
+        let outcome = outcome.noting(state.lock().await.note(script));
+        let tab_id = session.tab_id_of(args.tab_id.as_deref());
         Ok(outcome.reply("Page reloaded.", tab_id.as_deref()))
     }
 }

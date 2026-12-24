@@ -1,6 +1,7 @@
 pub mod capture_screenshot;
 pub mod emulate;
 pub mod handle_dialog;
+pub(crate) mod init_script;
 pub mod navigate;
 pub mod record_video;
 pub mod reload;

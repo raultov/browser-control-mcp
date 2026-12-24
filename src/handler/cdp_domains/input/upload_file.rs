@@ -42,27 +42,13 @@ impl UploadFileTool {
             ));
         }
         let roots = allowed_roots(roots);
-        let mut checked = Vec::with_capacity(self.paths.len());
-        for path in &self.paths {
-            if !Path::new(path).is_absolute() {
-                return fail(format!("'{path}' is not an absolute path"));
-            }
-            let Ok(resolved) = std::fs::canonicalize(path) else {
-                return fail(format!("'{path}' does not exist"));
-            };
-            if !resolved.is_file() {
-                return fail(format!("'{path}' is not a file"));
-            }
-            if !roots.iter().any(|root| resolved.starts_with(root)) {
-                let shown: Vec<String> = roots.iter().map(|r| r.display().to_string()).collect();
-                return fail(format!(
-                    "'{path}' is outside the upload roots ({}); start the server with --upload-root <dir> to allow another directory",
-                    shown.join(", ")
-                ));
-            }
-            checked.push(browser_path(&resolved));
-        }
-        Ok(checked)
+        let resolved = self.paths.iter().map(|path| {
+            let (root, relative) = under_roots(path, &roots)?;
+            Ok(browser_path(&root.join(relative)))
+        });
+        resolved
+            .collect::<Result<_, String>>()
+            .map_err(CallToolError::from_message)
     }
 
     /// Whether the input can take the files (shared by every browser):
@@ -132,6 +118,114 @@ impl UploadFileTool {
         let names = crate::handler::snippet_value(&target, &names).await?;
         Ok(args.reply(&names, &input))
     }
+}
+
+/// The existing file `path` names, once checked: absolute, a file, under
+/// one of `roots` ([`allowed_roots`]) once resolved, so `..` and symlinks
+/// cannot leave them. The root it is under, and its path below it.
+fn under_roots(path: &str, roots: &[PathBuf]) -> Result<(PathBuf, PathBuf), String> {
+    if !Path::new(path).is_absolute() {
+        return Err(format!("'{path}' is not an absolute path"));
+    }
+    let Ok(resolved) = std::fs::canonicalize(path) else {
+        return Err(format!("'{path}' does not exist"));
+    };
+    if !resolved.is_file() {
+        return Err(format!("'{path}' is not a file"));
+    }
+    let under = roots.iter().find_map(|root| {
+        let relative = resolved.strip_prefix(root).ok()?;
+        Some((root.clone(), relative.to_path_buf()))
+    });
+    under.ok_or_else(|| outside_roots(path, roots))
+}
+
+/// The error of a `path` outside `roots` ([`allowed_roots`]).
+pub(crate) fn outside_roots(path: &str, roots: &[PathBuf]) -> String {
+    let shown: Vec<String> = roots.iter().map(|r| r.display().to_string()).collect();
+    format!(
+        "'{path}' is outside the upload roots ({}); start the server with --upload-root <dir> to allow another directory",
+        shown.join(", ")
+    )
+}
+
+/// A file the server reads when it needs it, as often as it does (the
+/// `body_file` of `mock_route`, #382): it keeps the path, not the bytes, and
+/// checks it each time, so what the path leads to later is held to the
+/// upload roots too.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct InputFile {
+    /// The path as the agent gave it.
+    pub(crate) path: String,
+    /// Its size when [`Self::checked`] read it.
+    pub(crate) size: u64,
+    /// The roots it must be under ([`allowed_roots`]).
+    roots: Vec<PathBuf>,
+    /// The most bytes read of it.
+    limit: u64,
+}
+
+impl InputFile {
+    /// The file `path` names, once checked: under one of `roots` (default:
+    /// the working and temp directories, see [`under_roots`]), readable and
+    /// of at most `limit` bytes.
+    pub(crate) fn checked(path: &str, roots: &[PathBuf], limit: u64) -> Result<Self, String> {
+        let mut file = Self {
+            path: path.to_string(),
+            size: 0,
+            roots: allowed_roots(roots),
+            limit,
+        };
+        file.size = file.open()?.1;
+        Ok(file)
+    }
+
+    /// Its bytes now, once checked again; or why it cannot be read.
+    pub(crate) async fn read(&self) -> Result<Vec<u8>, String> {
+        let file = self.clone();
+        let read = tokio::task::spawn_blocking(move || {
+            use std::io::Read;
+            let (opened, size) = file.open()?;
+            let mut bytes = Vec::with_capacity(usize::try_from(size).unwrap_or_default());
+            // One byte past the limit tells a file that grew meanwhile.
+            let read = opened.take(file.limit + 1).read_to_end(&mut bytes);
+            read.map_err(|e| file.unreadable(&e))?;
+            file.fits(bytes.len() as u64).map(|()| bytes)
+        });
+        read.await
+            .unwrap_or_else(|e| Err(self.unreadable(&std::io::Error::other(e))))
+    }
+
+    /// The file, opened, and its size.
+    fn open(&self) -> Result<(cap_std::fs::File, u64), String> {
+        let (root, relative) = under_roots(&self.path, &self.roots)?;
+        let opened = open_beneath(&root, &relative);
+        let file = opened.map_err(|e| self.unreadable(&e))?;
+        let meta = file.metadata().map_err(|e| self.unreadable(&e))?;
+        self.fits(meta.len()).map(|()| (file, meta.len()))
+    }
+
+    /// Fails when it has more than [`Self::limit`] bytes.
+    fn fits(&self, size: u64) -> Result<(), String> {
+        match size <= self.limit {
+            true => Ok(()),
+            false => Err(format!(
+                "'{}' has {size} bytes; at most {}",
+                self.path, self.limit
+            )),
+        }
+    }
+
+    fn unreadable(&self, error: &std::io::Error) -> String {
+        format!("'{}' cannot be read: {error}", self.path)
+    }
+}
+
+/// Opens the file `relative` of `root` from a handle on the root, so a
+/// directory or the file itself swapped for a symlink since it was checked
+/// cannot lead out of it (as `save_pdf` writes, #115).
+fn open_beneath(root: &Path, relative: &Path) -> std::io::Result<cap_std::fs::File> {
+    cap_std::fs::Dir::open_ambient_dir(root, cap_std::ambient_authority())?.open(relative)
 }
 
 /// The roots files may come from, resolved (those that do not exist left out).
@@ -258,6 +352,71 @@ mod tests {
         let unc = browser_path(Path::new(r"\\?\UNC\server\share\a.txt"));
         assert_eq!(unc, r"\\server\share\a.txt");
         assert_eq!(browser_path(Path::new("/up/a.txt")), "/up/a.txt");
+    }
+
+    /// #382: a file read at each request is checked each time: it gives
+    /// what it holds then, and one that is gone, has grown past the limit or
+    /// is no file any more says so.
+    #[tokio::test]
+    async fn an_input_file_is_checked_each_time_it_is_read() {
+        // Given a checked file
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("page.html");
+        std::fs::write(&path, "one").unwrap();
+        let name = path.to_string_lossy().to_string();
+        let roots = [root.path().to_path_buf()];
+        let file = InputFile::checked(&name, &roots, 8).unwrap();
+        assert_eq!((file.path.as_str(), file.size), (name.as_str(), 3));
+        // When it changes, Then it reads what it holds now
+        assert_eq!(file.read().await.unwrap(), b"one");
+        std::fs::write(&path, [0u8, 0xff]).unwrap();
+        assert_eq!(file.read().await.unwrap(), [0u8, 0xff]);
+        std::fs::write(&path, "over the limit").unwrap();
+        let grown = file.read().await.unwrap_err();
+        assert_eq!(grown, format!("'{name}' has 14 bytes; at most 8"));
+        std::fs::remove_file(&path).unwrap();
+        let gone = file.read().await.unwrap_err();
+        assert_eq!(gone, format!("'{name}' does not exist"));
+        std::fs::create_dir(&path).unwrap();
+        let directory = file.read().await.unwrap_err();
+        assert_eq!(directory, format!("'{name}' is not a file"));
+    }
+
+    /// #382: a symlink that leaves the upload roots is refused when the
+    /// file is named, and when it is repointed afterwards; and one put in
+    /// place between the check and the opening does not lead out either.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_input_file_never_leaves_the_roots() {
+        use std::os::unix::fs::symlink;
+        // Given a file under a root, named by a symlink, and a secret
+        // outside
+        let (root, outside) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        std::fs::write(outside.path().join("a.txt"), "secret").unwrap();
+        std::fs::create_dir(root.path().join("sub")).unwrap();
+        std::fs::write(root.path().join("sub/a.txt"), "inside").unwrap();
+        let link = root.path().join("link.txt");
+        symlink(root.path().join("sub/a.txt"), &link).unwrap();
+        let name = link.to_string_lossy().to_string();
+        let roots = [root.path().to_path_buf()];
+        let file = InputFile::checked(&name, &roots, 100).unwrap();
+        assert_eq!(file.read().await.unwrap(), b"inside");
+        let (at, relative) = under_roots(&name, &allowed_roots(&roots)).unwrap();
+        // When the symlink is repointed to the secret
+        std::fs::remove_file(&link).unwrap();
+        symlink(outside.path().join("a.txt"), &link).unwrap();
+        // Then neither a new file nor the one checked reads it
+        let outside_error = |e: String| e.contains("is outside the upload roots");
+        assert!(outside_error(file.read().await.unwrap_err()));
+        assert!(outside_error(
+            InputFile::checked(&name, &roots, 100).unwrap_err()
+        ));
+        // And a directory swapped for a symlink after the check is not
+        // followed out of the root
+        std::fs::remove_dir_all(root.path().join("sub")).unwrap();
+        symlink(outside.path(), root.path().join("sub")).unwrap();
+        assert_eq!(std::fs::read(at.join(&relative)).unwrap(), b"secret");
+        assert!(open_beneath(&at, &relative).is_err());
     }
 
     /// ISSUE-6: the input must be an enabled file input, 'multiple' for

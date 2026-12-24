@@ -419,6 +419,7 @@ pub(crate) fn start_tab_listeners(
         dialog,
         routes,
         emulation,
+        init_script,
     } = states;
     handles.push(debugger::start_debugger_listener(&target, dbg.clone()));
     for handle in page::start_dialog_listener(&target, dialog) {
@@ -426,7 +427,8 @@ pub(crate) fn start_tab_listeners(
     }
     handles.push(network::start_network_listener(&target, net.clone()));
     let sinks = frame_watch::FrameSinks::new(log.clone(), net.clone(), dbg, routes)
-        .with_emulation(emulation);
+        .with_emulation(emulation)
+        .with_init_script(init_script);
     handles.push(frame_watch::start_frame_watcher(tab, sinks));
     handles.push(page::start_page_listener(
         &target,

@@ -2498,7 +2498,7 @@ The page reacted (the DOM changed) and settled after ",
         let args = serde_json::json!({"url": "about:blank", "foo": 1});
         let error = error_of(&handler, "navigate", args).await;
         // Then the hint lists the arguments tools/list shows
-        let listed = "Valid arguments: history, instance_id, tab_id, url)";
+        let listed = "Valid arguments: history, init_script, instance_id, tab_id, url)";
         assert!(error.ends_with(listed), "{error}");
         // And a hidden one is not "unknown": the tool says what enables it
         let args = serde_json::json!({"url": "about:blank", "copy_cookies": true});

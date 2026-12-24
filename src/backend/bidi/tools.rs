@@ -29,6 +29,7 @@ use crate::handler::cdp_domains::network::get_network_logs::{self, GetNetworkLog
 use crate::handler::cdp_domains::page::capture_screenshot::{self, CaptureScreenshotTool};
 use crate::handler::cdp_domains::page::emulate::EmulateTool;
 use crate::handler::cdp_domains::page::navigate::{Destination, HistoryStep, NavigateTool};
+use crate::handler::cdp_domains::page::reload::ReloadTool;
 use crate::handler::cdp_domains::page::save_pdf::{SavePdfTool, printed_pages};
 use crate::handler::cdp_domains::page::scroll::ScrollTool;
 use crate::handler::cdp_domains::page::wait_for::{WaitForTool, checked};
@@ -261,6 +262,8 @@ pub(crate) async fn navigate(params: CallToolRequestParams, handler: &McpHandler
     };
     check_local(handler, &url)?;
     let (session, id, tab) = target(handler, &ids(&args.instance_id, &args.tab_id)).await?;
+    let script = args.init_script.as_deref();
+    super::init_script::set(&tab, script).await?;
     let local = handler.flags.local;
     let navigation = unless_auth(&tab, page::navigate(&tab.tab, &url, local));
     let on = Replacing {
@@ -279,6 +282,7 @@ pub(crate) async fn navigate(params: CallToolRequestParams, handler: &McpHandler
         .into());
     }
     let outcome = outcome.with_status(document.and_then(|d| d.response_status));
+    let outcome = outcome.noting(tab.init_script.lock().await.note(script));
     Ok(outcome.reply(&format!("Navigated to {}.", outcome.url), Some(&id)))
 }
 
@@ -290,6 +294,8 @@ async fn traverse_history(
     step: HistoryStep,
 ) -> ToolResult {
     let (session, id, tab) = target(handler, &ids(&args.instance_id, &args.tab_id)).await?;
+    let script = args.init_script.as_deref();
+    super::init_script::set(&tab, script).await?;
     // The entry may be one a redirect left on a remote address.
     let local = handler.flags.local;
     let traversal = async {
@@ -312,6 +318,7 @@ async fn traverse_history(
         status => status,
     };
     let outcome = outcome.with_status(status);
+    let outcome = outcome.noting(tab.init_script.lock().await.note(script));
     Ok(outcome.reply(&format!("{} {}.", step.went(), outcome.url), Some(&id)))
 }
 
@@ -389,8 +396,10 @@ async fn navigation_document(
 
 /// `reload`.
 pub(crate) async fn reload(params: CallToolRequestParams, handler: &McpHandler) -> ToolResult {
-    let ids: TargetArgs = parse_args(params)?;
-    let (session, id, tab) = target(handler, &ids).await?;
+    let args: ReloadTool = parse_args(params)?;
+    let (session, id, tab) = target(handler, &ids(&args.instance_id, &args.tab_id)).await?;
+    let script = args.init_script.as_deref();
+    super::init_script::set(&tab, script).await?;
     // The page's server may now redirect elsewhere.
     let local = handler.flags.local;
     let reload = async {
@@ -405,6 +414,7 @@ pub(crate) async fn reload(params: CallToolRequestParams, handler: &McpHandler) 
     let outcome = unless_paused_replacing(&session, on, "reload", reload).await?;
     let document = navigation_document(&tab, &outcome, &outcome.url).await;
     let outcome = outcome.with_status(document.and_then(|d| d.response_status));
+    let outcome = outcome.noting(tab.init_script.lock().await.note(script));
     Ok(outcome.reply("Page reloaded.", Some(&id)))
 }
 
