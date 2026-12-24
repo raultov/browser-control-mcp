@@ -7,7 +7,7 @@ use crate::handler::{CustomState, DebuggerState, NetworkState};
 use cdp_browser_lite::Tab;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, watch};
 
 pub type TabId = String;
 
@@ -41,6 +41,9 @@ pub(crate) struct TabEntry {
     /// forgotten with the tab.
     pub(crate) webauthn_state: Arc<Mutex<crate::handler::cdp_domains::webauthn::WebauthnState>>,
     pub(crate) listeners: Option<ListenerHandles>,
+    /// Whether the tab's domains are enabled: `tab_lifecycle::register`
+    /// sets it, and waits for it when another registration does it.
+    pub(crate) enabled: Arc<watch::Sender<bool>>,
 }
 
 impl TabEntry {
@@ -273,6 +276,7 @@ impl TabRegistry {
             emulation_state: Default::default(),
             webauthn_state: Default::default(),
             listeners: None,
+            enabled: Default::default(),
         };
 
         self.tabs.insert(tab_id.clone(), entry);

@@ -484,8 +484,12 @@ async fn next_pause(
 /// Tells Chrome whether to skip every pause (`Debugger.setSkipAllPauses`)
 /// from the tab's state (see `DebuggerState::skips_pauses`), in the tab and
 /// its debugged frames. Best effort: an older Chrome without the command
-/// keeps pausing.
+/// keeps pausing. One call at a time for a tab, each reading the state in
+/// its turn: the settings read as a slow popup is enabled went out after
+/// those a tool had set meanwhile, and undid them.
 pub(crate) async fn sync_pauses(target: &CdpTarget, state: &Arc<Mutex<DebuggerState>>) {
+    let telling = Arc::clone(&state.lock().await.telling_pauses);
+    let _turn = telling.lock().await;
     let (settings, frames) = {
         let state = state.lock().await;
         (pause_settings(&state), state.debugged_frames())

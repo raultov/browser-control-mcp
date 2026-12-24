@@ -239,9 +239,95 @@ pub(crate) mod tests {
             .await
             .unwrap();
         let tab = browser.attach("T-tab-1").await.unwrap();
-        super::enable_tab_domains(&tab, &Default::default()).await;
+        super::enable_tab_domains(&tab, &Default::default(), &Default::default()).await;
         let sent = mock.commands_named("Page.setInterceptFileChooserDialog");
         assert_eq!(sent[0].params, serde_json::json!({"enabled": true}));
+    }
+
+    /// What a debugger tool set while a new page was being enabled (a popup
+    /// slow to answer) holds once it is: Chrome refuses it before
+    /// `Debugger.enable`, and the enabling told it to skip every pause.
+    #[tokio::test]
+    async fn enabling_keeps_what_the_debugger_tools_set() {
+        // Given a tab the agent asked to pause on exceptions
+        let mock = spawn_recording_mock().await;
+        let addr = format!("127.0.0.1:{}", mock.http_port);
+        let browser = cdp_browser_lite::BrowserClient::connect(&addr, Duration::from_secs(2))
+            .await
+            .unwrap();
+        let tab = browser.attach("T-tab-1").await.unwrap();
+        let debugger =
+            std::sync::Arc::<tokio::sync::Mutex<crate::handler::DebuggerState>>::default();
+        debugger.lock().await.pause_on_exceptions =
+            crate::handler::debugging::PauseOnExceptions::All;
+        // When its domains are enabled
+        super::enable_tab_domains(&tab, &Default::default(), &debugger).await;
+        // Then Chrome is told so, once its debugger is on
+        let sent = mock.commands();
+        let debugger = sent.iter().filter(|c| c.method.starts_with("Debugger."));
+        let sent: Vec<_> = debugger.map(|c| (c.method.as_str(), &c.params)).collect();
+        assert_eq!(sent[0].0, "Debugger.enable");
+        let skip = json!({"skip": false});
+        assert_eq!(sent[1], ("Debugger.setSkipAllPauses", &skip));
+        let all = json!({"state": "all"});
+        assert_eq!(sent[2], ("Debugger.setPauseOnExceptions", &all));
+    }
+
+    /// What a debugger tool sets while Chrome is being told how a tab that
+    /// is slow to answer pauses holds: the settings read before the change
+    /// are not told after it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_setting_changed_while_chrome_is_told_holds() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        // Given a Chrome that answers the first setting it is told late,
+        // once the tool below is done or half a second later
+        let mock = spawn_recording_mock().await;
+        let (done, tool_done) = std::sync::mpsc::channel();
+        let (tool_done, first) = (std::sync::Mutex::new(tool_done), AtomicBool::new(true));
+        mock.respond_with("Debugger.setSkipAllPauses", move |_| {
+            if first.swap(false, Ordering::SeqCst) {
+                let wait = Duration::from_millis(500);
+                let _ = tool_done.lock().unwrap().recv_timeout(wait);
+            }
+            json!({})
+        });
+        // One connection each, so that the tool's commands are not held up.
+        let addr = format!("127.0.0.1:{}", mock.http_port);
+        let attach = async || {
+            let limit = Duration::from_secs(5);
+            let browser = cdp_browser_lite::BrowserClient::connect(&addr, limit).await;
+            let tab = browser.unwrap().attach("T-tab-1").await.unwrap();
+            super::cdp_target::CdpTarget::tab(tab)
+        };
+        let (enabled, tools) = (attach().await, attach().await);
+        let debugger =
+            std::sync::Arc::<tokio::sync::Mutex<crate::handler::DebuggerState>>::default();
+        // When the tab is enabled, and a tool sets it to pause meanwhile
+        let state = debugger.clone();
+        let enabling = tokio::spawn(async move {
+            super::debugger::sync_pauses(&enabled, &state).await;
+        });
+        let told = async {
+            while mock.commands_named("Debugger.setSkipAllPauses").is_empty() {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), told)
+            .await
+            .unwrap();
+        debugger.lock().await.pause_on_exceptions =
+            crate::handler::debugging::PauseOnExceptions::All;
+        super::debugger::sync_pauses(&tools, &debugger).await;
+        let _ = done.send(());
+        enabling.await.unwrap();
+        // Then that is what Chrome is told last
+        for (method, expected) in [
+            ("Debugger.setSkipAllPauses", json!({"skip": false})),
+            ("Debugger.setPauseOnExceptions", json!({"state": "all"})),
+        ] {
+            let told = mock.commands_named(method);
+            assert_eq!(told.last().unwrap().params, expected, "{method}");
+        }
     }
 
     #[tokio::test]
@@ -261,7 +347,7 @@ pub(crate) mod tests {
             ..Default::default()
         }));
 
-        super::enable_tab_domains(&tab, &webmcp_state).await;
+        super::enable_tab_domains(&tab, &webmcp_state, &Default::default()).await;
 
         let st = webmcp_state.lock().await;
         assert_eq!(st.availability, super::webmcp::WebmcpAvailability::Enabled);
@@ -279,7 +365,11 @@ pub mod tracing;
 /// Enables the standard CDP domains on a per-tab session. Errors are ignored:
 /// a missing domain only degrades that capability, it must not fail the tab.
 /// The `WebMCP.enable` result is recorded in `webmcp_state.availability`.
-pub(crate) async fn enable_tab_domains(tab: &Tab, webmcp_state: &Arc<Mutex<webmcp::WebmcpState>>) {
+pub(crate) async fn enable_tab_domains(
+    tab: &Tab,
+    webmcp_state: &Arc<Mutex<webmcp::WebmcpState>>,
+    debugger_state: &Arc<Mutex<crate::handler::DebuggerState>>,
+) {
     for cmd in [
         "Runtime.enable",
         "Page.enable",
@@ -299,11 +389,10 @@ pub(crate) async fn enable_tab_domains(tab: &Tab, webmcp_state: &Arc<Mutex<webmc
         .send_raw_command("Page.setInterceptFileChooserDialog", intercept)
         .await;
     // A new tab has no breakpoint: the page's `debugger;` statements are
-    // skipped until one is set (`DebuggerState::skips_pauses`).
-    let skip = serde_json::json!({ "skip": true });
-    let _ = tab
-        .send_raw_command("Debugger.setSkipAllPauses", skip)
-        .await;
+    // skipped until one is set (`DebuggerState::skips_pauses`), which a tool
+    // may have done by now on a popup slow to answer.
+    let target = cdp_target::CdpTarget::tab(tab.clone());
+    debugger::sync_pauses(&target, debugger_state).await;
     let enable_res = tab.send_raw_command("WebMCP.enable", NoParams).await;
     let availability = if enable_res.is_ok() {
         webmcp::WebmcpAvailability::Enabled

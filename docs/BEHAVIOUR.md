@@ -596,7 +596,9 @@ set, on a line without code, and
 `mock_route`, `remove_route`, `open_tab`, `close_tab` and `cookies` must
 each answer and each hold, `close_tab` calls sent at once for one tab
 must close it once (one success, the others fail), and clicks and keys
-sent at once must each reach the page, and an `evaluate_js` awaiting past 10 s must get its
+sent at once must each reach the page, and `pause_on_exceptions` sent as
+soon as `open_tab` answered must hold (1.17.0 lost it on Chrome 158 on two
+new tabs of three), and an `evaluate_js` awaiting past 10 s must get its
 value while quick ones sent with it end, and `inert_matrix.py`: `snapshot` must list a button
 exactly when the browser lets it (and each `<iframe>` it is in) take the
 focus, wherever a modal `<dialog>` or `inert` makes it inert (the

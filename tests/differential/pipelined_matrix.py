@@ -230,6 +230,25 @@ def close_same_tab(server, browser, site):
     return True, ""
 
 
+def debugger_on_new_tabs(server, browser, site):
+    """What a debugger tool sets on a tab as soon as open_tab answered
+    holds, whatever the server still does with the tab (found with #382:
+    on Chrome two tabs of three were still being enabled, which ended by
+    skipping every pause)."""
+    for k in range(2 * BATCH):
+        opened = server.call("open_tab", {"url": site.url("/basic.html")})
+        tab = {"tab_id": json.loads(opened.text[opened.text.index("{"):])["tab_id"]}
+        server.call("pause_on_exceptions", dict(tab, state="all"))
+        throw = "setTimeout(() => { throw new Error('stop') }, 0); 1"
+        server.call("evaluate_js", dict(tab, expression=throw))
+        time.sleep(0.3)
+        stack = server.call("call_stack", tab)
+        server.call("close_tab", tab)
+        if stack.is_error:
+            return False, "tab %d: %s" % (k + 1, stack.short(120))
+    return True, ""
+
+
 def cookies(server, browser, site):
     """Cookies set at once are all kept."""
     names = ["pipe%d" % k for k in range(BATCH)]
@@ -309,6 +328,7 @@ CASES = {
     "tabs-background": tabs_background,
     "background-close-active": background_close_active,
     "close-same-tab": close_same_tab,
+    "debugger-on-new-tabs": debugger_on_new_tabs,
     "cookies": cookies,
     "input-actions": input_actions,
     "input-order": input_order,
@@ -327,7 +347,7 @@ def main():
     parser.add_argument("--visible", action="store_true")
     args = parser.parse_args()
 
-    command = [args.bin, "--browser", args.browser, "--tool-groups", "network,emulation,storage"]
+    command = [args.bin, "--browser", args.browser, "--tool-groups", "network,emulation,storage,debug"]
     command += [] if args.visible else ["--headless"]
     site = Site()
     server = Server(command, timeout=120)

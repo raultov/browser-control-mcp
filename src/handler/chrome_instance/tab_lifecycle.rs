@@ -226,7 +226,10 @@ struct Setup {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Enabling {
     /// Before it returns: the caller acts on the tab next (`open_tab`
-    /// navigates it, and its requests must be recorded).
+    /// navigates it, and its requests must be recorded). Also when the
+    /// target listener registered the page first: `open_tab` answered while
+    /// it was still being enabled, which undid what a debugger tool set
+    /// next (`Debugger.setSkipAllPauses`), and nothing paused.
     Awaited,
     /// In a task owned by the tab's listeners (aborted when the tab goes):
     /// a page the browser opened, which the target listener must not wait
@@ -267,32 +270,38 @@ async fn register(
         enable_webmcp,
         enabling,
     } = setup;
-    let (tab_id, states) = {
+    let (tab_id, enabled, mut done, states) = {
         let mut registry = crate::util::sync::write(tabs);
         let tab_id = registry.register_tab(tab.clone(), info, enable_webmcp)?;
+        let Some(entry) = registry.tabs.get(&tab_id) else {
+            return Ok(tab_id);
+        };
         // Only the registration whose session the entry kept wires it: the
         // other one (same target, another session) would replace the
         // listeners with ones deaf to the events of the session in use.
-        let states = registry
-            .tabs
-            .get(&tab_id)
-            .filter(|e| e.tab.session_id() == tab.session_id())
-            .map(|e| e.domain_states());
-        (tab_id, states)
+        let kept = entry.tab.session_id() == tab.session_id();
+        let enabled = kept.then(|| entry.enabled.clone());
+        let done = entry.enabled.subscribe();
+        (tab_id, enabled, done, entry.domain_states())
     };
-    if let Some(states) = states {
-        let webmcp_state = states.webmcp.clone();
+    if let Some(enabled) = enabled {
+        let (webmcp, debugger) = (states.webmcp.clone(), states.debugger.clone());
         let mut handles = cdp_domains::start_tab_listeners(tab, states);
+        let tab = tab.clone();
+        let enable = async move {
+            cdp_domains::enable_tab_domains(&tab, &webmcp, &debugger).await;
+            enabled.send_replace(true);
+        };
         if enabling == Enabling::InBackground {
-            let tab = tab.clone();
-            handles.push(tokio::spawn(async move {
-                cdp_domains::enable_tab_domains(&tab, &webmcp_state).await;
-            }));
+            handles.push(tokio::spawn(enable));
             crate::util::sync::write(tabs).attach_listeners(&tab_id, handles);
             return Ok(tab_id);
         }
         crate::util::sync::write(tabs).attach_listeners(&tab_id, handles);
-        cdp_domains::enable_tab_domains(tab, &webmcp_state).await;
+        enable.await;
+    } else if enabling == Enabling::Awaited {
+        // Fails when the tab goes, and the task enabling it with it.
+        let _ = done.wait_for(|done| *done).await;
     }
     Ok(tab_id)
 }
@@ -376,6 +385,69 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert_eq!(mock.commands_named("Audits.enable").len(), 1);
+    }
+
+    /// `open_tab` finds its page registered by the target listener more
+    /// often than not, its domains still being enabled in the background.
+    /// It answered meanwhile, and the end of it undid what a debugger tool
+    /// set next: nothing paused (found with #382).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_page_the_listener_registered_first_is_enabled_on_return() {
+        // Given a page open_tab opened and the listener registered first,
+        // whose debugger answers late
+        let mock = crate::handler::cdp_domains::tests::spawn_recording_mock().await;
+        mock.respond_with("Debugger.enable", |_| {
+            std::thread::sleep(Duration::from_millis(200));
+            serde_json::json!({})
+        });
+        let addr = format!("127.0.0.1:{}", mock.http_port);
+        let browser = BrowserClient::connect(&addr, Duration::from_secs(5))
+            .await
+            .unwrap();
+        let opened = browser.attach("T-page-1").await.unwrap();
+        let tabs = Arc::new(RwLock::new(TabRegistry::new(8)));
+        on_page_created(&browser, &tabs, ("T-page-1", "about:blank"), false).await;
+        assert!(mock.commands_named("WebMCP.enable").is_empty());
+        // When open_tab registers it
+        let info = NewTab::new(None, "about:blank");
+        let id = register_and_listen(&tabs, &opened, info, false).await;
+        // Then it returns once the last of its domains is enabled
+        assert_eq!(id.as_deref(), Ok("tab-1"));
+        assert_eq!(mock.commands_named("WebMCP.enable").len(), 1);
+    }
+
+    /// The wait of the test above ends with the tab: a page closed while
+    /// its domains are enabled does not hold up the call that opened it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_page_closed_while_it_is_enabled_is_not_waited_for() {
+        // Given a page the listener registered, whose debugger never answers
+        let mock = crate::handler::cdp_domains::tests::spawn_recording_mock().await;
+        mock.respond_with("Debugger.enable", |_| {
+            std::thread::sleep(Duration::from_millis(1500));
+            serde_json::json!({})
+        });
+        let addr = format!("127.0.0.1:{}", mock.http_port);
+        let browser = BrowserClient::connect(&addr, Duration::from_secs(5))
+            .await
+            .unwrap();
+        let opened = browser.attach("T-page-1").await.unwrap();
+        let tabs = Arc::new(RwLock::new(TabRegistry::new(8)));
+        on_page_created(&browser, &tabs, ("T-page-1", "about:blank"), false).await;
+        // When it is forgotten while open_tab waits for it (from a thread:
+        // the mock's sleep may hold the runtime's timers)
+        let started = std::time::Instant::now();
+        let registry = tabs.clone();
+        let closing = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            crate::util::sync::write(&registry).remove_tab("tab-1");
+        });
+        let info = NewTab::new(None, "about:blank");
+        let id = register_and_listen(&tabs, &opened, info, false).await;
+        // Then open_tab does not wait for the rest
+        let waited = started.elapsed();
+        closing.join().unwrap();
+        assert_eq!(id.as_deref(), Ok("tab-1"));
+        assert!(waited < Duration::from_millis(1000), "{waited:?}");
     }
 
     type Mock = &'static cdp_browser_lite::test_support::mock_devtools::MockDevTools;

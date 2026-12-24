@@ -51,6 +51,10 @@ from a copy of its code: entries describe the differences from that release.
 - `get_css_styles` (#379): on Firefox it takes an element in a frame of
   another origin (`f2e5`, `f2 >>> css`), as the input tools and Chrome do. It
   said "Element not found".
+- `open_tab`: on Chrome it answers once the tab's debugger is on. On about two
+  tabs of three it answered before, and what a debugger tool set next
+  (`pause_on_exceptions`, `set_breakpoint`, `pause_on_load`) was undone:
+  nothing paused. It is kept too on a popup slow to answer.
 
 ## [1.17.0] - 2026-12-23
 

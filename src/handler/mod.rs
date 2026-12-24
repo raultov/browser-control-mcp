@@ -118,6 +118,10 @@ pub(crate) struct DebuggerState {
     /// made the next step's pause resumed at once, the step answering it
     /// as a pause (found with #283).
     pub stepping: bool,
+    /// Held while Chrome is told how the tab pauses: of two calls at once,
+    /// the later tells the settings as both left them
+    /// (`cdp_domains::debugger::sync_pauses`).
+    pub(crate) telling_pauses: Arc<Mutex<()>>,
 }
 
 impl DebuggerState {
