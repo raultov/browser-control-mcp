@@ -521,7 +521,7 @@ async fn dispatch(
     let browser = target_browser(handler, &params);
     let needs = argument_needs(&params).chain(entry.needs.iter().copied());
     handler
-        .capabilities(browser)
+        .capabilities(browser, target_args(&params).instance_id.as_deref())
         .require(&params.name, &needs.collect::<Vec<_>>())?;
     if !INPUT_TOOLS.contains(&params.name.as_str()) {
         return run(&entry, browser, params, handler).await;
@@ -2636,6 +2636,43 @@ The page reacted (the DOM changed) and settled after ",
         let message = error_of(&handler, "set_breakpoint", args).await;
         // Then the capability error names the missing debugger port
         assert!(message.contains("debugger port"), "{message}");
+    }
+
+    /// #378: what a Firefox instance can do follows from how it was
+    /// started, not from the default instance: one the server launched has
+    /// its debugger, though the default one was attached to without it.
+    #[tokio::test]
+    async fn a_launched_firefox_has_its_debugger_beside_an_attached_one() {
+        use crate::backend::bidi::{launch::FirefoxSpec, session::FirefoxSession};
+        use crate::handler::chrome_instance::registry::InstanceDescriptor;
+        use Capability::{JsDebugger, RawRdp, WebsocketFrames};
+        // Given a default instance attached to a Firefox without a debugger port
+        let mut handler = McpHandler::new_test();
+        handler.default_browser = BrowserKind::Firefox;
+        handler.firefox_spec.firefox.firefox_port = Some(9333);
+        handler.firefox(None).await.unwrap();
+        // And instances the server launches, as open_instance registers them
+        let add = |id: &str, spec: FirefoxSpec| {
+            let mut desc = InstanceDescriptor::default_instance(0, Vec::new());
+            (desc.id, desc.is_default, desc.browser) = (id.into(), false, BrowserKind::Firefox);
+            let session = Arc::new(FirefoxSession::new(spec));
+            handler.registry.add_firefox(desc, session).unwrap();
+        };
+        add("launched", FirefoxSpec::default());
+        let mut without = FirefoxSpec::default();
+        without.firefox.no_firefox_debugger = true;
+        add("without", without);
+        // Then only the one launched with its debugger port has the tools
+        for (id, debugger) in [
+            (None, false),
+            (Some("launched"), true),
+            (Some("without"), false),
+        ] {
+            let capabilities = handler.capabilities(BrowserKind::Firefox, id);
+            for needed in [JsDebugger, RawRdp, WebsocketFrames] {
+                assert_eq!(capabilities.has(needed), debugger, "{id:?} {needed:?}");
+            }
+        }
     }
 
     /// CAP-05: Optional arguments that need a capability are checked too.

@@ -101,7 +101,7 @@ async fn prepare(
     if options.is_empty() {
         return Ok(());
     }
-    if !session.spec.lock().await.has_debugger() {
+    if !session.has_debugger() {
         return Err(BackendError::InvalidArgument(format!(
             "{options}: Firefox takes this over its debugger port, which is not available (--no-firefox-debugger, or an attached Firefox without --firefox-rdp-port). Nothing was changed."
         )));

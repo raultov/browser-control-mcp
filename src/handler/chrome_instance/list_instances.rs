@@ -73,7 +73,10 @@ fn firefox_warnings(
 /// The descriptor as JSON plus the instance's capabilities.
 fn describe(handler: &McpHandler, desc: &super::registry::InstanceDescriptor) -> serde_json::Value {
     let mut row = serde_json::to_value(desc).unwrap_or_default();
-    let capabilities: Vec<_> = handler.capabilities(desc.browser).iter().collect();
+    let capabilities: Vec<_> = handler
+        .capabilities(desc.browser, Some(&desc.id))
+        .iter()
+        .collect();
     if let Some(map) = row.as_object_mut() {
         map.insert("capabilities".into(), serde_json::json!(capabilities));
     }

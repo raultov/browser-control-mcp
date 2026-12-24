@@ -22,6 +22,10 @@ from a copy of its code: entries describe the differences from that release.
   listed at the pages they show, in the order of `list_tabs`. They were listed
   at the URL each was opened with, so the user was asked to confirm closing
   blank tabs.
+- `open_instance` (#378): a Firefox it launches has its debugger tools, its
+  WebSocket frames and `send_rdp_request` also when the default instance is
+  attached with `--firefox-port` and no `--firefox-rdp-port`. They were refused
+  for want of a debugger port it has.
 
 ## [1.17.0] - 2026-12-23
 

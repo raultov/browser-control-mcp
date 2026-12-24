@@ -1247,7 +1247,7 @@ pub(crate) async fn network_logs(
         .as_deref()
         .is_none_or(|t| !t.eq_ignore_ascii_case("rest"));
     if wants_frames && !watched {
-        notes.push(frames_note(session.spec.lock().await.has_debugger()).to_string());
+        notes.push(frames_note(session.has_debugger()).to_string());
     }
     notes.extend(session.lag_note());
     args.finish(snapshot, notes)

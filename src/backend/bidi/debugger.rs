@@ -351,7 +351,7 @@ pub(crate) async fn watch_session_tab(
     id: &str,
     tab: &FirefoxTab,
 ) -> bool {
-    if !session.spec.lock().await.has_debugger() {
+    if !session.has_debugger() {
         return false;
     }
     let Ok(browser) = session.browser().await else {

@@ -411,6 +411,8 @@ fn owns_a_fresh_headless_browser(spec: &FirefoxSpec) -> bool {
 /// One Firefox instance, launched (or attached) lazily on first use.
 pub(crate) struct FirefoxSession {
     pub(crate) spec: Mutex<FirefoxSpec>,
+    /// Whether it has its debugger (RDP) port ([`Self::has_debugger`]).
+    debugger: bool,
     browser: Mutex<Option<Arc<Browser>>>,
     pub(crate) tabs: Arc<RwLock<FirefoxTabs>>,
     pump: Mutex<ListenerHandles>,
@@ -456,6 +458,7 @@ impl FirefoxSession {
         let frames = tabs.frames.clone();
         Self {
             downloads: Arc::new(tokio::sync::Mutex::new(downloads)),
+            debugger: spec.has_debugger(),
             spec: Mutex::new(spec),
             browser: Mutex::new(None),
             tabs: Arc::new(RwLock::new(tabs)),
@@ -475,11 +478,17 @@ impl FirefoxSession {
         }
     }
 
+    /// Whether this instance has its debugger (RDP) port: it follows from
+    /// how it was started, which no restart changes (only its proxy does).
+    pub(crate) fn has_debugger(&self) -> bool {
+        self.debugger
+    }
+
     /// The running `Browser`, launching or attaching it on first use. A
     /// session that (re)started watches its tabs once the slot is free.
     pub(crate) async fn browser(&self) -> Result<Arc<Browser>, BackendError> {
         let (browser, started) = self.browser_slot().await?;
-        if started && self.spec.lock().await.has_debugger() {
+        if started && self.has_debugger() {
             // Boxed for the same layout-depth reason as the restart below.
             Box::pin(self.watch_initial_tabs(&browser)).await;
         }
@@ -554,17 +563,12 @@ impl FirefoxSession {
         };
         *write(&self.own_subscription) = Some(id);
         *write(&self.pump_client) = Some(client.clone());
-        let watcher = self
-            .spec
-            .lock()
-            .await
-            .has_debugger()
-            .then(|| super::pump::Watcher {
-                browser: browser.clone(),
-                debuggers: self.debuggers.clone(),
-                gates: self.attach_gates.clone(),
-                tasks: Arc::default(),
-            });
+        let watcher = self.has_debugger().then(|| super::pump::Watcher {
+            browser: browser.clone(),
+            debuggers: self.debuggers.clone(),
+            gates: self.attach_gates.clone(),
+            tasks: Arc::default(),
+        });
         let state = super::pump::PumpState {
             tabs: self.tabs.clone(),
             lagged: self.lagged.clone(),

@@ -2211,15 +2211,24 @@ impl McpHandler {
         }
     }
 
-    /// What an instance of `browser` can do under this server's flags.
+    /// What the instance `id` (`None` = the default one), of `browser`, can
+    /// do under this server's flags. Whether a Firefox has its debugger
+    /// follows from how that instance was started, not the default one
+    /// (#378: one the server launched beside an attached default instance
+    /// was refused its debugger tools).
     pub(crate) fn capabilities(
         &self,
         browser: crate::backend::BrowserKind,
+        id: Option<&str>,
     ) -> crate::backend::Capabilities {
+        let firefox = self.registry.get_firefox(id.unwrap_or("default"));
         let flags = crate::backend::capabilities::CapabilityFlags {
             server: self.flags,
             proxy: self.proxy.proxy_server.is_some(),
-            firefox_debugger: self.firefox_spec.has_debugger(),
+            firefox_debugger: match firefox {
+                Some(session) => session.has_debugger(),
+                None => self.firefox_spec.has_debugger(),
+            },
         };
         crate::backend::Capabilities::new(browser, flags)
     }
