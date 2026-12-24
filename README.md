@@ -497,6 +497,24 @@ To debug JavaScript, add `--tool-groups debug` (see [Tool groups](#tool-groups))
   flag. `open_instance` with a `label` starts another one (its id is the
   label), with `browser` to pick Chrome or Firefox. Browsers are launched
   lazily, on the first tool that needs them, with an ephemeral profile.
+- **Attaching a Playwright script.** `open_instance` and `list_instances`
+  report a Chrome instance's debugging `port`. Playwright can attach to that
+  same Chrome for repeated or parallel checks in a single script while the
+  server keeps using its own tabs:
+
+  ```js
+  const { chromium } = require('playwright');
+  const browser = await chromium.connectOverCDP(`http://127.0.0.1:${port}`);
+  const context = await browser.newContext(); // its own cookies and storage
+  ```
+
+  Limits:
+  - **Chrome only.** `connectOverCDP` does not attach to Firefox.
+  - **Server protections do not apply to the script.** It talks to Chrome
+    directly, so `--local` does not limit where it goes and `--secrets`
+    masks nothing it prints.
+  - **Close what the script opens** (its context and connection), and leave
+    browser-control's own tabs alone.
 - **Tabs.** `open_tab`, `list_tabs`, `switch_tab`, `close_tab`. Every tool
   takes `instance_id` and `tab_id`; without them it targets the default
   instance and its active tab. The active tab is the one the browser shows:
