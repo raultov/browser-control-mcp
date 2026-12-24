@@ -186,10 +186,8 @@ impl NavigateTool {
         let is_running = session.chrome_manager.lock().await.is_running().await;
         if is_running && self.confirm_restart != Some(true) {
             let instance_id = self.instance_id.as_deref().unwrap_or("default");
-            return Err(CallToolError::from_message(restart_warning(
-                instance_id,
-                session,
-            )));
+            let warning = restart_warning(instance_id, session).await;
+            return Err(CallToolError::from_message(warning));
         }
         let report = seed_cookies(&source, &RealEnvProvider, &RealFsProbe)
             .map_err(CallToolError::from_message)?;
@@ -786,12 +784,14 @@ async fn committed_url(target: &CdpTarget) -> Option<String> {
 }
 
 /// The message asking the agent to get the user's consent before a seeded
-/// relaunch, listing the tabs that would be closed.
-fn restart_warning(instance_id: &str, session: &BrowserSession) -> String {
+/// relaunch, listing the tabs that would be closed at the pages they show,
+/// as `list_tabs` does (#376).
+async fn restart_warning(instance_id: &str, session: &BrowserSession) -> String {
+    let current = crate::handler::chrome_instance::list_tabs::urls_now(session).await;
     let registry = crate::util::sync::read(&session.tabs);
     let tab_list = registry
-        .tabs
-        .iter()
+        .in_order()
+        .into_iter()
         .map(|(id, entry)| {
             let label = entry
                 .label
@@ -803,7 +803,8 @@ fn restart_warning(instance_id: &str, session: &BrowserSession) -> String {
             } else {
                 ""
             };
-            format!("  - {id}{label}{active}: {}", entry.url)
+            let url = current.get(entry.tab.target_id()).unwrap_or(&entry.url);
+            format!("  - {id}{label}{active}: {url}")
         })
         .collect::<Vec<_>>()
         .join("\n");
@@ -853,6 +854,44 @@ pub(crate) mod tests {
     use crate::handler::cdp_domains::tests::{
         call, committed_url, fire_events_after, mock_handler, reply_text, spawn_recording_mock,
     };
+
+    /// #376: the warning before a seeded relaunch lists each tab at the page
+    /// it shows, in the order of `list_tabs`: it gave the URL each tab was
+    /// opened with, so the user was told that only blank tabs would close.
+    #[tokio::test]
+    async fn the_relaunch_warning_names_the_pages_the_tabs_show() {
+        // Given an instance whose two tabs, opened blank, went to a page each
+        let mock = spawn_recording_mock().await;
+        let mut handler = mock_handler(mock.http_port);
+        let manager = MockChromeManager::new(mock.http_port).with_browser_client();
+        let session = Arc::get_mut(&mut handler.default_session).unwrap();
+        session.chrome_manager = Arc::new(Mutex::new(manager));
+        let session = handler.session(None).await.unwrap();
+        for (target, label) in [("T-1", None), ("T-2", Some("cart".to_string()))] {
+            let browser = session.browser_client().await.unwrap();
+            let tab = browser.attach(target).await.unwrap();
+            let new =
+                crate::handler::chrome_instance::tab_registry::NewTab::new(label, "about:blank");
+            crate::util::sync::write(&session.tabs)
+                .register_tab(tab, new, Default::default())
+                .unwrap();
+        }
+        mock.respond_with("Target.getTargets", |_| {
+            let page = |id: &str, url: &str| json!({"targetId": id, "type": "page", "title": "", "url": url, "attached": true});
+            json!({"targetInfos": [page("T-1", "http://a.test/form"), page("T-2", "http://b.test/cart")]})
+        });
+        drop(session.get_or_connect().await.unwrap());
+        // When the user must be asked before they close
+        let warning = restart_warning("default", &session).await;
+        // Then each is listed at its page
+        assert!(
+            warning.contains(
+                "  - tab-1 (active): http://a.test/form\n  - tab-2 \"cart\": http://b.test/cart\n"
+            ),
+            "{warning}"
+        );
+    }
+
     use crate::handler::navigation::DOWNLOAD;
 
     /// The JSON object after the first line of a reply.

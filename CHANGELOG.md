@@ -18,6 +18,10 @@ from a copy of its code: entries describe the differences from that release.
 - `restart_browser` (#380): the description of `features` says that a restart
   without it keeps the instance's presets, and that `[]` clears them; it said
   "Default: none".
+- `navigate` (#376): the tabs a relaunch for `copy_cookies` would close are
+  listed at the pages they show, in the order of `list_tabs`. They were listed
+  at the URL each was opened with, so the user was asked to confirm closing
+  blank tabs.
 
 ## [1.17.0] - 2026-12-23
 

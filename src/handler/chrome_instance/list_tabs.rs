@@ -26,23 +26,11 @@ impl ListTabsTool {
         let session = handler.session(args.instance_id.clone()).await?;
         session.check_browser().await?;
         discover_tabs(&session).await?;
-        // Current URLs from the browser, when it is running (the registry only
-        // knows the URL a tab was opened with).
-        let running = session.chrome_manager.lock().await.is_running().await;
-        let mut current = std::collections::HashMap::new();
-        // `.ok()` first: the error type is not `Send` across the next await.
-        let browser = match running {
-            true => session.browser_client().await.ok(),
-            false => None,
-        };
-        if let Some(browser) = browser {
-            current = current_urls(browser.list_tabs().await.unwrap_or_default());
-        }
+        let current = urls_now(&session).await;
         let registry = crate::util::sync::read(&session.tabs);
 
-        let mut entries: Vec<_> = registry.tabs.iter().collect();
-        entries.sort_by_key(|(id, _)| super::tab_registry::tab_number(id));
-        let tabs: Vec<serde_json::Value> = entries
+        let tabs: Vec<serde_json::Value> = registry
+            .in_order()
             .into_iter()
             .map(|(id, entry)| {
                 serde_json::json!({
@@ -89,6 +77,22 @@ async fn discover_tabs(session: &crate::handler::BrowserSession) -> Result<(), C
     }
     super::tab_lifecycle::registrations_done(&session.tabs, DISCOVERY_WAIT).await;
     Ok(())
+}
+
+/// The URL each page is at, by its target id, asked of the browser when it
+/// runs: the registry only knows the URL a tab was opened with.
+pub(crate) async fn urls_now(
+    session: &crate::handler::BrowserSession,
+) -> std::collections::HashMap<String, String> {
+    if !session.chrome_manager.lock().await.is_running().await {
+        return Default::default();
+    }
+    // `.ok()` first: the error type is not `Send` across the next await.
+    let browser = session.browser_client().await.ok();
+    match browser {
+        Some(browser) => current_urls(browser.list_tabs().await.unwrap_or_default()),
+        None => Default::default(),
+    }
 }
 
 /// Target id → current URL.

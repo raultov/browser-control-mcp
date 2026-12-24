@@ -283,6 +283,14 @@ impl TabRegistry {
         Ok(tab_id)
     }
 
+    /// The tabs in the order they were opened (tab-2 before tab-10), as
+    /// they are listed to the agent.
+    pub(crate) fn in_order(&self) -> Vec<(&TabId, &TabEntry)> {
+        let mut entries: Vec<_> = self.tabs.iter().collect();
+        entries.sort_by_key(|(id, _)| tab_number(id));
+        entries
+    }
+
     /// Whether a new tab labelled `label` may be registered (under the cap,
     /// label unused). `open_tab` checks before creating the page.
     pub(crate) fn check_new(&self, label: Option<&str>) -> Result<(), String> {
