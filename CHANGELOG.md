@@ -10,6 +10,16 @@ from a copy of its code: entries describe the differences from that release.
 
 ## [Unreleased]
 
+## [1.18.0] - 2026-12-24
+
+Four additions and no new tool: `open_tab` opens an isolated tab, a new
+visitor's, without starting another browser; `navigate` and `reload` take a
+script that runs before the page's own; a mocked route answers with a file;
+and each WebSocket frame has its time. Eight fixes: on Chrome a breakpoint on
+the line an inline script starts on is set, and what a debugger tool sets as
+soon as `open_tab` answers holds; on Firefox `list_tabs` gives the page's own
+URL and `get_css_styles` reads an element in a frame of another origin.
+
 ### Added
 
 - `get_network_logs` (#383): when each WebSocket frame was sent or received,
