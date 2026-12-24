@@ -41,6 +41,11 @@ from a copy of its code: entries describe the differences from that release.
 - `tools/list`: an optional switch that is off by default no longer says so
   (`Default: false.`), which makes room for the new arguments; one that is on
   says it (`Default: true.`).
+- README, "Usage concepts" (#385, #386): how a Playwright script attaches to
+  an instance's Chrome with `connectOverCDP` while the server keeps using its
+  tabs, for a check repeated many times or in parallel, and the limits:
+  `noDefaults: true` keeps the server's tabs as they are. The description of
+  `open_instance` says so in a few words.
 
 ### Fixed
 
@@ -75,6 +80,12 @@ from a copy of its code: entries describe the differences from that release.
   tabs of three it answered before, and what a debugger tool set next
   (`pause_on_exceptions`, `set_breakpoint`, `pause_on_load`) was undone:
   nothing paused. It is kept too on a popup slow to answer.
+
+### Development
+
+- `AGENTS.md` (#385, #386) describes the code there is, the tool table in
+  `src/handler/registry.rs` and each browser's handlers. It named a `Backend`
+  trait, a `src/tools/` directory and mocks that do not exist.
 
 ## [1.17.0] - 2026-12-23
 

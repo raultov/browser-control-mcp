@@ -10,6 +10,12 @@ describe. A note that no longer holds is corrected here; it is a bug of the
 server only when a sentence of the README is broken too (see the README's
 "Reporting issues").
 
+## open_instance
+
+- a Playwright script attached to the instance's `port` with `connectOverCDP` (#385; Playwright 1.66, Chrome 158) reads the server's tabs with their cookies, and its own contexts start without any. `list_tabs` lists its pages while they are open, and the active tab stays the same. When it disconnects, or is killed, its contexts go and the server's tabs still answer
+- a dialog in a server's tab is dismissed by Playwright while it is connected, unless the script handles it: `handle_dialog` then finds none
+- without `noDefaults: true`, Playwright applies its own settings to the browser's own context, the server's tabs included, and they stay after it left: `color_scheme` and `reduced_motion` of `emulate` are lost until set again (size, locale and time zone are kept), and downloads go to Chrome's default folder until the instance restarts. The server then moves each file to the instance's folder when both are on one disk; else `list_downloads` gives the `path` where Chrome left it
+
 ## open_tab
 
 - `isolated: true` (#384) opens the tab in a context of its own: Chrome's `Target.createBrowserContext`, Firefox's `browser.createUserContext` (what its interface calls a container). Cookies, `localStorage`, `sessionStorage`, IndexedDB, the Cache API, the HTTP cache, service workers and `BroadcastChannel` are its own, against the normal tabs and other isolated ones (`isolation_matrix.py`, Chrome 158 and Firefox 162)

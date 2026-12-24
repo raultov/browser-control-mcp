@@ -13,7 +13,7 @@ use rust_mcp_sdk::{
 pub struct SwitchTabTool {
     /// Default: 'default'.
     pub instance_id: Option<String>,
-    /// The Tab ID to switch to (e.g. 'tab-1').
+    /// The tab (e.g. 'tab-1').
     pub tab_id: String,
     /// Bring it to the foreground. Default: true.
     pub activate: Option<bool>,

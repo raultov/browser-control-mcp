@@ -44,9 +44,10 @@ implementation uses its own protocol.
    crates. `cfg(unix)` only for SIGTERM handling. Shell scripts live only in
    `tests/` and are not part of `make check`.
 5. **Server hygiene:** no `unwrap`/`expect`/`panic!` outside tests (a panic
-   kills the agent's session); typed errors (`BackendError`, `ToolError`);
-   every public item has `///` docs explaining the *why*; tool errors are
-   clear messages, never a panic or a silent empty result.
+   kills the agent's session); typed errors (`BackendError`, `ManagerError`,
+   and the SDK's `CallToolError`, what a tool fails with); every public item
+   has `///` docs explaining the *why*; tool errors are clear messages, never
+   a panic or a silent empty result.
 6. **Secrets never reach logs.** Logs (tracing, stderr) carry tool names,
    instance/tab ids, protocol method names, actors, types, sizes and counts —
    never params, payloads, results, header values, cookies, `Args` or URLs
@@ -57,10 +58,11 @@ implementation uses its own protocol.
    a `/// <ID>: <scenario>` doc line and `// Given`, `// When`, `// Then`
    comments. TDD: the failing test first (it must compile and fail for the
    expected reason). **Hermetic gate:** tests never start a browser, never
-   touch the network and only bind `127.0.0.1:0` (in-process mocks of the
-   lifecycle crates and `backend::mock`). Real traffic is captured once into
-   `tests/fixtures/` (origins in `tests/fixtures/SOURCES.md`) and loaded with
-   `include_str!`. Real-browser tests are `#[ignore]`d.
+   touch the network and only bind `127.0.0.1:0` (the lifecycle crates'
+   in-process mocks, `MockDevTools` and `MockFirefox`). Real traffic is
+   captured once into `tests/fixtures/` (origins in
+   `tests/fixtures/SOURCES.md`) and loaded with `include_str!`. Real-browser
+   tests are `#[ignore]`d.
 8. After every task `make check` must be green before committing, and the
    commit is conditioned on it (`make check && git add <files> && git commit`).
    User-visible change → `CHANGELOG.md` `[Unreleased]` in the same commit;
@@ -278,18 +280,22 @@ top-level navigation to `data:` URLs: test pages are served on `127.0.0.1`.
 ## Adding a tool
 
 1. Write the BDD scenario in the spec (both browsers: supported, partial or
-   capability error), then the failing tests against the in-process protocol
-   mocks and handler tests in `src/handler/` / `src/backend/bidi/`.
+   capability error), then the failing tests in the module they test: the
+   tool against the protocol mocks (`MockDevTools` for Chrome, `MockFirefox`
+   for Firefox), asserting the exact wire params.
 2. Add the handler implementation for each supported browser (`src/handler/`
    for Chrome/CDP, `src/backend/bidi/` for Firefox/BiDi+RDP) and declare any
    new `Capability` in `src/backend/capabilities.rs`.
-3. Register the tool in `src/handler/registry.rs` with its schema, required
-   capabilities, flag gate, and a description written for the model, which
-   reads every listed tool's description on every turn: what the tool does,
-   and what an agent would get wrong from its name and schema alone. Bounds
-   and formats go to the README feature matrix, per-browser details to
-   `docs/BEHAVIOUR.md`; a browser difference stays only when it changes what
-   the agent should do next. A Chrome-only tool's description ends with
+3. Add the tool struct (`#[mcp_tool]`, `JsonSchema`) next to its Chrome
+   handler in `src/handler/` (a tool of Firefox's alone, in
+   `src/backend/bidi/`), and its entry in the tool table
+   (`src/handler/registry.rs`) with the capabilities it needs and its flag
+   gate. Its description is written for the model, which reads every listed
+   tool's description on every turn: what the tool does, and what an agent
+   would get wrong from its name and schema alone. Bounds and formats go to
+   the README feature matrix, per-browser details to `docs/BEHAVIOUR.md`; a
+   browser difference stays only when it changes what the agent should do
+   next. A Chrome-only tool's description ends with
    `Chrome only (not available on Firefox).` (TOL-03). A default tool must fit
    the CTX-01 budget, which is only lowered.
 4. Update `server_info` instructions only for a rule no single tool owns

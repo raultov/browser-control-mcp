@@ -503,16 +503,29 @@ To debug JavaScript, add `--tool-groups debug` (see [Tool groups](#tool-groups))
   server keeps using its own tabs:
 
   ```js
-  const { chromium } = require('playwright');
-  const browser = await chromium.connectOverCDP(`http://127.0.0.1:${port}`);
+  // check.mjs, run with: node check.mjs <port>
+  import { chromium } from 'playwright';
+  const browser = await chromium.connectOverCDP(`http://127.0.0.1:${process.argv[2]}`, {
+    noDefaults: true, // leave the server's tabs as they are (Playwright 1.60 or later)
+  });
   const context = await browser.newContext(); // its own cookies and storage
+  const page = await context.newPage();
+  await page.goto('https://example.com');
+  console.log(await page.title());
+  await context.close();
+  await browser.close(); // only disconnects: the instance keeps running
   ```
 
-  Limits:
+  While its pages are open, `list_tabs` lists them too (`isolated: true`);
+  the active tab stays the same. Limits:
   - **Chrome only.** `connectOverCDP` does not attach to Firefox.
   - **Server protections do not apply to the script.** It talks to Chrome
     directly, so `--local` does not limit where it goes and `--secrets`
     masks nothing it prints.
+  - **Playwright reaches the server's tabs too.** While it is connected it
+    dismisses the dialogs they open. Without `noDefaults` it also undoes
+    colours and motion set with `emulate`, and changes where their downloads
+    go ([details](docs/BEHAVIOUR.md#open_instance)).
   - **Close what the script opens** (its context and connection), and leave
     browser-control's own tabs alone.
 - **Tabs.** `open_tab`, `list_tabs`, `switch_tab`, `close_tab`. Every tool

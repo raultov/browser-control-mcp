@@ -13,7 +13,7 @@ use tokio::sync::Mutex;
 
 #[macros::mcp_tool(
     name = "open_instance",
-    description = "Starts a new browser instance, Chrome or Firefox, with its own profile; its 'label' becomes the instance_id other tools take. Fails in --user-profile mode.",
+    description = "Starts a new browser instance, Chrome or Firefox, with its own profile; its 'label' becomes the instance_id other tools take. A Playwright script can attach to a Chrome one's port (connectOverCDP, noDefaults: true). Fails in --user-profile mode.",
     destructive_hint = false
 )]
 #[derive(Debug, ::serde::Deserialize, ::serde::Serialize, macros::JsonSchema)]

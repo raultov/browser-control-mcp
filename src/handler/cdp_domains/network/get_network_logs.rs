@@ -49,7 +49,7 @@ pub struct GetNetworkLogsTool {
     #[serde(default)]
     pub current_navigation_only: Option<bool>,
 
-    /// One request's headers and body (an id from the summary).
+    /// An id from the summary.
     #[serde(default)]
     pub request_id: Option<String>,
 }

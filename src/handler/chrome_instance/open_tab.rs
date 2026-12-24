@@ -14,11 +14,11 @@ use rust_mcp_sdk::{
 pub struct OpenTabTool {
     /// Default: 'default'.
     pub instance_id: Option<String>,
-    /// URL to load. Default: about:blank.
+    /// Default: about:blank.
     pub url: Option<String>,
-    /// Unique label for the tab.
+    /// Unique label.
     pub label: Option<String>,
-    /// Open it behind the active tab, which stays active and shown. Default: false.
+    /// Behind the active tab, which stays active and shown. Default: false.
     pub background: Option<bool>,
     /// As a new visitor: cookies, storage and cache of its own, gone when it closes. Default: false.
     pub isolated: Option<bool>,

@@ -22,8 +22,7 @@ pub struct EvaluateJsTool {
     pub tab_id: Option<String>,
     /// The code to run.
     pub expression: String,
-    /// Run it as if the user had just interacted, for APIs that need it
-    /// (fullscreen, clipboard, popups). Default: false.
+    /// As if the user had just interacted, for APIs that need it (fullscreen, clipboard, popups). Default: false.
     pub user_gesture: Option<bool>,
     /// 1 to 30000. Default: 10000.
     pub timeout_ms: Option<u64>,
