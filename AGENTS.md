@@ -17,9 +17,12 @@ stepping, script search) on both browsers. It is the successor of
 
 Browser lifecycle and protocol clients live in sibling crates:
 `cdp-browser-lite` → `cdp-lite` (Chrome) and `bidi-browser-lite` →
-`bidi-lite` (Firefox). This repo owns the protocol-neutral `Backend`
-abstraction and the MCP tools. Do not translate CDP into BiDi: each backend
-implements the semantic operations with its own protocol.
+`bidi-lite` (Firefox). This repo owns the browser capability model
+(`BrowserKind`, `Capabilities`, `Capability`, `BackendError` in
+`src/backend/mod.rs`), the Chrome handlers (`src/handler/`), the Firefox
+implementation (`src/backend/bidi/`), and the MCP tool table
+(`src/handler/registry.rs`). Do not translate CDP into BiDi: each browser
+implementation uses its own protocol.
 
 ## Ground rules
 
@@ -93,21 +96,22 @@ implements the semantic operations with its own protocol.
 
 ## Architecture
 
-- **One tool list, many instances.** The handler exposes one tool table;
-  each tool resolves the instance (`instance_id`, default `default`) and tab
-  (`tab_id`, default active), checks the capability it needs, then calls the
-  instance's `Backend`.
-- **`Backend` trait + facets** (`src/backend/mod.rs`): core operations every
-  browser supports, plus optional facets (`debugger()`, `performance()`,
-  `tracing()`, `webmcp()`, `proxy_auth()`, `raw(protocol)`,
-  `cookie_import()`). A missing facet is a capability error that names the
-  tool and the browser; nothing is sent to the browser.
-- **An instance never changes browser.** Chrome instances use `CdpBackend`
-  (CDP); Firefox instances use `BidiBackend` (one shared BiDi session, events
-  routed by context id; debugger over RDP).
+- **One tool list, many instances.** `src/handler/registry.rs` holds one tool
+  table; each tool resolves the instance (`instance_id`, default `default`)
+  and tab (`tab_id`, default active), checks the `Capability` it needs against
+  the instance's `Capabilities`, then calls the handler for that instance's
+  `BrowserKind`.
+- **Shared backend types** (`src/backend/mod.rs`): exports `BrowserKind`,
+  `Capabilities`, `Capability`, and `BackendError`. A missing capability
+  returns an error that names the tool and the browser; nothing is sent to the
+  browser.
+- **An instance never changes browser.** Chrome instances run through the CDP
+  handlers in `src/handler/cdp_domains/` and `src/handler/chrome_instance/`;
+  Firefox instances run through `src/backend/bidi/` (one shared BiDi session,
+  events routed by context id; debugger over RDP).
 - **Firefox sessions are single and outlive their socket.** Every shutdown
   path (`close_instance`, `stop_browser`, stdin EOF, Ctrl-C, SIGTERM) ends
-  them (`instances/shutdown.rs`).
+  them (`src/handler/shutdown.rs`).
 - **Ids are MCP-level:** instances `default`/label/`<browser>-N`; tabs
   `tab-N` mapped to CDP target ids or BiDi context ids.
 - **Bounded state:** every observation buffer has a cap; every spawned task
@@ -266,21 +270,20 @@ top-level navigation to `data:` URLs: test pages are served on `127.0.0.1`.
 ## Adding a tool
 
 1. Write the BDD scenario in the spec (both browsers: supported, partial or
-   capability error), then the failing tests (tool against `MockBackend`;
-   backend method against the protocol mock, asserting the exact wire params).
-2. Add the neutral operation to `Backend` or a facet (request struct if more
-   than 3 arguments besides `&self`), implement it in each backend that
-   supports it; declare the capability.
-3. Add the tool struct (`#[mcp_tool]`, `JsonSchema`) in `src/tools/`, its
-   entry in the tool table with its capabilities and flag gate, and a
-   description written for the model, which reads every listed tool's
-   description on every turn: what the tool does, and what an agent would
-   get wrong from its name and schema alone. Bounds and formats go to the
-   README feature matrix, per-browser details to `docs/BEHAVIOUR.md`; a browser
-   difference stays only when it changes what the agent should do next. A
-   Chrome-only tool's description ends with `Chrome only (not available
-   on Firefox).` (TOL-03). A default tool must fit the CTX-01 budget,
-   which is only lowered.
+   capability error), then the failing tests against the in-process protocol
+   mocks and handler tests in `src/handler/` / `src/backend/bidi/`.
+2. Add the handler implementation for each supported browser (`src/handler/`
+   for Chrome/CDP, `src/backend/bidi/` for Firefox/BiDi+RDP) and declare any
+   new `Capability` in `src/backend/capabilities.rs`.
+3. Register the tool in `src/handler/registry.rs` with its schema, required
+   capabilities, flag gate, and a description written for the model, which
+   reads every listed tool's description on every turn: what the tool does,
+   and what an agent would get wrong from its name and schema alone. Bounds
+   and formats go to the README feature matrix, per-browser details to
+   `docs/BEHAVIOUR.md`; a browser difference stays only when it changes what
+   the agent should do next. A Chrome-only tool's description ends with
+   `Chrome only (not available on Firefox).` (TOL-03). A default tool must fit
+   the CTX-01 budget, which is only lowered.
 4. Update `server_info` instructions only for a rule no single tool owns
    (CTX-02 budgets them), the README feature matrix (one short row: the
    contract), `docs/BEHAVIOUR.md` and CHANGELOG.
