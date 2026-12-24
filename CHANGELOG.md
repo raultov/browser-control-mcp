@@ -26,6 +26,11 @@ from a copy of its code: entries describe the differences from that release.
   WebSocket frames and `send_rdp_request` also when the default instance is
   attached with `--firefox-port` and no `--firefox-rdp-port`. They were refused
   for want of a debugger port it has.
+- `list_tabs` (#375): on Firefox a tab that went back from a `#fragment` to
+  the page without one is listed at that page. The list kept the URL of the
+  tab's last event, and Firefox sends none for that move; it now asks the
+  browser, as on Chrome. `get_css_styles` and `lighthouse_report` (without
+  `url`) read the same URL.
 
 ## [1.17.0] - 2026-12-23
 

@@ -29,7 +29,8 @@ pub(crate) async fn css_styles(
         .rdp_client()
         .await
         .map_err(|_| CallToolError::from_message(NO_DEBUGGER))?;
-    let styles = read(&rdp, tab.tab.context_id(), &tab.url, &args).await;
+    let page = session.url_now(&tab).await;
+    let styles = read(&rdp, tab.tab.context_id(), &page, &args).await;
     Ok(args.answer(styles.map_err(CallToolError::from_message)?))
 }
 

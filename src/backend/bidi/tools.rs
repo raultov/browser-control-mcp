@@ -1498,12 +1498,17 @@ pub(crate) async fn list_tabs(params: CallToolRequestParams, handler: &McpHandle
     let ids: TargetArgs = parse_args(params)?;
     let session = handler.firefox(ids.instance_id.as_deref()).await?;
     session.browser().await?;
+    let current = session.urls_now().await;
     let tabs = read(&session.tabs);
     let mut entries: Vec<_> = tabs.tabs.iter().collect();
     entries.sort_by_key(|(id, _)| crate::handler::chrome_instance::tab_registry::tab_number(id));
     let rows: Vec<Value> = entries
         .into_iter()
-        .map(|(id, t)| json!({"tab_id": id, "label": t.label, "target_id": t.tab.context_id(), "url": t.url}))
+        .map(|(id, t)| {
+            let context = t.tab.context_id();
+            let url = current.get(context).unwrap_or(&t.url);
+            json!({"tab_id": id, "label": t.label, "target_id": context, "url": url})
+        })
         .collect();
     Ok(text(
         json!({"active_tab_id": tabs.active, "tabs": rows}).to_string(),
@@ -4690,6 +4695,41 @@ mod tests {
             .filter_map(|t| t["tab_id"].as_str())
             .collect();
         assert_eq!(ids, ["tab-1", "tab-3"]);
+        ts::stop(&handler).await;
+    }
+
+    /// #375 (Firefox): `list_tabs` answers the URL Firefox gives for the
+    /// tab, not the one its last event did: Firefox announces no event for a
+    /// move back from a `#fragment` to the page without one.
+    #[tokio::test]
+    async fn list_tabs_asks_firefox_for_the_urls() {
+        // Given a tab whose last event took it to /page#frag
+        let mock = MockFirefox::start(false).await.unwrap();
+        let handler = ts::handler(&mock);
+        let session = handler.firefox(None).await.unwrap();
+        session.browser().await.unwrap();
+        let page = "http://127.0.0.1:8/page";
+        let hash = format!("{page}#frag");
+        write(&session.tabs).tabs.get_mut("tab-1").unwrap().url = hash.clone();
+        // When it is back at /page, and its tabs are listed
+        let url = Arc::new(std::sync::RwLock::new(page.to_string()));
+        let now = url.clone();
+        mock.bidi().respond_with("browsingContext.getTree", move |_| {
+            json!({"contexts": [{"context": "ctx-0", "url": *read(&now), "children": null}]})
+        });
+        let listed = async || {
+            let reply = list_tabs(call("list_tabs", json!({})), &handler).await;
+            ts::json_of(&reply.unwrap())["tabs"][0]["url"].clone()
+        };
+        // Then the list has the URL it is at
+        assert_eq!(listed().await, page);
+        // And what reads one tab's URL gets that one too
+        let (_, tab) = session.tab(None).await.unwrap();
+        assert_eq!(session.url_now(&tab).await, page);
+        // And a context Firefox does not list keeps its last known URL
+        mock.bidi()
+            .respond_with("browsingContext.getTree", |_| json!({"contexts": []}));
+        assert_eq!(listed().await, hash.as_str());
         ts::stop(&handler).await;
     }
 

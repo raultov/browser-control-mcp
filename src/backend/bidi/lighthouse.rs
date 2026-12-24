@@ -141,6 +141,26 @@ async fn examine(
     Ok(findings)
 }
 
+/// The page to report on: `given` (the `url` argument), else the one the
+/// tab shows, when it is a web page.
+async fn page_to_report(
+    given: Option<String>,
+    session: &super::session::FirefoxSession,
+    tab: &super::session::FirefoxTab,
+    local: bool,
+) -> Result<String, CallToolError> {
+    if let Some(url) = given {
+        return Ok(url);
+    }
+    let shown = session.url_now(tab).await;
+    if !shown.starts_with("http") && !shown.starts_with("file:") {
+        return Err(CallToolError::from_message(
+            "The tab shows no web page to report on: give 'url'.",
+        ));
+    }
+    LighthouseReportTool::checked_page(shown, local)
+}
+
 /// `lighthouse_report` on Firefox.
 pub(crate) async fn report(
     params: CallToolRequestParams,
@@ -150,17 +170,7 @@ pub(crate) async fn report(
     let given = args.checked_url(handler.flags.local)?.map(str::to_string);
     let (session, id, tab) = target(handler, &ids(&args.instance_id, &args.tab_id)).await?;
     super::debugger::watch_session_tab(&session, &id, &tab).await;
-    let url = match given {
-        Some(url) => url,
-        None if tab.url.starts_with("http") || tab.url.starts_with("file:") => {
-            LighthouseReportTool::checked_page(tab.url.clone(), handler.flags.local)?
-        }
-        None => {
-            return Err(CallToolError::from_message(
-                "The tab shows no web page to report on: give 'url'.",
-            ));
-        }
-    };
+    let url = page_to_report(given, &session, &tab, handler.flags.local).await?;
     let before = viewport_of(&page::run_snippet(&tab.tab, VIEWPORT).await?);
     let c = args.device().conditions();
     set_viewport(&tab.tab, Some((c.width.into(), c.height.into(), c.scale))).await?;

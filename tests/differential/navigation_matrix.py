@@ -17,6 +17,9 @@ page, also of a tab's first navigation, #302), and a page holding an
 that asks for HTTP authentication (a URL, a reload, a move back or
 forward) must fail naming it, as `navigate` does, while a 401 whose
 challenges ask for no login (#303: Bearer) is a page with its status.
+Whatever the way, `list_tabs` gives the URL the page is at (#375: Firefox
+announces no event for a move back from a `#fragment` to the page without
+one, and the list kept the URL the tab had left).
 
 Usage (from the repository root):
     python3 -I tests/differential/navigation_matrix.py [--browser chrome|firefox]
@@ -129,8 +132,8 @@ def refused_url():
 
 
 def run(server, site, steps):
-    """Runs `steps` in a new tab; the last reply (the others must succeed)
-    and the tab's `location.href` after it."""
+    """Runs `steps` in a new tab; the last reply (the others must succeed),
+    then the tab's `location.href` and the URL `list_tabs` gives for it."""
     if steps[0] == OPEN_FAILED:
         opened = server.call("open_tab", {"url": refused_url()}, timeout=60)
         if not opened.is_error or "stays open" not in opened.text:
@@ -159,12 +162,14 @@ def run(server, site, steps):
             reply = server.call("evaluate_js", {"expression": arg})
         if reply.is_error and number < len(steps):
             raise RuntimeError("%s: %s" % (tool, reply.short(160)))
-    href = server.call("evaluate_js", {"expression": "location.href"}).text
+    href = body_of(server.call("evaluate_js", {"expression": "location.href"})).get("value") or ""
+    tabs = body_of(server.call("list_tabs"))
+    listed = next(tab["url"] for tab in tabs["tabs"] if tab["tab_id"] == tabs["active_tab_id"])
     server.call("close_tab", {})
-    return reply, href
+    return reply, href, listed
 
 
-def checked(reply, href, status):
+def checked(reply, href, listed, status):
     """Whether `reply` is what a document of `status` gives, and why not."""
     if status == AUTH:
         ok = reply.is_error and "asks for HTTP authentication" in reply.text
@@ -174,9 +179,11 @@ def checked(reply, href, status):
         return ok, reply.short(160)
     if status == NO_ENTRY:
         ok = reply.is_error and "There is no previous page" in reply.text and "about:blank" not in href
-        return ok, "%s; then at %s" % (reply.short(120), href.replace("\n", " ")[:80])
+        return ok, "%s; then at %s" % (reply.short(120), href[:80])
     if reply.is_error:
         return False, reply.short(160)
+    if listed != href:
+        return False, "at %s, and list_tabs says %s" % (href, listed)
     body = body_of(reply)
     notes = body.get("notes") or []
     note = "the server answered HTTP %d" % status

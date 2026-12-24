@@ -566,6 +566,9 @@ onto a navigation that fails again must fail as it, and each way of
 reaching a page that asks for HTTP authentication (a URL, a reload, a
 move back or forward) must fail naming it, while a 401 whose challenges
 ask for no login (`Bearer`, `Negotiate`) is a page with its status, and
+whatever the way `list_tabs` must give the URL the page is at (1.17.0
+failed one cell on Firefox, which announces no event for a move back from
+a `#fragment` to the page without one, #375), and
 `eval_navigation_matrix.py`: each way the code of `evaluate_js` navigates
 the page while it awaits (a form's `submit()`, GET and POST, with and
 without `timeout_ms`, `location.href`, a reload) must fail saying so and

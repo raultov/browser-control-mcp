@@ -41,6 +41,13 @@ async fn leave_start_page(browser: &Browser, start: Tab, url: &str) -> (Tab, Str
     }
 }
 
+/// The URL of each top-level context of `browser`, by its id
+/// (`browsingContext.getTree`); empty when Firefox does not answer.
+async fn context_urls(browser: &Browser) -> HashMap<String, String> {
+    let contexts = browser.list_tabs().await.unwrap_or_default();
+    contexts.into_iter().map(|c| (c.context, c.url)).collect()
+}
+
 /// How long `stop` waits for the debuggers to detach.
 const DETACH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
 
@@ -63,7 +70,7 @@ pub(crate) struct FirefoxTab {
     pub(crate) tab: Tab,
     /// Label chosen by the agent.
     pub(crate) label: Option<String>,
-    /// Last URL seen (navigation and load events keep it current).
+    /// Last URL its events gave ([`FirefoxSession::url_now`] asks Firefox).
     pub(crate) url: String,
     /// Console messages.
     pub(crate) log: Arc<Mutex<LogState>>,
@@ -642,13 +649,7 @@ impl FirefoxSession {
     /// Registers the tabs already open (moving a launched Firefox off its
     /// privileged start page).
     async fn register_initial_tabs(&self, browser: &Browser) -> Result<(), BackendError> {
-        let urls: HashMap<String, String> = browser
-            .list_tabs()
-            .await
-            .unwrap_or_default()
-            .into_iter()
-            .map(|info| (info.context, info.url))
-            .collect();
+        let urls = context_urls(browser).await;
         let launched = self.spec.lock().await.firefox.firefox_port.is_none();
         for tab in browser
             .attach_to_all_tabs()
@@ -670,6 +671,25 @@ impl FirefoxSession {
             write(&self.tabs).adopt_initial(tab, &url);
         }
         Ok(())
+    }
+
+    /// The URL each tab is at, by its context id, asked of Firefox (empty
+    /// when it does not answer): the one kept from its events
+    /// ([`FirefoxTab::url`]) can be one the tab left, as Firefox announces
+    /// no event for a move back from a `#fragment` to the page without one
+    /// (#375). Never written back: a navigation can commit while Firefox
+    /// answers, and its event's URL is the newer one.
+    pub(crate) async fn urls_now(&self) -> HashMap<String, String> {
+        match self.browser().await {
+            Ok(browser) => context_urls(&browser).await,
+            Err(_) => HashMap::new(),
+        }
+    }
+
+    /// The URL `tab` is at ([`Self::urls_now`]), else its last known one.
+    pub(crate) async fn url_now(&self, tab: &FirefoxTab) -> String {
+        let now = self.urls_now().await.remove(tab.tab.context_id());
+        now.unwrap_or_else(|| tab.url.clone())
     }
 
     /// Detaches the debuggers, stops the pump, ends the session and stops (or
