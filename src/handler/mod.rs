@@ -270,6 +270,9 @@ pub struct WebSocketFrame {
     /// Length of the whole payload (bytes).
     pub payload_len: usize,
     pub is_sent: bool,
+    /// When the browser sent or received it, by its own stamp (Unix time,
+    /// ms; #383): the server may read a burst well after it happened.
+    pub at: f64,
 }
 
 /// Most characters kept of a WebSocket payload: 500 frames of a connection
@@ -277,13 +280,15 @@ pub struct WebSocketFrame {
 pub(crate) const WS_PAYLOAD_MAX: usize = 64_000;
 
 impl WebSocketFrame {
-    /// A frame keeping at most [`WS_PAYLOAD_MAX`] characters of `payload`.
-    pub(crate) fn new(url: String, payload: String, is_sent: bool) -> Self {
+    /// A frame sent or received at `at`, keeping at most
+    /// [`WS_PAYLOAD_MAX`] characters of `payload`.
+    pub(crate) fn new(url: String, payload: String, is_sent: bool, at: f64) -> Self {
         Self {
             url,
             payload_len: payload.len(),
             payload_data: crate::util::text::capped(&payload, WS_PAYLOAD_MAX),
             is_sent,
+            at: to_tenth(at),
         }
     }
 }
@@ -294,8 +299,16 @@ impl WebSocketFrame {
 #[derive(Clone, Debug, Default, PartialEq, ::serde::Serialize)]
 pub struct WsConnection {
     pub url: String,
-    /// When the server saw the close (Unix time, ms): the browsers' own
-    /// timestamps are monotonic clocks an agent cannot compare.
+    /// When it opened (Unix time, ms): on Chrome its stamp of the server's
+    /// answer; on Firefox, which stamps no opening, when the server read it,
+    /// or the first frame's `at` if that is earlier.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub opened_at: Option<f64>,
+    /// When it closed, on the clock of its frames' `at`: on Chrome its
+    /// stamp of the close; on Firefox, which stamps none, its stamp of the
+    /// close frames once both were exchanged; else when the server saw it
+    /// close, or on Chrome its page or frame go. Never before its last
+    /// frame.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub closed_at: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -323,11 +336,29 @@ pub struct WsConnection {
     /// On Firefox, its closing handshake as its close frames tell it.
     #[serde(skip)]
     pub(crate) closing: WsClosing,
-    /// Whether a clearing `get_network_logs` returned its close: it is
-    /// not listed again, and the connection is kept for its frames left
-    /// only (#337).
+    /// What a clearing `get_network_logs` returned of it, its frames apart.
     #[serde(skip)]
-    pub(crate) close_cleared: bool,
+    pub(crate) cleared: WsCleared,
+    /// When its first and its last frame came, the cleared ones too.
+    #[serde(skip)]
+    pub(crate) frames_at: Option<(f64, f64)>,
+    /// Whether the tab shows another page since: the page's start says
+    /// nothing of its frames, though the last may come after it, as the
+    /// old page runs until the new one's answer arrives (#383).
+    #[serde(skip)]
+    pub(crate) earlier_page: bool,
+}
+
+/// What a clearing `get_network_logs` last returned of a connection, its
+/// frames apart: it is not listed again.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) enum WsCleared {
+    #[default]
+    Nothing,
+    /// That it was open while no frame had come (#383).
+    Quiet,
+    /// Its close: it is kept for its frames left only (#337).
+    Close,
 }
 
 /// The code and reason a WebSocket close frame carries (each optional).
@@ -348,6 +379,31 @@ pub(crate) struct WsClosing {
 }
 
 impl WsConnection {
+    /// The time of a frame the browser stamps `at`, noted: no earlier than
+    /// the frame before it, whatever the clocks did meanwhile.
+    fn frame_at(&mut self, at: f64) -> f64 {
+        let (first, at) = match self.frames_at {
+            Some((first, last)) => (first, at.max(last)),
+            None => (at, at),
+        };
+        self.frames_at = Some((first, at));
+        self.opened_at = self.opened_at.map(|opened| opened.min(first));
+        at
+    }
+
+    /// Records that it opened at `at` (the first time told counts).
+    fn open_at(&mut self, at: f64) {
+        let at = self.frames_at.map_or(at, |(first, _)| at.min(first));
+        self.opened_at.get_or_insert(to_tenth(at));
+    }
+
+    /// Records that it closed at `at`, or as its last frame came when that
+    /// is later (a close the server saw is on its own clock).
+    fn close_at(&mut self, at: f64) {
+        let last = self.frames_at.map(|(_, last)| last).or(self.opened_at);
+        self.closed_at = Some(to_tenth(last.map_or(at, |last| at.max(last))));
+    }
+
     /// Whether the connection closed or failed.
     pub(crate) fn ended(&self) -> bool {
         self.closed_at.is_some() || self.error.is_some()
@@ -356,7 +412,14 @@ impl WsConnection {
     /// Whether `get_network_logs` lists its close: it ended, and no
     /// clearing call returned the close yet.
     pub(crate) fn close_listed(&self) -> bool {
-        self.ended() && !self.close_cleared
+        self.ended() && self.cleared != WsCleared::Close
+    }
+
+    /// Whether `get_network_logs` lists it though no frame came yet: it is
+    /// open, and no clearing call returned it.
+    pub(crate) fn quiet_listed(&self) -> bool {
+        let quiet = self.opened_at.is_some() && self.frames_at.is_none();
+        quiet && !self.ended() && self.cleared != WsCleared::Quiet
     }
 
     /// How the connection closed, if it did.
@@ -373,11 +436,16 @@ impl WsConnection {
 /// How a WebSocket closed, as the browser reports it (all optional).
 #[derive(Clone, Debug, Default)]
 pub(crate) struct WsClose {
-    /// When the server saw it (Unix time, ms; see [`now_ms`]).
+    /// When (Unix time, ms; see [`WsConnection::closed_at`]).
     pub at: f64,
     pub code: Option<u16>,
     pub reason: Option<String>,
     pub was_clean: Option<bool>,
+}
+
+/// `ms` to the tenth: more digits are noise an agent reads and pays for.
+fn to_tenth(ms: f64) -> f64 {
+    (ms * 10.0).round() / 10.0
 }
 
 /// The current Unix time in milliseconds (0 if the clock is before 1970).
@@ -432,6 +500,10 @@ pub(crate) struct NetworkState {
         std::collections::VecDeque<WebSocketFrame>,
         MAX_WS_CONNECTIONS,
     >,
+    /// On Chrome, the Unix time (ms) its `timestamp`s count from: a
+    /// monotonic clock, the same for every session (the tab's, its frames'
+    /// and workers'). See [`Self::event_time`].
+    chrome_epoch: Option<f64>,
     /// The connections forgotten beyond [`MAX_WS_CONNECTIONS`]: their
     /// frames and closes that come later are dropped, not listed as a
     /// socket without URL that never closes (#176).
@@ -576,6 +648,7 @@ impl Default for NetworkState {
             ws_connections: Default::default(),
             ws_evicted: Default::default(),
             ws_frames: Default::default(),
+            chrome_epoch: None,
             documents: Default::default(),
             extra_headers: Default::default(),
             downloads: Default::default(),
@@ -937,9 +1010,41 @@ impl NetworkState {
             .unwrap_or_default()
     }
 
+    /// Learns what Chrome's `timestamp`s count from, from an event that
+    /// gives its `wallTime` too: the last one counts, as the computer's
+    /// clock may be set, and the monotonic one stops while it sleeps.
+    pub(crate) fn learn_clock(&mut self, params: &serde_json::Value) {
+        let seconds = |key: &str| params.get(key).and_then(serde_json::Value::as_f64);
+        if let (Some(wall), Some(stamp)) = (seconds("wallTime"), seconds("timestamp")) {
+            self.chrome_epoch = Some((wall - stamp) * 1000.0);
+        }
+    }
+
+    /// When the Chrome event `params` happened (Unix time, ms): its own
+    /// `timestamp`, not when the server reads it, which a burst delays.
+    /// Before any event told what the stamps count from (a socket older
+    /// than the connection to the browser), this one is taken as just
+    /// happened.
+    pub(crate) fn event_time(&mut self, params: &serde_json::Value) -> f64 {
+        let now = now_ms();
+        let stamp = params.get("timestamp").and_then(serde_json::Value::as_f64);
+        let Some(stamp) = stamp.map(|seconds| seconds * 1000.0) else {
+            return now;
+        };
+        stamp + *self.chrome_epoch.get_or_insert(now - stamp)
+    }
+
+    /// Records that the WebSocket connection `id` opened at `at`.
+    pub(crate) fn open_ws_connection(&mut self, id: &str, at: f64) {
+        if let Some(connection) = self.ws_connections.get_mut(id) {
+            connection.open_at(at);
+        }
+    }
+
     /// Records that the WebSocket connection `id` closed. The first close
     /// counts (a second session may deliver the same event later), unless
-    /// it was told by the close frames only (#178).
+    /// it was told by the close frames only (#178): then only its time
+    /// stays, the browser's stamp of those frames.
     pub(crate) fn close_ws_connection(&mut self, id: &str, close: WsClose) {
         let Some(connection) = self.ws_connections.get_mut(id) else {
             return;
@@ -948,20 +1053,35 @@ impl NetworkState {
             return;
         }
         connection.closing.inferred = false;
-        connection.closed_at = Some(close.at);
+        if connection.closed_at.is_none() {
+            connection.close_at(close.at);
+        }
         connection.close_code = close.code;
         connection.close_reason = close.reason;
         connection.was_clean = close.was_clean;
     }
 
-    /// Closes every WebSocket connection still open, for `reason`: the
-    /// page that opened them is gone (#154).
+    /// The page that opened the WebSocket connections is gone (#154): they
+    /// are an earlier page's, and those still open are closed, for
+    /// `reason`.
     pub(crate) fn close_open_ws_connections(&mut self, reason: &str) {
         let at = now_ms();
+        self.note_earlier_ws_connections(|_| false);
         let open = self.ws_connections.values_mut();
         for connection in open.filter(|c| c.closed_at.is_none()) {
-            connection.closed_at = Some(at);
+            connection.close_at(at);
             connection.close_reason = Some(reason.to_string());
+        }
+    }
+
+    /// The tab shows another page: the WebSocket connections known are an
+    /// earlier page's, but those `own` says are its own.
+    pub(crate) fn note_earlier_ws_connections(&mut self, own: impl Fn(&str) -> bool) {
+        let earlier: Vec<String> = self.ws_connections.keys_oldest_first().cloned().collect();
+        for id in earlier.iter().filter(|id| !own(id)) {
+            if let Some(connection) = self.ws_connections.get_mut(id) {
+                connection.earlier_page = true;
+            }
         }
     }
 
@@ -984,7 +1104,7 @@ impl NetworkState {
         let open = self.ws_connections.values_mut();
         for connection in open.filter(|c| c.closed_at.is_none()) {
             if connection.frames.iter().any(|f| f == frame) {
-                connection.closed_at = Some(at);
+                connection.close_at(at);
                 connection.close_reason = Some(reason.to_string());
             }
         }
@@ -997,7 +1117,7 @@ impl NetworkState {
         let cleared = self
             .ws_connections
             .get(&id)
-            .is_some_and(|c| c.close_cleared);
+            .is_some_and(|c| c.cleared == WsCleared::Close);
         let frames = self.ws_frames.get(&id);
         if cleared && frames.is_none_or(std::collections::VecDeque::is_empty) {
             self.ws_frames.remove(&id);
@@ -1016,9 +1136,12 @@ impl NetworkState {
     /// Keeps a frame of the WebSocket connection `id`, unless the
     /// connection was forgotten beyond the cap (#176). A frame may come
     /// before its connection (Firefox, #158).
-    pub(crate) fn push_ws_frame(&mut self, id: String, frame: WebSocketFrame) {
+    pub(crate) fn push_ws_frame(&mut self, id: String, mut frame: WebSocketFrame) {
         if self.ws_evicted.contains_key(&id) {
             return;
+        }
+        if let Some(connection) = self.ws_connections.get_mut(&id) {
+            frame.at = connection.frame_at(frame.at);
         }
         if self.ws_frames.get_mut(&id).is_none() {
             self.ws_frames
@@ -2623,7 +2746,7 @@ mod tests {
         let mut network = NetworkState::default();
         for i in 0..500 {
             network.insert_ws_connection(i.to_string(), "wss://x".into());
-            let frame = WebSocketFrame::new(String::new(), String::new(), true);
+            let frame = WebSocketFrame::new(String::new(), String::new(), true, 1.0);
             network.push_ws_frame(i.to_string(), frame);
         }
         let mut webmcp = cdp_domains::webmcp::WebmcpState::default();
@@ -2643,7 +2766,7 @@ mod tests {
         // kept either, nor is the connection remembered again
         network.push_ws_frame(
             "0".into(),
-            WebSocketFrame::new(String::new(), String::new(), true),
+            WebSocketFrame::new(String::new(), String::new(), true, 1.0),
         );
         network.insert_ws_connection("0".into(), "wss://x".into());
         assert!(!network.ws_frames.contains_key("0"));
@@ -3074,7 +3197,7 @@ mod tests {
     /// AUD-OB-13: a huge WebSocket payload is kept cut, with its length.
     #[test]
     fn large_ws_payload_is_capped_with_its_length() {
-        let frame = WebSocketFrame::new("wss://x".into(), "y".repeat(1_000_000), false);
+        let frame = WebSocketFrame::new("wss://x".into(), "y".repeat(1_000_000), false, 1.0);
         assert_eq!(frame.payload_len, 1_000_000);
         assert!(frame.payload_data.starts_with(&"y".repeat(WS_PAYLOAD_MAX)));
         assert!(
@@ -3082,7 +3205,7 @@ mod tests {
                 .payload_data
                 .ends_with("[cut: the first 64000 of 1000000 characters]")
         );
-        let small = WebSocketFrame::new("wss://x".into(), "ping".into(), true);
+        let small = WebSocketFrame::new("wss://x".into(), "ping".into(), true, 1.0);
         assert_eq!(
             (small.payload_data.as_str(), small.payload_len),
             ("ping", 4)

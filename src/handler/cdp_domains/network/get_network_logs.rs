@@ -1,5 +1,5 @@
 use crate::handler::cdp_domains::cdp_target::CdpTarget;
-use crate::handler::{McpHandler, NetworkRequest, WebSocketFrame, WsConnection};
+use crate::handler::{McpHandler, NetworkRequest, WebSocketFrame, WsCleared, WsConnection};
 use rust_mcp_sdk::{
     macros,
     schema::{CallToolError, CallToolRequestParams, CallToolResult},
@@ -56,7 +56,7 @@ pub struct GetNetworkLogsTool {
 
 type Requests = HashMap<String, NetworkRequest>;
 type Frames = HashMap<String, VecDeque<WebSocketFrame>>;
-type Closes = HashMap<String, WsConnection>;
+type Connections = HashMap<String, WsConnection>;
 
 /// The note of a tab's first reply when its page loaded before the server
 /// connected to it: Chrome replays console messages to a new connection,
@@ -121,18 +121,89 @@ impl Filters {
     fn close_matches(&self, connection: &WsConnection) -> bool {
         self.ws_content.is_empty() && self.url_matches(&connection.url)
     }
+
+    /// Whether an open connection without a frame is listed: the summary
+    /// has no line for it, and frames of a kind are not its.
+    fn quiet_matches(&self, connection: &WsConnection) -> bool {
+        let any = !matches!(self.ws_direction.as_str(), "sent" | "received");
+        self.include_details && any && self.close_matches(connection)
+    }
 }
 
 /// A filtered copy of a tab's network buffers.
+#[derive(Default)]
 pub(crate) struct NetworkSnapshot {
     pub(crate) requests: Requests,
     pub(crate) frames: Frames,
-    /// The WebSocket connections that closed or failed (#153).
-    pub(crate) closes: Closes,
+    /// Every WebSocket connection known.
+    connections: Connections,
+    /// Those that closed or failed (#153).
+    pub(crate) closes: Connections,
+    /// Those open on which no frame came yet (#383).
+    quiet: Connections,
+    /// When the page the tab shows started (Unix time, ms), once read (see
+    /// [`Self::read_page_start`]).
+    page_start: Option<f64>,
     /// Ids of the current navigation's requests.
     pub(crate) current_ids: HashSet<String>,
     /// Ids of `requests`, oldest first.
     pub(crate) order: Vec<String>,
+}
+
+/// When the page the tab shows started (Unix time, ms), as it says itself:
+/// so for one restored from the back-forward cache, loaded before the
+/// server connected, or that made no request.
+pub(crate) const PAGE_START: &str = "performance.timeOrigin";
+
+/// Longest wait for [`PAGE_START`]: on Firefox a page in a long script
+/// answers once it ends (Chrome interrupts it to answer).
+const PAGE_START_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Why the frames have no time since the page started.
+const NO_PAGE_START: &str = "the page did not say in time when it started (a long script runs?): include_details gives the time of each WebSocket frame";
+
+impl NetworkSnapshot {
+    /// Reads, with `read`, when the page shown started ([`PAGE_START`]), if
+    /// the summary of `args` gives its WebSocket frames and closes their
+    /// time since then (#383); a note when the page does not say.
+    pub(crate) async fn read_page_start<E>(
+        &mut self,
+        args: &GetNetworkLogsTool,
+        read: impl Future<Output = Result<serde_json::Value, E>>,
+    ) -> Option<String> {
+        let mut listed = self.frames.keys().chain(self.closes.keys());
+        let timed = listed.any(|id| !self.is_earlier(id));
+        if args.include_details.unwrap_or(false) || !timed {
+            return None;
+        }
+        let read = tokio::time::timeout(PAGE_START_WAIT, read).await;
+        let start = read.ok().and_then(Result::ok);
+        self.page_start = start.and_then(|start| start.as_f64());
+        let unread = self.page_start.is_none();
+        unread.then(|| NO_PAGE_START.to_string())
+    }
+
+    /// Whether the connection `id` is an earlier page's.
+    fn is_earlier(&self, id: &str) -> bool {
+        self.connections.get(id).is_some_and(|c| c.earlier_page)
+    }
+
+    /// The time from the start of the page shown to `at`, for the
+    /// connection `id` (`+2.61s`); none for an earlier page's.
+    fn since_start(&self, id: &str, at: f64) -> Option<String> {
+        let since = at - self.page_start.filter(|_| !self.is_earlier(id))?;
+        (since >= 0.0).then(|| format!("+{:.2}s", since / 1000.0))
+    }
+
+    /// The connections still open: those of the listed frames, and those
+    /// without a frame. The ended ones are in `closes`.
+    fn open(&self) -> Connections {
+        let of_frames = self.frames.keys().filter_map(|id| {
+            let connection = self.connections.get(id).filter(|c| !c.ended())?;
+            Some((id.clone(), connection.clone()))
+        });
+        of_frames.chain(self.quiet.clone()).collect()
+    }
 }
 
 impl GetNetworkLogsTool {
@@ -163,6 +234,8 @@ impl GetNetworkLogsTool {
             note_earlier_bodies(&mut snapshot.requests, &snapshot.current_ids);
             notes.extend(still_loading_note(loading));
         }
+        let start = crate::handler::snippet_value(&target, PAGE_START);
+        notes.extend(snapshot.read_page_start(&args, start).await);
         args.finish(snapshot, notes)
     }
 
@@ -175,11 +248,11 @@ impl GetNetworkLogsTool {
 
     /// Copies the tab's buffers and applies the type, URL, direction and
     /// content filters; with `clear`, removes from the buffers exactly what
-    /// is returned: a close returned is not listed again, a connection
-    /// keeps its URL while it has frames or is open, and a closed one is
-    /// forgotten once its close is returned and no frame is left (#337: a
-    /// close returned with frames of the other direction left was listed
-    /// again). Shared by every browser.
+    /// is returned: a close returned is not listed again, nor an open
+    /// connection without a frame, a connection keeps its URL while it has
+    /// frames or is open, and a closed one is forgotten once its close is
+    /// returned and no frame is left (#337: a close returned with frames of
+    /// the other direction left was listed again). Shared by every browser.
     pub(crate) async fn collect(
         &self,
         network_state: &std::sync::Arc<tokio::sync::Mutex<crate::handler::NetworkState>>,
@@ -192,17 +265,20 @@ impl GetNetworkLogsTool {
         } else {
             st.iter_all()
         };
+        let connections: Connections = st.ws_connections.clone().into_iter().collect();
+        let those = |listed: fn(&WsConnection) -> bool| -> Connections {
+            let of = connections.iter().filter(|(_, c)| listed(c));
+            of.map(|(id, c)| (id.clone(), c.clone())).collect()
+        };
         let mut snapshot = NetworkSnapshot {
             requests,
             frames: st.ws_frames.clone().into_iter().collect(),
-            closes: st
-                .ws_connections
-                .iter()
-                .filter(|(_, connection)| connection.close_listed())
-                .map(|(id, connection)| (id.clone(), connection.clone()))
-                .collect(),
+            closes: those(WsConnection::close_listed),
+            quiet: those(WsConnection::quiet_listed),
+            connections,
             current_ids: st.current_ids(),
             order: st.ordered_ids(current_only),
+            page_start: None,
         };
         filters.apply(&mut snapshot);
         if self.clear.unwrap_or(false) {
@@ -212,9 +288,11 @@ impl GetNetworkLogsTool {
                     frames.retain(|f| !filters.frame_matches(f));
                 }
             }
-            for id in snapshot.closes.keys() {
+            let quiet = snapshot.quiet.keys().map(|id| (id, WsCleared::Quiet));
+            let closes = snapshot.closes.keys().map(|id| (id, WsCleared::Close));
+            for (id, returned) in quiet.chain(closes) {
                 if let Some(connection) = st.ws_connections.get_mut(id) {
-                    connection.close_cleared = true;
+                    connection.cleared = returned;
                 }
             }
             let returned = snapshot.frames.keys().chain(snapshot.closes.keys());
@@ -246,9 +324,11 @@ impl Filters {
                 !frames.is_empty()
             });
             snapshot.closes.retain(|_, c| filters.close_matches(c));
+            snapshot.quiet.retain(|_, c| filters.quiet_matches(c));
         } else {
             snapshot.frames.clear();
             snapshot.closes.clear();
+            snapshot.quiet.clear();
         }
     }
 }
@@ -276,12 +356,17 @@ impl GetNetworkLogsTool {
         }
         let mut output = serde_json::Map::new();
         if filters.want_rest {
-            let requests = requests_json(snapshot.requests);
-            output.insert("requests".into(), requests);
+            let requests = std::mem::take(&mut snapshot.requests);
+            output.insert("requests".into(), requests_json(requests));
         }
         if filters.want_ws {
             let frames = serde_json::to_value(&snapshot.frames).unwrap_or_default();
             output.insert("websocket_frames".into(), frames);
+            let open = snapshot.open();
+            if !open.is_empty() {
+                let open = serde_json::to_value(&open).unwrap_or_default();
+                output.insert("websocket_open".into(), open);
+            }
             if !snapshot.closes.is_empty() {
                 let closes = serde_json::to_value(&snapshot.closes).unwrap_or_default();
                 output.insert("websocket_closes".into(), closes);
@@ -340,8 +425,12 @@ fn summary(filters: &Filters, snapshot: &NetworkSnapshot, notes: &[String]) -> S
         } else {
             String::new()
         };
+        let times = match snapshot.page_start {
+            Some(_) => " (+time since the page shown started)",
+            None => "",
+        };
         lines.push(format!(
-            "{count} WebSocket frame(s){closed}, by connection:"
+            "{count} WebSocket frame(s){closed}, by connection{times}:"
         ));
         let mut connections: Vec<&String> = snapshot
             .frames
@@ -351,9 +440,11 @@ fn summary(filters: &Filters, snapshot: &NetworkSnapshot, notes: &[String]) -> S
         connections.sort();
         connections.dedup();
         for id in connections {
+            let since = |at| snapshot.since_start(id, at);
             let frames = snapshot.frames.get(id).into_iter().flatten();
-            lines.extend(frames.map(|frame| frame_line(id, frame)));
-            lines.extend(snapshot.closes.get(id).map(|c| close_line(id, c)));
+            lines.extend(frames.map(|frame| frame_line(id, frame, since(frame.at))));
+            let close = snapshot.closes.get(id);
+            lines.extend(close.map(|c| close_line(id, c, c.closed_at.and_then(since))));
         }
     }
     lines.extend(notes.iter().map(|note| format!("Note: {note}")));
@@ -404,20 +495,22 @@ fn redirected_from(request: &NetworkRequest) -> String {
     format!(" (after {count} {plural} from {from})")
 }
 
-/// One WebSocket frame: `id sent|received url (bytes): payload preview`.
-fn frame_line(id: &str, frame: &WebSocketFrame) -> String {
+/// One WebSocket frame: `id sent|received url (bytes[, since]): payload
+/// preview`, `since` the time from the page's start (`+2.61s`, #383).
+fn frame_line(id: &str, frame: &WebSocketFrame, since: Option<String>) -> String {
     let direction = if frame.is_sent { "sent" } else { "received" };
     let payload = one_line(&frame.payload_data, PAYLOAD_PREVIEW_CHARS);
+    let since = since.map(|since| format!(", {since}")).unwrap_or_default();
     format!(
-        "{id} {direction} {} ({} bytes): {payload}",
+        "{id} {direction} {} ({} bytes{since}): {payload}",
         frame.url, frame.payload_len
     )
 }
 
-/// How a WebSocket connection ended: `id closed|failed url[: why]`, the
-/// frame error, else the close code and reason, or the reason alone (a
-/// navigation's, #154) (#153).
-fn close_line(id: &str, connection: &WsConnection) -> String {
+/// How a WebSocket connection ended: `id closed|failed url[: since][: why]`
+/// (`: since, why` with both), the frame error, else the close code and
+/// reason, or the reason alone (a navigation's, #154) (#153).
+fn close_line(id: &str, connection: &WsConnection, since: Option<String>) -> String {
     let status = if connection.closed_at.is_some() {
         "closed"
     } else {
@@ -428,7 +521,7 @@ fn close_line(id: &str, connection: &WsConnection) -> String {
         .as_deref()
         .map(|r| one_line(r, PAYLOAD_PREVIEW_CHARS));
     let why = match (&connection.error, connection.close_code) {
-        (Some(error), _) => format!(": {}", one_line(error, PAYLOAD_PREVIEW_CHARS)),
+        (Some(error), _) => Some(one_line(error, PAYLOAD_PREVIEW_CHARS)),
         (None, Some(code)) => {
             let reason = reason.map(|r| format!(" {r}")).unwrap_or_default();
             let unclean = if connection.was_clean == Some(false) {
@@ -436,12 +529,17 @@ fn close_line(id: &str, connection: &WsConnection) -> String {
             } else {
                 ""
             };
-            format!(": code {code}{reason}{unclean}")
+            Some(format!("code {code}{reason}{unclean}"))
         }
-        (None, None) => reason.map(|r| format!(": {r}")).unwrap_or_default(),
+        (None, None) => reason,
+    };
+    let told: Vec<String> = since.into_iter().chain(why).collect();
+    let told = match told.is_empty() {
+        true => String::new(),
+        false => format!(": {}", told.join(", ")),
     };
     let url = one_line(&connection.url, URL_MAX_CHARS);
-    format!("{id} {status} {url}{why}")
+    format!("{id} {status} {url}{told}")
 }
 
 /// The request `id` with its headers and body, or an error when the tab
@@ -681,6 +779,7 @@ mod tests {
                 "wss://socket.com/feed".to_string(),
                 "hello server".to_string(),
                 true,
+                1000.0,
             ),
         );
         st.push_ws_frame(
@@ -689,6 +788,7 @@ mod tests {
                 "wss://socket.com/feed".to_string(),
                 "welcome client".to_string(),
                 false,
+                2000.0,
             ),
         );
     }
@@ -757,10 +857,8 @@ mod tests {
         let body = Some("b".repeat(1_000_000));
         let snapshot = NetworkSnapshot {
             requests: HashMap::from([("r1".to_string(), answered(json!({}), body))]),
-            frames: HashMap::new(),
-            closes: HashMap::new(),
-            current_ids: HashSet::new(),
             order: vec!["r1".to_string()],
+            ..Default::default()
         };
         let reply = args.finish(snapshot, Vec::new()).unwrap();
         let text = crate::handler::cdp_domains::tests::reply_text(&reply);
@@ -962,14 +1060,166 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            close_line("ws-1", &navigated),
+            close_line("ws-1", &navigated, None),
             "ws-1 closed ws://a/feed: the page navigated away"
         );
         let bare = WsConnection {
             close_reason: None,
             ..navigated
         };
-        assert_eq!(close_line("ws-1", &bare), "ws-1 closed ws://a/feed");
+        assert_eq!(close_line("ws-1", &bare, None), "ws-1 closed ws://a/feed");
+        // #383: and the time since the page started, when it is known
+        let since = Some("+1.50s".to_string());
+        assert_eq!(
+            close_line("ws-1", &bare, since),
+            "ws-1 closed ws://a/feed: +1.50s"
+        );
+    }
+
+    /// A log with a socket of an earlier page and one of the page shown,
+    /// which started at 10 s.
+    fn timed_sockets(st: &mut crate::handler::NetworkState) {
+        let frame = |text: &str, at| WebSocketFrame::new("ws://a/".into(), text.into(), false, at);
+        st.insert_ws_connection("ws-1".into(), "ws://a/".into());
+        st.push_ws_frame("ws-1".into(), frame("old", 9_000.0));
+        // The old page runs until the new one's answer arrives
+        st.push_ws_frame("ws-1".into(), frame("late", 10_050.0));
+        st.close_open_ws_connections("the page navigated away");
+        st.insert_ws_connection("ws-2".into(), "ws://a/".into());
+        st.open_ws_connection("ws-2", 10_100.04);
+        st.push_ws_frame("ws-2".into(), frame("one", 12_606.0));
+        st.push_ws_frame("ws-2".into(), frame("two", 13_106.0));
+    }
+
+    /// #383: each frame and close of the page shown has the time since that
+    /// page started, which the page tells; an earlier page's have none,
+    /// also when they came after it (it runs until the new one's answer).
+    #[tokio::test]
+    async fn frames_have_the_time_since_the_page_started() {
+        use crate::handler::cdp_domains::tests::{
+            call, mock_handler, reply_text, spawn_recording_mock,
+        };
+        // Given the frames of two pages
+        let mock = spawn_recording_mock().await;
+        mock.respond_with("Runtime.evaluate", |params| {
+            assert_eq!(params["expression"], PAGE_START);
+            json!({"result": {"result": {"type": "number", "value": 10_000.0}}})
+        });
+        let handler = mock_handler(mock.http_port);
+        let network = handler.default_session.network_state.clone();
+        timed_sockets(&mut *network.lock().await);
+        let read = async |args| {
+            let reply = GetNetworkLogsTool::handle(call("get_network_logs", args), &handler).await;
+            reply_text(&reply.unwrap())
+        };
+        // Then the page's have their time since it started
+        let text = read(json!({"type_filter": "websocket"})).await;
+        assert_eq!(
+            text.lines().collect::<Vec<_>>(),
+            [
+                "4 WebSocket frame(s) and 1 closed or failed connection(s), by connection (+time since the page shown started):",
+                "ws-1 received ws://a/ (3 bytes): old",
+                "ws-1 received ws://a/ (4 bytes): late",
+                "ws-1 closed ws://a/: the page navigated away",
+                "ws-2 received ws://a/ (3 bytes, +2.61s): one",
+                "ws-2 received ws://a/ (3 bytes, +3.11s): two",
+            ]
+        );
+        // And the details give the time of each, and of the open connection
+        let details = json!({"type_filter": "websocket", "include_details": true});
+        let details: serde_json::Value = serde_json::from_str(&read(details).await).unwrap();
+        let frames = &details["websocket_frames"];
+        assert_eq!(frames["ws-2"][0]["at"], 12_606.0);
+        assert_eq!(
+            details["websocket_open"],
+            json!({"ws-2": {"url": "ws://a/", "opened_at": 10_100.0}})
+        );
+    }
+
+    /// #383: a page that does not say when it started (a long script holds
+    /// it) leaves the times out, with a note; none is asked for without a
+    /// frame or a close to list, nor for the details.
+    #[tokio::test(start_paused = true)]
+    async fn a_page_that_does_not_answer_leaves_the_times_out() {
+        // Given a frame, and a page that never answers
+        let state = std::sync::Arc::new(tokio::sync::Mutex::new(Default::default()));
+        timed_sockets(&mut *state.lock().await);
+        let silent = || std::future::pending::<Result<serde_json::Value, ()>>();
+        let summary = |args| serde_json::from_value::<GetNetworkLogsTool>(args).unwrap();
+        let args = summary(json!({"url_filter": "ws://a/"}));
+        let mut snapshot = args.collect(&state).await;
+        // Then the reply says so, without times
+        let note = snapshot.read_page_start(&args, silent()).await;
+        assert_eq!(note.as_deref(), Some(NO_PAGE_START));
+        assert_eq!(snapshot.since_start("ws-2", 12_606.0), None);
+        // And nothing is asked for when no frame or the details are listed
+        for args in [
+            json!({"url_filter": "nowhere"}),
+            json!({"type_filter": "rest"}),
+            json!({"include_details": true}),
+        ] {
+            let args = summary(args);
+            let mut snapshot = args.collect(&state).await;
+            assert_eq!(snapshot.read_page_start(&args, silent()).await, None);
+        }
+    }
+
+    /// #383: the details list an open socket no frame came on yet, with
+    /// the time it opened, unless frames of a kind are asked for; a `clear`
+    /// that returned it leaves it out, until a frame comes.
+    #[tokio::test]
+    async fn an_open_socket_without_frames_is_in_the_details() {
+        // Given an open socket, one whose server did not answer yet, and
+        // one whose frames were cleared
+        let state = std::sync::Arc::new(tokio::sync::Mutex::new(Default::default()));
+        let frame = || WebSocketFrame::new("ws://a/quiet".into(), "x".into(), true, 9.0);
+        {
+            let mut st: tokio::sync::MutexGuard<'_, crate::handler::NetworkState> =
+                state.lock().await;
+            for id in ["quiet", "unanswered", "cleared"] {
+                st.insert_ws_connection(id.into(), format!("ws://a/{id}"));
+            }
+            st.open_ws_connection("quiet", 7.0);
+            st.open_ws_connection("cleared", 7.0);
+            st.push_ws_frame("cleared".into(), frame());
+            st.ws_frames.get_mut("cleared").unwrap().clear();
+        }
+        let open = async |args: serde_json::Value| {
+            let args: GetNetworkLogsTool = serde_json::from_value(args).unwrap();
+            let snapshot = args.collect(&state).await;
+            let reply = args.finish(snapshot, Vec::new()).unwrap();
+            let text = crate::handler::cdp_domains::tests::reply_text(&reply);
+            let details = serde_json::from_str::<serde_json::Value>(&text).ok();
+            details.map(|mut details| details["websocket_open"].take())
+        };
+        let quiet = json!({"quiet": {"url": "ws://a/quiet", "opened_at": 7.0}});
+        // When the details are listed, Then it is the only one there
+        for (filters, expected) in [
+            (json!({}), &quiet),
+            (json!({"url_filter": "QUIET"}), &quiet),
+            (json!({"url_filter": "elsewhere"}), &json!(null)),
+            (json!({"ws_direction_filter": "sent"}), &json!(null)),
+            (json!({"ws_content_filter": "x"}), &json!(null)),
+            (json!({"type_filter": "rest"}), &json!(null)),
+        ] {
+            let mut args = filters.clone();
+            args["include_details"] = json!(true);
+            assert_eq!(open(args).await.as_ref(), Some(expected), "{filters}");
+        }
+        // And a clear that did not return it (the summary, the requests,
+        // another socket's) keeps it, one that did does not
+        let clear =
+            |details, url| json!({"include_details": details, "url_filter": url, "clear": true});
+        assert_eq!(open(clear(false, "")).await, None);
+        let requests = json!({"include_details": true, "type_filter": "rest", "clear": true});
+        assert_eq!(open(requests).await, Some(json!(null)));
+        assert_eq!(open(clear(true, "elsewhere")).await, Some(json!(null)));
+        assert_eq!(open(clear(true, "")).await, Some(quiet.clone()));
+        let details = json!({"include_details": true});
+        assert_eq!(open(details.clone()).await, Some(json!(null)));
+        // And its first frame lists it again
+        state.lock().await.push_ws_frame("quiet".into(), frame());
+        assert_eq!(open(details).await, Some(quiet));
     }
 
     /// #153: a payload search leaves the closes out; `clear` forgets a
@@ -1132,10 +1382,9 @@ mod tests {
         let big = answered(json!({"Content-Length": "3000000"}), None);
         let snapshot = NetworkSnapshot {
             requests: HashMap::from([("r1".to_string(), big)]),
-            frames: HashMap::new(),
-            closes: HashMap::new(),
             current_ids: HashSet::from(["r1".to_string()]),
             order: vec!["r1".to_string()],
+            ..Default::default()
         };
         let reply = args.finish(snapshot, Vec::new()).unwrap();
         let text = crate::handler::cdp_domains::tests::reply_text(&reply);

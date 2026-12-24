@@ -1,5 +1,5 @@
-"""WebSocket closes in get_network_logs: every owner of a socket against every
-way it ends, on one browser. Each cell opens one socket (a URL of its own),
+"""WebSockets in get_network_logs: every owner of a socket against every way
+it ends, and the times of its frames, on one browser. Each cell opens one socket (a URL of its own),
 ends it, and expects exactly one `closed` or `failed` line for it, as the
 server and the page saw it end (eleven reports, #153-#178, were cells of
 this table nobody had tried).
@@ -12,6 +12,18 @@ one, a reload, the iframe removed, the worker terminated; and sockets that
 never open: the handshake refused (403), unanswered, or accepted then
 dropped. Two sockets to one URL, one of them closed, must give one line.
 
+`times` (#383), for each owner: two frames sent 500 ms apart and a close,
+each noted by the page's own clock as it did it, must have those times in
+the details, to 50 ms, never going back within the connection, its opening
+and its close included (on Firefox a popup's socket may open before the
+debugger is attached to it, and then has no opening), and the summary the
+time since the page of the tab started. `slow-navigation`: what the old page's socket does while the next
+page's answer is awaited, after that page's start (on Chrome it goes on
+exchanging frames, on Firefox it is closed), must have no time in the
+summary, and the new page's must. `idle`: a socket that opened and said
+nothing must be in the details, among the open ones, with the page's own
+time of its opening, and keep it once it says something and once it closes.
+
 Left out on purpose: a socket whose server never answers the close frame
 (`/mute` of ws_server.py) stays CLOSING in the page, so it is not listed
 closed until the connection ends; on Firefox that holds for a terminated
@@ -20,7 +32,7 @@ worker's socket too (Chrome drops the worker's connection at once).
 Usage (from the repository root):
     python3 -I tests/differential/ws_matrix.py [--browser chrome|firefox]
         [--bin target/debug/browser-control-mcp] [--only owner/cause]
-Exits 1 when a cell has no close line, or more than one.
+Exits 1 when a cell has no close line, or more than one, or a wrong time.
 """
 
 import argparse
@@ -45,13 +57,16 @@ FRAME_CAUSES = ["close", "server-close", "tcp-cut", "nav-same-origin", "nav-othe
 
 OWNERS = {
     "document": ["close", "server-close", "tcp-cut", "nav-same-origin", "nav-other-origin", "reload",
-                 "twin-closed"] + NEVER_OPEN,
-    "iframe-same-origin": FRAME_CAUSES + NEVER_OPEN,
-    "iframe-cross-origin": FRAME_CAUSES + NEVER_OPEN,
-    "iframe-nested": ["close", "server-close", "removed"],
-    "worker": ["close", "server-close", "tcp-cut", "terminated"] + NEVER_OPEN,
-    "popup": ["close", "server-close", "tcp-cut", "nav-same-origin", "nav-other-origin"],
+                 "twin-closed", "times", "slow-navigation", "idle"] + NEVER_OPEN,
+    "iframe-same-origin": FRAME_CAUSES + ["times"] + NEVER_OPEN,
+    "iframe-cross-origin": FRAME_CAUSES + ["times"] + NEVER_OPEN,
+    "iframe-nested": ["close", "server-close", "removed", "times"],
+    "worker": ["close", "server-close", "tcp-cut", "terminated", "times"] + NEVER_OPEN,
+    "popup": ["close", "server-close", "tcp-cut", "nav-same-origin", "nav-other-origin", "times"],
 }
+
+# How far a time may be from the page's own clock (ms).
+CLOSE_ENOUGH = 50
 
 # The server's path for each cause (see ws_server.py); echo for the others.
 PATHS = {"refused": "deny", "unanswered": "drop", "accepted-then-dropped": "acc-close"}
@@ -78,6 +93,8 @@ await new Promise((resolve, reject) => {
 
 
 class Cell:
+    browser = "chrome"
+
     def __init__(self, server, site, port, owner, cause):
         self.server, self.site, self.owner, self.cause = server, site, owner, cause
         self.url = "ws://127.0.0.1:%d/%s?cell=%s-%s" % (port, PATHS.get(cause, "echo"), owner, cause)
@@ -167,6 +184,89 @@ class Cell:
             time.sleep(0.5)
         return [m.group(0) for m in pattern.finditer(self.logs())]
 
+    def details(self):
+        """The one connection of the cell: its fields and its frames."""
+        args = {"include_details": True, "url_filter": self.url, "type_filter": "websocket",
+                **({"tab_id": self.tab} if self.tab else {})}
+        logs = json.loads(self.server.call("get_network_logs", args).text)
+        ended, still = logs.get("websocket_closes", {}), logs.get("websocket_open", {})
+        (id, frames), = logs["websocket_frames"].items()
+        return (ended | still)[id], frames
+
+    def times(self):
+        """What is wrong with the times of two frames and a close, if
+        anything is."""
+        document = self.owner == "document"
+        say = "sock.%s; at.push(performance.timeOrigin + performance.now());" if document else \
+            POST[self.owner] + "; at.push(performance.timeOrigin + performance.now());"
+        send = [say % ("send('%s')" % text) if document else say.format(msg=json.dumps("send:" + text))
+                for text in ("one", "two")]
+        close = say % "close()" if document else say.format(msg=json.dumps("close"))
+        noted = json.loads(self.js(
+            "const at = [], sleep = ms => new Promise(r => setTimeout(r, ms));"
+            "%s await sleep(500); %s await sleep(300); %s await sleep(300); at" % (*send, close)))["value"]
+        connection, frames = self.details()
+        sent = {f["payload_data"]: f["at"] for f in frames if f["is_sent"]}
+        shown = [sent["one"], sent["two"], connection["closed_at"]]
+        if any(abs(a - b) > CLOSE_ENOUGH for a, b in zip(shown, noted)):
+            return "frames and close at %s, by the page's clock %s" % (shown, noted)
+        done = [*(f["at"] for f in frames), connection["closed_at"]]
+        opened = connection.get("opened_at")
+        if opened is None and not (self.browser == "firefox" and self.owner == "popup"):
+            return "no time of its opening"
+        order = [at for at in (opened, *done) if at is not None]
+        if order != sorted(order):
+            return "times go back: %s" % order
+        start = json.loads(self.server.call("evaluate_js", {"expression": "performance.timeOrigin",
+                                                            **({"tab_id": self.tab} if self.tab else {})}).text)["value"]
+        lines = [re.search(r"\+(\d+\.\d\d)s", line) for line in self.logs().splitlines() if self.url in line]
+        since = [m and float(m.group(1)) for m in lines]
+        wanted = [round((at - start) / 1000, 2) for at in done]
+        if None in since or any(abs(a - b) > 0.011 for a, b in zip(since, wanted, strict=True)):
+            return "the summary says %s, wanted %s" % (since, wanted)
+        return None
+
+    def slow_navigation(self):
+        """What is wrong with the times of two pages' frames, if anything is."""
+        self.js("setInterval(() => sock.send('tick'), 50); 1")
+        self.server.call("navigate", {"url": self.site.url("/slow?ms=700")})
+        new = self.url + "-next"
+        self.js("const s = new WebSocket(%s); await new Promise(r => s.onopen = r); s.send('hi');"
+                "await new Promise(r => setTimeout(r, 200)); performance.timeOrigin" % json.dumps(new))
+        lines = [line for line in self.logs().splitlines() if "ws://" in line]
+        wrong = [line for line in lines if (new in line) != bool(re.search(r" \+\d+\.\d\ds", line))]
+        if wrong or not any(new in line for line in lines):
+            return "wrong lines: %s" % (wrong or lines)[:3]
+        logs = json.loads(self.server.call("get_network_logs", {"include_details": True, "type_filter": "websocket"}).text)
+        start = json.loads(self.js("performance.timeOrigin"))["value"]
+        late = [f for frames in logs["websocket_frames"].values() for f in frames if f["url"] == self.url and f["at"] > start]
+        if self.browser == "chrome" and len(late) < 5:
+            return "only %d frame(s) of the old page after the new one started" % len(late)
+        return None
+
+    def idle(self):
+        """What is wrong with the opening of a socket that says nothing at
+        first, if anything is."""
+        self.server.call("navigate", {"url": self.site.url("/basic.html")})
+        noted = json.loads(self.js(
+            "window.quiet = new WebSocket(%s); const now = () => performance.timeOrigin + performance.now();"
+            "await new Promise(r => quiet.onopen = () => r(now()))" % json.dumps(self.url)))["value"]
+        said = None
+        for step, script in [("once open", None), ("after a frame", "quiet.send('hi'); 1"),
+                             ("once closed", "quiet.close(); await new Promise(r => quiet.onclose = () => r(1))")]:
+            if script:
+                self.js(script)
+            time.sleep(0.3)
+            logs = json.loads(self.server.call("get_network_logs", {"include_details": True, "url_filter": self.url}).text)
+            listed = logs.get("websocket_closes" if step == "once closed" else "websocket_open", {})
+            opened = [connection.get("opened_at") for connection in listed.values()]
+            if len(opened) != 1 or opened[0] is None or abs(opened[0] - noted) > CLOSE_ENOUGH:
+                return "%s: opened at %s, by the page's clock %s" % (step, opened, noted)
+            if said not in (None, opened[0]):
+                return "%s: opened at %s, and before at %s" % (step, opened[0], said)
+            said = opened[0]
+        return None
+
     def close_popup(self):
         if self.tab:
             self.server.call("close_tab", {"tab_id": self.tab})
@@ -175,7 +275,12 @@ class Cell:
 def run_cell(server, site, port, owner, cause):
     cell = Cell(server, site, port, owner, cause)
     try:
-        cell.open()
+        if cause != "idle":
+            cell.open()
+        check = {"times": cell.times, "slow-navigation": cell.slow_navigation, "idle": cell.idle}.get(cause)
+        if check:
+            wrong = check()
+            return ("FAIL", wrong.replace(cell.url, "<url>")) if wrong else ("PASS", "")
         cell.end()
         lines = cell.closes()
         verdict = "PASS" if len(lines) == 1 else "FAIL"
@@ -198,6 +303,7 @@ def main():
     command = [args.bin, "--browser", args.browser] + ([] if args.visible else ["--headless"])
     site = Site()
     port = ws_server.start()
+    Cell.browser = args.browser
     server = Server(command, timeout=120)
     failures = cells = 0
     try:

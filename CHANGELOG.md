@@ -10,6 +10,17 @@ from a copy of its code: entries describe the differences from that release.
 
 ## [Unreleased]
 
+### Added
+
+- `get_network_logs` (#383): when each WebSocket frame was sent or received,
+  and each socket opened and closed. The summary gives the time since the page
+  shown started (`+2.61s`; none on an earlier page's), and `include_details`
+  the Unix ms (`at`, `opened_at`, `closed_at`; the open connections are in
+  `websocket_open`, those that said nothing yet too). They are the browser's
+  own stamps, `closed_at` too, which was when the server saw the close; it
+  still is where the browser gives none: a close without a closing handshake,
+  and an opening, on Firefox, and on Chrome the close of a socket whose page or
+  frame went away.
 
 ### Fixed
 

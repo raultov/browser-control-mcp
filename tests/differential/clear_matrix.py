@@ -8,7 +8,8 @@ everything whatever the filters; #337 found the opposite: a clear with
 it while frames of the other direction were left, so it was listed, and
 returned, again. Each cell runs one or more clearing calls with its
 filters on the same page: two navigations, scripts, a fetch, a socket
-the page closes after two echoes and one it leaves open; after each,
+the page closes after two echoes, one it leaves open and one open too on
+which nothing is said (only `include_details` lists it, #383); after each,
 the listing must be the one before it less what the clear returned, and
 what it returned must have been listed.
 
@@ -46,6 +47,7 @@ one.onopen = () => { one.send('UP-1'); one.send('UP-2'); };
 one.onmessage = () => { if (++echoed === 2) one.close(1000, 'done'); };
 const two = new WebSocket('ws://127.0.0.1:WS/two');
 two.onopen = () => two.send('LIVE-1');
+const quiet = new WebSocket('ws://127.0.0.1:WS/quiet');
 </script></body></html>""" % ICON
 FILES = {
     "/first": ("text/html", FIRST),
@@ -79,11 +81,14 @@ CELLS = {
     "request-id": [{"request_id": "DATA"}, {}],
     "details": [{"include_details": True}],
     "details-sent-then-all": [{"include_details": True, "ws_direction_filter": "sent"}, {}],
+    "details-twice": [{"include_details": True}, {"include_details": True}],
+    "details-quiet-socket": [{"include_details": True, "url_filter": "/quiet"}],
+    "summary-then-details": [{}, {"include_details": True}],
 }
 
 HEADER = re.compile(r"^(\d+ request\(s\)|\d+ WebSocket frame\(s\)|Note: )")
 REQUEST = re.compile(r"^(\S+) ([A-Z]+) (\S+) => (.*)$")
-FRAME = re.compile(r"^(\S+) (sent|received) (\S*) \((\d+) bytes\): (.*)$")
+FRAME = re.compile(r"^(\S+) (sent|received) (\S*) \((\d+) bytes(?:, \+[\d.]+s)?\): (.*)$")
 CLOSE = re.compile(r"^(\S+) (closed|failed) ")
 
 
@@ -141,24 +146,32 @@ def detailed(text):
             found[("frame", id, "sent" if frame.get("is_sent") else "received", frame.get("payload_data", ""))] += 1
     for id in data.get("websocket_closes", {}):
         found[("close", id)] += 1
+    # One with frames is listed for them.
+    for id in data.get("websocket_open", {}).keys() - data.get("websocket_frames", {}).keys():
+        found[("quiet", id)] += 1
     return found
 
 
 def listing(server, tab):
+    """The entries of the tab's summary, with the sockets only the details
+    give, and its text."""
     reply = server.call("get_network_logs", {"tab_id": tab})
-    return entries(reply.text), reply.text
+    details = server.call("get_network_logs", {"tab_id": tab, "include_details": True, "type_filter": "websocket"})
+    quiet = Counter(key for key in detailed(details.text) if key[0] == "quiet")
+    return entries(reply.text) + quiet, reply.text
 
 
 def settled(server, tab):
-    """The tab's listing once the page is done: both sockets echoed, the
-    first one closed, no request pending."""
+    """The tab's listing once the page is done: two sockets echoed, the
+    first one closed, the third open, no request pending."""
     deadline = time.time() + 15
     text = ""
     while time.time() < deadline:
         found, text = listing(server, tab)
         received = [key for key in found if key[0] == "frame" and key[2] == "received"]
         closed = [key for key in found if key[0] == "close"]
-        if len(received) >= 3 and closed and "pending" not in text:
+        quiet = [key for key in found if key[0] == "quiet"]
+        if len(received) >= 3 and closed and quiet and "pending" not in text:
             time.sleep(0.3)
             again, _ = listing(server, tab)
             if again == found:

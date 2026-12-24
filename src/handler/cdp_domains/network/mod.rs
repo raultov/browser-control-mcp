@@ -17,6 +17,7 @@ pub(crate) async fn process_network_event(event: &WsResponse, state: &Arc<Mutex<
         return;
     };
     let mut st = state.lock().await;
+    st.learn_clock(params);
     match method {
         "Network.requestWillBeSent" => on_request(&mut st, request_id, params),
         "Network.responseReceived" => on_response(&mut st, request_id, params),
@@ -31,10 +32,11 @@ pub(crate) async fn process_network_event(event: &WsResponse, state: &Arc<Mutex<
             let url = str_field(params, "url").unwrap_or("").to_string();
             st.insert_ws_connection(request_id.to_string(), url);
         }
+        "Network.webSocketHandshakeResponseReceived" => on_ws_answer(&mut st, request_id, params),
         // #153: a socket that closed or failed looked open.
         "Network.webSocketClosed" => {
             let close = crate::handler::WsClose {
-                at: crate::handler::now_ms(),
+                at: st.event_time(params),
                 ..Default::default()
             };
             st.close_ws_connection(request_id, close);
@@ -220,15 +222,26 @@ fn on_failure(st: &mut NetworkState, request_id: &str, params: &serde_json::Valu
     });
 }
 
+/// The server's answer to a WebSocket's handshake: the socket opened, if it
+/// accepts with a `101`, or over HTTP/2 a `200`.
+fn on_ws_answer(st: &mut NetworkState, request_id: &str, params: &serde_json::Value) {
+    let status = params.pointer("/response/status");
+    if let Some(101 | 200) = status.and_then(serde_json::Value::as_u64) {
+        let at = st.event_time(params);
+        st.open_ws_connection(request_id, at);
+    }
+}
+
 fn on_ws_frame(st: &mut NetworkState, request_id: &str, params: &serde_json::Value, is_sent: bool) {
     let Some(response) = params.get("response") else {
         return;
     };
     let payload_data = str_field(response, "payloadData").unwrap_or("").to_string();
     let url = st.ws_url(request_id);
+    let at = st.event_time(params);
     st.push_ws_frame(
         request_id.to_string(),
-        WebSocketFrame::new(url, payload_data, is_sent),
+        WebSocketFrame::new(url, payload_data, is_sent, at),
     );
 }
 
@@ -530,6 +543,108 @@ mod tests {
         assert_eq!(frames[1].payload_data, "pong");
     }
 
+    /// #383: a frame, an opening and a close happened when Chrome stamped
+    /// them, not when the server read them: its monotonic `timestamp`s,
+    /// told in Unix time by the last event that gave both clocks, whichever
+    /// session it came from.
+    #[tokio::test]
+    async fn websockets_have_the_times_chrome_stamped() {
+        let state = Arc::new(Mutex::new(NetworkState::default()));
+        let on = |method: &str, params: serde_json::Value| {
+            let event = make_event(&format!("Network.{method}"), params);
+            let state = Arc::clone(&state);
+            async move { process_network_event(&event, &state).await }
+        };
+        // Given a handshake, whose request has both clocks
+        let id = "ws-1";
+        on(
+            "webSocketCreated",
+            json!({"requestId": id, "url": "ws://a/"}),
+        )
+        .await;
+        let clocks = json!({"requestId": id, "timestamp": 100.0, "wallTime": 1_800_000_000.0});
+        on("webSocketWillSendHandshakeRequest", clocks).await;
+        let answer = json!({"requestId": id, "timestamp": 100.02, "response": {"status": 101}});
+        on("webSocketHandshakeResponseReceived", answer).await;
+        // When frames 500 ms apart and the close are read at once
+        for (method, stamp) in [
+            ("webSocketFrameSent", 100.1),
+            ("webSocketFrameReceived", 100.6),
+        ] {
+            let frame =
+                json!({"requestId": id, "timestamp": stamp, "response": {"payloadData": "x"}});
+            on(method, frame).await;
+        }
+        on(
+            "webSocketClosed",
+            json!({"requestId": id, "timestamp": 101.25}),
+        )
+        .await;
+        // Then each has its own time
+        let st = state.lock().await;
+        let at: Vec<f64> = st.ws_frames.get(id).unwrap().iter().map(|f| f.at).collect();
+        assert_eq!(at, [1_800_000_000_100.0, 1_800_000_000_600.0]);
+        let connection = &st.ws_connections[id];
+        assert_eq!(connection.opened_at, Some(1_800_000_000_020.0));
+        assert_eq!(connection.closed_at, Some(1_800_000_001_250.0));
+    }
+
+    /// #383: the server's answer opens the socket when it accepts, with a
+    /// `101`, or a `200` over HTTP/2; one it refuses opened nothing.
+    #[test]
+    fn an_accepted_handshake_opens_the_socket() {
+        for (status, opens) in [(101, true), (200, true), (403, false)] {
+            // Given a socket
+            let mut st = NetworkState::default();
+            st.insert_ws_connection("ws-1".into(), "wss://a/".into());
+            // When its server answers
+            let answer = json!({"timestamp": 5.0, "response": {"status": status}});
+            on_ws_answer(&mut st, "ws-1", &answer);
+            // Then it opened if the answer accepts it
+            let opened = st.ws_connections["ws-1"].opened_at.is_some();
+            assert_eq!(opened, opens, "{status}");
+        }
+    }
+
+    /// #383: a socket older than the connection to Chrome, no event of which
+    /// gave both clocks, has times by the server's clock, whose gaps are
+    /// still Chrome's; and a clock set back meanwhile takes no frame before
+    /// the one before it.
+    #[tokio::test]
+    async fn websocket_times_never_go_back() {
+        // Given frames that come before any event gave both clocks
+        let mut st = NetworkState::default();
+        st.insert_ws_connection("ws-2".into(), "ws://a/".into());
+        let frame = |stamp: f64| json!({"timestamp": stamp, "response": {"payloadData": "x"}});
+        let before = crate::handler::now_ms();
+        on_ws_frame(&mut st, "ws-2", &frame(5.0), true);
+        on_ws_frame(&mut st, "ws-2", &frame(5.5), true);
+        // When the computer's clock is set back an hour
+        let first = st.ws_frames.get("ws-2").unwrap()[0].at;
+        assert!(first >= before - 0.1, "{first} {before}");
+        let wall = (first - 3_600_000.0) / 1000.0;
+        st.learn_clock(&json!({"wallTime": wall, "timestamp": 6.0}));
+        on_ws_frame(&mut st, "ws-2", &frame(6.5), true);
+        // Then the gap is Chrome's, and nothing goes back, the close included
+        let at: Vec<f64> = st
+            .ws_frames
+            .get("ws-2")
+            .unwrap()
+            .iter()
+            .map(|f| f.at)
+            .collect();
+        assert!(
+            (at[1] - at[0] - 500.0).abs() < 0.2 && at[2] == at[1],
+            "{at:?}"
+        );
+        let close = crate::handler::WsClose {
+            at: st.event_time(&json!({"timestamp": 7.0})),
+            ..Default::default()
+        };
+        st.close_ws_connection("ws-2", close);
+        assert_eq!(st.ws_connections["ws-2"].closed_at, Some(at[2]));
+    }
+
     /// #153: `webSocketClosed` closes the connection, once (the popup's
     /// session and the tab's both deliver it); `webSocketFrameError`
     /// records why a frame failed.
@@ -602,8 +717,15 @@ mod tests {
         assert!(gone.closed_at.is_some());
         assert_eq!(gone.close_reason.as_deref(), Some(NAVIGATED_AWAY));
         // And the one that had closed keeps its close, the new one is open
-        assert_eq!(st.ws_connections["ws-2"], before);
+        let closed = &st.ws_connections["ws-2"];
+        assert_eq!(
+            (closed.closed_at, &closed.close_reason),
+            (before.closed_at, &None)
+        );
         assert!(!st.ws_connections["ws-3"].ended());
+        // And only the new one is the page's shown (#383)
+        let earlier = |id: &str| st.ws_connections[id].earlier_page;
+        assert_eq!(["ws-1", "ws-2", "ws-3"].map(earlier), [true, true, false]);
     }
 
     /// AUD-OB-17: the headers Chrome only reports in the ExtraInfo events

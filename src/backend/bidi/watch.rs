@@ -305,8 +305,12 @@ impl SocketOwners {
 
     /// The top-level target `actor` is the tab's document now: the sockets
     /// of every other target with sockets that is not a frame (the
-    /// documents before it) are closed.
+    /// documents before it) are closed, and every connection but its own
+    /// is an earlier page's.
     fn replace_documents(&mut self, actor: &str, network: &mut NetworkState) {
+        let none = VecDeque::new();
+        let own = self.targets.get(actor).unwrap_or(&none);
+        network.note_earlier_ws_connections(|id| own.iter().any(|own| own == id));
         let before: Vec<String> = self
             .targets
             .keys()
@@ -353,6 +357,7 @@ pub(crate) fn on_websocket(network: &mut NetworkState, resource: &Value) -> Opti
         Some("webSocketOpened") => {
             let url = text(resource, "effectiveURI").unwrap_or_default();
             network.insert_ws_connection(id.clone(), url.clone());
+            network.open_ws_connection(&id, crate::handler::now_ms());
             move_guessed_close(network, &url);
             Some(id)
         }
@@ -396,7 +401,7 @@ fn on_frame(network: &mut NetworkState, id: &str, sent: bool, data: &Value) {
     network.insert_ws_connection(id.to_string(), String::new());
     match data.get("opCode").and_then(Value::as_u64) {
         Some(1 | 2) => {}
-        Some(CLOSE_FRAME) => return close_frame(network, id, sent, data.get("payload")),
+        Some(CLOSE_FRAME) => return close_frame(network, id, sent, data),
         _ => return,
     }
     // Not on a close frame: a socket that fails before it opens has its
@@ -413,8 +418,15 @@ fn on_frame(network: &mut NetworkState, id: &str, sent: bool, data: &Value) {
         None => String::new(),
     };
     let url = network.ws_url(id);
-    let frame = WebSocketFrame::new(url, payload, sent);
+    let frame = WebSocketFrame::new(url, payload, sent, frame_time(data));
     network.push_ws_frame(id.to_string(), frame);
+}
+
+/// When the frame `data` was sent or received (Unix time, ms): Firefox's
+/// own stamp, in microseconds (#383).
+fn frame_time(data: &Value) -> f64 {
+    let stamp = data.get("timeStamp").and_then(Value::as_f64);
+    stamp.map_or_else(crate::handler::now_ms, |micros| micros / 1000.0)
 }
 
 /// A connection Firefox reports only by its frames or its close, its
@@ -447,7 +459,7 @@ const CLOSE_FRAME: u64 = 8;
 /// reports no `webSocketClosed` for the socket of a dedicated worker it
 /// terminated, only the close frames (#178); a `webSocketClosed` that comes
 /// replaces this close.
-fn close_frame(network: &mut NetworkState, id: &str, sent: bool, payload: Option<&Value>) {
+fn close_frame(network: &mut NetworkState, id: &str, sent: bool, data: &Value) {
     let Some(connection) = network.ws_connections.get_mut(id) else {
         return;
     };
@@ -455,7 +467,7 @@ fn close_frame(network: &mut NetworkState, id: &str, sent: bool, payload: Option
     if sent {
         closing.sent = true;
     } else {
-        closing.received = Some(close_payload(payload));
+        closing.received = Some(close_payload(data.get("payload")));
     }
     let Some((code, reason)) = closing.received.clone().filter(|_| closing.sent) else {
         return;
@@ -464,7 +476,7 @@ fn close_frame(network: &mut NetworkState, id: &str, sent: bool, payload: Option
         return;
     }
     let close = WsClose {
-        at: crate::handler::now_ms(),
+        at: frame_time(data),
         code,
         reason,
         was_clean: Some(true),
@@ -926,6 +938,73 @@ mod tests {
             ]
         );
         assert!(frames.iter().all(|f| f.url == "ws://127.0.0.1:8808/"));
+    }
+
+    /// #383: a frame came when Firefox stamped it (in microseconds), not
+    /// when the server read it. Firefox stamps no opening: the server's
+    /// clock tells it, but it is no later than the first frame. The close is
+    /// as old as the close frames once both were exchanged, and never older
+    /// than the last frame when the server's clock tells it.
+    #[test]
+    fn websockets_have_the_times_firefox_stamped() {
+        let frame = |id: u64, kind: &str, op: u64, stamp: u64| {
+            json!({"httpChannelId": id, "wsMessageType": kind,
+                "data": {"opCode": op, "payload": "\u{3}\u{e8}", "timeStamp": stamp}})
+        };
+        let opened = |id: u64| json!({"httpChannelId": id, "wsMessageType": "webSocketOpened", "effectiveURI": "ws://a/"});
+        let closed = |id: u64| json!({"httpChannelId": id, "wsMessageType": "webSocketClosed", "code": 1000});
+        // Given two frames 500 ms apart and a closing handshake, read later
+        let mut network = NetworkState::default();
+        for resource in [
+            opened(1),
+            frame(1, "frameSent", 1, 1_791_822_789_699_378),
+            frame(1, "frameReceived", 1, 1_791_822_790_199_400),
+            frame(1, "frameSent", 8, 1_791_822_790_300_000),
+            frame(1, "frameReceived", 8, 1_791_822_790_350_000),
+            closed(1),
+        ] {
+            on_websocket(&mut network, &resource);
+        }
+        // Then each time is Firefox's
+        let frames = network.ws_frames.get("1").unwrap();
+        let at: Vec<f64> = frames.iter().map(|f| f.at).collect();
+        assert_eq!(at, [1_791_822_789_699.4, 1_791_822_790_199.4]);
+        let connection = &network.ws_connections["1"];
+        assert_eq!(connection.opened_at, Some(at[0]));
+        assert_eq!(connection.closed_at, Some(1_791_822_790_350.0));
+        assert_eq!(connection.close_code, Some(1000));
+        // And a close without its handshake is no older than the last frame,
+        // which a browser whose clock is ahead may have stamped later
+        let ahead = (crate::handler::now_ms() + 60_000.0).round();
+        let stamp = (ahead * 1000.0) as u64;
+        for resource in [opened(2), frame(2, "frameSent", 1, stamp), closed(2)] {
+            on_websocket(&mut network, &resource);
+        }
+        let connection = &network.ws_connections["2"];
+        assert!(connection.opened_at.is_some_and(|at| at < ahead));
+        assert_eq!(connection.closed_at, Some(ahead));
+    }
+
+    /// #383: a new top-level document makes the connections of the ones
+    /// before it an earlier page's, closed or not, their frames' too; not
+    /// its own, whose resources may be read before its target's form.
+    #[test]
+    fn a_new_document_leaves_the_earlier_connections_behind() {
+        // Given a document's closed socket, its frame's, and the next one's
+        let mut network = NetworkState::default();
+        let mut owners = SocketOwners::default();
+        let form = |actor: &str, top: bool| json!({"type": "target-available-form", "target": {"actor": actor, "isTopLevelTarget": top}});
+        owners.on_target_form(&form("top1", true), &mut network);
+        owners.on_target_form(&form("frame1", false), &mut network);
+        for (actor, id) in [("top1", "1"), ("frame1", "2"), ("top2", "3")] {
+            network.insert_ws_connection(id.into(), "ws://a/".into());
+            owners.own(actor, id.into());
+        }
+        // When the next document's target comes
+        owners.on_target_form(&form("top2", true), &mut network);
+        // Then only its own socket is the page's shown
+        let earlier = |id: &str| network.ws_connections[id].earlier_page;
+        assert_eq!(["1", "2", "3"].map(earlier), [true, true, false]);
     }
 
     /// #153: the `webSocketClosed` resource closes its connection with

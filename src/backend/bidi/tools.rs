@@ -1249,6 +1249,8 @@ pub(crate) async fn network_logs(
     if wants_frames && !watched {
         notes.push(frames_note(session.has_debugger()).to_string());
     }
+    let start = page::run_snippet(&tab.tab, get_network_logs::PAGE_START);
+    notes.extend(snapshot.read_page_start(&args, start).await);
     notes.extend(session.lag_note());
     args.finish(snapshot, notes)
 }
