@@ -10,6 +10,12 @@ from a copy of its code: entries describe the differences from that release.
 
 ## [Unreleased]
 
+## [1.19.1] - 2026-12-25
+
+The same server as 1.19.0, which is not on crates.io: its CI failed on
+Windows, in two unit tests that raced with their mock. The tests are fixed,
+and no tool changes.
+
 ## [1.19.0] - 2026-12-25
 
 Ten fixes and no new tool. A page paused in the debugger goes on when the
