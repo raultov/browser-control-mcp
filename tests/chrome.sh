@@ -104,5 +104,6 @@ case "${1:-}" in
   start) start_chrome ;;
   stop) stop_chrome ;;
   status) if pid=$(running_pid); then echo "Chrome running with PID $pid"; else echo "Chrome not running"; exit 1; fi ;;
-  *) echo "Usage: $0 {start|stop|status}" >&2; exit 1 ;;
+  path) chrome_bin ;;
+  *) echo "Usage: $0 {start|stop|status|path}" >&2; exit 1 ;;
 esac

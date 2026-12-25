@@ -19,7 +19,8 @@ be in its context.
 `browser/...`: with a server of its own, an isolated tab must be there on
 the first call and when no tab is left, go on when the normal ones closed,
 go through the instance's proxy and its credentials, and not survive
-restart_browser.
+restart_browser. The browser must be the server's own, also when another
+program launches one at once and takes the port the server's was given.
 
 `attached/...`: in a browser the server did not start, stop_browser and
 close_instance (looked at while the server goes on) and the server's exit
@@ -38,6 +39,7 @@ import base64
 import json
 import os
 import select
+import shutil
 import signal
 import socket
 import struct
@@ -215,10 +217,10 @@ def free_port():
 class Running:
     """A server on a browser, and what the browser itself has."""
 
-    def __init__(self, options, *flags, port=None):
+    def __init__(self, options, *flags, port=None, env=None):
         self.browser, self.port = options.browser, port
         command = [options.bin, "--browser", options.browser, "--tool-groups", "all", *flags]
-        self.server = Server(command + ([] if options.visible or port else ["--headless"]), timeout=90)
+        self.server = Server(command + ([] if options.visible or port else ["--headless"]), env=env, timeout=90)
 
     def call(self, tool, **args):
         result = self.server.call(tool, args)
@@ -663,6 +665,41 @@ def browser_restart(cell):
         on.close()
 
 
+# Chrome, whose port another program's (tests/chrome.sh) takes first, when it
+# is given one.
+RACED = """#!/usr/bin/env bash
+port=$(printf '%%s\\n' "$@" | sed -n 's/^--remote-debugging-port=//p')
+echo "$port" > '%(home)s/asked'
+export CHROME_PATH='%(chrome)s'
+[ "$port" = 0 ] || CHROME_PORT="$port" BROWSER_CONTROL_MCP_E2E_HOME='%(home)s' '%(script)s' start > /dev/null
+exec "$CHROME_PATH" "$@"
+"""
+
+
+def browser_port_taken(cell):
+    """Two programs launching a Chrome at once: each drives its own."""
+    home, script = tempfile.mkdtemp(prefix="bcm-raced-"), os.path.join(ROOT, "tests", "chrome.sh")
+    chrome = subprocess.run([script, "path"], check=True, capture_output=True, text=True).stdout.strip()
+    raced = os.path.join(home, "chrome")
+    with open(raced, "w") as wrapper:
+        wrapper.write(RACED % {"home": home, "chrome": chrome, "script": script})
+    os.chmod(raced, 0o755)
+    on = Running(cell.options, env=dict(os.environ, CHROME_PATH=raced))
+    try:
+        on.call("navigate", url=cell.site + "/page")
+        with open(os.path.join(home, "asked")) as file:
+            port = int(file.read())
+        if port:
+            with urllib.request.urlopen("http://127.0.0.1:%d/json/list" % port, timeout=10) as reply:
+                pages = [page["url"] for page in json.load(reply)]
+            expect("the page is in the other program's Chrome", cell.site + "/page" in pages, False)
+    finally:
+        on.close()
+        subprocess.run([script, "stop"], env=dict(os.environ, BROWSER_CONTROL_MCP_E2E_HOME=home), check=False,
+                       stdout=subprocess.DEVNULL)
+        shutil.rmtree(home, ignore_errors=True)
+
+
 # ---- attached: a browser the server did not start ----
 
 class Theirs:
@@ -796,6 +833,7 @@ CELLS = {
     "browser/isolated-alone": browser_isolated_alone,
     "browser/proxy": browser_proxy,
     "browser/restart": browser_restart,
+    "browser/port-taken": browser_port_taken,
     "attached/stop-browser": leaving(stop_browser),
     "attached/close-instance": leaving(close_instance),
     "attached/exit": leaving(Running.close),
@@ -807,6 +845,7 @@ CELLS = {
 # The cells a browser cannot run, and why: skipped, not failed.
 GAPS = {
     ("firefox", "attached/kill"): "Firefox keeps the user context, and its tabs",
+    ("firefox", "browser/port-taken"): "it picks its own; only its debugger port can be taken, and then the debugger tools fail",
 }
 
 

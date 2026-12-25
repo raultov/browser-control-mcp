@@ -12,6 +12,8 @@ server only when a sentence of the README is broken too (see the README's
 
 ## open_instance
 
+- the Chrome a server launches picks its own port (also the default instance's), and the server reads it from its profile. Until 1.19.1 the port was picked first and given to Chrome, and another program could take it in between: Chrome 158 then listens on `[::1]` alone, without failing, and the server drove whatever had the port on `127.0.0.1`. Of servers launched 16 at once, 3 pairs in 960 launches ended on one Chrome while Firefox was launching too, and none in 640 without it
+- Firefox 162 picks its BiDi port itself, but its debugger port is still given to it: when another Firefox takes that one first, the server drives its own browser and the debugger tools fail (`Firefox's debugger does not know this tab`)
 - a Playwright script attached to the instance's `port` with `connectOverCDP` (#385; Playwright 1.66, Chrome 158) reads the server's tabs with their cookies, and its own contexts start without any. `list_tabs` lists its pages while they are open, and the active tab stays the same. When it disconnects, or is killed, its contexts go and the server's tabs still answer
 - a dialog in a server's tab is dismissed by Playwright while it is connected, unless the script handles it: `handle_dialog` then finds none
 - without `noDefaults: true`, Playwright applies its own settings to the browser's own context, the server's tabs included, and they stay after it left: `color_scheme` and `reduced_motion` of `emulate` are lost until set again (size, locale and time zone are kept), and downloads go to Chrome's default folder until the instance restarts. The server then moves each file to the instance's folder when both are on one disk; else `list_downloads` gives the `path` where Chrome left it
@@ -679,7 +681,9 @@ browser must have no context left once the last tab of one closed (by
 open, downloads, mocked routes, logs, the debugger, an init script, an
 emulated position, input and captures must work in an isolated tab, and in
 a browser the server did not start, `stop_browser`, `close_instance` and
-its exit must leave none of them behind (29 cells, #384), and `inert_matrix.py`: `snapshot` must list a button
+its exit must leave none of them behind, and a server must drive its own
+Chrome when another program takes the port it was given (30 cells, #384;
+1.19.1 failed the last one), and `inert_matrix.py`: `snapshot` must list a button
 exactly when the browser lets it (and each `<iframe>` it is in) take the
 focus, wherever a modal `<dialog>` or `inert` makes it inert (the
 document, an open shadow root, a nested one, a slot, a same-origin
