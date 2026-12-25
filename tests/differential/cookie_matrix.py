@@ -11,7 +11,10 @@ and the page's own requests must show what each action did: `get` lists
 the cookie the page sends, `set` leaves only the new value sent, `delete`
 leaves none. A `domain` selects the cookies of that domain: the page's
 host lists the cookie, and a trailing part of its IP address (`0.0.1`,
-#353) neither lists nor deletes it.
+#353) neither lists nor deletes it. `expired`: a `set` whose `expires` has
+passed leaves none, and says so (#390). `reach/...`: a `set` with a
+`domain` is sent to that host and its subdomains (#391), and to the host
+alone when it can have none.
 
 Usage (from the repository root):
     python3 -I tests/differential/cookie_matrix.py [--browser chrome|firefox]
@@ -52,9 +55,19 @@ KINDS = {
 # another cookie than the one it sets (both browsers keep the two).
 # `domain` gets by the page's host; `ip-suffix` gets and deletes by a
 # trailing part of its address, which is no parent domain of an address.
-ACTIONS = ["get", "set", "delete", "domain", "ip-suffix"]
+# `expired` is a `set` too.
+ACTIONS = ["get", "set", "delete", "domain", "ip-suffix", "expired"]
+# Each `domain` a cookie is set with, and the hosts it must be sent to and
+# must not.
+REACH = {
+    "app.localhost": (["app.localhost", "api.app.localhost"], ["localhost", "other.localhost"]),
+    ".app.localhost": (["app.localhost", "api.app.localhost"], ["localhost"]),
+    "localhost": (["localhost"], ["app.localhost"]),
+    "127.0.0.1": (["127.0.0.1"], ["localhost"]),
+}
 CELLS = ["%s/%s" % (kind, action) for kind in KINDS for action in ACTIONS
-         if not (action == "set" and KINDS[kind][2] is None)]
+         if not (action in ("set", "expired") and KINDS[kind][2] is None)]
+CELLS += ["reach/" + domain for domain in REACH]
 
 
 def serve():
@@ -105,8 +118,24 @@ def listed(server, name, domain=None):
     return int(reply.text.split(" ", 1)[0]) if not reply.is_error else reply.short(120)
 
 
+def reach(server, base, domain, number):
+    """A cookie set with `domain` must be sent to its hosts alone."""
+    port, name = base.rsplit(":", 1)[1], "c%d" % number
+    hosts, others = REACH[domain]
+    server.call("navigate", {"url": "http://%s:%s/" % (hosts[0], port)})
+    reply = server.call("cookies", {"action": "set", "name": name, "value": "new", "domain": domain})
+    got = {}
+    for host in hosts + others:
+        server.call("navigate", {"url": "http://%s:%s/" % (host, port)})
+        got[host] = sent(server, name)
+    wanted = {host: ["new"] if host in hosts else [] for host in hosts + others}
+    return got == wanted, "set: %s; sent: %s" % (reply.short(80), got)
+
+
 def run_cell(server, base, cell, number):
     kind, action = cell.split("/")
+    if kind == "reach":
+        return reach(server, base, action, number)
     path, _, same = KINDS[kind]
     name = "c%d" % number
     server.call("navigate", {"url": "%s%spage.html?kind=%s&n=%d" % (base, path, kind, number)})
@@ -129,6 +158,11 @@ def run_cell(server, base, cell, number):
         reply = server.call("cookies", dict({"action": "set", "name": name, "value": "new"}, **same))
         after, count = sent(server, name), listed(server, name)
         ok = not reply.is_error and after == ["new"] and count == 1
+        return ok, "set: %s; the page sends %s; get lists %s" % (reply.short(80), after, count)
+    if action == "expired":
+        reply = server.call("cookies", dict({"action": "set", "name": name, "value": "new", "expires": 1}, **same))
+        after, count = sent(server, name), listed(server, name)
+        ok = reply.text.startswith("No cookie '%s' is kept" % name) and after == [] and count == 0
         return ok, "set: %s; the page sends %s; get lists %s" % (reply.short(80), after, count)
     reply = server.call("cookies", {"action": "delete", "name": name})
     after, count = sent(server, name), listed(server, name)

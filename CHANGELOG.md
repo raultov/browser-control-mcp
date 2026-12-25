@@ -15,6 +15,15 @@ from a copy of its code: entries describe the differences from that release.
 - `close_instance` and `stop_browser` (#389): a page paused in the debugger of
   a Chrome the server attached to (`--port`) goes on at once. It stayed frozen
   until the server exited, as the connection to that Chrome was kept.
+- `cookies` (#391): `set` with a `domain` reaches its subdomains, as the
+  description says. The cookie was kept for that host alone unless the domain
+  was written with a leading dot. An IP address, a public suffix (`co.uk`,
+  `localhost`) and a `__Host-` cookie have no subdomains to reach, and are set
+  as before. For a cookie of one host alone give its `url`.
+- `cookies` (#390): `set` with an `expires` that has passed says that no cookie
+  is kept, and that one of that name and path is removed. It answered "Set
+  cookie". On Chrome a negative `expires` made a session cookie; it has passed
+  too, as on Firefox.
 
 ### Changed
 

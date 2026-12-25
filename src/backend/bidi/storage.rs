@@ -31,7 +31,8 @@ pub(crate) async fn cookies(params: CallToolRequestParams, handler: &McpHandler)
         CookieAction::Set => {
             let cookie = args.wanted(&url);
             set_cookie(tab, &cookie).await?;
-            Ok(args.set_reply(&args.set_place(&cookie, &url)))
+            let now = crate::handler::now_ms() / 1000.0;
+            Ok(args.set_reply(&args.set_place(&cookie, &url), now))
         }
         CookieAction::Delete => {
             let found = args.select(all_cookies(tab).await?, &url);
@@ -89,7 +90,7 @@ async fn set_cookie(tab: &Tab, cookie: &Cookie) -> Result<(), CallToolError> {
         wire["sameSite"] = json!(same_site.to_ascii_lowercase());
     }
     if let Some(expires) = cookie.expires {
-        wire["expiry"] = json!(expires.max(0.0) as u64);
+        wire["expiry"] = json!(expires as u64);
     }
     let params = json!({"cookie": wire, "partition": unpartitioned(tab).await?});
     page::command(tab, "storage.setCookie", params).await?;

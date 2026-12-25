@@ -240,10 +240,19 @@ impl CookiesTool {
         CallToolResult::text_content(vec![format!("{first}.\n{body}").into()])
     }
 
-    /// `set`'s reply.
-    pub(crate) fn set_reply(&self, target: &str) -> CallToolResult {
+    /// `set`'s reply at `now` (Unix seconds). A cookie whose `expires` has
+    /// passed is how a server deletes one: the browser takes it and keeps
+    /// none (#390: the reply said it was set).
+    pub(crate) fn set_reply(&self, target: &str, now: f64) -> CallToolResult {
         let name = self.name.as_deref().unwrap_or_default();
-        CallToolResult::text_content(vec![format!("Set cookie '{name}' for {target}.").into()])
+        let text = if self.expires.is_some_and(|expires| expires <= now) {
+            format!(
+                "No cookie '{name}' is kept for {target}: its 'expires' has passed, so the browser removed the one of that name and path, if there was one."
+            )
+        } else {
+            format!("Set cookie '{name}' for {target}.")
+        };
+        CallToolResult::text_content(vec![text.into()])
     }
 
     /// Where 'set' put `cookie`: its domain, or `url`.
@@ -264,13 +273,36 @@ impl CookiesTool {
         Cookie {
             name: self.name.clone().unwrap_or_default(),
             value: self.value.clone().unwrap_or_default(),
-            domain: self.domain.clone().unwrap_or(host),
+            domain: self
+                .domain
+                .as_deref()
+                .map_or(host, |d| self.with_subdomains(d)),
             path: self.path.clone().unwrap_or_else(|| "/".into()),
-            expires: self.expires,
+            // Chrome takes a negative one for a session cookie (#390).
+            expires: self.expires.map(|expires| expires.max(0.0)),
             http_only: self.http_only.unwrap_or(false),
             secure: self.secure.unwrap_or(false),
             same_site: self.same_site.map(|s| s.name().to_string()),
             partition_key: None,
+        }
+    }
+
+    /// The domain 'set' gives the browser for `domain`: with the leading
+    /// dot that sends the cookie to its subdomains too, without which both
+    /// browsers keep it for that host alone (#391). As given when no cookie
+    /// can be of its subdomains: an IP address, a public suffix (`co.uk`,
+    /// `localhost`), a `__Host-` cookie. Firefox refuses a dot there.
+    fn with_subdomains(&self, domain: &str) -> String {
+        let host = domain.to_ascii_lowercase();
+        let name = self.name.as_deref().unwrap_or_default();
+        let host_only = domain.starts_with('.')
+            || is_ip_address(domain)
+            || psl::domain_str(&host).is_none()
+            || name.to_ascii_lowercase().starts_with("__host-");
+        if host_only {
+            domain.to_string()
+        } else {
+            format!(".{domain}")
         }
     }
 
@@ -365,7 +397,7 @@ async fn chrome_set(
             "Chrome refused the cookie (an invalid domain for the URL, or SameSite=None without 'secure')",
         ));
     }
-    Ok(args.set_reply(&place))
+    Ok(args.set_reply(&place, crate::handler::now_ms() / 1000.0))
 }
 
 /// `delete`'s reply (shared by every browser).
@@ -567,6 +599,77 @@ mod tests {
             error(json!({"action": "get", "url": "https://a/", "domain": "a"}))
                 .contains("not both")
         );
+    }
+
+    /// #391: a `domain` reaches its subdomains, as its description says: it
+    /// is set with the leading dot that makes a domain cookie. A host no
+    /// domain cookie can be of (an IP address, a public suffix, a host of
+    /// one label) and a `__Host-` name keep it as given, as Firefox refuses
+    /// their dot.
+    #[test]
+    fn a_domain_is_set_with_its_subdomains() {
+        // Given a 'set' with a domain
+        let domain = |name: &str, domain: &str| {
+            let args = json!({"action": "set", "name": name, "value": "1", "domain": domain});
+            tool(args).wanted("http://page.test/").domain
+        };
+        // When the domain can have subdomains, Then it gets its dot, once
+        for (given, wanted) in [
+            ("app.localhost", ".app.localhost"),
+            (".app.localhost", ".app.localhost"),
+            ("example.com", ".example.com"),
+            ("Shop.Example.co.uk", ".Shop.Example.co.uk"),
+            ("me.github.io", ".me.github.io"),
+        ] {
+            assert_eq!(domain("d", given), wanted);
+        }
+        // And one that cannot is left as it is
+        for given in [
+            "127.0.0.1",
+            "[::1]",
+            "::1",
+            "localhost",
+            "com",
+            "co.uk",
+            "github.io",
+        ] {
+            assert_eq!(domain("d", given), given);
+        }
+        assert_eq!(domain("__Host-id", "example.com"), "example.com");
+        // And without a domain the cookie is of the URL's host alone
+        let own = tool(json!({"action": "set", "name": "d", "value": "1"}));
+        assert_eq!(
+            own.wanted("https://app.example.com/").domain,
+            "app.example.com"
+        );
+    }
+
+    /// #390: a 'set' whose `expires` has passed says that the browser keeps
+    /// no cookie, not that one was set; Chrome took a negative one for a
+    /// session cookie, so it goes as 0, as on Firefox.
+    #[test]
+    fn a_past_expires_is_not_reported_as_set() {
+        use crate::handler::cdp_domains::tests::reply_text;
+        // Given a clock at 1000 s
+        let set = |expires: Value| {
+            tool(json!({"action": "set", "name": "past", "value": "x", "expires": expires}))
+        };
+        // When a cookie is set to expire by then
+        for expires in [json!(-5), json!(0), json!(999.5), json!(1000)] {
+            let text = reply_text(&set(expires).set_reply("http://a/", 1000.0));
+            // Then the reply says that none is kept
+            assert!(
+                text.starts_with("No cookie 'past' is kept for http://a/"),
+                "{text}"
+            );
+            assert!(text.contains("'expires' has passed"), "{text}");
+        }
+        // And one that expires later, or never, is set
+        for expires in [json!(1001), Value::Null] {
+            let text = reply_text(&set(expires).set_reply("http://a/", 1000.0));
+            assert_eq!(text, "Set cookie 'past' for http://a/.");
+        }
+        assert_eq!(set(json!(-5)).wanted("http://a/").expires, Some(0.0));
     }
 
     /// ISSUE-8 (Chrome): get asks Network.getCookies for the page's URL;
