@@ -10,6 +10,16 @@ from a copy of its code: entries describe the differences from that release.
 
 ## [Unreleased]
 
+## [1.19.0] - 2026-12-25
+
+Ten fixes and no new tool. A page paused in the debugger goes on when the
+server leaves its Chrome, and a pause ends with the frame its page reloads or
+removes. `cookies` sets a domain with its subdomains, says when an expired
+cookie is not kept, and on Firefox reaches the cookies of another site than
+the tab's. A proxy that asks for credentials is named, and not blamed on the
+page. On Firefox every tab a service worker serves lists its messages, and a
+login prompt that nobody sees no longer holds up the next pages.
+
 ### Fixed
 
 - `close_instance` and `stop_browser` (#389): a page paused in the debugger of
