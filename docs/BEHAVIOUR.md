@@ -208,10 +208,12 @@ Values that cannot be handed over: An invalid `Date` has no JSON form (`"descrip
 
 ## cookies
 
-- `cookie_matrix.py`: a cookie the page's script sets, one a header sets (with a path, a `Domain`, `Max-Age`, `Secure`, `HttpOnly`, `SameSite=None`, `Partitioned`) is listed by `get`, replaced by a `set` of its name, path and attributes (the page then sends only the new value), removed by `delete` (the page sends none), listed by a `get` of the page's host as `domain`, and neither listed nor deleted by a trailing part of its IP address (`0.0.1`), and removed by a `set` whose `expires` has passed: 52 cells, and 4 of the hosts a `set` with a `domain` reaches, on Chrome 158 and Firefox 162
+- `cookie_matrix.py`: a cookie the page's script sets, one a header sets (with a path, a `Domain`, `Max-Age`, `Secure`, `HttpOnly`, `SameSite=None`, `Partitioned`) is listed by `get`, replaced by a `set` of its name, path and attributes (the page then sends only the new value), removed by `delete` (the page sends none), listed by a `get` of the page's host as `domain`, and neither listed nor deleted by a trailing part of its IP address (`0.0.1`), and removed by a `set` whose `expires` has passed, and listed and deleted from a tab at another site by its `domain` and its `url`: 70 cells, 4 of the hosts a `set` with a `domain` reaches, and 2 of a cookie set from another site, on Chrome 158 and Firefox 162
 - a `domain` selects as RFC 6265 domain-matches: the domain and its subdomains, and an IP address only whole, as it has no subdomains (#353: `0.0.1` and `1` selected, and `delete` removed, the cookies of `127.0.0.1`)
 - Chrome: a Partitioned (CHIPS) cookie is deleted with the partition key Chrome reports for it (`Network.deleteCookies` without it kept the cookie, #316)
 - Firefox: `set` writes to the tab's user context without the page's origin, where the page's own cookies are (`storage.setCookie` in the tab's partition, which names the origin too, added a second cookie of the same name, domain and path, and the page sent both, #317)
+- Firefox: the tab's partition has the cookies of the page's own site, and what other sites keep under it (an embedded frame's), but no other cookie of theirs (Firefox 162). So `get` and `delete` ask the tab's user context, whatever the partition, for a `domain`, and the partition of that origin too for a `url`; without either, the tab's alone. 1.18.0 asked the tab's alone always: from another site `get` listed none and `delete` removed none
+- Chrome: from a tab at another site, a `url` does not select a Partitioned cookie of that site, which this page would not send there; its `domain` does
 - `set` with a `domain` gives the browser its leading dot, without which both keep the cookie for that host alone (#391: one of `app.localhost` was not sent to `api.app.localhost`); `get` and the reply show it (`.app.localhost`). Not when no cookie can be of its subdomains: an IP address, a public suffix (`co.uk`, `github.io`), a host of one label (`localhost`), a `__Host-` name. There Firefox 162 refuses a dot ("unable to set cookie") and Chrome 158 drops it
 - `set` with an `expires` that has passed is how a server deletes a cookie: both browsers take it, keep none and remove the one of that name, domain and path; the reply says so (#390). Chrome 158 keeps one with a negative `expires` for the session, so the server sends 0
 - `set` makes an unpartitioned cookie on both browsers: a Partitioned cookie of the same name is another cookie, and both are sent
@@ -488,8 +490,10 @@ after a `delete`, as the page's own requests show, and selected by a
 `domain` that is its host, not by a trailing part of its IP address
 (1.7.0 failed the Partitioned delete on Chrome, #316, and every `set` on
 Firefox, #317; 1.13.0 a part of an IP address, #353), a `set` whose
-`expires` has passed must leave none and say so (#390), and one with a
-`domain` be sent to its subdomains, when it can have some (#391), and
+`expires` has passed must leave none and say so (#390), one with a
+`domain` be sent to its subdomains, when it can have some (#391), and from
+a tab at another site a `domain` or a `url` must list and delete the
+cookie (1.18.0 failed these 20 cells on Firefox), and
 `cascade_matrix.py`: each way the cascade orders two declarations
 (specificity, a later layer, unlayered rules over a layer, `!important`
 in an earlier layer, in a layer over unlayered rules, in a nested or an

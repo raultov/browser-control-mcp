@@ -106,7 +106,7 @@ status=$?
 # document and frame of its tab, and a route's body_file arrive byte for
 # byte, as the file is then (load_matrix.py), cookies must list, replace and delete each kind
 # of cookie as the page's own requests show, and select it by its domain,
-# not by a part of an IP address, and set one for a domain and its
+# not by a part of an IP address, from another site too, and set one for a domain and its
 # subdomains, or none when it has expired (cookie_matrix.py),
 # wait_for must see a shown text wherever it is, and no hidden one
 # (wait_text_matrix.py),

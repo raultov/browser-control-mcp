@@ -319,6 +319,13 @@ def own_cookies(cell):
                [("page", who), ("server", who), ("tool", who)])
         site = body(on.call("cookies", action="get", show_values=True, domain="127.0.0.1", tab_id=tab))["cookies"]
         expect(who + ", what it lists of the domain", {c["value"] for c in site}, {who})
+        # From another site too, where Firefox is asked for more than the
+        # tab's own partition.
+        on.call("navigate", url=cell.site.replace("127.0.0.1", "localhost") + "/page", tab_id=tab)
+        for chosen in ({"domain": "127.0.0.1"}, {"url": cell.site + "/page"}):
+            away = body(on.call("cookies", action="get", show_values=True, tab_id=tab, **chosen))["cookies"]
+            expect(who + ", what it lists from another site", sorted(c["value"] for c in away), [who] * 3)
+        cell.goto(tab, "/page")
     on.call("cookies", action="delete", tab_id=tabs["one"])
     left = {who: on.js(tab, "document.cookie !== ''") for who, tab in tabs.items()}
     expect("once deleted in one", left, {"normal": True, "one": False, "two": True})

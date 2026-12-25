@@ -1,5 +1,5 @@
-//! The Firefox implementation of `cookies` (BiDi `storage.*`, in the tab's
-//! storage partition) and `web_storage` (the shared snippet), with the same
+//! The Firefox implementation of `cookies` (BiDi `storage.*`, see
+//! [`partitions`]) and `web_storage` (the shared snippet), with the same
 //! filters and replies as on Chrome.
 
 use super::page;
@@ -25,7 +25,8 @@ pub(crate) async fn cookies(params: CallToolRequestParams, handler: &McpHandler)
     let url = args.url_or(page_url.as_str().unwrap_or_default());
     match args.action {
         CookieAction::Get => {
-            let found = args.select(all_cookies(tab).await?, &url);
+            let kept_in = partitions(tab, &args).await?;
+            let found = args.select(all_cookies(tab, &kept_in).await?, &url);
             Ok(args.listed(&found, &url))
         }
         CookieAction::Set => {
@@ -35,27 +36,43 @@ pub(crate) async fn cookies(params: CallToolRequestParams, handler: &McpHandler)
             Ok(args.set_reply(&args.set_place(&cookie, &url), now))
         }
         CookieAction::Delete => {
-            let found = args.select(all_cookies(tab).await?, &url);
+            let kept_in = partitions(tab, &args).await?;
+            let found = args.select(all_cookies(tab, &kept_in).await?, &url);
             for cookie in &found {
-                let filter =
-                    json!({"name": cookie.name, "domain": cookie.domain, "path": cookie.path});
-                let params = json!({"filter": filter, "partition": partition(tab)});
-                page::command(tab, "storage.deleteCookies", params).await?;
+                delete_cookie(tab, cookie, &kept_in).await?;
             }
             Ok(deleted_reply(&found))
         }
     }
 }
 
-/// The tab's storage partition (its user context's cookies).
-fn partition(tab: &Tab) -> Value {
-    json!({"type": "context", "context": tab.context_id()})
+/// The storage partitions with the cookies `args` select. The tab's own has
+/// those its page sends: of its site, and what other sites keep under it,
+/// but no other cookie of theirs (Firefox 162). So for a `url` the one of
+/// that origin is asked too, and for a `domain` every one of the tab's user
+/// context: from another site `get` listed none, and `delete` left them.
+async fn partitions(tab: &Tab, args: &CookiesTool) -> Result<Vec<Value>, CallToolError> {
+    if args.domain.is_some() {
+        return Ok(vec![unpartitioned(tab).await?]);
+    }
+    let mut partitions = vec![json!({"type": "context", "context": tab.context_id()})];
+    let url = args
+        .url
+        .as_deref()
+        .and_then(|url| url::Url::parse(url).ok());
+    if let Some(origin) = url.map(|url| url.origin()).filter(url::Origin::is_tuple) {
+        let mut there = unpartitioned(tab).await?;
+        there["sourceOrigin"] = json!(origin.ascii_serialization());
+        partitions.push(there);
+    }
+    Ok(partitions)
 }
 
-/// The partition `set` writes to: the tab's user context alone, where the
-/// page's own cookies are. A tab's partition names its origin too, and
-/// Firefox 162 sets a cookie there apart from the page's cookie of the
-/// same name, domain and path: the page then sent both (#317).
+/// The tab's user context, whatever the site: every cookie of it to `get`
+/// and `delete`, and where `set` writes, as the page's own cookies are
+/// there. A tab's partition names its origin too, and Firefox 162 sets a
+/// cookie there apart from the page's cookie of the same name, domain and
+/// path: the page then sent both (#317).
 async fn unpartitioned(tab: &Tab) -> Result<Value, CallToolError> {
     let params = json!({"root": tab.context_id(), "maxDepth": 0});
     let tree = page::command(tab, "browsingContext.getTree", params).await?;
@@ -66,14 +83,34 @@ async fn unpartitioned(tab: &Tab) -> Result<Value, CallToolError> {
     Ok(json!({"type": "storageKey", "userContext": user_context}))
 }
 
-/// Every cookie of the tab's partition.
-async fn all_cookies(tab: &Tab) -> Result<Vec<Cookie>, CallToolError> {
-    let params = json!({"partition": partition(tab)});
-    let reply = page::command(tab, "storage.getCookies", params).await?;
-    Ok(reply["cookies"]
-        .as_array()
-        .map(|c| c.iter().map(Cookie::from_bidi).collect())
-        .unwrap_or_default())
+/// Every cookie of `partitions`, one that several have once.
+async fn all_cookies(tab: &Tab, partitions: &[Value]) -> Result<Vec<Cookie>, CallToolError> {
+    let mut all: Vec<Cookie> = Vec::new();
+    for partition in partitions {
+        let params = json!({ "partition": partition });
+        let reply = page::command(tab, "storage.getCookies", params).await?;
+        let kept = reply["cookies"].as_array().into_iter().flatten();
+        let new: Vec<Cookie> = kept
+            .map(Cookie::from_bidi)
+            .filter(|cookie| !all.contains(cookie))
+            .collect();
+        all.extend(new);
+    }
+    Ok(all)
+}
+
+/// Deletes `cookie` from each of `partitions`.
+async fn delete_cookie(
+    tab: &Tab,
+    cookie: &Cookie,
+    partitions: &[Value],
+) -> Result<(), CallToolError> {
+    let filter = json!({"name": cookie.name, "domain": cookie.domain, "path": cookie.path});
+    for partition in partitions {
+        let params = json!({"filter": filter, "partition": partition});
+        page::command(tab, "storage.deleteCookies", params).await?;
+    }
+    Ok(())
 }
 
 /// `storage.setCookie` for `cookie`.
@@ -194,6 +231,100 @@ mod tests {
             json!({"type": "storageKey", "userContext": "u-2"})
         );
         assert_eq!(sent["cookie"]["domain"], "127.0.0.1");
+        ts::stop(&handler).await;
+    }
+
+    /// A tab in user context u-2 at http://127.0.0.1:8080/, whose browser
+    /// keeps `elsewhere` for other.test, which the tab's own partition does
+    /// not have.
+    async fn tab_away_from_the_cookie(elsewhere: Value) -> MockFirefox {
+        let mock = MockFirefox::start(false).await.unwrap();
+        mock.bidi().respond_with("script.evaluate", |_| {
+            evaluate_success(json!({"type": "string", "value": "http://127.0.0.1:8080/"}))
+        });
+        mock.bidi().respond_with("browsingContext.getTree", |_| {
+            json!({"contexts": [{"context": "c", "url": "http://127.0.0.1:8080/", "children": [], "userContext": "u-2"}]})
+        });
+        mock.bidi()
+            .respond_with("storage.getCookies", move |asked| {
+                let cookies = match asked["partition"]["type"].as_str() {
+                    Some("storageKey") => json!([elsewhere]),
+                    _ => json!([]),
+                };
+                json!({"cookies": cookies, "partitionKey": {}})
+            });
+        mock.bidi()
+            .respond_with("storage.deleteCookies", |_| json!({"partitionKey": {}}));
+        mock
+    }
+
+    /// The cookie `sid` of other.test, as BiDi gives it.
+    fn sid_of_other_test() -> Value {
+        json!({"name": "sid", "value": {"type": "string", "value": "v"}, "domain": "other.test",
+            "path": "/", "size": 4, "httpOnly": true, "secure": false, "sameSite": "lax"})
+    }
+
+    /// Firefox: a `domain` or a `url` of another site than the tab's selects
+    /// its cookies: the tab's partition has only those of the page's own
+    /// site, so get listed none and delete left them, saying that none
+    /// matched. Only the tab's user context is asked.
+    #[tokio::test]
+    async fn cookies_of_another_site_are_listed_and_deleted() {
+        let of_the_context = json!({"type": "storageKey", "userContext": "u-2"});
+        let mut at_the_url = of_the_context.clone();
+        at_the_url["sourceOrigin"] = json!("http://other.test:81");
+        for (selector, value, partition) in [
+            ("domain", "other.test", of_the_context),
+            ("url", "http://other.test:81/a?b", at_the_url),
+        ] {
+            // Given a tab elsewhere than the cookie's site
+            let mock = tab_away_from_the_cookie(sid_of_other_test()).await;
+            let handler = ts::handler(&mock);
+            let call =
+                |action: &str| ts::call("cookies", json!({"action": action, selector: value}));
+            // When its cookies are listed and deleted
+            let listed = ts::text(&cookies(call("get"), &handler).await.unwrap());
+            let deleted = ts::text(&cookies(call("delete"), &handler).await.unwrap());
+            // Then it is found, and removed where it is kept
+            assert!(listed.starts_with("1 cookie(s)"), "{selector}: {listed}");
+            assert_eq!(deleted, "Deleted 1 cookie(s): sid (other.test).");
+            let removed = mock.bidi().commands_named("storage.deleteCookies");
+            let from: Vec<&Value> = removed.iter().map(|c| &c.params["partition"]).collect();
+            assert!(from.contains(&&partition), "{selector}: {from:?}");
+            ts::stop(&handler).await;
+        }
+    }
+
+    /// Firefox: a cookie that both partitions asked for a `url` give (the
+    /// page's own site) is listed once; without a `url` or a `domain` the
+    /// tab's partition alone is asked.
+    #[tokio::test]
+    async fn a_cookie_of_the_pages_site_is_listed_once() {
+        // Given a page whose cookie every partition has
+        let mock = tab_away_from_the_cookie(json!({})).await;
+        mock.bidi().respond_with("storage.getCookies", |_| {
+            let mut own = sid_of_other_test();
+            own["domain"] = json!("127.0.0.1");
+            json!({"cookies": [own], "partitionKey": {}})
+        });
+        let handler = ts::handler(&mock);
+        for (args, asked) in [
+            (json!({"action": "get"}), 1),
+            (
+                json!({"action": "get", "url": "http://127.0.0.1:8080/x"}),
+                2,
+            ),
+        ] {
+            mock.bidi().clear_commands();
+            // When get runs
+            let listed = cookies(ts::call("cookies", args), &handler).await.unwrap();
+            // Then it is listed once
+            let listed = ts::text(&listed);
+            assert!(listed.starts_with("1 cookie(s)"), "{listed}");
+            let partitions = mock.bidi().commands_named("storage.getCookies");
+            assert_eq!(partitions.len(), asked);
+            assert_eq!(partitions[0].params["partition"]["type"], "context");
+        }
         ts::stop(&handler).await;
     }
 }

@@ -24,6 +24,10 @@ from a copy of its code: entries describe the differences from that release.
   is kept, and that one of that name and path is removed. It answered "Set
   cookie". On Chrome a negative `expires` made a session cookie; it has passed
   too, as on Firefox.
+- `cookies`: on Firefox `get` and `delete` with the `domain` or the `url` of
+  another site than the tab's find its cookies, as on Chrome. `get` listed
+  none, even just after `set`, and `delete` answered "No cookie matched" while
+  the site went on getting them. Found while fixing #391.
 - `navigate`, `reload` and `open_tab` (#387), on both browsers: when it is the
   proxy that asks for credentials (407), or that rejects those of
   `enable_proxy_auth`, the call fails naming the proxy, its scheme and realm,

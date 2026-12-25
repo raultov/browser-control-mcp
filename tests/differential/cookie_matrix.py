@@ -14,7 +14,9 @@ host lists the cookie, and a trailing part of its IP address (`0.0.1`,
 #353) neither lists nor deletes it. `expired`: a `set` whose `expires` has
 passed leaves none, and says so (#390). `reach/...`: a `set` with a
 `domain` is sent to that host and its subdomains (#391), and to the host
-alone when it can have none.
+alone when it can have none. `elsewhere-...`: from a tab at another site, a
+`domain` or a `url` lists and deletes the cookie all the same (Firefox
+listed none, and deleted none).
 
 Usage (from the repository root):
     python3 -I tests/differential/cookie_matrix.py [--browser chrome|firefox]
@@ -55,8 +57,9 @@ KINDS = {
 # another cookie than the one it sets (both browsers keep the two).
 # `domain` gets by the page's host; `ip-suffix` gets and deletes by a
 # trailing part of its address, which is no parent domain of an address.
-# `expired` is a `set` too.
-ACTIONS = ["get", "set", "delete", "domain", "ip-suffix", "expired"]
+# `expired` is a `set` too. `elsewhere-...` lists, then deletes, by a
+# `domain` or a `url` from a tab at another site.
+ACTIONS = ["get", "set", "delete", "domain", "ip-suffix", "expired", "elsewhere-domain", "elsewhere-url"]
 # Each `domain` a cookie is set with, and the hosts it must be sent to and
 # must not.
 REACH = {
@@ -68,6 +71,10 @@ REACH = {
 CELLS = ["%s/%s" % (kind, action) for kind in KINDS for action in ACTIONS
          if not (action in ("set", "expired") and KINDS[kind][2] is None)]
 CELLS += ["reach/" + domain for domain in REACH]
+CELLS += ["set-elsewhere/domain", "set-elsewhere/url"]
+# Chrome lists for a `url` the cookies this page would send there: not one
+# partitioned under that site, which a `domain` lists.
+SKIPPED = {"chrome": ["partitioned/elsewhere-url"]}
 
 
 def serve():
@@ -132,8 +139,32 @@ def reach(server, base, domain, number):
     return got == wanted, "set: %s; sent: %s" % (reply.short(80), got)
 
 
+def elsewhere(server, base, kind, by, number):
+    """From a page at localhost, the cookie of 127.0.0.1 is listed (once),
+    then deleted, by its `domain` or its `url`. Without a `kind`, it is one
+    that page sets by the same argument."""
+    port, name = base.rsplit(":", 1)[1], "c%d" % number
+    path = KINDS[kind][0] if kind else "/"
+    chosen = {"name": name, by: "127.0.0.1" if by == "domain" else base + path}
+    server.call("navigate", {"url": "http://localhost:%s/echo" % port})
+    if not kind:
+        server.call("cookies", {"action": "set", "value": "old", **chosen})
+    count = server.call("cookies", {"action": "get", **chosen}).text.split(" ", 1)[0]
+    # /echo sets nothing.
+    server.call("navigate", {"url": base + path + "echo"})
+    before = sent(server, name)
+    server.call("navigate", {"url": "http://localhost:%s/echo" % port})
+    deleted = server.call("cookies", {"action": "delete", **chosen})
+    server.call("navigate", {"url": base + path + "echo"})
+    after = sent(server, name)
+    ok = (count, before, after) == ("1", ["old"], []) and deleted.text.startswith("Deleted 1 cookie(s)")
+    return ok, "get lists %s; its site sends %s; delete: %s; then %s" % (count, before, deleted.short(80), after)
+
+
 def run_cell(server, base, cell, number):
     kind, action = cell.split("/")
+    if kind == "set-elsewhere":
+        return elsewhere(server, base, None, action, number)
     if kind == "reach":
         return reach(server, base, action, number)
     path, _, same = KINDS[kind]
@@ -142,6 +173,8 @@ def run_cell(server, base, cell, number):
     before = sent(server, name)
     if before != ["old"]:
         return False, "the page sends %s before the call" % before
+    if action.startswith("elsewhere-"):
+        return elsewhere(server, base, kind, action.split("-")[1], number)
     if action == "get":
         count = listed(server, name)
         return count == 1, "get lists %s" % count
@@ -185,7 +218,7 @@ def main():
     failures = count = 0
     try:
         for number, cell in enumerate(CELLS):
-            if args.only and args.only != cell:
+            if args.only and args.only != cell or cell in SKIPPED.get(args.browser, []):
                 continue
             count += 1
             try:
@@ -193,7 +226,7 @@ def main():
             except Exception as error:  # a cell that cannot run is a failure
                 ok, detail = False, str(error)[:220]
             failures += not ok
-            print("%s %-26s %s" % ("PASS" if ok else "FAIL", cell, "" if ok else detail), flush=True)
+            print("%s %-34s %s" % ("PASS" if ok else "FAIL", cell, "" if ok else detail), flush=True)
     finally:
         server.close()
         httpd.shutdown()
