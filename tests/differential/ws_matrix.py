@@ -82,14 +82,17 @@ POST = {
 }
 
 # Waits for the owner's message `word` (open, closed), from a frame, a popup
-# or the worker.
+# or the worker; one that closed does not open any more.
 WAIT = """
 await new Promise((resolve, reject) => {
-  const done = e => { if (String(e.data).startsWith(%(word)s)) resolve(%(word)s); };
+  const done = e => { const word = String(e.data).split(' ')[0]; if (word === %(word)s || word === 'closed') resolve(word); };
   addEventListener('message', done);
   if (window.wk) wk.addEventListener('message', done);
   setTimeout(() => reject(new Error('the socket did not get ' + %(word)s)), 10000);
 })"""
+# Chrome 158 closes 1 in 20 to 200 popups' sockets before they connect, also
+# without the server: such a popup is opened again, at most this many times.
+POPUPS = 4
 
 
 class Cell:
@@ -130,12 +133,18 @@ class Cell:
 
     def open(self):
         self.server.call("navigate", {"url": self.site.url("/basic.html")})
-        word = json.dumps("closed" if self.cause in NEVER_OPEN else "open")
-        # A popup needs a user's gesture past the popup blocker.
-        self.js(self.setup() + WAIT % {"word": word}, gesture=self.owner == "popup")
-        if self.owner == "popup":
-            tabs = json.loads(self.server.call("list_tabs", {}).text)["tabs"]
-            self.tab = next(t["tab_id"] for t in tabs if "wsowner" in t["url"])
+        word = "closed" if self.cause in NEVER_OPEN else "open"
+        for left in reversed(range(POPUPS if self.owner == "popup" and self.browser == "chrome" else 1)):
+            # A popup needs a user's gesture past the popup blocker.
+            got = json.loads(self.js(self.setup() + WAIT % {"word": json.dumps(word)}, gesture=self.owner == "popup"))["value"]
+            if self.owner == "popup":
+                tabs = json.loads(self.server.call("list_tabs", {}).text)["tabs"]
+                self.tab = next(t["tab_id"] for t in tabs if "wsowner" in t["url"])
+            if got == word:
+                break
+            if not left:
+                raise RuntimeError("the socket got %s, not %s" % (got, word))
+            self.close_popup()
         time.sleep(0.5)
 
     def end(self):

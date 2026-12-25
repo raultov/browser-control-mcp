@@ -1221,7 +1221,8 @@ evaluates in an enclosing scope), then the differential checks of
 oracle: each script runs one tool against every case of a family (the
 owners of a WebSocket, the kinds of target, the ways a request ends, the
 kinds of value, the ways a tab gets its document...) on both browsers,
-and says in its first lines what must hold. The
+and says in its first lines what must hold. Four run at once
+(`E2E_JOBS=1`: one after another). The
 [behaviour notes](docs/BEHAVIOUR.md#the-checks-of-make-e2e) list them.
 `make regressions` runs the reproduction scripts of the closed GitHub issues, saved in
 [tests/regressions](tests/regressions) by its `fetch.py`: an issue fails
