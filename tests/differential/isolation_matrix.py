@@ -246,6 +246,13 @@ class Running:
     def js(self, tab, code, **args):
         return body(self.call("evaluate_js", expression=code, tab_id=tab, **args)).get("value")
 
+    def loaded(self, tab):
+        """Whether `tab` has loaded its page. Until then an evaluation may
+        fail as the page navigated: not yet."""
+        code = "document.readyState === 'complete' && location.href !== 'about:blank'"
+        reply = self.server.call("evaluate_js", {"expression": code, "tab_id": tab})
+        return not reply.is_error and body(reply.text).get("value") is True
+
     def contexts(self):
         """How many contexts the browser has besides its own."""
         if self.browser == "firefox":
@@ -281,12 +288,13 @@ class Cell:
         return self.on.call("navigate", url=self.site + path, tab_id=tab, **args)
 
     def popup(self, tab, how="window.child = open('/popup'); 1"):
-        """The tab the page of `tab` opens by `how`."""
+        """The tab the page of `tab` opens by `how`, once loaded."""
         known = self.on.tabs()
         self.on.js(tab, how, user_gesture=True)
         until("a popup", lambda: len(self.on.tabs()), len(known) + 1)
         found = next(t for t in self.on.tabs() if t not in known)
         self.closing.append(found)
+        until("the popup's page", lambda: self.on.loaded(found), True)
         return found
 
     def end(self):
