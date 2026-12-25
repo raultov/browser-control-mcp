@@ -10,6 +10,18 @@ from a copy of its code: entries describe the differences from that release.
 
 ## [Unreleased]
 
+### Fixed
+
+- `close_instance` and `stop_browser` (#389): a page paused in the debugger of
+  a Chrome the server attached to (`--port`) goes on at once. It stayed frozen
+  until the server exited, as the connection to that Chrome was kept.
+
+### Changed
+
+- `cdp-browser-lite` 0.4.6 (`cdp-lite` 0.3.4): a connection to Chrome closes
+  with its last client. Each one the server dropped left its socket and a task
+  behind.
+
 ## [1.18.0] - 2026-12-24
 
 Four additions and no new tool: `open_tab` opens an isolated tab, a new

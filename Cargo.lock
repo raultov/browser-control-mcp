@@ -298,9 +298,9 @@ dependencies = [
 
 [[package]]
 name = "cdp-browser-lite"
-version = "0.4.5"
+version = "0.4.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f3f1c9165edd1fdc946482cd8710cc9b49d34d5a960503228ce952002be3e000"
+checksum = "c2ca16eb7bcdb89448e2d4d3829f545698d0fb4d3d20989f0a32843c76f5db76"
 dependencies = [
  "cdp-lite",
  "futures-util",
@@ -315,9 +315,9 @@ dependencies = [
 
 [[package]]
 name = "cdp-lite"
-version = "0.3.3"
+version = "0.3.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "05f8312ecafb6d8a003e71f2a6266948c986cdf2af296e53973d1789389c16fb"
+checksum = "0da376e5facc8e98e81f1226107d3af7062249c7ce8af871d6271291e450b140"
 dependencies = [
  "futures-util",
  "log",

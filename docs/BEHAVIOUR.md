@@ -28,6 +28,10 @@ server only when a sentence of the README is broken too (see the README's
 - a tab in a context someone else made (an incognito window, a container of the user's) is marked `isolated` in `list_tabs` as well, and that context is never removed
 - Chrome forgets its own session cookies when its last normal tab closes, whether an isolated one is open or not (1.17.0 did so without isolated tabs)
 
+## close_instance and stop_browser
+
+- a page paused at a breakpoint in a browser the server attached to goes on when the server leaves it: by either tool, by the server's exit and when it is killed (`pause_matrix.py`, Chrome 158 and Firefox 162). On Chrome with `cdp-lite` 0.3.3 it stayed frozen after both tools until the server exited: 0 requests in 5 s of a page that sends one every 100 ms, against 52 now (#389)
+
 ## navigate
 
 - `url` must be absolute (a `javascript:` URL is refused, pointing to `evaluate_js`; `localhost:8080` or `example.com:8080` without a scheme suggests `http://`)
@@ -624,6 +628,9 @@ script on a line of its own, on the line of its tag, after an element,
 after or before another script, a module, a file, a same- or cross-origin
 iframe's, by id or by hash, or loaded later), and fail, leaving nothing
 set, on a line without code, and
+`pause_matrix.py`: a page paused in a browser the server did not start must
+go on once `close_instance`, `stop_browser`, the server's exit or a kill
+leaves it (#389; 1.18.0 failed the first two on Chrome), and
 `pipelined_matrix.py`: calls sent at once to `emulate`, `set_offline`,
 `mock_route`, `remove_route`, `open_tab`, `close_tab` and `cookies` must
 each answer and each hold, `close_tab` calls sent at once for one tab
