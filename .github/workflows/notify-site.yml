@@ -1,0 +1,51 @@
+# Tells the project's site, https://browsercontrol.dev, about each stable
+# release, so its release notes and version change in minutes. Run by
+# release.yml after its announce job (dist's post-announce-jobs), as
+# announce-discord.yml is. The site's repository, raultov/browser-control-site,
+# reads the CHANGELOG when it gets the event. It also looks for a release once
+# a day, so a failure here only delays it. Run by hand (workflow_dispatch) it
+# sends an existing release again, which changes nothing in the site: the way
+# to try a new token.
+name: Notify the site
+
+on:
+  workflow_call:
+    inputs:
+      plan:
+        required: true
+        type: string
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to send (e.g. v1.19.2)"
+        required: true
+        type: string
+
+# The job only uses its own token, a fine-grained one that can write the
+# contents of raultov/browser-control-site and nothing else.
+permissions: {}
+
+jobs:
+  site:
+    runs-on: ubuntu-latest
+    env:
+      PLAN: ${{ inputs.plan }}
+      TAG: ${{ inputs.tag }}
+      GH_TOKEN: ${{ secrets.BROWSER_CONTROL_SITE_DISPATCH_TOKEN }}
+    steps:
+      - name: Send the release to raultov/browser-control-site
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::notice::BROWSER_CONTROL_SITE_DISPATCH_TOKEN is not set: nothing sent"
+            exit 0
+          fi
+          tag=${TAG:-$(echo "$PLAN" | jq -er .announcement_tag)}
+          # The site leaves release candidates out.
+          if [[ "$tag" == *-* ]]; then
+            echo "::notice::$tag is a release candidate: nothing sent"
+            exit 0
+          fi
+          gh api repos/raultov/browser-control-site/dispatches \
+            -f event_type=upstream-release \
+            -f "client_payload[version]=${tag#v}"
+          echo "Sent $tag to browsercontrol.dev"

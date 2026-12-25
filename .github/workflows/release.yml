@@ -413,3 +413,12 @@ jobs:
     with:
       plan: ${{ needs.plan.outputs.val }}
     secrets: inherit
+
+  custom-notify-site:
+    needs:
+      - plan
+      - announce
+    uses: ./.github/workflows/notify-site.yml
+    with:
+      plan: ${{ needs.plan.outputs.val }}
+    secrets: inherit
