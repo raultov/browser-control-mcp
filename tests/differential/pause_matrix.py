@@ -8,6 +8,16 @@ server leaves it (close_instance and stop_browser, looked at while the server
 goes on, its exit, and a kill): its code must run again (#389: Chrome kept the
 connection of an instance that was gone, and the page frozen).
 
+`frame/...`: a frame of another origin is paused, and its page, which runs on,
+reloads it, moves it or removes it. The pause must end with its document (#388):
+call_stack says that nothing is paused, a click reaches the page, the frame's new
+document loads and runs, and the breakpoint pauses it again. Firefox kept the
+pause, refusing every input; Chrome left the new document blank.
+
+`popup/...`: the same of a popup of another origin its opener moves.
+`worker/...`: a dedicated worker the page ends while paused (Firefox, whose
+breakpoints reach workers) stays so until resume, and then nothing is.
+
 Usage (from the repository root):
     python3 -I tests/differential/pause_matrix.py [--browser chrome|firefox]
         [--bin target/debug/browser-control-mcp] [--only cell] [--visible]
@@ -16,15 +26,17 @@ Exits 1 when a cell fails.
 
 import argparse
 import os
+import re
 import sys
 import time
 from http.server import BaseHTTPRequestHandler
+from urllib.parse import quote
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
 from isolation_matrix import (  # noqa: E402
-    ROOT, Check, Running, Theirs, close_instance, expect, kill, serve, stop_browser, until)
+    ROOT, Cell, Check, Running, Theirs, body, close_instance, expect, kill, serve, stop_browser, until)
 
 # Line 3 (0-based) is tick()'s.
 TICKING = """<!doctype html><title>ticking</title><link rel=icon href=data:,>
@@ -35,7 +47,39 @@ function tick() {
 setInterval(tick, 100);
 </script>
 """
-PAGES = {"/ticking": TICKING}
+# Line 3 is hit()'s, where a message to the frame pauses it, and line 7 the
+# one that says it loaded, with its query.
+FRAME = """<!doctype html><title>frame</title><link rel=icon href=data:,>
+<script>
+function hit() {
+  return 1;
+}
+const home = window.opener ?? parent;
+onmessage = () => { hit(); home.postMessage('ran', '*') };
+home.postMessage('loaded' + location.search, '*');
+</script><button>in the frame</button>
+"""
+# A page with the frame its query names, which counts what the frames say.
+PAGE = """<!doctype html><title>page</title><link rel=icon href=data:,>
+<script>said = {}; hear = event => said[event.data] = (said[event.data] ?? 0) + 1;
+onmessage = hear; clicks = 0</script><button onclick="clicks++">in the page</button>
+<script>const at = decodeURIComponent(location.search.slice(1));
+if (at) document.body.insertAdjacentHTML('beforeend', '<iframe id=f src="' + at + '"></iframe>');
+const f = document.getElementById('f')</script>
+"""
+# A frame that holds the frame its query names, and passes on what is said.
+OUTER = """<!doctype html><title>outer</title>
+<script>onmessage = event => (event.source === parent ? inner.contentWindow : parent).postMessage(event.data, '*');
+document.write('<iframe id=inner src="' + decodeURIComponent(location.search.slice(1)) + '"></iframe>')</script>
+"""
+# Line 1 is hit()'s.
+WORKER = """function hit() {
+  return 1;
+}
+onmessage = () => { hit(); postMessage('ran') };
+postMessage('loaded');
+"""
+PAGES = {"/ticking": TICKING, "/frame": FRAME, "/page": PAGE, "/outer": OUTER, "/worker.js": WORKER}
 ticks = []
 
 
@@ -51,7 +95,7 @@ class Site(BaseHTTPRequestHandler):
             ticks.append(time.time())
         body = PAGES.get(path, "").encode()
         self.send_response(200)
-        self.send_header("Content-Type", "text/html")
+        self.send_header("Content-Type", "text/javascript" if path.endswith(".js") else "text/html")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -90,12 +134,191 @@ def leaving(end):
     return run
 
 
+# ---- frame, popup, worker: the paused document goes, its page stays ----
+
+class Moving(Cell):
+    """A page and what is paused in it, of another origin."""
+
+    def __init__(self, on, options, port):
+        super().__init__(on, options, "http://127.0.0.1:%d" % port)
+        self.frame = "http://localhost:%d/frame" % port
+        self.third = "http://a.localhost:%d" % port
+
+    def start(self, at=None):
+        self.tab = self.open("/page?" + quote(at or self.frame))
+        self.says("loaded", 1)
+
+    def said(self, what):
+        return self.on.js(self.tab, "said['%s'] ?? 0" % what)
+
+    def says(self, what, times):
+        until("the times it said %s" % what, lambda: self.said(what), times)
+
+    def stops(self, tab=None, poke="f.contentWindow.postMessage(1, '*'); 1"):
+        """What `poke`s reaches hit() and pauses in `tab`."""
+        self.on.js(self.tab, poke)
+        until("paused", lambda: self.is_paused(tab), True)
+
+    def is_paused(self, tab=None):
+        return not self.on.server.call("call_stack", {"tab_id": tab or self.tab}).is_error
+
+    def line(self):
+        """The line the tab is paused on, 0-based."""
+        stack = self.on.server.call("call_stack", {"tab_id": self.tab})
+        return None if stack.is_error else body(stack.text)["frames"][0]["line_number"]
+
+    def goes_on(self, tab=None):
+        """Nothing is paused in `tab`, for any tool."""
+        tab = tab or self.tab
+        until("paused still", lambda: self.is_paused(tab), False)
+        expect("call_stack says", self.on.refused("call_stack", tab_id=tab).endswith("the debugger is not paused"), True)
+        self.on.call("click_element", selector="button", tab_id=tab)
+        resumed = self.on.call("resume", tab_id=tab)
+        expect("resume says", "nothing to resume" in resumed, True)
+        self.on.call("snapshot", tab_id=tab)
+
+
+def moved(move, loaded=("loaded", 2), again=True, before=None, at=None):
+    """The page changes its paused frame by `move`; then `loaded` is what the
+    new document said, and how many times it was heard in all (None: there is
+    none), and when `again` the breakpoint pauses it too."""
+    def run(cell):
+        cell.start(at and at(cell))
+        breakpoint = cell.on.call("set_breakpoint", url=cell.frame, line_number=3, tab_id=cell.tab)
+        cell.stops()
+        if before:
+            before(cell, re.search(r"bp-\d+", breakpoint).group())
+        cell.on.js(cell.tab, (move % {"frame": cell.frame, "third": cell.third}) + "; 1")
+        if loaded:
+            cell.says(*loaded)
+        cell.goes_on()
+        expect("the clicks the page got", cell.on.js(cell.tab, "clicks"), 1)
+        if not loaded:
+            return
+        # Chrome runs the old document's code on when its process has no
+        # other: what it said is not the new one's.
+        ran = cell.said("ran")
+        if again:
+            cell.stops()
+            cell.on.call("resume", tab_id=cell.tab)
+        else:
+            cell.on.js(cell.tab, "f.contentWindow.postMessage(1, '*'); 1")
+        cell.says("ran", ran + 1)
+    return run
+
+
+def stopping(frame):
+    """A breakpoint on what the new document runs as it loads, set while the
+    old one is paused, pauses it, and that pause stays."""
+    def run(cell):
+        there = frame % {"frame": cell.frame, "third": cell.third}
+        cell.start()
+        cell.on.call("set_breakpoint", url=cell.frame, line_number=3, tab_id=cell.tab)
+        cell.stops()
+        cell.on.call("set_breakpoint", url=there, line_number=7, column_number=0, tab_id=cell.tab)
+        cell.on.js(cell.tab, "f.src = '%s'; 1" % there)
+        until("where it is paused", cell.line, 7)
+        time.sleep(0.5)
+        expect("where it is paused later", cell.line(), 7)
+        expect("the times the new document said loaded", cell.said("loaded"), 1)
+        cell.on.call("resume", tab_id=cell.tab)
+        cell.says("loaded", 2)
+        cell.goes_on()
+    return run
+
+
+def unset(cell, breakpoint):
+    cell.on.call("remove_breakpoint", breakpoint_id=breakpoint, tab_id=cell.tab)
+
+
+def stepped(cell, breakpoint):
+    cell.on.call("step_over", tab_id=cell.tab)
+    expect("paused once stepped", cell.is_paused(), True)
+
+
+def nested(cell):
+    return cell.third + "/outer?" + quote(cell.frame)
+
+
+def popup_moved(to, loaded):
+    """The page moves its paused popup of another origin."""
+    return lambda cell: move_popup(cell, to % {"frame": cell.frame, "third": cell.third}, loaded)
+
+
+def move_popup(cell, to, loaded):
+    cell.tab = cell.open("/page")
+    popup = cell.popup(cell.tab, "window.child = open('%s'); 1" % cell.frame)
+    cell.says("loaded", 1)
+    cell.on.call("set_breakpoint", url=cell.frame, line_number=3, tab_id=popup)
+    cell.stops(popup, "child.postMessage(1, '*'); 1")
+    cell.on.js(cell.tab, "child.location = '%s'; 1" % to)
+    cell.says(*loaded)
+    cell.goes_on(popup)
+
+
+def worker_ended(cell):
+    """The page ends its paused worker, which Firefox keeps paused: a resume
+    lets it end, and the next worker pauses and runs."""
+    if cell.options.browser == "chrome":
+        return
+    cell.tab = cell.open("/page")
+    start = "window.w = new Worker('/worker.js'); w.onmessage = hear; 1"
+    cell.on.js(cell.tab, start)
+    cell.says("loaded", 1)
+    cell.on.call("set_breakpoint", url=cell.site + "/worker.js", line_number=1, tab_id=cell.tab)
+    cell.stops(poke="w.postMessage(1); 1")
+    cell.on.js(cell.tab, "w.terminate(); 1")
+    expect("the worker ended is paused still", cell.is_paused(), True)
+    cell.on.call("resume", tab_id=cell.tab)
+    cell.goes_on()
+    cell.on.js(cell.tab, start)
+    cell.stops(poke="w.postMessage(1); 1")
+    cell.on.call("resume", tab_id=cell.tab)
+    cell.says("ran", 1)
+
+
+AGAIN = ("loaded?again", 1)
+TWICE = "f.src = f.src; setTimeout(() => { f.src = '%%(frame)s?again' }, %d)"
+MOVING = {
+    "frame/reload": moved("f.src = f.src"),
+    "frame/reload-twice": moved(TWICE % 300, AGAIN, False),
+    "frame/reload-twice-at-once": moved(TWICE % 5, AGAIN, False),
+    "frame/same-site": moved("f.src = '%(frame)s?again'", AGAIN, False),
+    "frame/other-origin": moved("f.src = '%(third)s/frame'", again=False),
+    "frame/page-origin": moved("f.src = '/frame'", again=False),
+    "frame/srcdoc": moved("f.srcdoc = '<button>in the frame</button>'", None),
+    "frame/remove": moved("f.remove()", None),
+    "frame/remove-and-add": moved("f.remove(); document.body.append(f)"),
+    "frame/after-a-step": moved("f.src = f.src", before=stepped),
+    "frame/without-its-breakpoint": moved("f.src = f.src", again=False, before=unset),
+    "frame/outer-reload": moved("f.src = f.src", at=nested),
+    "frame/reload-stops-again": stopping("%(frame)s"),
+    "frame/other-origin-stops-again": stopping("%(third)s/frame"),
+    "popup/same-site": popup_moved("%(frame)s?again", AGAIN),
+    "popup/other-origin": popup_moved("%(third)s/frame", ("loaded", 2)),
+    "popup/page-origin": popup_moved("/frame", ("loaded", 2)),
+    "worker/ended": worker_ended,
+}
+
+
 CELLS = {
     "leave/close-instance": leaving(close_instance),
     "leave/stop-browser": leaving(stop_browser),
     "leave/exit": leaving(Running.close),
     "leave/kill": leaving(kill),
 }
+
+
+def moving(run):
+    """The cell `run` on a server of its own: a tab left stuck by one must
+    not fail the next."""
+    def alone(options, port):
+        on = Running(options)
+        try:
+            run(Moving(on, options, port))
+        finally:
+            on.close()
+    return alone
 
 
 def main():
@@ -107,7 +330,7 @@ def main():
     options = parser.parse_args()
 
     port, failures, cells = serve(Site), 0, 0
-    for name, run in CELLS.items():
+    for name, run in {**CELLS, **{name: moving(run) for name, run in MOVING.items()}}.items():
         if options.only and not name.startswith(options.only):
             continue
         cells += 1
@@ -117,7 +340,7 @@ def main():
         except (Check, ValueError, KeyError, StopIteration, OSError) as wrong:
             detail = str(wrong) or repr(wrong)
             failures += 1
-        print("%s %-24s %s" % ("FAIL" if detail else "PASS", name, detail), flush=True)
+        print("%s %-29s %s" % ("FAIL" if detail else "PASS", name, detail), flush=True)
     print("Pause matrix (%s): %d cells, %d failure(s)" % (options.browser, cells, failures))
     return 1 if failures else 0
 

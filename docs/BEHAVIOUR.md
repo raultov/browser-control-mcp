@@ -335,6 +335,8 @@ Values that cannot be handed over: An invalid `Date` has no JSON form (`"descrip
 - past the stack the error names its size, and past 50 says `call_stack` lists the innermost 50
 - on Chrome a `scope` past the chain of the frame fails naming that frame's scopes, for every frame `frame_index` reaches: the pause keeps each frame's id with its chain (#345: past the 50 `call_stack` lists, Chrome's own `Could not find scope with given number` came back; frame 60 of an 82-frame recursion on Chrome 158)
 - Chrome keeps the frame ids of the innermost 20 000 frames of a pause, more than its stack holds (a function without arguments recursed 17 066 deep on Chrome 158); Firefox asks its debugger for the frame
+- a pause ends with its document (#83, #388), also when the page of a paused frame of another origin reloads, moves or removes it. Firefox 162 then says that the thread resumed and that its target is gone, with no `thread-state`. Chrome 158 and 159, without the server too, leave the frame's process stopped with no pause to resume (`Can only perform operation while paused.`) when the new document is of the same site, and it stays blank: the server pauses it at a `debugger;` of its own, which it does not report, and resumes it, once per document until Chrome says that it goes on (of two reloads at once, Chrome drops the first one's command)
+- a dedicated worker that its page ends while it is paused stays paused on Firefox until `resume`: `call_stack` still shows it
 
 ## pause_on_exceptions
 
@@ -641,7 +643,11 @@ iframe's, by id or by hash, or loaded later), and fail, leaving nothing
 set, on a line without code, and
 `pause_matrix.py`: a page paused in a browser the server did not start must
 go on once `close_instance`, `stop_browser`, the server's exit or a kill
-leaves it (#389; 1.18.0 failed the first two on Chrome), and
+leaves it (#389; 1.18.0 failed the first two on Chrome), and when its page
+reloads (once, or twice at once), moves or removes a paused frame of another
+origin, or moves a paused popup, nothing may stay paused, clicks must reach
+the page, and the new document must load, run and pause at its breakpoints
+(22 cells, #388; 1.18.0 failed 5 of these on Chrome and 15 on Firefox), and
 `service_worker_matrix.py`: what a service worker logs must be listed once
 and in order in each tab it serves (two or three, in the background, a
 popup, whichever has it log, of two scopes, after a new worker took its

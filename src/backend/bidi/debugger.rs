@@ -405,13 +405,38 @@ fn rdp_error(request: &str, error: &bidi_browser_lite::BidiError) -> BackendErro
     super::rdp_protocol_error(request, error)
 }
 
-/// Whether Firefox refused a resume because nothing is paused.
+/// Whether Firefox refused a resume or a step because nothing is paused.
 fn not_paused_refusal(error: &BidiError) -> bool {
     matches!(error, BidiError::ProtocolError { error, .. } if error == "wrongState")
 }
 
 fn current_pause(entry: &TabDebugger) -> Option<PauseInfo> {
-    read_pause(&entry.pause)
+    live_pause(&entry.debugger, &entry.pause)
+}
+
+/// The pause kept in `pause`, while `debugger` has the target it is in: it
+/// ends with its document, and Firefox says so of the thread alone (a
+/// `resumed` packet, no `thread-state`), then that the target is gone. A
+/// frame that its page reloaded or removed while paused kept the tab
+/// refusing every input (#388).
+fn live_pause(debugger: &Debugger, pause: &StdMutex<Option<PauseInfo>>) -> Option<PauseInfo> {
+    read_pause(pause).filter(|kept| {
+        let target = kept.target.as_deref();
+        target.is_none_or(|target| debugger.thread_of(target).is_some())
+    })
+}
+
+/// Forgets `refused`, the pause kept when Firefox refused to end it as not
+/// paused: it went unannounced, and keeping it would block input tools (as
+/// `forget_refused_pause` on Chrome).
+fn forget_pause(entry: &TabDebugger, refused: Option<&PauseInfo>) {
+    let mut kept = entry
+        .pause
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if kept.as_ref() == refused {
+        *kept = None;
+    }
 }
 
 fn read_pause(pause: &StdMutex<Option<PauseInfo>>) -> Option<PauseInfo> {
@@ -746,11 +771,12 @@ pub(crate) async fn race_pause<T>(
         let entry = shared.lock().await;
         (entry.debugger.clone(), entry.pause.clone())
     };
-    let before = read_pause(&pause);
+    let before = live_pause(&debugger, &pause);
     let paused = async {
         loop {
             tokio::time::sleep(PAUSE_POLL).await;
-            if let Some(now) = read_pause(&pause).filter(|p| Some(p) != before.as_ref()) {
+            let now = live_pause(&debugger, &pause);
+            if let Some(now) = now.filter(|p| Some(p) != before.as_ref()) {
                 return pause_location(&debugger, &now).await;
             }
         }
@@ -1046,7 +1072,10 @@ pub(crate) async fn resume(params: CallToolRequestParams, handler: &McpHandler) 
         {
             Ok(()) => {}
             // Nothing paused: the same answer as Chrome (ISSUE-66).
-            Err(e) if not_paused_refusal(&e) => return Ok(None),
+            Err(e) if not_paused_refusal(&e) => {
+                forget_pause(entry, before.as_ref());
+                return Ok(None);
+            }
             Err(e) => return Err(rdp_error("resume", &e)),
         }
         Ok(Some(
@@ -1089,7 +1118,14 @@ async fn step(params: CallToolRequestParams, handler: &McpHandler, step: Step) -
             Step::Into => (thread.step_into().await, "step"),
             Step::Out => (thread.step_out().await, "finish"),
         };
-        stepping.map_err(|e| rdp_error(&format!("resume {limit}"), &e))?;
+        match stepping {
+            Ok(()) => {}
+            Err(e) if not_paused_refusal(&e) => {
+                forget_pause(entry, Some(&before));
+                return Err(not_paused());
+            }
+            Err(e) => return Err(rdp_error(&format!("resume {limit}"), &e)),
+        }
         match next_pause(entry, Some(&before), debugging::STEP_WAIT).await {
             Some(location) => Ok(Some(location)),
             None => Ok(disarmed(entry, &thread, &before).await),
@@ -3152,5 +3188,80 @@ mod tests {
         assert_eq!(to("evaluateJSAsync").last(), Some(&console));
         assert_eq!(to("resume"), [thread.clone(), thread]);
         ts::stop(&handler).await;
+    }
+
+    /// #388: a pause ends with its document: a frame of another origin that
+    /// its page reloads or removes while paused says no `thread-state`, only
+    /// that its target is gone, and the tab refused every input as paused.
+    #[tokio::test]
+    async fn a_pause_goes_with_its_frame() {
+        // Given a frame paused
+        let mock = ts::firefox_with_debugger().await;
+        let rdp = mock.rdp().unwrap();
+        let handler = ts::handler(&mock);
+        let (frame, _) = tab_with_a_frame(&mock, &handler).await;
+        rdp.pause_frame(&frame, "breakpoint", None);
+        let session = handler.firefox(None).await.unwrap();
+        wait_paused(&session, "tab-1").await;
+        // When its page removes it
+        rdp.remove_frame(&frame);
+        // Then the tab is not paused, for call_stack either, and resume has
+        // nothing to resume
+        let deadline = std::time::Instant::now() + WAIT;
+        while paused(&session, None).await.is_some() {
+            assert!(std::time::Instant::now() < deadline, "paused still");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let refused = call_stack(ts::call("call_stack", json!({})), &handler).await;
+        let refused = refused.unwrap_err().to_string();
+        assert!(refused.contains(debugging::NOT_PAUSED), "{refused}");
+        // And a pause of the page itself is another, and is kept
+        rdp.pause("breakpoint", None);
+        wait_paused(&session, "tab-1").await;
+        ts::stop(&handler).await;
+    }
+
+    /// #388: a pause Firefox does not have (`wrongState`) is forgotten once
+    /// it refuses a resume or a step, which say that nothing is paused.
+    #[tokio::test]
+    async fn a_refused_pause_is_forgotten() {
+        for step in [false, true] {
+            // Given a tab paused, for the server alone
+            let mock = ts::firefox_with_debugger().await;
+            let rdp = mock.rdp().unwrap();
+            let handler = ts::handler(&mock);
+            let session = handler.firefox(None).await.unwrap();
+            search_scripts(ts::call("search_scripts", json!({"query": ""})), &handler)
+                .await
+                .unwrap();
+            rdp.pause("breakpoint", None);
+            wait_paused(&session, "tab-1").await;
+            let entry = session.debuggers.lock().await["tab-1"].clone();
+            let thread = entry.lock().await.debugger.thread();
+            let refusal = json!({"from": thread.thread_actor(), "error": "wrongState",
+                "message": "Can't resume when debuggee isn't paused. Current state is 'running'"});
+            rdp.emit_before_reply("resume", refusal);
+            // When it is resumed, or stepped
+            let said = match step {
+                true => step_over(ts::call("step_over", json!({})), &handler)
+                    .await
+                    .unwrap_err()
+                    .to_string(),
+                false => ts::text(
+                    &resume(ts::call("resume", json!({})), &handler)
+                        .await
+                        .unwrap(),
+                ),
+            };
+            // Then nothing is paused, and nothing stays so
+            let wanted = if step {
+                debugging::NOT_PAUSED
+            } else {
+                debugging::NOTHING_TO_RESUME
+            };
+            assert!(said.contains(wanted), "{said}");
+            assert!(paused(&session, None).await.is_none(), "step: {step}");
+            ts::stop(&handler).await;
+        }
     }
 }

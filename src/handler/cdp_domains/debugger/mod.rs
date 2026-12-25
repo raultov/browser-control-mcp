@@ -59,8 +59,8 @@ pub(crate) async fn process_debugger_event(
 /// their tab's script ids (`frames::frame_script_id`), and its pauses and
 /// resumes announced (`frames::FrameEvents`); events of a frame no longer
 /// debugged are ignored. Returns `true` for a pause the tab must not keep
-/// (`DebuggerState::drops_pauses`, or [`stray_step`]): it is not recorded,
-/// and the listener resumes it.
+/// (`DebuggerState::drops_pauses`, [`stray_step`], or the server's own, see
+/// `frames::unfreeze`): it is not recorded, and the listener resumes it.
 pub(crate) async fn process_debugger_event_in(
     event: &WsResponse,
     state: &Arc<Mutex<DebuggerState>>,
@@ -68,7 +68,9 @@ pub(crate) async fn process_debugger_event_in(
 ) -> bool {
     let method = event.method.as_deref();
     let mut st = state.lock().await;
-    if method == Some("Debugger.paused") && (st.drops_pauses() || stray_step(&event.params, &st)) {
+    let unkept =
+        |params| st.drops_pauses() || stray_step(params, &st) || frames::is_unfreezing(params);
+    if method == Some("Debugger.paused") && unkept(&event.params) {
         return true;
     }
     let number = match frame.map(|session| st.frame_number(session)) {
@@ -550,10 +552,17 @@ pub(crate) fn start_debugger_listener_in(
     frame: Option<String>,
 ) -> tokio::task::JoinHandle<()> {
     let page = target.clone();
-    let process = move |event, state| {
+    let process = move |event, state: Arc<Mutex<DebuggerState>>| {
         let page = page.clone();
         let frame = frame.clone();
         async move {
+            let frozen = match &frame {
+                Some(frame) => state.lock().await.froze(frame, &event),
+                None => false,
+            };
+            if frozen {
+                frames::unfreeze(&page, &state).await;
+            }
             if process_debugger_event_in(&event, &state, frame.as_deref()).await {
                 if state.lock().await.skips_pauses() {
                     let skip = serde_json::json!({ "skip": true });
@@ -572,10 +581,9 @@ pub(crate) fn start_debugger_listener_in(
     // Every event of the target, in order, so a navigation's
     // `Runtime.executionContextsCleared` comes before its new scripts.
     let relevant = move |event: WsResponse, state| {
-        let wanted = event
-            .method
-            .as_deref()
-            .is_some_and(|m| m.starts_with("Debugger.") || m == "Runtime.executionContextsCleared");
+        let wanted = event.method.as_deref().is_some_and(|m| {
+            m.starts_with("Debugger.") || m.starts_with("Runtime.executionContext")
+        });
         let processing = wanted.then(|| process(event, state));
         async move {
             if let Some(processing) = processing {

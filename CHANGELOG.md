@@ -42,6 +42,11 @@ from a copy of its code: entries describe the differences from that release.
   opened last listed it. A tab no longer lists the worker of another visitor
   (an isolated tab's), nor what one logs while the tab is at another site; and
   once a page closes its tab, the others of its site go on listing.
+- The debugger tools and the input tools (#388): a pause in a frame of another
+  origin ends when its page reloads, moves or removes the frame. On Firefox the
+  tab stayed paused for the server, which refused every click with a pause that
+  `resume` could not end (a popup its opener moved, too); on Chrome the frame's
+  new document stayed blank.
 
 ### Changed
 

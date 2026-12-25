@@ -55,6 +55,46 @@ pub(crate) struct DebuggedFrame {
     pub(crate) target_id: String,
     /// The session the server attached to it.
     pub(crate) tab: Tab,
+    /// Whether its thread is stopped in the debugger.
+    stopped: Stopped,
+}
+
+/// Whether the thread of a frame is stopped in the debugger, from its
+/// `Debugger.paused` to its `Debugger.resumed`, kept or not by the tab.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum Stopped {
+    #[default]
+    No,
+    Yes,
+    /// Its page replaced the document meanwhile: once the new one has its
+    /// context, it is freed ([`unfreeze`]).
+    WithoutItsDocument,
+}
+
+/// The function whose `debugger;` statement [`unfreeze`] pauses at, which
+/// tells that pause from the page's.
+const UNFREEZE: &str = "browserControlMcpUnfreezesTheFrame";
+
+/// Whether the pause `params` announce is [`unfreeze`]'s.
+pub(crate) fn is_unfreezing(params: &Option<Value>) -> bool {
+    let top = params.as_ref().map(|p| &p["callFrames"][0]["functionName"]);
+    top.is_some_and(|name| name == UNFREEZE)
+}
+
+/// Has the new document of a frame go on, when it replaced one that was
+/// paused in the same process: Chrome leaves that process stopped without a
+/// pause (`Debugger.resume` is refused), so the document stays blank (#388,
+/// Chrome 158 and 159). A pause of its own, resumed as it comes (its
+/// `Debugger.paused` is dropped, see `process_debugger_event_in`), ends
+/// that; pauses are not skipped until then, when they are the tab's again.
+/// Not waited for: Chrome never answers when the page replaces the document
+/// once more meanwhile, and the next one is then freed in its turn.
+pub(crate) async fn unfreeze(frame: &CdpTarget, state: &Arc<Mutex<DebuggerState>>) {
+    let telling = Arc::clone(&state.lock().await.telling_pauses);
+    let _turn = telling.lock().await;
+    frame.queue_raw_command("Debugger.setSkipAllPauses", json!({ "skip": false }));
+    let expression = format!("(function {UNFREEZE}() {{ debugger; }})()");
+    frame.queue_raw_command("Runtime.evaluate", json!({ "expression": expression }));
 }
 
 /// A breakpoint on Chrome: its id in each session it was set in, and for
@@ -174,6 +214,7 @@ impl DebuggerState {
             number: self.frame_count,
             target_id: target_id.to_string(),
             tab,
+            stopped: Stopped::No,
         };
         let session = frame.tab.session_id().to_string();
         self.frames.insert(session, frame);
@@ -203,6 +244,29 @@ impl DebuggerState {
                 self.clear_pause();
             }
         }
+    }
+
+    /// Notes what `event` of the frame attached as `session` says of its
+    /// thread. Returns whether the frame is left frozen, to [`unfreeze`]:
+    /// the document it was stopped in was replaced, and the new one has its
+    /// context.
+    pub(crate) fn froze(&mut self, session: &str, event: &WsResponse) -> bool {
+        let Some(frame) = self.frames.get_mut(session) else {
+            return false;
+        };
+        let (stopped, frozen) = match (event.method.as_deref(), frame.stopped) {
+            (Some("Debugger.paused"), _) => (Stopped::Yes, false),
+            (Some("Debugger.resumed"), _) => (Stopped::No, false),
+            (Some("Runtime.executionContextsCleared"), Stopped::Yes) => {
+                (Stopped::WithoutItsDocument, false)
+            }
+            (Some("Runtime.executionContextCreated"), Stopped::WithoutItsDocument) => {
+                (Stopped::Yes, true)
+            }
+            (_, stopped) => (stopped, false),
+        };
+        frame.stopped = stopped;
+        frozen
     }
 
     /// The number of the frame attached as `session`, if it is debugged.
@@ -333,7 +397,10 @@ mod tests {
         assert_eq!(params["callFrames"][1]["location"]["scriptId"], "3.4");
     }
 
-    use crate::handler::cdp_domains::debugger::process_debugger_event_in;
+    use crate::handler::cdp_domains::debugger::{
+        process_debugger_event_in, start_debugger_listener_in,
+    };
+    use crate::handler::cdp_domains::event_pump::ListenerHandles;
     use crate::handler::cdp_domains::tests::{
         call, make_event, mock_handler, reply_text, spawn_recording_mock,
     };
@@ -594,5 +661,68 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(sessions_of(mock, "Debugger.resume"), [Some(frame)]);
+    }
+
+    /// #388: the document that replaces a paused one is freed: Chrome stops
+    /// the frame's process with no pause to resume, and the frame stayed
+    /// blank. The pause that frees it is not the tab's, and a document
+    /// replaced once more meanwhile, for which Chrome forgets the command,
+    /// is freed too.
+    #[tokio::test]
+    async fn the_document_after_a_paused_one_is_freed() {
+        // Given a frame of a tab with a breakpoint, paused
+        let (mock, handler, frame) = handler_with_frame().await;
+        let session = handler.session(None).await.unwrap();
+        let state = session.debugger_state(None).unwrap();
+        let breakpoint = ChromeBreakpoint::on_tab("b");
+        state.lock().await.breakpoints.add(breakpoint);
+        let target = CdpTarget::tab(state.lock().await.frames[&frame].tab.clone());
+        let listener = Some(frame.clone());
+        let _listener = {
+            let mut owned = ListenerHandles::default();
+            owned.push(start_debugger_listener_in(&target, state.clone(), listener));
+            owned
+        };
+        let emit = |method: &str, params: Value| mock.emit(method, params, Some(&frame));
+        let pause = |function: &str| {
+            json!({"callFrames": [{"callFrameId": "c1", "functionName": function, "url": "",
+                "location": {"scriptId": "7", "lineNumber": 1}}]})
+        };
+        emit("Debugger.paused", pause("hit"));
+        eventually(async || state.lock().await.paused_frame.is_some()).await;
+        let freed = || mock.commands_named("Runtime.evaluate");
+        for times in 1..=2 {
+            // When its document is replaced
+            emit("Runtime.executionContextsCleared", json!({}));
+            emit("Runtime.executionContextsCleared", json!({}));
+            emit("Runtime.executionContextCreated", json!({"context": {}}));
+            // Then the new one is told to pause, in the frame
+            eventually(async || freed().len() == times).await;
+            let told = freed().pop().unwrap();
+            assert_eq!(told.session_id.as_deref(), Some(frame.as_str()));
+            let expression = told.params["expression"].as_str().unwrap().to_string();
+            assert!(expression.contains("debugger;"), "{expression}");
+            assert!(state.lock().await.paused_frame.is_none());
+        }
+        // And that pause is resumed at once, and not the tab's
+        emit("Debugger.paused", pause(UNFREEZE));
+        eventually(async || !mock.commands_named("Debugger.resume").is_empty()).await;
+        assert!(state.lock().await.paused_frame.is_none());
+        // And once it goes on, a document that replaces it is left alone
+        emit("Debugger.resumed", json!({}));
+        emit("Runtime.executionContextsCleared", json!({}));
+        emit("Runtime.executionContextCreated", json!({"context": {}}));
+        emit("Debugger.paused", pause("hit"));
+        eventually(async || state.lock().await.paused_frame.is_some()).await;
+        assert_eq!(freed().len(), 2);
+    }
+
+    /// Waits (at most 5 s) for `holds`.
+    async fn eventually(holds: impl AsyncFn() -> bool) {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !holds().await {
+            assert!(tokio::time::Instant::now() < deadline, "it never held");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
     }
 }
