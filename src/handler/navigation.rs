@@ -98,10 +98,22 @@ pub(crate) const PROXY_ASKS: i64 = 407;
 pub(crate) struct LoginAsked {
     /// The request that met it.
     pub(crate) request: String,
-    /// Whether `enable_proxy_auth` answers it: a proxy's, held for it.
-    pub(crate) answered: bool,
-    /// How many times in a row the request asked for one so answered.
+    /// What becomes of it.
+    pub(crate) answer: LoginAnswer,
+    /// How many times in a row the request asked for one with that answer.
     pub(crate) times: u32,
+}
+
+/// What becomes of a login Firefox asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LoginAnswer {
+    /// Firefox shows its prompt, and the request waits for a person.
+    Prompt,
+    /// The server closes the prompt nobody sees: the request ends with the
+    /// 401 or the 407 (`bidi::login_prompt`).
+    Closed,
+    /// `enable_proxy_auth` answers it: a proxy's, held for it.
+    ProxyAuth,
 }
 
 impl LoginAsked {
@@ -109,7 +121,13 @@ impl LoginAsked {
     /// `enable_proxy_auth` answers one request, which then cancels it.
     pub(crate) fn rejected(&self) -> bool {
         use crate::handler::cdp_domains::fetch::enable_proxy_auth::MAX_AUTH_ATTEMPTS;
-        self.answered && self.times > MAX_AUTH_ATTEMPTS
+        self.answer == LoginAnswer::ProxyAuth && self.times > MAX_AUTH_ATTEMPTS
+    }
+
+    /// Whether its navigation fails: nobody logs in, or not as the proxy
+    /// wants ([`Self::rejected`]).
+    pub(crate) fn fails(&self) -> bool {
+        self.answer != LoginAnswer::ProxyAuth || self.rejected()
     }
 }
 

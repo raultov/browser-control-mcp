@@ -380,9 +380,9 @@ mod tests {
         let mock = bidi_browser_lite::test_support::MockFirefox::start(false)
             .await
             .unwrap();
+        let handler = ts::started(&mock).await;
         mock.bidi()
             .respond_with("network.addIntercept", |_| json!({"intercept": "i1"}));
-        let handler = ts::handler(&mock);
         let args = json!({"url_pattern": "*/api/*", "status": 201, "body": "{\"ok\":1}",
             "content_type": "application/json"});
         let reply = mock_route(ts::call("mock_route", args), &handler)
@@ -617,13 +617,13 @@ mod tests {
         let mock = bidi_browser_lite::test_support::MockFirefox::start(false)
             .await
             .unwrap();
+        let handler = ts::started(&mock).await;
         let added = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let next = added.clone();
         mock.bidi().respond_with("network.addIntercept", move |_| {
             let n = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
             json!({"intercept": format!("i{n}")})
         });
-        let handler = ts::handler(&mock);
         let route = || {
             let args = json!({"url_pattern": "*/api/*", "body": "m"});
             mock_route(ts::call("mock_route", args), &handler)
@@ -664,9 +664,9 @@ mod tests {
         let mock = bidi_browser_lite::test_support::MockFirefox::start(false)
             .await
             .unwrap();
+        let handler = ts::started(&mock).await;
         mock.bidi()
             .respond_with("network.addIntercept", |_| json!({"intercept": "i1"}));
-        let handler = ts::handler(&mock);
         let route = |glob: &str| {
             let args = json!({"url_pattern": glob, "body": "m"});
             mock_route(ts::call("mock_route", args), &handler)
@@ -688,7 +688,8 @@ mod tests {
         until_sent(&mock, "network.provideResponse").await;
         // Then a new task answers it, through the same intercept
         assert_eq!(mock.bidi().count("network.provideResponse"), 1);
-        assert_eq!(mock.bidi().count("network.addIntercept"), 1);
+        let added = mock.bidi().commands_named("network.addIntercept");
+        assert_eq!(added.len(), 1);
         ts::stop(&handler).await;
     }
 

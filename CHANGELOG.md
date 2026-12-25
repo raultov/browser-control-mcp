@@ -41,6 +41,14 @@ from a copy of its code: entries describe the differences from that release.
   page's or the proxy's: on Firefox they fail at once saying so, as `navigate`
   does and as on Chrome. They waited 30 s, then answered a blank tab as opened
   and a report of `about:blank`. Found while fixing #387.
+- Login prompts (HTTP authentication, 401 or 407) on a headless Firefox, which
+  nobody sees to answer, are closed as they come: the page gets the response.
+  One left open by a failed `navigate` or `open_tab`, a link, a frame or a
+  `fetch` made the next page that asks for a login take 5 s, and at times the
+  next `open_tab` fail after 10 s (`browsingContext.create timed out`). A
+  Firefox with a window keeps its prompts, for a person to log in. After a
+  `navigate` that fails so, the tab is on the page that asked, not on the one
+  before. Found while fixing #387.
 - `get_console_logs` (#392): on Firefox what a service worker logs is listed in
   every tab it serves, as on Chrome. Of several tabs of a site only the one
   opened last listed it. A tab no longer lists the worker of another visitor

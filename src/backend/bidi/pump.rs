@@ -50,6 +50,9 @@ pub(crate) struct PumpState {
     pub(crate) downloads: Arc<tokio::sync::Mutex<crate::handler::downloads::DownloadState>>,
     /// Watches the tabs the page opens, when Firefox has a debugger port.
     pub(crate) watcher: Option<Watcher>,
+    /// The intercept closing the login prompts nobody sees, if there is one
+    /// (`login_prompt.rs`).
+    pub(crate) login_intercept: Option<String>,
 }
 
 /// Attaches the debugger of each tab the page opens (a popup, a
@@ -180,11 +183,37 @@ async fn handle(method: &str, params: &Value, client: &BrowserClient, state: &Pu
         "log.entryAdded" => on_log(params, state).await,
         _ if method.starts_with("network.") => {
             if let Some(network) = tab_part(state, params, |t| t.network.clone()) {
-                on_network(method, params, &mut *network.lock().await);
+                let mut network = network.lock().await;
+                on_network(method, params, &mut network);
+                if method == "network.authRequired" {
+                    on_login(params, state.login_intercept.as_deref(), &mut network);
+                }
             }
         }
         _ => {}
     }
+}
+
+/// Notes the login the navigation of `params` asks for: Firefox shows its
+/// prompt and the navigation waits, or the server's intercept `own` closes
+/// it (`navigate` ends on both, see `tools::unless_auth`), unless it is a
+/// proxy's and another intercept holds it, `enable_proxy_auth`'s, which
+/// answers it (#387).
+fn on_login(params: &Value, own: Option<&str>, network: &mut crate::handler::NetworkState) {
+    use crate::handler::navigation::{LoginAnswer, PROXY_ASKS};
+    let request = params.pointer("/request/request").and_then(Value::as_str);
+    let (Some(id), Some(_)) = (request, str_field(params, "navigation")) else {
+        return;
+    };
+    let status = params.pointer("/response/status").and_then(Value::as_i64);
+    let answer = if own.is_some_and(|own| super::login_prompt::held_alone(params, own)) {
+        LoginAnswer::Closed
+    } else if status == Some(PROXY_ASKS) && params["isBlocked"] == true {
+        LoginAnswer::ProxyAuth
+    } else {
+        LoginAnswer::Prompt
+    };
+    network.note_auth(id, answer);
 }
 
 /// The server's own handling of a `browsingContext` event.
@@ -860,16 +889,6 @@ pub(crate) fn on_network(method: &str, params: &Value, network: &mut crate::hand
         );
         return;
     }
-    // A navigation that needs a login: Firefox shows its prompt and the
-    // navigation waits (`navigate` ends on it, see `tools::unless_auth`),
-    // unless it is a proxy's and an intercept holds it, `enable_proxy_auth`'s,
-    // which answers it (#387).
-    if method == "network.authRequired" && str_field(params, "navigation").is_some() {
-        let status = params.pointer("/response/status").and_then(Value::as_i64);
-        let held = params["isBlocked"].as_bool() == Some(true);
-        let proxy = status == Some(crate::handler::navigation::PROXY_ASKS);
-        network.note_auth(id, proxy && held);
-    }
     let Some(entry) = network.find_request_mut(id) else {
         return;
     };
@@ -937,6 +956,7 @@ fn active_custom(
 
 #[cfg(test)]
 mod tests {
+    use crate::handler::navigation::LoginAnswer;
     /// ISSUE-19: Firefox console arguments print as on Chrome (its own
     /// text says "Object(3) Array(3)"); an argument BiDi does not serialize
     /// (an error) keeps Firefox's text.
@@ -1069,6 +1089,7 @@ mod tests {
             custom_modules: Default::default(),
             downloads: Default::default(),
             watcher: None,
+            login_intercept: Some("own".into()),
         };
         let tab = client.attach("ctx-0").await.unwrap();
         write(&state.tabs)
@@ -1664,7 +1685,7 @@ mod tests {
         let tab = read(&state.tabs).tabs["tab-1"].clone();
         let mut network = tab.network.lock().await;
         let (asked, request) = network.auth_asked_since(0).unwrap();
-        assert!(!asked.answered && !asked.rejected());
+        assert_eq!(asked.answer, LoginAnswer::Prompt);
         assert_eq!(request.url, "http://a/auth");
         assert_eq!(
             request.response_header("www-authenticate"),
@@ -1678,37 +1699,46 @@ mod tests {
 
     /// #387: a proxy's 407 an intercept holds is `enable_proxy_auth`'s to
     /// answer, and rejected once the request asked more often than it is
-    /// answered; one nothing holds, or the page's 401, is not.
+    /// answered; one nothing holds, or the page's 401, is not, and what the
+    /// server's own intercept alone holds is closed.
     #[test]
     fn a_proxy_challenge_held_is_answered_until_it_is_rejected() {
         let mut network = crate::handler::NetworkState::default();
-        let ask = |network: &mut _, id: &str, status: u64, held: bool| {
+        let ask = |network: &mut _, id: &str, status: u64, held: &[&str]| {
             let request = json!({"request": id, "url": "http://a/", "method": "GET"});
             let sent = json!({"context": "c", "navigation": "n1", "request": request});
             on_network("network.beforeRequestSent", &sent, network);
             let asked = json!({"context": "c", "navigation": "n1", "request": request,
-                "response": {"status": status, "headers": []}, "isBlocked": held});
+                "response": {"status": status, "headers": []}, "isBlocked": !held.is_empty(), "intercepts": held});
             on_network("network.authRequired", &asked, network);
+            on_login(&asked, Some("own"), network);
         };
         let last = |network: &mut crate::handler::NetworkState| {
             let (asked, _) = network.auth_asked_since(0).unwrap();
-            (asked.answered, asked.rejected())
+            (asked.answer, asked.fails())
         };
+        let both = &["own", "proxy"];
         // Given a proxy that asks twice for a held request, Then it is answered
         for _ in 0..2 {
-            ask(&mut network, "R1", 407, true);
-            assert_eq!(last(&mut network), (true, false));
+            ask(&mut network, "R1", 407, both);
+            assert_eq!(last(&mut network), (LoginAnswer::ProxyAuth, false));
         }
         // When it asks once more, Then the credentials were rejected
-        ask(&mut network, "R1", 407, true);
-        assert_eq!(last(&mut network), (true, true));
+        ask(&mut network, "R1", 407, both);
+        assert_eq!(last(&mut network), (LoginAnswer::ProxyAuth, true));
         // And another request starts again
-        ask(&mut network, "R2", 407, true);
-        assert_eq!(last(&mut network), (true, false));
-        // And nobody answers the page's, or one that nothing holds
-        for (status, held) in [(401, true), (407, false)] {
+        ask(&mut network, "R2", 407, both);
+        assert_eq!(last(&mut network), (LoginAnswer::ProxyAuth, false));
+        // And nobody answers the page's, or one that nothing holds, nor one
+        // the server's own intercept holds, which closes it
+        for (status, held, answer) in [
+            (401, &both[..], LoginAnswer::Prompt),
+            (407, &[], LoginAnswer::Prompt),
+            (407, &["own"], LoginAnswer::Closed),
+            (401, &["own"], LoginAnswer::Closed),
+        ] {
             ask(&mut network, "R2", status, held);
-            assert_eq!(last(&mut network), (false, false), "{status} {held}");
+            assert_eq!(last(&mut network), (answer, true), "{status} {held:?}");
         }
     }
 

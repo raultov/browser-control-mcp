@@ -20,6 +20,11 @@ does, while a 401 whose challenges ask for no login (#303: Bearer) is a
 page with its status. `proxy/...`: behind a proxy that asks for credentials
 (#387), a load fails as the proxy's, not the page's, when nobody has them or
 it rejects them, and succeeds when `enable_proxy_auth` answers it.
+`prompt/...`: a headless browser shows a login prompt to nobody, so none
+may stay open: whatever asked for it (a load, a link, a frame, a `fetch`), the
+next loads must take their usual time (Firefox took 5 s for the next one that
+asks for a login, and at times failed `open_tab` after 10 s), and the request
+end; what has the credentials (the URL, an intercept of the agent's) logs in.
 Whatever the way, `list_tabs` gives the URL the page is at (#375: Firefox
 announces no event for a move back from a `#fragment` to the page without
 one, and the list kept the URL the tab had left).
@@ -34,6 +39,7 @@ import argparse
 import base64
 import json
 import os
+import re
 import socket
 import sys
 import threading
@@ -242,6 +248,8 @@ class Proxy(BaseHTTPRequestHandler):
     def do_GET(self):
         if "/bearer" in self.path:
             return self.ask('Bearer realm="api"')
+        if "/login" in self.path and self.known():
+            return self.answer(401, b"<title>login</title>", ("WWW-Authenticate", 'Basic realm="site"'))
         again = "/again" in self.path and self.known() and self.path not in self.asked_again
         if again:
             self.asked_again.add(self.path)
@@ -298,6 +306,103 @@ def behind_proxy(command, port, way):
     return ok, reply.short(160)
 
 
+# ---- prompt: the logins a headless browser asks nobody for ----
+
+# What each way does in a page of the site, for its /auth page to ask for a
+# login.
+ASKING = {
+    "navigate": ("navigate", {"url": "%s"}),
+    "open-tab": ("open_tab", {"url": "%s"}),
+    "open-tab-behind": ("open_tab", {"url": "%s", "background": True}),
+    "link": ("evaluate_js", {"expression": "const a = document.createElement('a'); a.href = '%s'; a.click(); 1"}),
+    "frame": ("evaluate_js", {"expression": "const f = document.createElement('iframe'); f.src = '%s'; document.body.append(f); 1"}),
+    "fetch": ("evaluate_js", {"expression": "fetch('%s').catch(() => 0); 1"}),
+}
+# The most one of the loads after it may take, in ms.
+PROMPT_LIMIT = 3000
+
+
+def in_time(reply, asks):
+    """`reply`, of a load that `asks` for a login or not, came in time."""
+    if reply.ms > PROMPT_LIMIT or reply.is_error != asks or asks and "asks for HTTP authentication" not in reply.text:
+        raise RuntimeError("%s took %d ms: %s" % (reply.name, reply.ms, reply.short(160)))
+
+
+def after_prompt(server, site, way):
+    tool, args = ASKING[way]
+    server.call(tool, {name: value % site.url("/auth") if value is not True else value for name, value in args.items()})
+    time.sleep(0.5)
+    in_time(server.call("open_tab", {"url": site.url("/auth")}), True)
+    in_time(server.call("open_tab", {}), False)
+    in_time(server.call("navigate", {"url": site.url("/second.html")}), False)
+
+
+def fetch_ends(server, site):
+    """The page gets the 401."""
+    code = "await fetch('%s').then(got => got.status)" % site.url("/auth")
+    ended = body_of(server.call("evaluate_js", {"expression": code})).get("value")
+    if ended != 401:
+        raise RuntimeError("the fetch ended as %r" % ended)
+
+
+def url_logs_in(server, site):
+    in_time(server.call("navigate", {"url": site.url("/auth").replace("://", "://user:pass@")}), False)
+
+
+def agent_logs_in(server, site):
+    """A challenge an intercept of the agent's holds is the agent's (BiDi)."""
+    if server.browser == "chrome":
+        return
+    bidi = lambda method, **params: server.call("send_bidi_command", {"method": method, "params": params})
+    bidi("session.subscribe", events=["network.authRequired"])
+    bidi("network.addIntercept", phases=["authRequired"])
+    server.call("evaluate_js", {"expression": "window.status = 0; fetch('%s').then(got => { window.got = got.status }); 1" % site.url("/auth")})
+    time.sleep(0.5)
+    events = server.call("get_custom_events", {}).text
+    request = re.search(r'"request": "([^"]+)"', events)
+    if not request:
+        raise RuntimeError("no network.authRequired event: " + events[:160])
+    answer = bidi("network.continueWithAuth", request=request.group(1), action="provideCredentials",
+                  credentials={"type": "password", "username": "user", "password": "pass"})
+    time.sleep(0.5)
+    got = body_of(server.call("evaluate_js", {"expression": "window.got"})).get("value")
+    if got != 200:
+        raise RuntimeError("the fetch got %r; the answer: %s" % (got, answer.short(120)))
+
+
+def proxied_page_asks(server, site):
+    """A site's own login, while enable_proxy_auth answers the proxy's."""
+    server.call("enable_proxy_auth", {"username": "user", "password": "secret", "prewarm_url": "about:blank"})
+    time.sleep(1)
+    for _ in range(2):
+        in_time(server.call("open_tab", {"url": "http://site.test/login"}), True)
+    in_time(server.call("open_tab", {"url": HTTP}), False)
+
+
+PROMPT = {"after-" + way: lambda server, site, way=way: after_prompt(server, site, way) for way in ASKING}
+PROMPT.update({"fetch-ends": fetch_ends, "url-credentials": url_logs_in, "agent-intercept": agent_logs_in,
+               "proxied-page": proxied_page_asks})
+# Chrome keeps the prompt of a page's own request to its site, seen or not
+# (docs/BEHAVIOUR.md, `navigate`).
+NOT_ON_CHROME = ["after-fetch", "fetch-ends"]
+
+
+def without_a_person(options, site, port, way):
+    """Runs `way` of PROMPT in a browser of its own."""
+    command = [options.bin, "--browser", options.browser, "--tool-groups", "all", "--headless"]
+    server = Server(command + (["--proxy-server", "http://127.0.0.1:%d" % port] if way == "proxied-page" else []), timeout=120)
+    server.browser = options.browser
+    try:
+        if way != "proxied-page":
+            server.call("navigate", {"url": site.url("/basic.html")})
+        else:
+            server.call("list_tabs")
+        PROMPT[way](server, site)
+    finally:
+        server.close()
+    return True, ""
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--browser", default="chrome", choices=["chrome", "firefox"])
@@ -325,20 +430,25 @@ def main():
             print("%s %-22s %s" % ("PASS" if ok else "FAIL", way, "" if ok else detail), flush=True)
     finally:
         server.close()
-        site.stop()
     proxy = ThreadingHTTPServer(("127.0.0.1", 0), Proxy)
     proxy.handle_error = lambda *_: None  # a browser that hangs up
     threading.Thread(target=proxy.serve_forever, daemon=True).start()
-    for way in PROXY:
-        if args.only and args.only != "proxy/" + way:
+    port = proxy.server_address[1]
+    alone = {"proxy/" + way: lambda way=way: behind_proxy(command, port, way) for way in PROXY}
+    if not args.visible:
+        alone.update({"prompt/" + way: lambda way=way: without_a_person(args, site, port, way) for way in PROMPT
+                      if args.browser == "firefox" or way not in NOT_ON_CHROME})
+    for way, cell in alone.items():
+        if args.only and args.only != way:
             continue
         count += 1
         try:
-            ok, detail = behind_proxy(command, proxy.server_address[1], way)
+            ok, detail = cell()
         except Exception as error:  # a cell that cannot run is a failure
             ok, detail = False, str(error)[:220]
         failures += not ok
-        print("%s %-22s %s" % ("PASS" if ok else "FAIL", "proxy/" + way, "" if ok else detail), flush=True)
+        print("%s %-22s %s" % ("PASS" if ok else "FAIL", way, "" if ok else detail), flush=True)
+    site.stop()
     print("Navigation matrix (%s): %d cells, %d failure(s)" % (args.browser, count, failures))
     return 1 if failures else 0
 

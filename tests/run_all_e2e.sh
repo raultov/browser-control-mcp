@@ -64,8 +64,8 @@ status=$?
 # own JSON.stringify gives, or be described (value_matrix.py), and so must
 # what evaluate_on_call_frame returns in a paused frame (--paused),
 # every way a tab gets its document must answer the status the server
-# gave it, or fail naming the page or the proxy that asks for a login
-# (navigation_matrix.py), each way evaluate_js's code navigates
+# gave it, or fail naming the page or the proxy that asks for a login, and
+# one asked for hold up no later load (navigation_matrix.py), each way evaluate_js's code navigates
 # the page while it awaits must say so and run once
 # (eval_navigation_matrix.py), a debugger step that leaves the outermost
 # frame must leave nothing armed, and one with somewhere to stop must stop

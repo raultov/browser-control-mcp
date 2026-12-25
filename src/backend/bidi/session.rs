@@ -637,19 +637,23 @@ impl FirefoxSession {
             gates: self.attach_gates.clone(),
             tasks: Arc::default(),
         });
+        let mut handles = ListenerHandles::default();
+        let logins = client.subscribe();
+        let login_intercept =
+            super::login_prompt::close_unseen(&client, logins, &mut handles).await;
         let state = super::pump::PumpState {
             tabs: self.tabs.clone(),
             lagged: self.lagged.clone(),
             custom_modules: self.custom_modules.clone(),
             downloads: self.downloads.clone(),
             watcher,
+            login_intercept,
         };
         let pump = super::pump::spawn(
             events,
             bidi_browser_lite::BrowserClient::from_client(client.clone()),
             state,
         );
-        let mut handles = ListenerHandles::default();
         handles.push(pump);
         *self.pump.lock().await = handles;
         // Bodies are only kept for requests made after a collector exists

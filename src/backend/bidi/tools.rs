@@ -43,7 +43,7 @@ use crate::handler::chrome_instance::{
     close_instance, list_tabs, open_instance, open_tab, switch_tab,
 };
 use crate::handler::interruption::{Blockable, Interruption};
-use crate::handler::navigation::NavigationOutcome;
+use crate::handler::navigation::{LoginAnswer, NavigationOutcome};
 use crate::handler::{McpHandler, NetworkRequest, TargetArgs, parse_args};
 use crate::util::js::FillMode;
 use crate::util::sync::{read, write};
@@ -329,11 +329,17 @@ async fn traverse_history(
 /// authentication ([`unless_auth`]).
 const AUTH_POLL: std::time::Duration = std::time::Duration::from_millis(25);
 
+/// How long a navigation whose login prompt the server closed has to end,
+/// on the page that asked for it, before it fails ([`unless_auth`]).
+const CLOSED_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// Runs `navigation` on `tab` unless its page, or the proxy, asks for a
 /// login first: Firefox then shows its prompt and the navigation waits for
 /// it (30 s, then "Navigated to" the previous page); it fails at once
 /// instead, with the challenge and the URL of the request that met it
-/// (`network.authRequired`, noted by the pump), as on Chrome. A proxy's that
+/// (`network.authRequired`, noted by the pump), as on Chrome. A headless
+/// Firefox's prompt is closed (`login_prompt.rs`): the navigation ends first,
+/// so the next call finds the tab on the page that asked. A proxy's that
 /// `enable_proxy_auth` answers lets it go on, and fails it once it ended if
 /// the proxy rejected the credentials: Firefox then shows the proxy's page,
 /// or an error of its own for an https URL (#387).
@@ -345,11 +351,17 @@ pub(crate) async fn unless_auth<T>(
     let asked = async {
         loop {
             tokio::time::sleep(AUTH_POLL).await;
-            let mut network = tab.network.lock().await;
-            if let Some((asked, request)) = network.auth_asked_since(before)
-                && !asked.answered
-            {
-                return login_failure(request);
+            let (answer, failure) = match tab.network.lock().await.auth_asked_since(before) {
+                Some((asked, request)) => (asked.answer, login_failure(request)),
+                None => continue,
+            };
+            match answer {
+                LoginAnswer::ProxyAuth => {}
+                LoginAnswer::Prompt => return failure,
+                LoginAnswer::Closed => {
+                    tokio::time::sleep(CLOSED_WAIT).await;
+                    return failure;
+                }
             }
         }
     };
@@ -359,7 +371,7 @@ pub(crate) async fn unless_auth<T>(
         error = asked => return Err(error),
     };
     match tab.network.lock().await.auth_asked_since(before) {
-        Some((asked, request)) if asked.rejected() => Err(login_failure(request)),
+        Some((asked, request)) if asked.fails() => Err(login_failure(request)),
         _ => outcome,
     }
 }
@@ -2062,6 +2074,47 @@ mod tests {
             let reason = crate::handler::navigation::proxy_auth_required(Some(corp));
             let failure = rejected.then(|| format!("Navigation failed: {reason} ({url})"));
             assert_eq!(outcome.err().map(|e| e.to_string()), failure);
+            ts::stop(&handler).await;
+        }
+    }
+
+    /// Firefox, headless: a navigation whose login prompt the server closed
+    /// ends on the page that asked, and fails naming the login all the same;
+    /// one that does not end fails too, once [`CLOSED_WAIT`] passed.
+    #[tokio::test]
+    async fn a_navigation_whose_prompt_was_closed_ends_then_fails() {
+        let url = "http://127.0.0.1:8/auth";
+        let basic = "Basic realm=\"bench\"";
+        let header =
+            json!([{"name": "WWW-Authenticate", "value": {"type": "string", "value": basic}}]);
+        let asked = json!({"context": "ctx-0", "navigation": "n1", "isBlocked": true, "intercepts": ["own"],
+            "request": {"request": "r1", "url": url, "method": "GET", "headers": []},
+            "response": {"status": 401, "headers": header}});
+        for (ends, time) in [(true, 300), (false, 60_000)] {
+            // Given a session that closes the prompts nobody sees
+            let mock = MockFirefox::start(false).await.unwrap();
+            mock.bidi()
+                .respond_with("network.addIntercept", |_| json!({"intercept": "own"}));
+            let handler = ts::handler(&mock);
+            let session = handler.firefox(None).await.unwrap();
+            let (_, tab) = session.tab(None).await.unwrap();
+            let ended = std::sync::atomic::AtomicBool::new(false);
+            // When a navigation asks for a login
+            let navigation = async {
+                mock.bidi().emit("network.beforeRequestSent", asked.clone());
+                mock.bidi().emit("network.authRequired", asked.clone());
+                tokio::time::sleep(std::time::Duration::from_millis(time)).await;
+                ended.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            };
+            let started = std::time::Instant::now();
+            let outcome = unless_auth(&tab, navigation).await;
+            // Then it ends first, if it does, and the call fails naming it
+            assert_eq!(ended.load(std::sync::atomic::Ordering::SeqCst), ends);
+            assert!(ends || started.elapsed() >= CLOSED_WAIT);
+            let reason = crate::handler::navigation::auth_required(Some(basic));
+            let failure = format!("Navigation failed: {reason} ({url})");
+            assert_eq!(outcome.unwrap_err().to_string(), failure);
             ts::stop(&handler).await;
         }
     }

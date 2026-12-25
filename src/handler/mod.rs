@@ -738,17 +738,17 @@ impl NetworkState {
             .insert(navigation.to_string(), url.to_string());
     }
 
-    /// Notes that the navigation request `id` asked for a login, which
-    /// `enable_proxy_auth` answers or not (`answered`).
-    pub(crate) fn note_auth(&mut self, id: &str, answered: bool) {
+    /// Notes that the navigation request `id` asked for a login, and what
+    /// becomes of it.
+    pub(crate) fn note_auth(&mut self, id: &str, answer: navigation::LoginAnswer) {
         self.auth_asked += 1;
         let again = self
             .last_auth
             .take()
-            .filter(|last| answered && last.answered && last.request == id);
+            .filter(|last| last.answer == answer && last.request == id);
         self.last_auth = Some(navigation::LoginAsked {
             request: id.to_string(),
-            answered,
+            answer,
             times: again.map_or(1, |last| last.times.saturating_add(1)),
         });
     }

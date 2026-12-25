@@ -15,6 +15,7 @@ pub(crate) mod init_script;
 pub(crate) mod inline_sources;
 pub(crate) mod launch;
 pub(crate) mod lighthouse;
+pub(crate) mod login_prompt;
 pub(crate) mod page;
 pub(crate) mod performance;
 pub(crate) mod proxy;

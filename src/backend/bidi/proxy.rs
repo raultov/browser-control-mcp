@@ -17,10 +17,11 @@ use tokio::sync::broadcast::error::RecvError;
 /// The `network.continueWithAuth` params for an `authRequired` event: the
 /// credentials only when the response is a proxy's 407, and a cancel once
 /// the request was challenged more than `MAX_AUTH_ATTEMPTS` times (the
-/// proxy rejected them).
+/// proxy rejected them). A site's own gets Firefox's prompt, unless nobody
+/// would see it (`unseen`, see `login_prompt`).
 pub(crate) fn auth_answer(
     params: &Value,
-    credentials: &ProxyCredentials,
+    (credentials, unseen): (&ProxyCredentials, bool),
     attempts: &mut AuthAttempts,
 ) -> Option<Value> {
     let request = params.pointer("/request/request")?.as_str()?;
@@ -39,38 +40,35 @@ pub(crate) fn auth_answer(
             "credentials": {"type": "password", "username": credentials.username, "password": credentials.password}
         })
     } else {
-        json!({"request": request, "action": "default"})
+        json!({"request": request, "action": if unseen { "cancel" } else { "default" }})
     })
 }
 
 /// Logs the outcome by request id and kind only (the error could echo the credentials).
 fn log_answer(request: &str, result: &BidiResult<WsResponse>) {
     match result {
-        Ok(_) => tracing::debug!(request, "Firefox proxy auth challenge answered"),
-        Err(_) => tracing::warn!(request, "Firefox proxy auth answer failed"),
+        Ok(_) => tracing::debug!(request, "Firefox auth challenge answered"),
+        Err(_) => tracing::warn!(request, "Firefox auth answer failed"),
     }
 }
 
 /// Answers `network.authRequired` events from `events`, a receiver created
 /// before the intercept was added (an event sent before the task subscribed
-/// would leave its request blocked); each answer on its own, so a burst
-/// does not leave this task behind its events ([`Answering`]).
-async fn answer_challenges(
+/// would leave its request blocked), with what `answer` gives for their
+/// params, if anything; each answer on its own, so a burst does not leave
+/// this task behind its events ([`Answering`]).
+pub(crate) async fn answer_challenges(
     client: BidiClient,
     mut events: tokio::sync::broadcast::Receiver<WsResponse>,
-    credentials: ProxyCredentials,
+    mut answer: impl FnMut(&Value) -> Option<Value>,
 ) {
-    let mut attempts = AuthAttempts::default();
     let answering = Answering::new();
     loop {
         let event = match events.recv().await {
             Ok(event) => event,
             Err(RecvError::Lagged(skipped)) => {
                 // Their requests stay blocked until Firefox times them out.
-                tracing::warn!(
-                    skipped,
-                    "Firefox proxy auth events lagged; requests may stall"
-                );
+                tracing::warn!(skipped, "Firefox auth events lagged; requests may stall");
                 continue;
             }
             Err(RecvError::Closed) => break,
@@ -81,7 +79,7 @@ async fn answer_challenges(
         let Some(params) = event.params.as_ref() else {
             continue;
         };
-        if let Some(answer) = auth_answer(params, &credentials, &mut attempts) {
+        if let Some(answer) = answer(params) {
             let request = answer["request"].as_str().unwrap_or_default().to_string();
             let client = client.clone();
             answering.spawn(async move {
@@ -92,6 +90,18 @@ async fn answer_challenges(
             });
         }
     }
+}
+
+/// [`answer_challenges`] with [`auth_answer`].
+async fn answer_proxy(
+    client: BidiClient,
+    events: tokio::sync::broadcast::Receiver<WsResponse>,
+    credentials: ProxyCredentials,
+) {
+    let with = (&credentials, super::login_prompt::unseen(&client));
+    let mut attempts = AuthAttempts::default();
+    let answer = |params: &Value| auth_answer(params, with, &mut attempts);
+    answer_challenges(client, events, answer).await;
 }
 
 /// `enable_proxy_auth` on a Firefox instance.
@@ -140,7 +150,7 @@ pub(crate) async fn enable_proxy_auth(
         .and_then(Value::as_str)
         .map(str::to_string);
     let mut tasks = ListenerHandles::default();
-    tasks.push(tokio::spawn(answer_challenges(client, events, credentials)));
+    tasks.push(tokio::spawn(answer_proxy(client, events, credentials)));
     // Replacing the previous handler aborts it (no stacked answers).
     *session.proxy_task.lock().await = tasks;
     tracing::info!(url = %crate::util::url::redacted(&prewarm), "Firefox proxy auth pre-warm navigation");
@@ -164,17 +174,22 @@ mod tests {
         }
     }
 
-    /// BID-26: Proxy credentials only answer 407.
+    /// BID-26: Proxy credentials only answer 407; a site's own challenge gets
+    /// Firefox's prompt, or is cancelled when nobody would see it.
     #[test]
     fn firefox_credentials_only_for_407() {
         let event =
             |status: u64| json!({"request": {"request": "R1"}, "response": {"status": status}});
         let mut attempts = AuthAttempts::default();
-        let proxy = auth_answer(&event(407), &creds(), &mut attempts).unwrap();
-        assert_eq!(proxy["action"], "provideCredentials");
-        assert_eq!(proxy["credentials"]["username"], "alice");
-        let site = auth_answer(&event(401), &creds(), &mut attempts).unwrap();
-        assert_eq!(site, json!({"request": "R1", "action": "default"}));
+        for (unseen, action) in [(false, "default"), (true, "cancel")] {
+            let mut answer =
+                |status| auth_answer(&event(status), (&creds(), unseen), &mut attempts);
+            let proxy = answer(407).unwrap();
+            assert_eq!(proxy["action"], "provideCredentials");
+            assert_eq!(proxy["credentials"]["username"], "alice");
+            let site = answer(401).unwrap();
+            assert_eq!(site, json!({"request": "R1", "action": action}));
+        }
     }
 
     /// AUD-RW-06 (Firefox): a request the proxy keeps challenging is
@@ -185,10 +200,10 @@ mod tests {
         let event = json!({"request": {"request": "R1"}, "response": {"status": 407}});
         let mut attempts = AuthAttempts::default();
         for _ in 0..MAX_AUTH_ATTEMPTS {
-            let answer = auth_answer(&event, &creds(), &mut attempts).unwrap();
+            let answer = auth_answer(&event, (&creds(), true), &mut attempts).unwrap();
             assert_eq!(answer["action"], "provideCredentials");
         }
-        let answer = auth_answer(&event, &creds(), &mut attempts).unwrap();
+        let answer = auth_answer(&event, (&creds(), true), &mut attempts).unwrap();
         assert_eq!(answer, json!({"request": "R1", "action": "cancel"}));
     }
 
@@ -200,12 +215,12 @@ mod tests {
         let mock = bidi_browser_lite::test_support::MockFirefox::start(false)
             .await
             .unwrap();
+        let mut handler = ts::started(&mock).await;
         let next = std::sync::atomic::AtomicU32::new(0);
         mock.bidi().respond_with("network.addIntercept", move |_| {
             let n = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
             json!({"intercept": format!("i{n}")})
         });
-        let mut handler = ts::handler(&mock);
         handler.proxy.proxy_server = Some("http://127.0.0.1:1".into());
         let call = || {
             serde_json::from_value(json!({"name": "enable_proxy_auth", "arguments": {

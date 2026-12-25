@@ -21,6 +21,17 @@ pub(crate) fn handler(mock: &MockFirefox) -> McpHandler {
     handler
 }
 
+/// [`handler`], its session started and what that sent forgotten: for a
+/// test that counts or answers the commands of one tool (a session has an
+/// intercept of its own, `login_prompt.rs`).
+pub(crate) async fn started(mock: &MockFirefox) -> McpHandler {
+    let handler = handler(mock);
+    let session = handler.firefox(None).await.unwrap();
+    session.browser().await.unwrap();
+    mock.bidi().clear_commands();
+    handler
+}
+
 /// `browserId` of the one tab the RDP mock lists by default.
 pub(crate) const FIRST_BROWSER_ID: u64 = 2;
 
