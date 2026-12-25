@@ -61,5 +61,5 @@ after = sent()
 print('sent after delete:', repr(after))
 print('get after delete:', call('cookies', {'action': 'get'}).splitlines()[0])
 p.stdin.close()
-p.kill()
+p.wait(timeout=30)  # it closes its Chrome first; killed, it left it running
 sys.exit(1 if 'chip=1' in after else 0)

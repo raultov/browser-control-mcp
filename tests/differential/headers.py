@@ -42,9 +42,12 @@ RESPONSE_SHOWN = ["ETag", "Access-Control-Allow-Origin", "X-Request-Id", "Server
                   "X-RateLimit-Remaining", "Content-Security-Policy", "Referrer-Policy"]
 
 
+NAMES = sorted({*REQUEST_HIDDEN, *REQUEST_SHOWN, *RESPONSE_HIDDEN, *RESPONSE_SHOWN, "Cookie"})
+
+
 def value(name):
-    """A value no other header has, to find it in the reply."""
-    return "v%s-%d" % (re.sub(r"[^a-z0-9]", "", name.lower())[:12], abs(hash(name)) % 9973)
+    """A value no other header has, nor holds, to find it in the reply."""
+    return "v%03d-%s" % (NAMES.index(name), re.sub(r"[^a-z0-9]", "", name.lower())[:12])
 
 
 def check(text, hidden, shown, show_all):

@@ -57,7 +57,7 @@ for i, (short, long) in enumerate(PAIRS):
     if not noted:
         missing.append(short)
 p.stdin.close()
-p.kill()
+p.wait(timeout=30)  # it closes its Chrome first; killed, it left it running
 if missing:
     print('BUG: no shorthand note for ' + ', '.join(missing))
     sys.exit(1)

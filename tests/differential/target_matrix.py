@@ -34,6 +34,9 @@ once it loaded), and set_offline. WebSockets have their own table
 Usage (from the repository root):
     python3 -I tests/differential/target_matrix.py [--browser chrome|firefox]
         [--bin target/debug/browser-control-mcp] [--only owner/feature] [--feature F ...]
+        [--part K/N]
+`--part 2/3` runs the second of every three cells: the longest table, which
+`make e2e` splits to run its parts at once.
 Exits 1 when a cell fails.
 """
 
@@ -401,8 +404,12 @@ def main():
     parser.add_argument("--bin", default=os.path.join(ROOT, "target", "debug", "browser-control-mcp"))
     parser.add_argument("--only", help="owner/feature")
     parser.add_argument("--feature", action="append", default=[], help="only these features (repeatable)")
+    parser.add_argument("--part", default="1/1", help="K/N: one cell of every N, from the Kth")
     parser.add_argument("--visible", action="store_true")
     args = parser.parse_args()
+    part, parts = map(int, args.part.split("/"))
+    if not 1 <= part <= parts:
+        parser.error("--part %s: K goes from 1 to N" % args.part)
 
     command = [args.bin, "--browser", args.browser, "--tool-groups", "network,emulation"]
     command += [] if args.visible else ["--headless"]
@@ -410,8 +417,10 @@ def main():
     server = Server(command, timeout=120)
     failures = cells = 0
     try:
-        for owner in OWNERS:
-            for feature in FEATURES:
+        for row, owner in enumerate(OWNERS):
+            for column, feature in enumerate(FEATURES):
+                if (row * len(FEATURES) + column) % parts != part - 1:
+                    continue
                 if args.only and args.only != "%s/%s" % (owner, feature):
                     continue
                 if args.feature and feature not in args.feature:

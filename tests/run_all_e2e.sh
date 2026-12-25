@@ -131,54 +131,65 @@ status=$?
 # and standard ones shown (headers.py), and a secret the page writes
 # through its encoders must show in no reply (secrets.py). One PASS or FAIL
 # line each.
+# Each check launches browsers of its own and mostly waits for them, so
+# E2E_JOBS of them (4) run at once; those that measure how long a reply
+# takes run alone, and all of them do when shown, as windows take each
+# other's focus.
+checks=(
+  "fuzz_tla.py:top-level await"
+  "ws_matrix.py:WebSocket closes"
+  "target_matrix.py --part 1/3:target matrix 1/3"
+  "target_matrix.py --part 2/3:target matrix 2/3"
+  "target_matrix.py --part 3/3:target matrix 3/3"
+  "outcome_matrix.py:request outcomes"
+  "body_matrix.py:request bodies"
+  "value_matrix.py:evaluated values"
+  "value_matrix.py --paused:values in a paused frame"
+  "eval_navigation_matrix.py:navigation while evaluating"
+  "step_matrix.py:debugger steps"
+  "pause_matrix.py:ended pauses"
+  "service_worker_matrix.py:service workers' console"
+  "breakpoint_matrix.py:breakpoint places"
+  "console_matrix.py:console calls"
+  "pipelined_matrix.py:calls sent at once"
+  "isolation_matrix.py:isolated tabs"
+  "inert_matrix.py:inert content"
+  "disabled_matrix.py:disabled controls"
+  "contrast_matrix.py:contrast backgrounds"
+  "frame_point_matrix.py:point clicks in frames"
+  "leave_matrix.py:leaving a beforeunload page"
+  "cascade_matrix.py:cascade order"
+  "clear_matrix.py:get_network_logs clear"
+  "sheet_matrix.py:rules' stylesheets"
+  "tree_matrix.py:places of the tree"
+  "name_matrix.py:accessible names"
+  "role_matrix.py:header and footer roles"
+  "heading_matrix.py:heading levels"
+  "document_matrix.py:current document's errors"
+  "emulate_matrix.py:emulation per tab"
+  "wait_text_matrix.py:wait_for text"
+  "route_type_matrix.py:typed routes"
+  "load_matrix.py:prepared loads"
+  "cookie_matrix.py:cookie kinds"
+  "headers.py:header redaction"
+  "secrets.py:secret masking"
+)
+timed=(
+  "navigation_matrix.py:navigation status"
+  "background_matrix.py:input on a background tab"
+  "dialog_matrix.py:input opening a dialog"
+)
 visible=()
-[ "${E2E_VISIBLE:-0}" = 1 ] && visible=(--visible)
-for check in "fuzz_tla.py:top-level await" "ws_matrix.py:WebSocket closes" "target_matrix.py:target matrix" \
-    "outcome_matrix.py:request outcomes" "body_matrix.py:request bodies" \
-    "value_matrix.py:evaluated values" \
-    "value_matrix.py --paused:values in a paused frame" \
-    "navigation_matrix.py:navigation status" \
-    "eval_navigation_matrix.py:navigation while evaluating" \
-    "step_matrix.py:debugger steps" \
-    "pause_matrix.py:ended pauses" \
-    "service_worker_matrix.py:service workers' console" \
-    "breakpoint_matrix.py:breakpoint places" \
-    "console_matrix.py:console calls" \
-    "pipelined_matrix.py:calls sent at once" \
-    "isolation_matrix.py:isolated tabs" \
-    "inert_matrix.py:inert content" \
-    "disabled_matrix.py:disabled controls" \
-    "contrast_matrix.py:contrast backgrounds" \
-    "frame_point_matrix.py:point clicks in frames" \
-    "leave_matrix.py:leaving a beforeunload page" \
-    "background_matrix.py:input on a background tab" \
-    "dialog_matrix.py:input opening a dialog" \
-    "cascade_matrix.py:cascade order" \
-    "clear_matrix.py:get_network_logs clear" \
-    "sheet_matrix.py:rules' stylesheets" \
-    "tree_matrix.py:places of the tree" \
-    "name_matrix.py:accessible names" \
-    "role_matrix.py:header and footer roles" \
-    "heading_matrix.py:heading levels" \
-    "document_matrix.py:current document's errors" \
-    "emulate_matrix.py:emulation per tab" \
-    "wait_text_matrix.py:wait_for text" \
-    "route_type_matrix.py:typed routes" \
-    "load_matrix.py:prepared loads" \
-    "cookie_matrix.py:cookie kinds" \
-    "headers.py:header redaction" "secrets.py:secret masking"; do
-  for browser in chrome firefox; do
-    read -r -a script <<< "${check%%:*}"
-    report=$(python3 -I "tests/differential/${script[0]}" "${script[@]:1}" --browser "$browser" ${visible[@]+"${visible[@]}"} 2>&1)
-    if [ $? -eq 0 ]; then
-      output+=$'\n'"PASS differential ${check#*:} ($browser)"
-    else
-      failed_cells=$(grep -E '^FAIL|failure|^  ' <<< "$report")
-      output+=$'\n'"FAIL differential ${check#*:} ($browser)"$'\n'"      ${failed_cells//$'\n'/ | }"
-      status=1
-    fi
-  done
-done
+jobs="${E2E_JOBS:-4}"
+if [ "${E2E_VISIBLE:-0}" = 1 ]; then
+  visible=(--visible)
+  jobs=1
+fi
+differential() {
+  output+=$'\n'$(python3 -I tests/differential/run.py ${visible[@]+"${visible[@]}"} --jobs "$@") || status=1
+}
+differential "$jobs" "${checks[@]}"
+differential 1 "${timed[@]}"
 
 echo
 echo "Summary:"
