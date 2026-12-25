@@ -88,24 +88,24 @@ pub(crate) async fn watch(
 
 /// The watcher resource of console calls: the page's come from BiDi, so
 /// only the workers' targets' are read (#213).
-const CONSOLE_MESSAGE: &str = "console-message";
+pub(super) const CONSOLE_MESSAGE: &str = "console-message";
 
 /// How many worker targets [`watch_worker_console`] remembers the id of.
 const WORKER_TARGETS: usize = 256;
 
-/// Reads the console of the tab's dedicated and service workers from their
-/// own targets into the tab's log (see [`super::workers`]). Their target
-/// forms come from the watcher, on another stream, read first: a worker's
-/// `id`, which a replay under a new actor keeps.
+/// Reads the console of the tab's dedicated workers from their own targets
+/// into the tab's log (see [`super::workers`]; the service workers' in
+/// [`super::service_workers`]). Their target forms come from the watcher, on
+/// another stream, read first: a worker's `id`, which a replay under a new
+/// actor keeps.
 fn watch_worker_console(debugger: &Debugger, buffers: &TabBuffers) -> tokio::task::JoinHandle<()> {
     let mut dedicated = debugger.on_worker_resource(CONSOLE_MESSAGE);
-    let mut service = debugger.on_service_worker_resource(CONSOLE_MESSAGE);
     let mut targets = debugger.client().on_actor(debugger.watcher());
     let (log, workers) = (buffers.log.clone(), buffers.workers.clone());
     tokio::spawn(async move {
         let mut ids: BoundedMap<String, String, WORKER_TARGETS> = BoundedMap::default();
         loop {
-            let (packet, is_service) = tokio::select! {
+            let packet = tokio::select! {
                 biased;
                 Some(packet) = targets.next() => {
                     if let Ok(packet) = packet
@@ -117,8 +117,7 @@ fn watch_worker_console(debugger: &Debugger, buffers: &TabBuffers) -> tokio::tas
                     }
                     continue;
                 }
-                Some(packet) = dedicated.next() => (packet, false),
-                Some(packet) = service.next() => (packet, true),
+                Some(packet) = dedicated.next() => packet,
                 else => break,
             };
             let Ok(packet) = packet else { continue };
@@ -127,7 +126,7 @@ fn watch_worker_console(debugger: &Debugger, buffers: &TabBuffers) -> tokio::tas
             let worker = Worker {
                 actor: &actor,
                 id: &id,
-                service: is_service,
+                service: false,
             };
             let messages: Vec<_> = {
                 let mut workers = workers.lock().await;
@@ -162,7 +161,7 @@ fn watch_documents(debugger: &Debugger, log: Arc<Mutex<LogState>>) -> tokio::tas
 
 /// The URL of the top-level document a watcher packet announces, if it
 /// announces one (a `target-available-form` of a top-level target).
-fn top_level_document(packet: &RdpPacket) -> Option<&str> {
+pub(super) fn top_level_document(packet: &RdpPacket) -> Option<&str> {
     let target = &packet.body["target"];
     (packet.r#type.as_deref() == Some("target-available-form")
         && target.get("isTopLevelTarget").and_then(Value::as_bool) == Some(true))

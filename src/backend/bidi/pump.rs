@@ -76,14 +76,33 @@ impl Watcher {
         // owner, and itself, alive past the pump.
         let (browser, debuggers) = (self.browser.clone(), self.debuggers.clone());
         let (gates, tabs) = (self.gates.clone(), tabs.clone());
-        let task = tokio::spawn(async move {
+        self.own(tokio::spawn(async move {
             let watching = super::debugger::Watching {
                 tabs: &tabs,
                 debuggers: &debuggers,
                 gates: &gates,
             };
             super::debugger::watch_tab_with(watching, &browser, (&id, &tab)).await;
-        });
+        }));
+    }
+
+    /// Detaches the debuggers of the tabs that `tabs` no longer holds: one
+    /// closed by its page leaves the others' service workers unheard until
+    /// then (#392).
+    fn closed(&self, tabs: &Arc<RwLock<super::session::FirefoxTabs>>) {
+        let (debuggers, gates, tabs) = (self.debuggers.clone(), self.gates.clone(), tabs.clone());
+        self.own(tokio::spawn(async move {
+            let watching = super::debugger::Watching {
+                tabs: &tabs,
+                debuggers: &debuggers,
+                gates: &gates,
+            };
+            super::debugger::prune(watching).await;
+        }));
+    }
+
+    /// Keeps `task` until it ends, or the pump does.
+    fn own(&self, task: tokio::task::JoinHandle<()>) {
         let mut tasks = self
             .tasks
             .lock()
@@ -878,6 +897,9 @@ async fn on_context_destroyed(params: &Value, state: &PumpState) {
     };
     let closed = write(&state.tabs).remove_context(context);
     if closed.is_some() {
+        if let Some(watcher) = &state.watcher {
+            watcher.closed(&state.tabs);
+        }
         super::session::tab_closed(&state.tabs, closed).await;
     }
 }

@@ -37,6 +37,11 @@ from a copy of its code: entries describe the differences from that release.
   page's or the proxy's: on Firefox they fail at once saying so, as `navigate`
   does and as on Chrome. They waited 30 s, then answered a blank tab as opened
   and a report of `about:blank`. Found while fixing #387.
+- `get_console_logs` (#392): on Firefox what a service worker logs is listed in
+  every tab it serves, as on Chrome. Of several tabs of a site only the one
+  opened last listed it. A tab no longer lists the worker of another visitor
+  (an isolated tab's), nor what one logs while the tab is at another site; and
+  once a page closes its tab, the others of its site go on listing.
 
 ### Changed
 

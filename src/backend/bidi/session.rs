@@ -84,6 +84,9 @@ pub(crate) struct FirefoxTab {
     pub(crate) log: Arc<Mutex<LogState>>,
     /// What its workers' console needs remembered (#213).
     pub(crate) workers: Arc<Mutex<super::workers::WorkerConsole>>,
+    /// The instance's service workers, whose console each tab they serve
+    /// lists (#392).
+    pub(crate) service_workers: Arc<super::service_workers::ServiceWorkers>,
     /// Requests, by navigation.
     pub(crate) network: Arc<Mutex<NetworkState>>,
     /// Events of modules the agent subscribed to.
@@ -235,6 +238,8 @@ pub(crate) struct FirefoxTabs {
     /// Firefox's user contexts, the profile's own and those of isolated
     /// tabs.
     pub(crate) contexts: Contexts,
+    /// The service workers of all of them.
+    pub(crate) service_workers: Arc<super::service_workers::ServiceWorkers>,
 }
 
 impl FirefoxTabs {
@@ -276,6 +281,7 @@ impl FirefoxTabs {
             user_context: info.context,
             log: Arc::new(Mutex::new(LogState::of_firefox())),
             workers: Default::default(),
+            service_workers: self.service_workers.clone(),
             network: Default::default(),
             custom: Default::default(),
             dialog: Default::default(),
@@ -381,6 +387,7 @@ impl FirefoxTabs {
         self.recent.clear();
         self.active = None;
         self.contexts = Contexts::default();
+        self.service_workers = Default::default();
     }
 
     /// The user context `closed`, a tab just removed, leaves without tabs

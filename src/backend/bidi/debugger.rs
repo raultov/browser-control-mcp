@@ -63,6 +63,8 @@ static PAUSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(
 /// A debugger attached to one tab.
 pub(crate) struct TabDebugger {
     pub(crate) debugger: Debugger,
+    /// The BiDi context of the tab.
+    context: String,
     /// MCP breakpoint ids → locations.
     pub(crate) breakpoints: BreakpointIds<BreakpointLocation>,
     /// Current pause, kept by the state task.
@@ -170,6 +172,7 @@ async fn attach(browser: &Browser, tab: &FirefoxTab) -> Result<TabDebugger, Back
         log: tab.log.clone(),
         workers: tab.workers.clone(),
     };
+    tab.service_workers.serve(&debugger, tab).await;
     // Without the watch the debugger still works: only frames are missing.
     let watch = super::watch::watch(&debugger, &buffers)
         .await
@@ -177,6 +180,7 @@ async fn attach(browser: &Browser, tab: &FirefoxTab) -> Result<TabDebugger, Back
         .unwrap_or_default();
     let entry = TabDebugger {
         debugger,
+        context: tab.tab.context_id().to_string(),
         breakpoints: BreakpointIds::default(),
         pause,
         pause_on_exceptions: debugging::PauseOnExceptions::None,
@@ -310,8 +314,8 @@ async fn attached(
 }
 
 /// Forgets the debuggers, and the attach gates, of tabs that are gone (the
-/// page or the user closed them), detaching the debuggers.
-async fn prune(watching: Watching<'_>) {
+/// page or the user closed them), detaching the debuggers ([`let_go`]).
+pub(crate) async fn prune(watching: Watching<'_>) {
     let open: Vec<String> = crate::util::sync::read(watching.tabs)
         .tabs
         .keys()
@@ -326,10 +330,31 @@ async fn prune(watching: Watching<'_>) {
     let detached: Vec<SharedDebugger> = gone.iter().filter_map(|g| debuggers.remove(g)).collect();
     drop(debuggers);
     forget_gates(watching);
-    for entry in detached {
-        let debugger = entry.lock().await.debugger.clone();
-        let _ = debugger.detach().await;
+    if !detached.is_empty() {
+        let_go(watching.tabs, detached).await;
     }
+}
+
+/// Detaches `closed`, the debuggers of tabs that closed, then has the other
+/// tabs' watchers follow their service workers again: Firefox follows them
+/// by site, and the unwatch of a closed tab ended the watch of the others on
+/// its site (a service worker one of them then registered was never listed),
+/// or it was the one that heard a worker for them all (#392).
+async fn let_go(
+    tabs: &std::sync::RwLock<super::session::FirefoxTabs>,
+    closed: Vec<SharedDebugger>,
+) {
+    let mut contexts = Vec::new();
+    for entry in closed {
+        let (debugger, context) = {
+            let entry = entry.lock().await;
+            (entry.debugger.clone(), entry.context.clone())
+        };
+        let _ = debugger.detach().await;
+        contexts.push(context);
+    }
+    let service_workers = crate::util::sync::read(tabs).service_workers.clone();
+    service_workers.follow_again(&contexts).await;
 }
 
 /// Forgets the attach gates of tabs that are gone. The open tabs are read
@@ -1290,30 +1315,11 @@ pub(crate) async fn detach_all(session: &FirefoxSession) {
     }
 }
 
-/// Detaches the debugger of one tab, if any, then has the other tabs'
-/// watchers follow their service workers again: Firefox follows them by
-/// site, and the detached tab's unwatch ended the watch of the others on
-/// its site (a service worker one of them then registered was never
-/// listed). Unwatched first: a watch of workers already watched sends
-/// nothing. A watch again announces the running workers again; the console
-/// they send again is listed once (`workers.rs`).
+/// Detaches the debugger of one tab that closed, if any ([`let_go`]).
 pub(crate) async fn detach_tab(session: &FirefoxSession, tab_id: &str) {
     let debugger = session.debuggers.lock().await.remove(tab_id);
-    let Some(tab) = debugger else {
-        return;
-    };
-    let debugger = tab.lock().await.debugger.clone();
-    let _ = debugger.detach().await;
-    let others: Vec<SharedDebugger> = session.debuggers.lock().await.values().cloned().collect();
-    for other in others {
-        let debugger = other.lock().await.debugger.clone();
-        let again = match debugger.unwatch_service_workers() {
-            Ok(()) => debugger.watch_service_workers().await,
-            Err(error) => Err(error),
-        };
-        if let Err(error) = again {
-            tracing::debug!(%error, "watching the service workers again failed");
-        }
+    if let Some(debugger) = debugger {
+        let_go(&session.tabs, vec![debugger]).await;
     }
 }
 
@@ -2940,6 +2946,40 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert!(service_workers("watchTargets") > Some(unwatched));
+        ts::stop(&handler).await;
+    }
+
+    /// #392: a tab its page closed, too: its watcher may have been the one
+    /// that heard the site's service worker, and only `close_tab` had the
+    /// others follow it again.
+    #[tokio::test]
+    async fn a_tab_closed_by_its_page_leaves_the_others_following_their_workers() {
+        // Given tab-1 and tab-2, both watched
+        let mock = ts::firefox_with_debugger().await;
+        let rdp = mock.rdp().unwrap();
+        three_tabs(rdp);
+        let handler = ts::handler(&mock);
+        crate::backend::bidi::tools::open_tab(ts::call("open_tab", json!({})), &handler)
+            .await
+            .unwrap();
+        let session = handler.firefox(None).await.unwrap();
+        let (_, tab) = session.tab(Some("tab-2")).await.unwrap();
+        assert!(session.debuggers.lock().await.contains_key("tab-2"));
+        rdp.clear_requests();
+        // When the page of tab-2 closes it
+        let gone = json!({"context": tab.tab.context_id(), "url": "about:blank", "parent": null});
+        mock.bidi().emit("browsingContext.contextDestroyed", gone);
+        // Then tab-1's watcher is asked to follow its service workers again
+        let again = || {
+            let requests = rdp.requests().into_iter();
+            let workers = requests.filter(|r| r.params["targetType"] == "service_worker");
+            workers.map(|r| r.request_type).collect::<Vec<_>>()
+        };
+        let deadline = std::time::Instant::now() + WAIT;
+        while again().last().map(String::as_str) != Some("watchTargets") {
+            assert!(std::time::Instant::now() < deadline, "{:?}", again());
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
         ts::stop(&handler).await;
     }
 

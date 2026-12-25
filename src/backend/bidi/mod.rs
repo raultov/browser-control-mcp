@@ -22,6 +22,7 @@ pub(crate) mod pump;
 pub(crate) mod raw;
 pub mod remote_value;
 pub(crate) mod routes;
+pub(crate) mod service_workers;
 pub(crate) mod session;
 pub(crate) mod storage;
 #[cfg(test)]
