@@ -440,6 +440,12 @@ mod tests {
             (log, console)
         }
 
+        /// Firefox said before that the worker `id` is of `container`.
+        async fn know(&self, id: &str, container: u64) {
+            let mut served = self.workers.served.lock().await;
+            served.containers.insert(id.to_string(), container);
+        }
+
         fn emit(&self, packet: Value) {
             self.mock.rdp().unwrap().emit_packet(packet);
         }
@@ -542,6 +548,32 @@ mod tests {
     /// The request that says whose each worker is.
     const LIST: &str = "listServiceWorkerRegistrations";
 
+    /// #392: once a tab is isolated, Firefox is asked whose a worker is, and
+    /// the tabs of the others do not list it.
+    #[tokio::test]
+    async fn firefox_says_whose_a_worker_is() {
+        // Given a normal tab, an isolated one, a worker known to be of the
+        // profile, and one Firefox says is of container 6
+        let firefox = Instance::start().await;
+        let (log, _console) = firefox.tab("w1", false).await;
+        let _isolated = firefox.tab("w2", true).await;
+        firefox.know("own", OWN).await;
+        let theirs = json!({"id": "theirs", "origin": "http://a.test^userContextId=6"});
+        let reply = json!({"from": "root", "registrations": [{"activeWorker": theirs}]});
+        let rdp = firefox.mock.rdp().unwrap();
+        rdp.emit_before_reply(LIST, reply);
+        // When both are announced to the normal tab, and log
+        let theirs = firefox.announce("w1", "theirs");
+        let own = firefox.announce("w1", "own");
+        firefox.log(&theirs, "of the visitor", 1.0);
+        firefox.log(&own, "of the profile", 2.0);
+        // Then it lists the profile's alone, Firefox asked once
+        assert_eq!(listed(&log, "of the profile").await, ["of the profile"]);
+        let asked = rdp.requests().into_iter();
+        assert_eq!(asked.filter(|r| r.request_type == LIST).count(), 1);
+        ts::stop(&firefox.handler).await;
+    }
+
     /// #392: a worker of another visitor (another container), which Firefox
     /// announces to every tab of the host, is listed in that visitor's tab
     /// alone.
@@ -558,15 +590,8 @@ mod tests {
             }
             tabs.push(firefox.tab(watcher, container.is_some()).await);
         }
-        let registered = |id: &str, origin: &str| json!({"activeWorker": {"id": id, "origin": origin}, "waitingWorker": null});
-        let registrations = json!([
-            registered("own", "http://a.test"),
-            registered("theirs", "http://a.test^userContextId=6"),
-        ]);
-        let reply = json!({"from": "root", "registrations": registrations});
-        for _ in 0..2 {
-            rdp.emit_before_reply(LIST, reply.clone());
-        }
+        firefox.know("own", OWN).await;
+        firefox.know("theirs", 6).await;
         // When every watcher announces both, and each logs
         for watcher in ["w1", "w2", "w3"] {
             firefox.announce(watcher, "own");

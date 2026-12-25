@@ -429,9 +429,8 @@ fn live_pause(debugger: &Debugger, pause: &StdMutex<Option<PauseInfo>>) -> Optio
 /// Forgets `refused`, the pause kept when Firefox refused to end it as not
 /// paused: it went unannounced, and keeping it would block input tools (as
 /// `forget_refused_pause` on Chrome).
-fn forget_pause(entry: &TabDebugger, refused: Option<&PauseInfo>) {
-    let mut kept = entry
-        .pause
+fn forget_pause(pause: &StdMutex<Option<PauseInfo>>, refused: Option<&PauseInfo>) {
+    let mut kept = pause
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     if kept.as_ref() == refused {
@@ -1073,7 +1072,7 @@ pub(crate) async fn resume(params: CallToolRequestParams, handler: &McpHandler) 
             Ok(()) => {}
             // Nothing paused: the same answer as Chrome (ISSUE-66).
             Err(e) if not_paused_refusal(&e) => {
-                forget_pause(entry, before.as_ref());
+                forget_pause(&entry.pause, before.as_ref());
                 return Ok(None);
             }
             Err(e) => return Err(rdp_error("resume", &e)),
@@ -1121,7 +1120,7 @@ async fn step(params: CallToolRequestParams, handler: &McpHandler, step: Step) -
         match stepping {
             Ok(()) => {}
             Err(e) if not_paused_refusal(&e) => {
-                forget_pause(entry, Some(&before));
+                forget_pause(&entry.pause, Some(&before));
                 return Err(not_paused());
             }
             Err(e) => return Err(rdp_error(&format!("resume {limit}"), &e)),
@@ -3221,6 +3220,30 @@ mod tests {
         ts::stop(&handler).await;
     }
 
+    /// #388: the pause Firefox refused to end is forgotten, and one that
+    /// came meanwhile is kept.
+    #[test]
+    fn only_the_refused_pause_is_forgotten() {
+        // Given a pause kept
+        let pause = StdMutex::new(None);
+        let paused = packet(include_str!(
+            "../../../tests/fixtures/rdp/resources-thread-state-paused.json"
+        ));
+        let announce = |target| apply_states(&pause, target, parse_thread_states(&paused));
+        announce(Some("page"));
+        let refused = read_pause(&pause);
+        assert!(refused.is_some());
+        // When Firefox refuses to end it, Then it is forgotten
+        forget_pause(&pause, refused.as_ref());
+        assert_eq!(read_pause(&pause), None);
+        // When another came before the refusal, Then that one is kept
+        announce(Some("frame"));
+        let later = read_pause(&pause);
+        assert!(later.is_some());
+        forget_pause(&pause, refused.as_ref());
+        assert_eq!(read_pause(&pause), later);
+    }
+
     /// #388: a pause Firefox does not have (`wrongState`) is forgotten once
     /// it refuses a resume or a step, which say that nothing is paused.
     #[tokio::test]
@@ -3237,7 +3260,10 @@ mod tests {
             rdp.pause("breakpoint", None);
             wait_paused(&session, "tab-1").await;
             let entry = session.debuggers.lock().await["tab-1"].clone();
-            let thread = entry.lock().await.debugger.thread();
+            let (thread, refused) = {
+                let entry = entry.lock().await;
+                (entry.debugger.thread(), current_pause(&entry))
+            };
             let refusal = json!({"from": thread.thread_actor(), "error": "wrongState",
                 "message": "Can't resume when debuggee isn't paused. Current state is 'running'"});
             rdp.emit_before_reply("resume", refusal);
@@ -3253,14 +3279,15 @@ mod tests {
                         .unwrap(),
                 ),
             };
-            // Then nothing is paused, and nothing stays so
+            // Then nothing was paused, and that pause is not kept (the mock
+            // steps all the same, and announces the pause that follows)
             let wanted = if step {
                 debugging::NOT_PAUSED
             } else {
                 debugging::NOTHING_TO_RESUME
             };
             assert!(said.contains(wanted), "{said}");
-            assert!(paused(&session, None).await.is_none(), "step: {step}");
+            assert_ne!(current_pause(&*entry.lock().await), refused);
             ts::stop(&handler).await;
         }
     }
