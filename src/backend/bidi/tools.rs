@@ -329,12 +329,15 @@ async fn traverse_history(
 /// authentication ([`unless_auth`]).
 const AUTH_POLL: std::time::Duration = std::time::Duration::from_millis(25);
 
-/// Runs `navigation` on `tab` unless its page asks for HTTP authentication
-/// first: Firefox then shows its prompt and the navigation waits for it
-/// (30 s, then "Navigated to" the previous page); it fails at once instead,
-/// with the challenge and the URL of the request that met it
-/// (`network.authRequired`, noted by the pump), as on Chrome.
-async fn unless_auth<T>(
+/// Runs `navigation` on `tab` unless its page, or the proxy, asks for a
+/// login first: Firefox then shows its prompt and the navigation waits for
+/// it (30 s, then "Navigated to" the previous page); it fails at once
+/// instead, with the challenge and the URL of the request that met it
+/// (`network.authRequired`, noted by the pump), as on Chrome. A proxy's that
+/// `enable_proxy_auth` answers lets it go on, and fails it once it ended if
+/// the proxy rejected the credentials: Firefox then shows the proxy's page,
+/// or an error of its own for an https URL (#387).
+pub(crate) async fn unless_auth<T>(
     tab: &super::session::FirefoxTab,
     navigation: impl std::future::Future<Output = Result<T, BackendError>>,
 ) -> Result<T, BackendError> {
@@ -343,19 +346,29 @@ async fn unless_auth<T>(
         loop {
             tokio::time::sleep(AUTH_POLL).await;
             let mut network = tab.network.lock().await;
-            if let Some(request) = network.auth_asked_since(before) {
-                let challenge = request.response_header("www-authenticate");
-                return BackendError::Navigation {
-                    reason: crate::handler::navigation::auth_required(challenge),
-                    url: request.url.clone(),
-                };
+            if let Some((asked, request)) = network.auth_asked_since(before)
+                && !asked.answered
+            {
+                return login_failure(request);
             }
         }
     };
-    tokio::select! {
+    let outcome = tokio::select! {
         biased;
         outcome = navigation => outcome,
-        error = asked => Err(error),
+        error = asked => return Err(error),
+    };
+    match tab.network.lock().await.auth_asked_since(before) {
+        Some((asked, request)) if asked.rejected() => Err(login_failure(request)),
+        _ => outcome,
+    }
+}
+
+/// The failure of the navigation of `request`, which asks for a login.
+fn login_failure(request: &NetworkRequest) -> BackendError {
+    BackendError::Navigation {
+        reason: crate::handler::navigation::login_required(Some(request)),
+        url: request.url.clone(),
     }
 }
 
@@ -1367,14 +1380,23 @@ pub(crate) async fn open_tab(params: CallToolRequestParams, handler: &McpHandler
     let session = handler.firefox(args.instance_id.as_deref()).await?;
     let (tab_id, tab) = registered_tab(&session, &args, &url).await?;
     // Watched before it loads anything, so the first WebSocket frames count.
-    if let Ok((_, entry)) = session.tab(Some(&tab_id)).await {
-        super::debugger::watch_session_tab(&session, &tab_id, &entry).await;
+    let entry = session
+        .tab(Some(&tab_id))
+        .await
+        .ok()
+        .map(|(_, entry)| entry);
+    if let Some(entry) = &entry {
+        super::debugger::watch_session_tab(&session, &tab_id, entry).await;
     }
     let url = match url.as_str() {
         "about:blank" => url,
         _ => {
-            page::navigate(&tab, &url, handler.flags.local)
-                .await
+            let navigation = page::navigate(&tab, &url, handler.flags.local);
+            let loaded = match &entry {
+                Some(entry) => unless_auth(entry, navigation).await,
+                None => navigation.await,
+            };
+            loaded
                 .map_err(|e| {
                     CallToolError::from_message(
                         crate::handler::navigation::open_tab_navigation_failed(
@@ -1913,24 +1935,34 @@ mod tests {
     /// more than a few seconds.
     async fn asked_for_auth(tool: &str, url: &str) -> String {
         let (mock, handler) = navigation_answered(200, json!([])).await;
-        mock.bidi().stop_replying();
         let bidi = mock.bidi();
+        // A tab opens before it navigates: Firefox answers until then.
+        if tool != "open_tab" {
+            bidi.stop_replying();
+        }
         let asks = async {
+            let mut context = json!("ctx-0");
+            if tool == "open_tab" {
+                let navigates = bidi.wait_for_command("browsingContext.navigate", ts::WAIT);
+                context = navigates.await.unwrap().params["context"].clone();
+                bidi.stop_replying();
+            }
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
             let request = json!({"request": "r9", "url": url, "method": "GET", "headers": []});
             bidi.emit(
                 "network.beforeRequestSent",
-                json!({"context": "ctx-0", "navigation": "n9", "request": request}),
+                json!({"context": context, "navigation": "n9", "request": request}),
             );
             let header = json!([{"name": "WWW-Authenticate", "value": {"type": "string", "value": "Basic realm=\"bench\""}}]);
             let response = json!({"status": 401, "headers": header, "authChallenges": [{"scheme": "Basic", "realm": "bench"}]});
-            bidi.emit("network.authRequired", json!({"context": "ctx-0", "navigation": "n9", "request": request, "response": response, "isBlocked": false}));
+            bidi.emit("network.authRequired", json!({"context": context, "navigation": "n9", "request": request, "response": response, "isBlocked": false}));
         };
         let started = std::time::Instant::now();
         let navigation = async {
             match tool {
                 "reload" => reload(call("reload", json!({})), &handler).await,
                 "back" => navigate(call("navigate", json!({"history": "back"})), &handler).await,
+                "open_tab" => open_tab(call("open_tab", json!({"url": url})), &handler).await,
                 _ => navigate(call("navigate", json!({"url": url})), &handler).await,
             }
         };
@@ -1977,6 +2009,61 @@ mod tests {
         let error = asked_for_auth("back", url).await;
         let expected = crate::handler::navigation::auth_required(Some("Basic realm=\"bench\""));
         assert_eq!(error, format!("Navigation failed: {expected} ({url})"));
+    }
+
+    /// #387 (Firefox): `open_tab` with a URL that asks for HTTP
+    /// authentication fails at once too: it waited 30 s and answered a blank
+    /// tab as opened.
+    #[tokio::test]
+    async fn open_tab_behind_authentication_fails_at_once() {
+        // Given a page behind HTTP authentication
+        let url = "http://127.0.0.1:8/auth";
+        // When a tab is opened there, Then it fails at once, naming it
+        let error = asked_for_auth("open_tab", url).await;
+        let expected = crate::handler::navigation::auth_required(Some("Basic realm=\"bench\""));
+        assert!(
+            error.starts_with(&format!("Navigation failed: {expected} ({url})")),
+            "{error}"
+        );
+    }
+
+    /// #387 (Firefox): a proxy's 407 that `enable_proxy_auth` holds lets the
+    /// navigation end: the page loads, or, once the proxy asked more times
+    /// than it is answered, the call fails naming the proxy. The call failed
+    /// at the first one, as the page's, while the page loaded.
+    #[tokio::test]
+    async fn a_proxy_challenge_being_answered_does_not_end_the_navigation() {
+        let wait = |ms| tokio::time::sleep(std::time::Duration::from_millis(ms));
+        let url = "http://127.0.0.1:8/page";
+        let corp = "Basic realm=\"corp\"";
+        let header =
+            json!([{"name": "Proxy-Authenticate", "value": {"type": "string", "value": corp}}]);
+        let asked = json!({"context": "ctx-0", "navigation": "n1", "isBlocked": true,
+            "request": {"request": "r1", "url": url, "method": "GET", "headers": []},
+            "response": {"status": 407, "headers": header}});
+        for (challenges, rejected) in [(1, false), (3, true)] {
+            // Given a navigation that ends, the proxy asking so many times first
+            let (mock, handler) = navigation_answered(200, json!([])).await;
+            let session = handler.firefox(None).await.unwrap();
+            let (_, tab) = session.tab(None).await.unwrap();
+            let navigation = async {
+                wait(300).await;
+                Ok(())
+            };
+            let ask = || mock.bidi().emit("network.authRequired", asked.clone());
+            let asks = async {
+                wait(50).await;
+                (0..challenges).for_each(|_| ask());
+            };
+            // When it runs
+            let (outcome, ()) = tokio::join!(unless_auth(&tab, navigation), asks);
+            // Then only rejected credentials fail it, as the proxy's
+            assert_eq!(tab.network.lock().await.auth_asked(), challenges);
+            let reason = crate::handler::navigation::proxy_auth_required(Some(corp));
+            let failure = rejected.then(|| format!("Navigation failed: {reason} ({url})"));
+            assert_eq!(outcome.err().map(|e| e.to_string()), failure);
+            ts::stop(&handler).await;
+        }
     }
 
     /// ISSUE-39 (Firefox): a navigation Firefox turns into a download (a

@@ -617,14 +617,10 @@ async fn check_error(
         return Ok(());
     }
     if reason == "net::ERR_INVALID_AUTH_CREDENTIALS" {
+        // The page's 401 or the proxy's 407: Chrome has one error for both.
         let document = document_response(network, text("loaderId"), url).await;
-        let challenge = document
-            .as_ref()
-            .and_then(|d| d.response_header("www-authenticate"));
-        return Err(navigation_error(
-            &crate::handler::navigation::auth_required(challenge),
-            url,
-        ));
+        let reason = crate::handler::navigation::login_required(document.as_ref());
+        return Err(navigation_error(&reason, url));
     }
     Err(navigation_error(reason, url))
 }
@@ -666,8 +662,8 @@ pub(crate) async fn finish(
 
 /// `outcome` with its document's HTTP status, read from the tab's request
 /// log `network` (the document request id is its loader id); a failure
-/// when the document asks for HTTP authentication (a 401 with a
-/// challenge), as `navigate` fails on Chrome's
+/// when the document asks for a login ([`asks_login`]), as `navigate`
+/// fails on Chrome's
 /// `ERR_INVALID_AUTH_CREDENTIALS`: Chrome reloads such a page, or moves
 /// back to it, without an error (#295); and when its request failed
 /// ([`failed_document`]), as `navigate` fails on Chrome's `errorText`.
@@ -686,8 +682,8 @@ pub(crate) async fn with_status(
     {
         return Err(navigation_failed(&error, &outcome.url));
     }
-    if let Some(challenge) = document.as_ref().and_then(challenge_of) {
-        let reason = crate::handler::navigation::auth_required(Some(challenge));
+    if document.as_ref().is_some_and(asks_login) {
+        let reason = crate::handler::navigation::login_required(document.as_ref());
         return Err(navigation_failed(&reason, &outcome.url));
     }
     Ok(outcome.with_status(document.and_then(|d| d.response_status)))
@@ -708,15 +704,19 @@ async fn failed_document(network: &Mutex<NetworkState>, loader: Option<&str>) ->
         .flatten()
 }
 
-/// The `WWW-Authenticate` challenges of `document` when it is a 401 one of
-/// which Chrome answers with a login: the page asks for HTTP
-/// authentication. A 401 with only others (`Bearer`) is a page (#303).
-fn challenge_of(document: &crate::handler::NetworkRequest) -> Option<&str> {
-    use crate::handler::navigation::{Reading, login_challenge};
-    (document.response_status == Some(401))
-        .then(|| document.response_header("www-authenticate"))
-        .flatten()
-        .filter(|header| login_challenge(header, Reading::FirstOfEachHeader).is_some())
+/// Whether `document` is a page's 401, or a proxy's 407 (one whose
+/// credentials were rejected loads, #387), with a challenge Chrome answers
+/// with a login. One with only others (`Bearer`) is a page (#303).
+fn asks_login(document: &crate::handler::NetworkRequest) -> bool {
+    use crate::handler::navigation::{PROXY_ASKS, Reading, login_challenge};
+    let header = match document.response_status {
+        Some(401) => "www-authenticate",
+        Some(PROXY_ASKS) => "proxy-authenticate",
+        _ => return false,
+    };
+    document
+        .response_header(header)
+        .is_some_and(|header| login_challenge(header, Reading::FirstOfEachHeader).is_some())
 }
 
 /// The loader id of the tab's current document (its document request id),
@@ -1923,6 +1923,36 @@ pub(crate) mod tests {
             .to_string();
         let expected = crate::handler::navigation::auth_required(Some("Basic realm=\"bench\""));
         assert_eq!(error, format!("Navigation failed: {expected} ({url})"));
+    }
+
+    /// #387: a proxy's 407 fails as the proxy's, with its challenge, also
+    /// when Chrome loaded it (`enable_proxy_auth` gave credentials it
+    /// rejected): the error was the page's, or none.
+    #[tokio::test]
+    async fn a_proxy_asking_for_credentials_is_named() {
+        let challenge = "Basic realm=\"corp\"";
+        for error_text in [Some("net::ERR_INVALID_AUTH_CREDENTIALS"), None] {
+            // Given a proxy answering 407, which Chrome fails or shows
+            let mock = spawn_recording_mock().await;
+            mock.respond_with(
+                "Page.navigate",
+                move |_| json!({"frameId": "F1", "loaderId": "L1", "errorText": error_text}),
+            );
+            committed_url(mock, "http://127.0.0.1:8/page");
+            let mut events = document_events(407);
+            events[1].1["response"]["headers"] = json!({"Proxy-Authenticate": challenge});
+            fire_events_after(mock, "Page.navigate", events);
+            let handler = mock_handler(mock.http_port);
+            // When navigate runs
+            let url = "http://127.0.0.1:8/page";
+            let error = NavigateTool::handle(call("navigate", json!({"url": url})), &handler)
+                .await
+                .unwrap_err()
+                .to_string();
+            // Then the proxy is named
+            let expected = crate::handler::navigation::proxy_auth_required(Some(challenge));
+            assert_eq!(error, format!("Navigation failed: {expected} ({url})"));
+        }
     }
 
     /// #303: a loaded 401 fails as asking for a login only when a header

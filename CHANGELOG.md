@@ -24,6 +24,19 @@ from a copy of its code: entries describe the differences from that release.
   is kept, and that one of that name and path is removed. It answered "Set
   cookie". On Chrome a negative `expires` made a session cookie; it has passed
   too, as on Firefox.
+- `navigate`, `reload` and `open_tab` (#387), on both browsers: when it is the
+  proxy that asks for credentials (407), or that rejects those of
+  `enable_proxy_auth`, the call fails naming the proxy, its scheme and realm,
+  and `enable_proxy_auth`. It blamed the page and advised to write the
+  credentials in the URL, which go to the site; and on Chrome rejected ones
+  could answer "Navigated to" with the status 407.
+- `navigate`, `reload` and `history` (#387): on Firefox a load whose 407
+  `enable_proxy_auth` answers succeeds. It failed as the page's authentication
+  while the page loaded.
+- `open_tab` and `lighthouse_report` with a `url` that asks for a login, the
+  page's or the proxy's: on Firefox they fail at once saying so, as `navigate`
+  does and as on Chrome. They waited 30 s, then answered a blank tab as opened
+  and a report of `about:blank`. Found while fixing #387.
 
 ### Changed
 

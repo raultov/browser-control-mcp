@@ -41,6 +41,8 @@ server only when a sentence of the README is broken too (see the README's
 - a URL the browser saves instead of opening (a download: `Content-Disposition: attachment`, or a type such as CSV) fails saying so, and the tab stays where it was
 - a page behind HTTP authentication (401) fails at once naming its scheme and realm and how to log in (credentials in the URL, `http://user:password@host/path`, which the browser keeps for the session), also one a `history` move reaches (a page Chrome restores from its back-forward cache is not asked again)
 - that is a 401 with a `Basic`, `Digest` or `NTLM` challenge: with only others (`Bearer`, `Negotiate`, a scheme of an API's own) it is a page with its status, as both browsers show it, and Chrome reads only the first challenge of each `WWW-Authenticate` header (`Bearer realm="api", Basic realm="c"` in one header is a page on Chrome, a login on Firefox; `navigation_matrix.py`, Chrome 158 and Firefox 162)
+- a proxy that asks for credentials (407, `Basic`, `Digest` or `NTLM`) fails it naming the proxy, its scheme and realm, and `enable_proxy_auth`, for an `http://` and an `https://` URL: nobody answers it, or it rejects the credentials twice (#387). With `enable_proxy_auth` answering, the load goes on. With another scheme only (`Bearer`) an `http://` URL shows the proxy's page with its status, and an `https://` one fails with the browser's error. `navigation_matrix.py` `proxy/`: 12 cells, Chrome 158 and Firefox 162; 1.18.0 failed 7 on Chrome and 11 on Firefox
+- the same goes for `reload`, a `history` move, and `open_tab` and `lighthouse_report` with a `url` (these two waited 30 s on Firefox, for a page's 401 too, then answered as done on a blank page)
 - a page that pauses at a breakpoint or opens a dialog while loading fails at once naming it (see `resume`, `handle_dialog`)
 - `init_script` (also `reload`'s) runs once in each new document of the tab before the document's own scripts (Chrome `Page.addScriptToEvaluateOnNewDocument`, Firefox `script.addPreloadScript`): after a reload, a redirect, a link, a move to another site, and on a page whose CSP or Trusted Types would refuse it. What it declares at its top level is there for the page and for `evaluate_js`. It stays until another takes its place, `""` removes it or the tab closes (a crash of the page does not remove it), and each `navigate` and `reload` notes it meanwhile. A load that fails (a refused connection) has set it all the same: the next one runs it. A page restored from the back-forward cache is no new document: it keeps what it had
 - it runs in the tab's frames too: of the page's origin, of another one, nested, sandboxed with `allow-scripts`, `srcdoc`, `blob:`, `data:`, an `<object>` (on Chrome in the first 50 frames of another origin, as mocked routes). A page the tab opens (a popup) is a tab of its own, without it. Firefox 162 keeps for a frame of the page's origin the window of the blank page it starts with, and runs the script there: the frame's scripts find what it declared, but its `location` was still `about:blank` as it ran. A frame whose URL at another origin redirects back to the page's own gets none on Firefox
@@ -614,8 +616,11 @@ failed, a page holding an `<object>`) must answer the
 status the server gave it, with the note from 400 up, a move or a reload
 onto a navigation that fails again must fail as it, and each way of
 reaching a page that asks for HTTP authentication (a URL, a reload, a
-move back or forward) must fail naming it, while a 401 whose challenges
-ask for no login (`Bearer`, `Negotiate`) is a page with its status, and
+move back or forward, `open_tab`, `lighthouse_report`) must fail naming it,
+while a 401 whose challenges ask for no login (`Bearer`, `Negotiate`) is a
+page with its status, a load behind a proxy that asks for credentials must
+fail naming the proxy, or succeed once `enable_proxy_auth` has the right
+ones (12 cells, #387), and
 whatever the way `list_tabs` must give the URL the page is at (1.17.0
 failed one cell on Firefox, which announces no event for a move back from
 a `#fragment` to the page without one, #375), and

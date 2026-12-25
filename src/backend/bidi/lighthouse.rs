@@ -119,7 +119,8 @@ async fn examine(
 ) -> Result<Findings, BackendError> {
     page::navigate(&tab.tab, "about:blank", local).await?;
     let since = crate::handler::lighthouse::now_ms();
-    let mut outcome = page::navigate(&tab.tab, url, local).await?;
+    let navigation = page::navigate(&tab.tab, url, local);
+    let mut outcome = super::tools::unless_auth(tab, navigation).await?;
     // BiDi's navigation gives no status: the page's own timing does.
     if outcome.status.is_none() {
         let status = page::run_snippet(&tab.tab, STATUS).await.ok();

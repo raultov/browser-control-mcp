@@ -66,6 +66,53 @@ pub(crate) fn auth_required(challenge: Option<&str>) -> String {
     )
 }
 
+/// Why a navigation the proxy asks for credentials (407) fails, from its
+/// `Proxy-Authenticate` challenge when known. A browser gives the
+/// credentials of a URL to its site, never to a proxy (#387: the error was
+/// the page's, whose advice failed again and put them in the site's URL).
+pub(crate) fn proxy_auth_required(challenge: Option<&str>) -> String {
+    let described = challenge.and_then(describe_challenge);
+    let what = described.map_or_else(String::new, |d| format!(" ({d})"));
+    format!(
+        "the proxy asks for authentication{what} and the browser has no credentials for it or they were rejected: give them to enable_proxy_auth (listed with --proxy-server) and navigate again; credentials in the URL go to the site, not to the proxy"
+    )
+}
+
+/// Why the navigation of `document`, whose response asks for a login,
+/// fails: the proxy's 407 ([`proxy_auth_required`]), else the page's own
+/// ([`auth_required`]).
+pub(crate) fn login_required(document: Option<&crate::handler::NetworkRequest>) -> String {
+    let header = |name| document.and_then(|d| d.response_header(name));
+    if document.is_some_and(|d| d.response_status == Some(PROXY_ASKS)) {
+        proxy_auth_required(header("proxy-authenticate"))
+    } else {
+        auth_required(header("www-authenticate"))
+    }
+}
+
+/// The status of a proxy that asks for credentials.
+pub(crate) const PROXY_ASKS: i64 = 407;
+
+/// A login a navigation asked for on Firefox (`network.authRequired`).
+#[derive(Debug, Clone)]
+pub(crate) struct LoginAsked {
+    /// The request that met it.
+    pub(crate) request: String,
+    /// Whether `enable_proxy_auth` answers it: a proxy's, held for it.
+    pub(crate) answered: bool,
+    /// How many times in a row the request asked for one so answered.
+    pub(crate) times: u32,
+}
+
+impl LoginAsked {
+    /// Whether the proxy rejected the credentials: it asked more times than
+    /// `enable_proxy_auth` answers one request, which then cancels it.
+    pub(crate) fn rejected(&self) -> bool {
+        use crate::handler::cdp_domains::fetch::enable_proxy_auth::MAX_AUTH_ATTEMPTS;
+        self.answered && self.times > MAX_AUTH_ATTEMPTS
+    }
+}
+
 /// The challenge of a `WWW-Authenticate` header that asks for a login, else
 /// its first, by its scheme and its realm when it names one: `Basic, realm
 /// "staging"`.
@@ -509,6 +556,33 @@ mod tests {
         // And the realm is read, quoted or not
         let basic = login_challenge("Bearer x=1, Basic realm=plain", Every).unwrap();
         assert_eq!(basic.realm, Some("plain"));
+    }
+
+    /// #387: a 407 is told as the proxy's, with its own challenge and the
+    /// tool that answers it, never as the page's, whose credentials go in
+    /// the URL.
+    #[test]
+    fn a_proxy_asking_for_a_login_is_named() {
+        use crate::handler::NetworkRequest;
+        // Given a document answered with both challenges
+        let headers = serde_json::json!({"Proxy-Authenticate": "Basic realm=\"corp\"", "WWW-Authenticate": "Digest realm=\"site\""});
+        let answered = |status: i64| NetworkRequest {
+            response_status: Some(status),
+            response_headers: Some(headers.clone()),
+            ..Default::default()
+        };
+        // When its status is the proxy's
+        let proxy = super::login_required(Some(&answered(407)));
+        // Then the proxy asks, and enable_proxy_auth answers it
+        assert!(
+            proxy.starts_with(r#"the proxy asks for authentication (Basic, realm "corp") and"#),
+            "{proxy}"
+        );
+        assert!(proxy.contains("enable_proxy_auth") && !proxy.contains("user:password@"));
+        // And the page asks otherwise
+        let page = super::login_required(Some(&answered(401)));
+        assert_eq!(page, super::auth_required(Some("Digest realm=\"site\"")));
+        assert_eq!(super::login_required(None), super::auth_required(None));
     }
 
     #[test]

@@ -15,8 +15,11 @@ document or within the same one, or from a failed navigation's error
 page, also of a tab's first navigation, #302), and a page holding an
 `<object>`; and each way of reaching a page
 that asks for HTTP authentication (a URL, a reload, a move back or
-forward) must fail naming it, as `navigate` does, while a 401 whose
-challenges ask for no login (#303: Bearer) is a page with its status.
+forward, open_tab, lighthouse_report) must fail naming it, as `navigate`
+does, while a 401 whose challenges ask for no login (#303: Bearer) is a
+page with its status. `proxy/...`: behind a proxy that asks for credentials
+(#387), a load fails as the proxy's, not the page's, when nobody has them or
+it rejects them, and succeeds when `enable_proxy_auth` answers it.
 Whatever the way, `list_tabs` gives the URL the page is at (#375: Firefox
 announces no event for a move back from a `#fragment` to the page without
 one, and the list kept the URL the tab had left).
@@ -28,11 +31,15 @@ Exits 1 when a cell fails.
 """
 
 import argparse
+import base64
 import json
 import os
 import socket
 import sys
+import threading
+import time
 import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
@@ -93,6 +100,8 @@ WAYS = {
     "reload-asking-auth": ([RENEW, to("/session"), EXPIRE, RELOAD], AUTH),
     "back-to-asking-auth": ([RENEW, to("/session"), to("/second.html"), EXPIRE, BACK], AUTH),
     "forward-to-asking-auth": ([RENEW, to("/second.html"), to("/session"), BACK, EXPIRE, FORWARD], AUTH),
+    "open-tab-asking-auth": ([{"open": "/auth"}], AUTH),
+    "report-asking-auth": ([{"report": "/auth"}], AUTH),
     "reload-to-bearer": ([RENEW, to("/session"), EXPIRE_BEARER, RELOAD], 401),
     "back-to-bearer": ([RENEW, to("/session"), to("/second.html"), EXPIRE_BEARER, BACK], 401),
 }
@@ -152,7 +161,11 @@ def run(server, site, steps):
             if not failed.is_error:
                 raise RuntimeError("navigate to a refused port: " + failed.short(160))
             continue
-        if tool == "navigate" and isinstance(arg, str):
+        if tool == "open":
+            reply = server.call("open_tab", {"url": site.url(arg)}, timeout=60)
+        elif tool == "report":
+            reply = server.call("lighthouse_report", {"url": site.url(arg)}, timeout=90)
+        elif tool == "navigate" and isinstance(arg, str):
             reply = server.call("navigate", {"url": site.url(arg)}, timeout=60)
         elif tool == "navigate":
             reply = server.call("navigate", arg, timeout=60)
@@ -191,6 +204,100 @@ def checked(reply, href, listed, status):
     return ok, "status %s, notes %s; wanted %d" % (body.get("status"), notes, status)
 
 
+# ---- proxy: behind one that asks for credentials ----
+
+class Proxy(BaseHTTPRequestHandler):
+    """A proxy that wants user:secret and answers for every site itself:
+    once more with a 407 for the first request of a /again page, whatever it
+    carries, and with a challenge no browser answers for a /bearer one. It
+    hangs up on a CONNECT it lets through."""
+    protocol_version = "HTTP/1.1"
+    wanted = "Basic " + base64.b64encode(b"user:secret").decode()
+    asked_again = set()
+
+    def log_message(self, *args):
+        pass
+
+    def known(self):
+        return self.headers.get("Proxy-Authorization") == self.wanted
+
+    def ask(self, challenge='Basic realm="corp proxy"'):
+        self.answer(407, b"<title>the proxy's page</title>", ("Proxy-Authenticate", challenge))
+
+    def answer(self, status, body, *headers):
+        self.send_response(status)
+        for name, value in (("Content-Type", "text/html"), ("Content-Length", str(len(body))),
+                            ("Cache-Control", "no-store"), *headers):
+            self.send_header(name, value)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_CONNECT(self):
+        if not self.known():
+            return self.ask()
+        self.send_response(200)
+        self.end_headers()
+        self.close_connection = True
+
+    def do_GET(self):
+        if "/bearer" in self.path:
+            return self.ask('Bearer realm="api"')
+        again = "/again" in self.path and self.known() and self.path not in self.asked_again
+        if again:
+            self.asked_again.add(self.path)
+        if again or not self.known():
+            return self.ask()
+        self.answer(200, b"<!doctype html><title>through the proxy</title>")
+
+
+def navigate_to(url):
+    return ("navigate", {"url": url})
+
+
+HTTP, HTTPS = "http://site.test/page", "https://site.test/page"
+# The outcomes of a load behind the proxy: it asks (an error naming it),
+# another error, not about a login, or the status of the page shown.
+ASKS, OTHER = "the proxy asks", "another error"
+# Each way: the password enable_proxy_auth gets (None: not called), the
+# calls (the last one's reply is checked) and the outcome.
+PROXY = {
+    "none": (None, [navigate_to(HTTP)], ASKS),
+    "none-https": (None, [navigate_to(HTTPS)], ASKS),
+    "none-in-the-url": (None, [navigate_to("http://user:secret@site.test/page")], ASKS),
+    "none-open-tab": (None, [("open_tab", {"url": HTTP})], ASKS),
+    "none-bearer": (None, [navigate_to("http://site.test/bearer")], 407),
+    "right": ("secret", [navigate_to(HTTP)], 200),
+    "right-https": ("secret", [navigate_to(HTTPS)], OTHER),
+    "right-asked-again": ("secret", [navigate_to(HTTP), navigate_to("http://site.test/again")], 200),
+    "right-reload": ("secret", [navigate_to(HTTP), ("reload", {})], 200),
+    "wrong": ("wrong", [navigate_to(HTTP)], ASKS),
+    "wrong-https": ("wrong", [navigate_to(HTTPS)], ASKS),
+    "wrong-reload": ("wrong", [navigate_to(HTTP), ("reload", {})], ASKS),
+}
+
+
+def behind_proxy(command, port, way):
+    """Runs `way` of PROXY in a browser of its own, which keeps no
+    credentials of another."""
+    password, calls, outcome = PROXY[way]
+    server = Server(command + ["--proxy-server", "http://127.0.0.1:%d" % port], timeout=120)
+    try:
+        if password:
+            # Its first page is not the proxy's: the navigation meets the 407.
+            server.call("enable_proxy_auth", {"username": "user", "password": password, "prewarm_url": "about:blank"})
+            time.sleep(1)
+        for tool, args in calls:
+            reply = server.call(tool, args, timeout=60)
+    finally:
+        server.close()
+    asks = 'the proxy asks for authentication (Basic, realm "corp proxy")' in reply.text
+    if outcome in (ASKS, OTHER):
+        named = asks and "enable_proxy_auth" in reply.text if outcome == ASKS else "authentication" not in reply.text
+        return reply.is_error and named and reply.ms < 10000, "%d ms: %s" % (reply.ms, reply.short(160))
+    ok = not reply.is_error and body_of(reply).get("status") == outcome
+    return ok, reply.short(160)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--browser", default="chrome", choices=["chrome", "firefox"])
@@ -199,7 +306,7 @@ def main():
     parser.add_argument("--visible", action="store_true")
     args = parser.parse_args()
 
-    command = [args.bin, "--browser", args.browser] + ([] if args.visible else ["--headless"])
+    command = [args.bin, "--browser", args.browser, "--tool-groups", "perf"] + ([] if args.visible else ["--headless"])
     site = Site()
     server = Server(command, timeout=120)
     failures = count = 0
@@ -219,6 +326,19 @@ def main():
     finally:
         server.close()
         site.stop()
+    proxy = ThreadingHTTPServer(("127.0.0.1", 0), Proxy)
+    proxy.handle_error = lambda *_: None  # a browser that hangs up
+    threading.Thread(target=proxy.serve_forever, daemon=True).start()
+    for way in PROXY:
+        if args.only and args.only != "proxy/" + way:
+            continue
+        count += 1
+        try:
+            ok, detail = behind_proxy(command, proxy.server_address[1], way)
+        except Exception as error:  # a cell that cannot run is a failure
+            ok, detail = False, str(error)[:220]
+        failures += not ok
+        print("%s %-22s %s" % ("PASS" if ok else "FAIL", "proxy/" + way, "" if ok else detail), flush=True)
     print("Navigation matrix (%s): %d cells, %d failure(s)" % (args.browser, count, failures))
     return 1 if failures else 0
 

@@ -841,10 +841,15 @@ pub(crate) fn on_network(method: &str, params: &Value, network: &mut crate::hand
         );
         return;
     }
-    // A navigation behind HTTP authentication: Firefox shows its prompt and
-    // the navigation waits (`navigate` ends on it, see `tools::unless_auth`).
+    // A navigation that needs a login: Firefox shows its prompt and the
+    // navigation waits (`navigate` ends on it, see `tools::unless_auth`),
+    // unless it is a proxy's and an intercept holds it, `enable_proxy_auth`'s,
+    // which answers it (#387).
     if method == "network.authRequired" && str_field(params, "navigation").is_some() {
-        network.note_auth(id);
+        let status = params.pointer("/response/status").and_then(Value::as_i64);
+        let held = params["isBlocked"].as_bool() == Some(true);
+        let proxy = status == Some(crate::handler::navigation::PROXY_ASKS);
+        network.note_auth(id, proxy && held);
     }
     let Some(entry) = network.find_request_mut(id) else {
         return;
@@ -1636,16 +1641,53 @@ mod tests {
         }
         let tab = read(&state.tabs).tabs["tab-1"].clone();
         let mut network = tab.network.lock().await;
-        let asked = network.auth_asked_since(0).unwrap();
-        assert_eq!(asked.url, "http://a/auth");
+        let (asked, request) = network.auth_asked_since(0).unwrap();
+        assert!(!asked.answered && !asked.rejected());
+        assert_eq!(request.url, "http://a/auth");
         assert_eq!(
-            asked.response_header("www-authenticate"),
+            request.response_header("www-authenticate"),
             Some("Basic realm=\"bench\"")
         );
         assert!(
             network.auth_asked_since(1).is_none(),
             "the script's request counted"
         );
+    }
+
+    /// #387: a proxy's 407 an intercept holds is `enable_proxy_auth`'s to
+    /// answer, and rejected once the request asked more often than it is
+    /// answered; one nothing holds, or the page's 401, is not.
+    #[test]
+    fn a_proxy_challenge_held_is_answered_until_it_is_rejected() {
+        let mut network = crate::handler::NetworkState::default();
+        let ask = |network: &mut _, id: &str, status: u64, held: bool| {
+            let request = json!({"request": id, "url": "http://a/", "method": "GET"});
+            let sent = json!({"context": "c", "navigation": "n1", "request": request});
+            on_network("network.beforeRequestSent", &sent, network);
+            let asked = json!({"context": "c", "navigation": "n1", "request": request,
+                "response": {"status": status, "headers": []}, "isBlocked": held});
+            on_network("network.authRequired", &asked, network);
+        };
+        let last = |network: &mut crate::handler::NetworkState| {
+            let (asked, _) = network.auth_asked_since(0).unwrap();
+            (asked.answered, asked.rejected())
+        };
+        // Given a proxy that asks twice for a held request, Then it is answered
+        for _ in 0..2 {
+            ask(&mut network, "R1", 407, true);
+            assert_eq!(last(&mut network), (true, false));
+        }
+        // When it asks once more, Then the credentials were rejected
+        ask(&mut network, "R1", 407, true);
+        assert_eq!(last(&mut network), (true, true));
+        // And another request starts again
+        ask(&mut network, "R2", 407, true);
+        assert_eq!(last(&mut network), (true, false));
+        // And nobody answers the page's, or one that nothing holds
+        for (status, held) in [(401, true), (407, false)] {
+            ask(&mut network, "R2", status, held);
+            assert_eq!(last(&mut network), (false, false), "{status} {held}");
+        }
     }
 
     /// ISSUE-39: a navigation Firefox turned into a download is noted in

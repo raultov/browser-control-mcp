@@ -524,10 +524,10 @@ pub(crate) struct NetworkState {
     /// The navigations the browser turned into downloads (Firefox's
     /// `browsingContext.downloadWillBegin`), with the URL saved.
     pub downloads: crate::util::bounded::BoundedMap<String, String, MAX_DOCUMENTS>,
-    /// How many navigations asked for HTTP authentication (Firefox's
-    /// `network.authRequired`), and the request of the last one.
+    /// How many times navigations asked for a login (Firefox's
+    /// `network.authRequired`), and the last one.
     auth_asked: u64,
-    last_auth: Option<String>,
+    last_auth: Option<navigation::LoginAsked>,
     /// Firefox: the status and `Location` of the responses its mocked
     /// routes gave, by request id: Firefox reports no response for one, so
     /// a mocked redirect's hop takes them from here (#198).
@@ -738,25 +738,38 @@ impl NetworkState {
             .insert(navigation.to_string(), url.to_string());
     }
 
-    /// Notes that the navigation request `id` asked for HTTP authentication.
-    pub(crate) fn note_auth(&mut self, id: &str) {
+    /// Notes that the navigation request `id` asked for a login, which
+    /// `enable_proxy_auth` answers or not (`answered`).
+    pub(crate) fn note_auth(&mut self, id: &str, answered: bool) {
         self.auth_asked += 1;
-        self.last_auth = Some(id.to_string());
+        let again = self
+            .last_auth
+            .take()
+            .filter(|last| answered && last.answered && last.request == id);
+        self.last_auth = Some(navigation::LoginAsked {
+            request: id.to_string(),
+            answered,
+            times: again.map_or(1, |last| last.times.saturating_add(1)),
+        });
     }
 
-    /// How many navigations asked for HTTP authentication so far.
+    /// How many times navigations asked for a login so far.
     pub(crate) fn auth_asked(&self) -> u64 {
         self.auth_asked
     }
 
-    /// The request of the last navigation that asked for HTTP
-    /// authentication, if one did after `before` ([`Self::auth_asked`]).
-    pub(crate) fn auth_asked_since(&mut self, before: u64) -> Option<&NetworkRequest> {
+    /// The last login a navigation asked for, with its request, if one did
+    /// after `before` ([`Self::auth_asked`]).
+    pub(crate) fn auth_asked_since(
+        &mut self,
+        before: u64,
+    ) -> Option<(navigation::LoginAsked, &NetworkRequest)> {
         if self.auth_asked <= before {
             return None;
         }
-        let id = self.last_auth.clone()?;
-        self.find_request_mut(&id).map(|request| &*request)
+        let asked = self.last_auth.clone()?;
+        let request = self.find_request_mut(&asked.request)?;
+        Some((asked, &*request))
     }
 
     /// Whether navigation `navigation` became a download.
