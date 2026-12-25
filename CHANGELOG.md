@@ -10,6 +10,24 @@ from a copy of its code: entries describe the differences from that release.
 
 ## [Unreleased]
 
+## [1.19.2] - 2026-12-25
+
+One fix, for who runs several servers on one machine: each drives its own
+Chrome.
+
+### Fixed
+
+- A server that launches Chrome while another program does the same no longer
+  ends up driving that program's Chrome, its tabs and cookies included. The
+  port of the new Chrome was picked before launching it, and the other's could
+  take it first; Chrome now picks it itself. Two servers launched at once met
+  it 3 times in 960 launches on a busy machine, and none in 640 on a quiet
+  one. Earlier versions, 1.18.0 checked, have it too.
+
+### Changed
+
+- `cdp-browser-lite` 0.4.7, which has the fix.
+
 ## [1.19.1] - 2026-12-25
 
 The same server as 1.19.0, which is not on crates.io: its CI failed on
