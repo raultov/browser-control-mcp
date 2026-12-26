@@ -21,6 +21,11 @@ from a copy of its code: entries describe the differences from that release.
   `lighthouse_report`, count every render-blocking request and every
   oversized or unsized image of the page: they said 5 for any larger number,
   as many as the lists show (#396).
+- `audit_page` no longer calls an image distorted for its padding, its border
+  or a rotation: it compares the box the picture fills (#398).
+- `audit_page` no longer says a robots meta tag with `max-image-preview:none`
+  keeps the page out of search results: only the rules `noindex` and `none` do
+  (#399).
 
 ## [1.19.2] - 2026-12-25
 

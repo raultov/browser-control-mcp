@@ -306,7 +306,7 @@ const AUDIT: &str = r#"const audit = (wanted, maxElements) => {
         add('seo', 'canonical', 'The canonical link is not valid', wrong, canonicals.length);
         const robots = Array.from(doc.querySelectorAll('meta[name="robots" i], meta[name="googlebot" i]'));
         add('seo', 'is-crawlable', 'A robots meta tag keeps the page out of search results',
-            robots.filter(m => /noindex|none/i.test(m.getAttribute('content') || '')).map(el => ({ el, detail: 'content ' + JSON.stringify(el.getAttribute('content')) })), 1);
+            robots.filter(m => (m.getAttribute('content') || '').split(',').some(rule => ['noindex', 'none'].includes(rule.trim().toLowerCase()))).map(el => ({ el, detail: 'content ' + JSON.stringify(el.getAttribute('content')) })), 1);
     }
     if (wanted.includes('best_practices')) {
         const doctype = doc.doctype, quirks = doc.compatMode !== 'CSS1Compat';
@@ -327,12 +327,20 @@ const AUDIT: &str = r#"const audit = (wanted, maxElements) => {
                 if (/^http:/i.test(entry.name) && !seen.has(entry.name)) { seen.add(entry.name); mixed.push({ detail: cut(entry.name, 150) }); }
         }
         add('best_practices', 'mixed-content', 'An https: page loads http: resources', mixed, location.protocol === 'https:' ? 1 : 0);
+        // The box the picture fills: without its padding and border, and as
+        // laid out, whatever a transform turns it to (#398).
+        const pictureBox = el => {
+            const style = getComputedStyle(el), px = name => parseFloat(style[name]) || 0;
+            const around = (a, b) => style.boxSizing === 'border-box'
+                ? px('padding' + a) + px('padding' + b) + px('border' + a + 'Width') + px('border' + b + 'Width') : 0;
+            return { width: px('width') - around('Left', 'Right'), height: px('height') - around('Top', 'Bottom') };
+        };
         const pictures = elements.filter(el => el.tagName === 'IMG' && el.complete && el.naturalWidth > 0 && el.naturalHeight > 0 && shown(el)
             && !/\.svg(\?|#|$)|^data:image\/svg/i.test(el.currentSrc || el.src) && ['fill', ''].includes(getComputedStyle(el).objectFit))
-            .map(el => ({ el, rect: el.getBoundingClientRect() })).filter(p => p.rect.width > 5 && p.rect.height > 5);
+            .map(el => ({ el, box: pictureBox(el) })).filter(p => p.box.width > 5 && p.box.height > 5);
         add('best_practices', 'image-aspect-ratio', 'Images shown with a distorted aspect ratio',
-            pictures.filter(({ el, rect }) => { const natural = el.naturalWidth / el.naturalHeight; return Math.abs(rect.width / rect.height - natural) / natural > 0.1; })
-                .map(({ el, rect }) => ({ el, detail: 'shown ' + (rect.width / rect.height).toFixed(2) + ', natural ' + (el.naturalWidth / el.naturalHeight).toFixed(2) })), pictures.length);
+            pictures.filter(({ el, box }) => { const natural = el.naturalWidth / el.naturalHeight; return Math.abs(box.width / box.height - natural) / natural > 0.1; })
+                .map(({ el, box }) => ({ el, detail: 'shown ' + (box.width / box.height).toFixed(2) + ', natural ' + (el.naturalWidth / el.naturalHeight).toFixed(2) })), pictures.length);
     }
     return { url: location.href, audits, notes, refs: refCount() };
 };"#;
@@ -683,12 +691,36 @@ mod tests {
             "const small = t => t.rect.width < 24 || t.rect.height < 24;",
             "(distance(c, o.rect) < 12 ||",
             "'click here', 'click this', 'go', 'here'",
-            "Math.abs(rect.width / rect.height - natural) / natural > 0.1",
+            "Math.abs(box.width / box.height - natural) / natural > 0.1",
             "doc.compatMode !== 'CSS1Compat'",
             "Intl.getCanonicalLocales(lang.trim())",
         ] {
             assert!(AUDIT.contains(needle), "{needle}");
         }
+    }
+
+    /// #398: an image's shown ratio is its content box's: padding, a
+    /// border or a rotation does not distort the picture.
+    #[test]
+    fn a_pictures_ratio_is_its_content_boxs() {
+        assert!(AUDIT.contains("box: pictureBox(el)"), "{AUDIT}");
+        assert!(
+            AUDIT.contains("style.boxSizing === 'border-box'"),
+            "{AUDIT}"
+        );
+    }
+
+    /// #399: a robots meta tag blocks indexing with a rule that is
+    /// `noindex` or `none`, not with one that holds the word
+    /// (`max-image-preview:none`).
+    #[test]
+    fn robots_rules_are_compared_whole() {
+        assert!(
+            AUDIT.contains(
+                ".split(',').some(rule => ['noindex', 'none'].includes(rule.trim().toLowerCase()))"
+            ),
+            "{AUDIT}"
+        );
     }
 
     /// ISSUE-55: links in a line of text are exempt from the target size
