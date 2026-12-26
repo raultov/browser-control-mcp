@@ -120,11 +120,26 @@ pub trait ChromeManager: Send + Sync {
     async fn idle_stoppable(&self) -> bool {
         false
     }
+    /// Whether nobody sees the browser: one this manager launched,
+    /// headless. A login it prompts for is then closed (#393). Defaults to
+    /// `false`.
+    async fn unseen(&self) -> bool {
+        false
+    }
     /// Sets or clears the seed profile report for the next launch.
     fn set_seed_profile(&mut self, _seed: Option<SeedReport>) {}
     /// Downcasting hook for tests (inspecting a `MockChromeManager`).
     #[cfg(test)]
     fn as_any(&self) -> &dyn std::any::Any;
+}
+
+/// What a [`MockChromeManager`] says of its browser.
+#[derive(Default)]
+struct MockBrowser {
+    /// Found running, not launched.
+    attached: bool,
+    /// Launched headless.
+    unseen: bool,
 }
 
 pub struct MockChromeManager {
@@ -133,7 +148,7 @@ pub struct MockChromeManager {
     proxy: Option<String>,
     running: bool,
     crashed: bool,
-    attached: bool,
+    browser: MockBrowser,
     seed_report: Option<SeedReport>,
     /// Where `browser_client` connects, when a test serves the browser-level
     /// endpoint too (a `MockDevTools`); none refuses it.
@@ -152,7 +167,7 @@ impl MockChromeManager {
             proxy: None,
             running: false,
             crashed: false,
-            attached: false,
+            browser: MockBrowser::default(),
             seed_report: None,
             browser_addr: None,
             stop_delay: std::time::Duration::ZERO,
@@ -164,6 +179,12 @@ impl MockChromeManager {
     #[cfg(test)]
     pub fn set_profile_dir(&mut self, profile: &str) {
         self.profile = Some(profile.into());
+    }
+
+    /// Makes the browser one launched headless, or not.
+    #[cfg(test)]
+    pub fn set_unseen(&mut self, unseen: bool) {
+        self.browser.unseen = unseen;
     }
 
     /// Makes `stop_instance` take `delay`.
@@ -188,7 +209,7 @@ impl MockChromeManager {
 
     #[cfg(test)]
     pub fn set_attached(&mut self, attached: bool) {
-        self.attached = attached;
+        self.browser.attached = attached;
     }
 
     #[cfg(test)]
@@ -221,6 +242,10 @@ impl ChromeManager for MockChromeManager {
 
     async fn profile_dir(&self) -> Option<std::path::PathBuf> {
         self.profile.clone()
+    }
+
+    async fn unseen(&self) -> bool {
+        self.browser.unseen
     }
 
     async fn client(&self) -> crate::handler::chrome_instance::ManagerResult<CdpClient> {
@@ -274,7 +299,7 @@ impl ChromeManager for MockChromeManager {
     }
 
     async fn is_attached(&self) -> bool {
-        self.running && self.attached
+        self.running && self.browser.attached
     }
 
     async fn crashed(&self) -> bool {
@@ -282,7 +307,7 @@ impl ChromeManager for MockChromeManager {
     }
 
     async fn idle_stoppable(&self) -> bool {
-        self.running && !self.attached && !self.crashed && self.seed_report.is_none()
+        self.running && !self.browser.attached && !self.crashed && self.seed_report.is_none()
     }
 
     fn set_seed_profile(&mut self, seed: Option<SeedReport>) {

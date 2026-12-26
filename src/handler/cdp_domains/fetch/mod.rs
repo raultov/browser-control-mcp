@@ -1,5 +1,6 @@
 pub mod enable_proxy_auth;
 pub mod mock_route;
+pub(crate) mod unseen_logins;
 
 use std::collections::HashMap;
 use std::sync::Arc;

@@ -160,6 +160,13 @@ impl crate::handler::chrome_instance::ChromeManager for CdpBrowserManager {
         }
     }
 
+    async fn unseen(&self) -> bool {
+        match self.browser.as_ref() {
+            Some(browser) if self.params.browser.headless => browser.is_managed().await,
+            _ => false,
+        }
+    }
+
     fn set_seed_profile(&mut self, seed: Option<SeedReport>) {
         if let Some(ref s) = seed {
             self.params.set_seed_profile(Some(s.dir.clone()));
@@ -555,6 +562,28 @@ mod tests {
         ] {
             assert!(!mgr.idle_stoppable().await, "{name}");
         }
+    }
+
+    /// #393: nobody sees a Chrome this manager launched headless; one with
+    /// a window, one it attached to and none are not that.
+    #[tokio::test]
+    async fn only_a_launched_headless_chrome_is_unseen() {
+        // Given managers of a headless Chrome, of one with a window and of
+        // one found running
+        let ensured = async |params: LaunchParams, attached: bool| {
+            let browser = FakeBrowser::new(9222);
+            let there = &browser.attached;
+            there.store(attached, std::sync::atomic::Ordering::SeqCst);
+            let mut mgr = CdpBrowserManager::new(params, Box::new(FakeLauncher::new(browser)));
+            let before = mgr.unseen().await;
+            mgr.ensure_instance().await.unwrap();
+            (before, mgr.unseen().await)
+        };
+        let window = LaunchParams::new("127.0.0.1".into(), 9222, Default::default());
+        // Then only the first is unseen, once launched
+        assert_eq!(ensured(params(9222), false).await, (false, true));
+        assert_eq!(ensured(window, false).await, (false, false));
+        assert_eq!(ensured(params(9222), true).await, (false, false));
     }
 
     #[tokio::test]

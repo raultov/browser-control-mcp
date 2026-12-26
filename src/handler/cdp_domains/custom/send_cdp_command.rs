@@ -1,5 +1,7 @@
 use crate::handler::arguments::{JsonObject, object_or_empty};
-use crate::handler::{McpHandler, is_local_address};
+use crate::handler::cdp_domains::cdp_target::CdpTarget;
+use crate::handler::{BrowserSession, McpHandler, is_local_address};
+use cdp_browser_lite::{CdpResult, WsResponse};
 use rust_mcp_sdk::{
     macros,
     schema::{CallToolError, CallToolRequestParams, CallToolResult},
@@ -91,7 +93,7 @@ impl SendCdpCommandTool {
             super::ensure_domain_listener(&target, &custom_state, domain).await;
         }
 
-        let response = target.send_raw_command(&tool.method, parsed_params).await;
+        let response = tool.send(&session, &target, parsed_params).await?;
         match response {
             Ok(res) => {
                 let mut text = crate::handler::reply_text(
@@ -108,6 +110,33 @@ impl SendCdpCommandTool {
                 tool.method, e
             ))),
         }
+    }
+}
+
+impl SendCdpCommandTool {
+    /// Sends the command. After `Fetch.enable` with `handleAuthRequests`
+    /// the agent answers the logins of the requests it pauses, which the
+    /// server leaves to it (#393) until it disables `Fetch`, or enables it
+    /// without.
+    async fn send(
+        &self,
+        session: &BrowserSession,
+        target: &CdpTarget,
+        params: serde_json::Value,
+    ) -> Result<CdpResult<WsResponse>, CallToolError> {
+        let state = session.custom_state(self.tab_id.clone())?;
+        let enables = self.method == "Fetch.enable";
+        let answers = enables && params["handleAuthRequests"] == true;
+        if answers {
+            let logins = session.take_logins().await;
+            state.lock().await.logins = logins;
+        }
+        let response = target.send_raw_command(&self.method, params).await;
+        let ends = self.method == "Fetch.disable" || (enables && !answers);
+        if ends || (answers && response.is_err()) {
+            state.lock().await.logins = None;
+        }
+        Ok(response)
     }
 }
 

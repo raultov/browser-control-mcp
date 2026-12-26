@@ -727,8 +727,10 @@ On Chrome every tab shares one browser-level connection, whose events every
 listener reads. Mocked routes and proxy authentication pause requests
 (`Fetch`) in sessions of their own over a second browser connection, opened
 on first use, so a burst of paused requests is not read behind every other
-event of the browser: 30 000 requests at once to a route all settle. A
-Chrome the server attaches to (`--port`) sees that second DevTools client.
+event of the browser: 30 000 requests at once to a route all settle. In a
+headless Chrome the server launched, every request goes through a third
+one, which closes the logins nobody would see. A Chrome the server attaches
+to (`--port`) sees that second DevTools client.
 Firefox allows one BiDi session, which its routes share with everything
 else.
 

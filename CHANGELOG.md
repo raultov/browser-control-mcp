@@ -46,6 +46,12 @@ from a copy of its code: entries describe the differences from that release.
   Firefox takes the port first (two servers launching at once): it launches
   again on another port, where every debugger tool failed with `Firefox's
   debugger does not know this tab` (#394).
+- In a headless Chrome the server launched, a login (401) that a page's own
+  request asks for, a `fetch`, an image, a script or a frame, is closed as it
+  comes, as on Firefox: the page gets the 401. Nobody sees that prompt, so the
+  request stayed pending for ever, and loading its URL meanwhile took 20 s.
+  Every request of such a Chrome now pauses for a moment on its way: 0.45 ms
+  each, one after another, and nothing measurable for 400 at once (#393).
 
 ## [1.19.2] - 2026-12-25
 

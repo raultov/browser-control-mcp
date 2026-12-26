@@ -317,6 +317,7 @@ ASKING = {
     "link": ("evaluate_js", {"expression": "const a = document.createElement('a'); a.href = '%s'; a.click(); 1"}),
     "frame": ("evaluate_js", {"expression": "const f = document.createElement('iframe'); f.src = '%s'; document.body.append(f); 1"}),
     "fetch": ("evaluate_js", {"expression": "fetch('%s').catch(() => 0); 1"}),
+    "image": ("evaluate_js", {"expression": "new Image().src = '%s'; 1"}),
 }
 # The most one of the loads after it may take, in ms.
 PROMPT_LIMIT = 3000
@@ -337,12 +338,19 @@ def after_prompt(server, site, way):
     in_time(server.call("navigate", {"url": site.url("/second.html")}), False)
 
 
-def fetch_ends(server, site):
-    """The page gets the 401."""
-    code = "await fetch('%s').then(got => got.status)" % site.url("/auth")
-    ended = body_of(server.call("evaluate_js", {"expression": code})).get("value")
-    if ended != 401:
-        raise RuntimeError("the fetch ended as %r" % ended)
+def ends(code, wanted):
+    """What a page asks its site for ends, as `wanted`, when it gets the 401."""
+    def check(server, site):
+        within = "Promise.race([%s, new Promise(late => setTimeout(() => late('pending'), 3000))])"
+        ended = body_of(server.call("evaluate_js", {"expression": within % (code % site.url("/auth"))})).get("value")
+        if ended != wanted:
+            raise RuntimeError("it ended as %r" % ended)
+    return check
+
+
+# An element of the page that asks for the URL, and the event it ends with.
+ELEMENT = ("new Promise(end => { const el = document.createElement('%s'); el.onload = () => end('load');"
+           " el.onerror = () => end('error'); el.src = '%%s'; document.body.append(el); })")
 
 
 def url_logs_in(server, site):
@@ -350,9 +358,9 @@ def url_logs_in(server, site):
 
 
 def agent_logs_in(server, site):
-    """A challenge an intercept of the agent's holds is the agent's (BiDi)."""
+    """A challenge an intercept of the agent's holds is the agent's."""
     if server.browser == "chrome":
-        return
+        return agent_logs_in_on_chrome(server, site)
     bidi = lambda method, **params: server.call("send_bidi_command", {"method": method, "params": params})
     bidi("session.subscribe", events=["network.authRequired"])
     bidi("network.addIntercept", phases=["authRequired"])
@@ -370,6 +378,47 @@ def agent_logs_in(server, site):
         raise RuntimeError("the fetch got %r; the answer: %s" % (got, answer.short(120)))
 
 
+def agent_logs_in_on_chrome(server, site):
+    """Chrome asks one session alone (#393): the agent's while its `Fetch`
+    handles logins, also after a navigation, and the server's once it ends."""
+    def cdp(method, **params):
+        reply = server.call("send_cdp_command", {"method": method, "params": params})
+        if reply.is_error:
+            raise RuntimeError(reply.short(160))
+
+    def request_of(event):
+        for _ in range(20):
+            events = json.loads(server.call("get_custom_events", {"clear": True}).text)
+            for got in events if isinstance(events, list) else events["events"]:
+                if got["method"] == event:
+                    return got["params"]["requestId"]
+            time.sleep(0.1)
+        raise RuntimeError("no " + event)
+
+    server.call("navigate", {"url": site.url("/second.html")})
+    cdp("Fetch.enable", patterns=[{"urlPattern": "*/auth*"}], handleAuthRequests=True)
+    server.call("navigate", {"url": site.url("/basic.html")})
+    server.call("evaluate_js", {"expression": "fetch('%s').then(got => { window.got = got.status }); 1" % site.url("/auth")})
+    cdp("Fetch.continueRequest", requestId=request_of("Fetch.requestPaused"))
+    login = {"response": "ProvideCredentials", "username": "user", "password": "pass"}
+    cdp("Fetch.continueWithAuth", requestId=request_of("Fetch.authRequired"), authChallengeResponse=login)
+    time.sleep(0.5)
+    got = body_of(server.call("evaluate_js", {"expression": "window.got"})).get("value")
+    if got != 200:
+        raise RuntimeError("the fetch got %r" % got)
+    cdp("Fetch.disable")
+
+
+def agent_leaves(server, site):
+    """Once the agent's `Fetch` ends, nobody sees the logins again."""
+    if server.browser == "chrome":
+        for method, params in (("Fetch.enable", {"handleAuthRequests": True}), ("Fetch.disable", {})):
+            server.call("send_cdp_command", {"method": method, "params": params})
+        time.sleep(0.5)
+        server.call("navigate", {"url": site.url("/basic.html")})
+    FETCH_ENDS(server, site)
+
+
 def proxied_page_asks(server, site):
     """A site's own login, while enable_proxy_auth answers the proxy's."""
     server.call("enable_proxy_auth", {"username": "user", "password": "secret", "prewarm_url": "about:blank"})
@@ -379,12 +428,12 @@ def proxied_page_asks(server, site):
     in_time(server.call("open_tab", {"url": HTTP}), False)
 
 
+FETCH_ENDS = ends("fetch('%s').then(got => got.status)", 401)
 PROMPT = {"after-" + way: lambda server, site, way=way: after_prompt(server, site, way) for way in ASKING}
-PROMPT.update({"fetch-ends": fetch_ends, "url-credentials": url_logs_in, "agent-intercept": agent_logs_in,
+PROMPT.update({"fetch-ends": FETCH_ENDS, "image-ends": ends(ELEMENT % "img", "error"),
+               "script-ends": ends(ELEMENT % "script", "error"), "frame-ends": ends(ELEMENT % "iframe", "load"),
+               "url-credentials": url_logs_in, "agent-intercept": agent_logs_in, "agent-leaves": agent_leaves,
                "proxied-page": proxied_page_asks})
-# Chrome keeps the prompt of a page's own request to its site, seen or not
-# (docs/BEHAVIOUR.md, `navigate`).
-NOT_ON_CHROME = ["after-fetch", "fetch-ends"]
 
 
 def without_a_person(options, site, port, way):
@@ -436,8 +485,7 @@ def main():
     port = proxy.server_address[1]
     alone = {"proxy/" + way: lambda way=way: behind_proxy(command, port, way) for way in PROXY}
     if not args.visible:
-        alone.update({"prompt/" + way: lambda way=way: without_a_person(args, site, port, way) for way in PROMPT
-                      if args.browser == "firefox" or way not in NOT_ON_CHROME})
+        alone.update({"prompt/" + way: lambda way=way: without_a_person(args, site, port, way) for way in PROMPT})
     for way, cell in alone.items():
         if args.only and args.only != way:
             continue

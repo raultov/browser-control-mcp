@@ -1259,6 +1259,9 @@ pub(crate) struct CustomState {
     pub events: std::collections::VecDeque<CustomEvent>,
     pub active_domains: std::collections::HashSet<String>,
     pub handles: cdp_domains::event_pump::ListenerHandles,
+    /// On Chrome, held while the agent's own `Fetch` answers the logins of
+    /// the tab's requests (#393).
+    pub logins: Option<cdp_domains::fetch::unseen_logins::Aside>,
 }
 
 pub(crate) const MIN_SUPPORTED_CHROME_MAJOR: u32 = 120;
@@ -1625,6 +1628,9 @@ pub(crate) struct BrowserSession {
     /// The browser connection the tabs' `Fetch` sessions run over, made on
     /// first use (see [`Self::fetch_client`]).
     fetch_connection: Arc<Mutex<Option<cdp_browser_lite::BrowserClient>>>,
+    /// Closes the logins a headless Chrome of the server's asks nobody for
+    /// (#393).
+    unseen_logins: Mutex<Option<cdp_domains::fetch::unseen_logins::UnseenLogins>>,
     /// The instance's mouse and keyboard, held by one input action at a
     /// time (see `registry::input_turn`, #254).
     pub(crate) input: Arc<Mutex<()>>,
@@ -1711,6 +1717,7 @@ impl BrowserSession {
             frames,
             downloads: Default::default(),
             fetch_connection: Default::default(),
+            unseen_logins: Default::default(),
             input: Default::default(),
         }
     }
@@ -1729,6 +1736,7 @@ impl BrowserSession {
     pub(crate) async fn reset_connection_state(&self) {
         *self.client.lock().await = None;
         *self.fetch_connection.lock().await = None;
+        *self.unseen_logins.lock().await = None;
         *self.session_listeners.lock().await = cdp_domains::event_pump::ListenerHandles::default();
         *self.fallback_listeners.lock().await = cdp_domains::event_pump::ListenerHandles::default();
         *self.browser_version.lock().await = None;
@@ -1856,6 +1864,34 @@ impl BrowserSession {
         );
         self.first_tab_pending
             .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.close_unseen_logins().await;
+    }
+
+    /// Has the logins nobody would see closed from now on, over a browser
+    /// connection of their own: every request of the browser is an event
+    /// there.
+    async fn close_unseen_logins(&self) {
+        let own = {
+            let manager = self.chrome_manager.lock().await;
+            match manager.unseen().await {
+                true => manager.own_browser_client().await.ok(),
+                false => None,
+            }
+        };
+        if let Some(own) = own {
+            use cdp_domains::fetch::unseen_logins::UnseenLogins;
+            let logins = UnseenLogins::close(own, self.tabs.clone()).await;
+            *self.unseen_logins.lock().await = Some(logins);
+        }
+    }
+
+    /// Leaves the logins to the caller while the guard lives; `None` when
+    /// none are closed.
+    pub(crate) async fn take_logins(&self) -> Option<cdp_domains::fetch::unseen_logins::Aside> {
+        match self.unseen_logins.lock().await.as_ref() {
+            Some(logins) => Some(logins.stand_aside().await),
+            None => None,
+        }
     }
 
     /// `WebMCP.enable` when the flag is on; records the resulting availability.

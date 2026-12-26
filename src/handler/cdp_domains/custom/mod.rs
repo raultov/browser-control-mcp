@@ -92,6 +92,7 @@ pub(crate) async fn clear_custom_listeners(state: &Arc<Mutex<CustomState>>) {
     let mut st = state.lock().await;
     st.handles = ListenerHandles::default();
     st.active_domains.clear();
+    st.logins = None;
 }
 
 #[cfg(test)]

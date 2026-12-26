@@ -104,6 +104,8 @@ impl EnableProxyAuthTool {
         // each time: enabling again replaces the handler there.
         let fetch = super::mock_route::session_fetch(&session, &routes, &target).await;
         let resource_type = tool.resource_type.as_deref().unwrap_or("Document");
+        // Chrome asks one session alone for a login: this one, until it ends.
+        let logins = session.take_logins().await;
         // Subscribed before Fetch.enable: a request paused in between would
         // otherwise wait for nobody.
         let fetch_events = fetch.on_domain("Fetch");
@@ -111,7 +113,10 @@ impl EnableProxyAuthTool {
 
         let mut tasks = ListenerHandles::default();
         let answers = answer_challenges(fetch.clone(), fetch_events, credentials);
-        tasks.push(tokio::spawn(answers));
+        tasks.push(tokio::spawn(async move {
+            answers.await;
+            drop(logins);
+        }));
         tasks.push(tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(500)).await;
             prewarm(&target, &prewarm_url).await;
