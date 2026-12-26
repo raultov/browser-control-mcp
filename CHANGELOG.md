@@ -26,6 +26,10 @@ from a copy of its code: entries describe the differences from that release.
 - `audit_page` no longer says a robots meta tag with `max-image-preview:none`
   keeps the page out of search results: only the rules `noindex` and `none` do
   (#399).
+- `profile_page_performance` counts a long task once when the trace has it as
+  one event inside another, such as a timer that runs an inline script: it
+  gave 501 ms of `total_blocking_time_ms` for a task of 301 ms, and listed it
+  twice (#403).
 
 ## [1.19.2] - 2026-12-25
 

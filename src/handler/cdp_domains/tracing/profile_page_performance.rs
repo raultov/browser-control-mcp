@@ -168,16 +168,14 @@ impl ProfilePagePerformanceTool {
         // loaded then, and its marks are not read.
         let navigation = crate::handler::lighthouse::trace::navigation_start(&events, frame);
         let base_ts = navigation.unwrap_or_else(|| trace_start(&events));
-        let mut long_tasks = Vec::new();
-        for ev in &events {
-            if navigation.is_some() && ev["args"]["frame"] == frame {
+        let of_page = |ev: &&serde_json::Value| ev["args"]["frame"] == frame;
+        if navigation.is_some() {
+            for ev in events.iter().filter(of_page) {
                 apply_mark(&mut summary, ev, base_ts);
             }
-            if let Some(task) = long_task(ev, base_ts) {
-                summary.total_blocking_time_ms += task.duration_ms - 50.0;
-                long_tasks.push(task);
-            }
         }
+        let mut long_tasks = long_tasks(&events, base_ts);
+        summary.total_blocking_time_ms = long_tasks.iter().map(|t| t.duration_ms - 50.0).sum();
         // Sort long tasks by duration descending and keep the top 5 (as described)
         long_tasks.sort_by(|a, b| {
             b.duration_ms
@@ -543,6 +541,31 @@ fn long_task(ev: &serde_json::Value, base_ts: f64) -> Option<LongTask> {
     })
 }
 
+/// The [`long_task`]s of a trace, each once: an event inside another of
+/// its thread is a part of that task (#403: a timer's callback that ran an
+/// inline script counted twice).
+fn long_tasks(events: &[serde_json::Value], base_ts: f64) -> Vec<LongTask> {
+    let mut found: Vec<_> = events
+        .iter()
+        .filter_map(|ev| Some(((&ev["pid"], &ev["tid"]), long_task(ev, base_ts)?)))
+        .collect();
+    // The outer of two that start together comes first.
+    found.sort_by(|(_, a), (_, b)| {
+        let started = a.start_time_ms.total_cmp(&b.start_time_ms);
+        started.then(b.duration_ms.total_cmp(&a.duration_ms))
+    });
+    let mut tasks: Vec<(_, LongTask)> = Vec::new();
+    for (thread, task) in found {
+        let before = tasks.iter().rev().find(|(of, _)| *of == thread);
+        let nested = before
+            .is_some_and(|(_, outer)| task.start_time_ms < outer.start_time_ms + outer.duration_ms);
+        if !nested {
+            tasks.push((thread, task));
+        }
+    }
+    tasks.into_iter().map(|(_, task)| task).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -640,6 +663,32 @@ mod tests {
         assert_eq!(summary.top_long_tasks.len(), 2);
         assert_eq!(summary.top_long_tasks[0].duration_ms, 200.0);
         assert_eq!(summary.top_long_tasks[1].duration_ms, 100.0);
+    }
+
+    /// #403: a long event inside another of its thread is that task's: it
+    /// adds no blocking time and is not listed; one of another thread at
+    /// the same time is a task of its own.
+    #[test]
+    fn a_nested_long_event_is_one_task() {
+        // Given a callback of 301 ms that runs an inline script for 300, a
+        // task after it, and one of another process meanwhile
+        let event = |name: &str, pid: u32, ts: u32, dur: u32| json!({"name": name, "ph": "X", "pid": pid, "tid": 1, "ts": ts, "dur": dur});
+        let trace = json!([
+            event("EvaluateScript", 7, 101_000, 299_500),
+            event("FunctionCall", 7, 100_000, 301_000),
+            event("FunctionCall", 7, 401_000, 80_000),
+            event("FunctionCall", 8, 150_000, 100_000),
+        ]);
+        // When the trace is read
+        let summary = ProfilePagePerformanceTool::analyze_trace(&trace.to_string(), 3000, "F");
+        // Then each task counts once
+        assert_eq!(summary.total_blocking_time_ms, 251.0 + 30.0 + 50.0);
+        let listed: Vec<f64> = summary
+            .top_long_tasks
+            .iter()
+            .map(|t| t.duration_ms)
+            .collect();
+        assert_eq!(listed, [301.0, 100.0, 80.0]);
     }
 
     /// The main frame of the traces of `cdp/profile-trace-iframe-*.json`.
