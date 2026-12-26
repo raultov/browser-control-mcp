@@ -10,6 +10,11 @@ from a copy of its code: entries describe the differences from that release.
 
 ## [Unreleased]
 
+### Changed
+
+- The homepage of the crate and of the npm package is the new website,
+  <https://browsercontrol.dev>, and the README links to it.
+
 ## [1.19.2] - 2026-12-25
 
 One fix, for who runs several servers on one machine: each drives its own

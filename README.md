@@ -23,6 +23,8 @@ chrome-devtools-mcp with runtime JavaScript debugging on both browsers.
 > [issues](https://github.com/raultov/browser-control-mcp/issues), as
 > [Reporting issues](#reporting-issues) says.
 
+🌐 Website: [browsercontrol.dev](https://browsercontrol.dev), with a debugging session to step through and the install commands for each system.
+
 💬 Questions, ideas or feedback: join us on [Discord](https://discord.gg/JDfcmD73A), where every release is announced in #announcements.
 
 ## Comparison with Playwright MCP, chrome-devtools-mcp and Selenium MCP
