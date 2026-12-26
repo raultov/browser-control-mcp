@@ -667,7 +667,7 @@ refused: tab ids are never reused).
 | `--headless` | off | headless Chrome (also the default of `open_instance`'s `headless`) | headless Firefox (same) |
 | `--window-size <W>x<H>` | `1920x1080` | window of launched Chrome (`--window-size`) | window of launched Firefox (`--width`/`--height`) |
 | `--host <HOST>` | `127.0.0.1` | debugging host | debugging host |
-| `--port <PORT>` | none (launch) | without it the default instance launches a Chrome of its own on a free port (`list_instances` shows it); with it, it attaches to the Chrome already running on that port, or launches one there (a remote `--host`, or `--user-profile`, attach on 9222 when no port is given) | ignored (use `--firefox-port`) |
+| `--port <PORT>` | none (launch) | without it the default instance launches a Chrome of its own on a free port (`list_instances` shows it); with it, it attaches to the Chrome already running on that port, or launches one there, and fails when another program has it (a remote `--host`, or `--user-profile`, attach on 9222 when no port is given) | ignored (use `--firefox-port`) |
 | `--max-instances <N>` | `8` | instance cap, the default instance included (its slot is held before its first use) | shared with Chrome |
 | `--idle-timeout <MINUTES>` | `0` (never) | closes the browsers the server launched headless, on a fresh profile, once no tool call came for that long: minutes (`30`), or `90s`, `30m`, `2h`, at most 30 days (see [Idle timeout](#idle-timeout)) | same |
 | `--enable-automation` | off | shows the automation infobar | ignored; `list_instances` shows a warning |

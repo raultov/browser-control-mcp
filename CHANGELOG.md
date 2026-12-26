@@ -52,6 +52,9 @@ from a copy of its code: entries describe the differences from that release.
   request stayed pending for ever, and loading its URL meanwhile took 20 s.
   Every request of such a Chrome now pauses for a moment on its way: 0.45 ms
   each, one after another, and nothing measurable for 400 at once (#393).
+- `--port` with a port another program has, not a Chrome, fails saying so: the
+  server launched Chrome on another port without a word, where whoever
+  expected it on that one never found it (#397).
 
 ## [1.19.2] - 2026-12-25
 

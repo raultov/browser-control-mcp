@@ -18,6 +18,10 @@ pub(crate) struct CdpBrowserManager {
 /// [`ChromeManager::own_browser_client`]: crate::handler::chrome_instance::ChromeManager::own_browser_client
 const OWN_CONNECTION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// How long a program on the port the operator named may take to accept a
+/// connection.
+const PORT_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
+
 impl CdpBrowserManager {
     pub(crate) fn new(params: LaunchParams, launcher: Box<dyn BrowserLauncher>) -> Self {
         let resolved_port = params.configured_port();
@@ -43,6 +47,18 @@ impl crate::handler::chrome_instance::ChromeManager for CdpBrowserManager {
             return Err(crate::handler::chrome_instance::manager_error!(
                 "{}",
                 crate::handler::BROWSER_GONE
+            ));
+        }
+        if let Some(port) = self.params.asked_port()
+            && self
+                .launcher
+                .held_by_another(self.params.host(), port)
+                .await
+        {
+            // Launched on another port instead, whoever looks for the
+            // browser on this one never finds it (#397).
+            return Err(crate::handler::chrome_instance::manager_error!(
+                "port {port}, which the server was started with (--port), is in use by a program that is not a Chrome with remote debugging: stop that program, or start the server with another --port (or none: Chrome then picks a free one)"
             ));
         }
         let plan: LaunchPlan = self.params.plan();
@@ -209,6 +225,11 @@ pub(crate) trait BrowserLauncher: Send + Sync {
         &self,
         config: BrowserConfig,
     ) -> crate::handler::chrome_instance::ManagerResult<Box<dyn ManagedBrowser>>;
+    /// Whether a program that is not a Chrome to attach to listens on
+    /// `port`, where one would be launched. Defaults to `false`.
+    async fn held_by_another(&self, _host: &str, _port: u16) -> bool {
+        false
+    }
     #[cfg(test)]
     fn as_any(&self) -> &dyn std::any::Any;
 }
@@ -288,6 +309,11 @@ impl BrowserLauncher for RealLauncher {
             id,
             pool: self.pool.clone(),
         }))
+    }
+
+    async fn held_by_another(&self, host: &str, port: u16) -> bool {
+        use cdp_browser_lite::probe::{is_chrome_cdp, is_port_open};
+        is_port_open(host, port, PORT_TIMEOUT).await && !is_chrome_cdp(host, port).await
     }
 
     #[cfg(test)]
@@ -562,6 +588,33 @@ mod tests {
         ] {
             assert!(!mgr.idle_stoppable().await, "{name}");
         }
+    }
+
+    /// #397: a `--port` another program has fails, naming it: Chrome was
+    /// launched on another port, and nobody was told.
+    #[tokio::test]
+    async fn a_port_another_program_has_is_refused() {
+        // Given a program that is not a Chrome on a port
+        let holder = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = holder.local_addr().unwrap().port();
+        tokio::spawn(async move { while holder.accept().await.is_ok() {} });
+        // When the server was started with that port, Then it says so
+        let pool = std::sync::Arc::new(cdp_browser_lite::BrowserPool::new());
+        let mut mgr = CdpBrowserManager::new(params(port), Box::new(RealLauncher { pool }));
+        let refused = mgr.ensure_instance().await.unwrap_err().to_string();
+        assert!(refused.contains(&format!("port {port}")), "{refused}");
+        assert!(refused.contains("another --port"), "{refused}");
+        // And only a port the operator named on this host is looked at
+        let user = crate::cli::BrowserFlags {
+            user_profile: true,
+            ..Default::default()
+        };
+        let asked = |host: &str, port: Option<u16>, flags| {
+            LaunchParams::new(host.into(), port, flags).asked_port()
+        };
+        assert_eq!(asked("localhost", Some(port), user), Some(port));
+        assert_eq!(asked("127.0.0.1", None, user), None);
+        assert_eq!(asked("10.0.0.5", Some(port), user), None);
     }
 
     /// #393: nobody sees a Chrome this manager launched headless; one with

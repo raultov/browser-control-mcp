@@ -142,6 +142,14 @@ impl LaunchParams {
             || (self.port.is_none() && is_local_host(&self.host) && !self.browser.user_profile)
     }
 
+    /// The local port `--port` names, where a Chrome is attached to or
+    /// launched; `None` when the operator named none, or it is another
+    /// host's.
+    pub(crate) fn asked_port(&self) -> Option<u16> {
+        let local = !self.launches_own() && is_local_host(&self.host);
+        self.port.filter(|_| local)
+    }
+
     pub(crate) fn plan(&self) -> LaunchPlan {
         let mode = if self.launches_own() {
             LaunchMode::LaunchNew
