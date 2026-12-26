@@ -456,20 +456,26 @@ pub const ANIMATIONS_DONE: &str = "(async () => { \
     if (running.length) await Promise.race([Promise.allSettled(running.map(a => a.finished)), new Promise(resolve => setTimeout(resolve, 1000))]); \
     return running.length; })()";
 
-/// Arms the page for a drag on Firefox: the next `dragstart` is cancelled
-/// before the page sees it and its element remembered. Firefox's WebDriver
-/// input starts a native HTML5 drag but never drops it, leaving the page
-/// (and later drags) stuck mid-drag; [`html5_drag`] replays it by script.
-/// Libraries such as SortableJS make an element draggable only when it is
-/// pressed, so this cannot be decided before the press.
-pub const DRAG_ARM: &str = "(() => { const key = Symbol.for('browser-control-mcp.drag'); \
-    const state = { source: null }; \
-    const stop = e => { if (state.source) return; state.source = e.composedPath()[0] || e.target; e.preventDefault(); e.stopImmediatePropagation(); }; \
-    window.addEventListener('dragstart', stop, true); \
-    state.disarm = () => window.removeEventListener('dragstart', stop, true); \
-    window[key] = state; return true; })()";
+/// Arms the document of `from` for a drag on Firefox: its next `dragstart`
+/// is cancelled before the page sees it and its element remembered.
+/// Firefox's WebDriver input starts a native HTML5 drag but never drops it,
+/// leaving the page (and later drags) stuck mid-drag; [`html5_drag`]
+/// replays it by script. Libraries such as SortableJS make an element
+/// draggable only when it is pressed, so this cannot be decided before the
+/// press. An iframe's window gets its own events, not the page's (#400).
+pub fn drag_arm(from: &str) -> String {
+    format!(
+        "(() => {{ {RESOLVE} const el = resolve({}), win = el ? el.ownerDocument.defaultView : window; \
+         const key = Symbol.for('browser-control-mcp.drag'), state = {{ source: null }}; \
+         const stop = e => {{ if (state.source) return; state.source = e.composedPath()[0] || e.target; e.preventDefault(); e.stopImmediatePropagation(); }}; \
+         win.addEventListener('dragstart', stop, true); \
+         state.disarm = () => win.removeEventListener('dragstart', stop, true); \
+         window[key] = state; return true; }})()",
+        string_literal(from)
+    )
+}
 
-/// Disarms [`DRAG_ARM`] and, when it caught a `dragstart`, replays the
+/// Disarms [`drag_arm`] and, when it caught a `dragstart`, replays the
 /// HTML5 drag by script along `path` (top-window viewport points, the last
 /// one the drop point): `dragstart` on the element, `dragenter`/`dragleave`
 /// and `dragover` on the element under each point (a pause before each, as
@@ -477,24 +483,33 @@ pub const DRAG_ARM: &str = "(() => { const key = Symbol.for('browser-control-mcp
 /// instead: a drag on a tab in the background took 10 s, #298), then
 /// `drop` where the last `dragover` was
 /// cancelled (else `dragleave`) and `dragend`, sharing one `DataTransfer`.
-/// Returns `{status: 'pointer'}` when no drag started (the mouse goes on),
-/// else `{status: 'simulated', dropped}`.
+/// All of it happens in the document of the element, a same-origin iframe's
+/// too, whose viewport the points are taken to, and through its open shadow
+/// roots (#400). Returns `{status: 'pointer'}` when no drag started (the
+/// mouse goes on), `{status: 'refused'}` when the page cancelled its
+/// `dragstart`, which starts none either (#401), else
+/// `{status: 'simulated', dropped}`.
 pub fn html5_drag(path: &[(f64, f64)], pause_ms: u128) -> String {
     let points: Vec<[f64; 2]> = path.iter().map(|&(x, y)| [x, y]).collect();
     let path = serde_json::to_string(&points).unwrap_or_else(|_| "[]".to_string());
     format!(
-        "(async () => {{ const key = Symbol.for('browser-control-mcp.drag'), state = window[key] || {{}}; \
+        "(async () => {{ {COMPOSED} const key = Symbol.for('browser-control-mcp.drag'), state = window[key] || {{}}; \
          if (state.disarm) state.disarm(); delete window[key]; \
-         const source = state.source, path = {path}; \
+         const source = state.source; let path = {path}; \
          if (!source || !path.length) return {{ status: 'pointer' }}; \
-         const data = new DataTransfer(), wait = () => new Promise(resolve => {{ if (!document.hidden) return setTimeout(resolve, {pause_ms}); \
+         const doc = source.ownerDocument, win = doc.defaultView; \
+         for (let w = win; w.frameElement; w = w.frameElement.ownerDocument.defaultView) {{ \
+             const frame = w.frameElement, r = frame.getBoundingClientRect(); \
+             path = path.map(([x, y]) => [x - r.left - frame.clientLeft, y - r.top - frame.clientTop]); \
+         }} \
+         const data = new win.DataTransfer(), wait = () => new Promise(resolve => {{ if (!document.hidden) return setTimeout(resolve, {pause_ms}); \
              const channel = new MessageChannel(); channel.port1.onmessage = () => resolve(); channel.port2.postMessage(0); }}); \
-         const fire = (node, type, [x, y]) => node.dispatchEvent(new DragEvent(type, {{ bubbles: true, cancelable: true, composed: true, dataTransfer: data, clientX: x, clientY: y }})); \
-         fire(source, 'dragstart', path[0]); \
+         const fire = (node, type, [x, y]) => node.dispatchEvent(new win.DragEvent(type, {{ bubbles: true, cancelable: true, composed: true, dataTransfer: data, clientX: x, clientY: y }})); \
+         if (!fire(source, 'dragstart', path[0])) return {{ status: 'refused' }}; \
          let over = null, dropped = false; \
          for (const point of path) {{ \
              await wait(); \
-             const node = document.elementFromPoint(point[0], point[1]) || document.body; \
+             const node = deepestAt(doc, point[0], point[1]) || doc.body; \
              if (node !== over) {{ if (over) fire(over, 'dragleave', point); fire(node, 'dragenter', point); over = node; }} \
              dropped = !fire(node, 'dragover', point); \
          }} \
@@ -1456,7 +1471,11 @@ mod tests {
         let point = drop_point("#to");
         assert!(!point.contains("scrollIntoView"), "{point}");
         assert!(point.contains("return { status: 'outside' }"), "{point}");
-        assert!(DRAG_ARM.contains("e.preventDefault(); e.stopImmediatePropagation();"));
+        let arm = drag_arm("#fr >>> #card");
+        assert!(
+            arm.contains("e.preventDefault(); e.stopImmediatePropagation();"),
+            "{arm}"
+        );
         let html5 = html5_drag(&[(1.0, 2.0), (3.0, 4.0)], 40);
         assert!(html5.contains("path = [[1.0,2.0],[3.0,4.0]]"), "{html5}");
         assert!(
@@ -1464,6 +1483,22 @@ mod tests {
             "{html5}"
         );
         assert!(html5.contains("setTimeout(resolve, 40)"), "{html5}");
+        // #400: in the document of the element dragged, its frame's too,
+        // and through its open shadow roots
+        assert!(
+            arm.contains("win = el ? el.ownerDocument.defaultView : window"),
+            "{arm}"
+        );
+        assert!(
+            html5.contains("deepestAt(doc, point[0], point[1])"),
+            "{html5}"
+        );
+        // #401: the page's cancelled dragstart ends the drag
+        assert!(
+            html5
+                .contains("if (!fire(source, 'dragstart', path[0])) return { status: 'refused' };"),
+            "{html5}"
+        );
     }
 
     /// ISSUE-33: the box of an element to capture is scrolled into view,

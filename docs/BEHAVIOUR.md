@@ -438,6 +438,16 @@ Chrome 158 `Shift+a` typed `a`, and 32 of the 95 characters had no `code`).
 The deprecated `keyCode` is each browser's own: 189, 187 and 186 for `-`, `=`
 and `;` on Chrome, 173, 61 and 59 on Firefox.
 
+An HTML5 `drag` on Firefox is replayed by script in the document of the
+element dragged, a same-origin iframe's too, and through its open shadow
+roots, with that window's own event classes and coordinates (#400: in an
+iframe the page got its `dragstart` alone, in a shadow root no `dragover`).
+When the page cancels the `dragstart` there is no drag, as on Chrome: the
+mouse goes on to the target with the button held and is released there, and
+the reply says the page cancelled it (#401: it was dropped, and the reply
+said the target took it). After a replayed drag the button is released over
+the target, a `mouseup` Chrome's page does not see.
+
 ## The checks of make e2e
 
 Four run at once (`E2E_JOBS=<n>` sets how many), except those that measure
@@ -732,7 +742,11 @@ viewport, wherever the frame is (with a border and padding, in a shadow
 root, a nested one or slotted, scaled or rotated, under a scaled ancestor,
 scrolled, inside a same-origin frame or one of another origin, under a
 layer without pointer events), and the top document for a point on its
-border, and `key_matrix.py`: each character of a US keyboard, pressed
+border, and `drag_matrix.py`: an HTML5 drag in each place of the tree (the
+document, a shadow root, a nested one, slotted, an iframe, a nested one, a
+shadow root in one), which the target takes, does not take, or the page
+cancels, must give the page the same events, data and drop point (21 cells,
+#400, #401; 1.19.2 failed 17 on Firefox), and `key_matrix.py`: each character of a US keyboard, pressed
 alone, with Shift and with Control and Shift, must give the page the `key`
 and the `code` of the keyboard, and the field the character typed or, for
 the shortcut, none (95 characters; 1.19.2 failed 68 on Chrome, #402), and `headers.py`:

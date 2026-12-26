@@ -781,13 +781,41 @@ pub(crate) async fn fill_input(params: CallToolRequestParams, handler: &McpHandl
     .await
 }
 
+/// How an HTML5 drag replayed by script on Firefox ended.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Replayed {
+    /// The target took the drop.
+    Dropped,
+    /// The target's `dragover` handler did not accept it.
+    NotAccepted,
+    /// The page cancelled the `dragstart`: there was no drag.
+    Refused,
+}
+
+impl Replayed {
+    /// The ending the replay (`util::js::html5_drag`) answered; `None` when
+    /// there was no HTML5 drag to replay.
+    fn of(answer: &Value) -> Option<Self> {
+        match answer["status"].as_str()? {
+            "refused" => Some(Self::Refused),
+            "simulated" if answer["dropped"] == true => Some(Self::Dropped),
+            "simulated" => Some(Self::NotAccepted),
+            _ => None,
+        }
+    }
+}
+
 /// What `drag` says on Firefox when it replayed an HTML5 drag by script,
-/// and whether the target took the drop.
-fn replayed_note(dropped: bool) -> String {
-    let outcome = if dropped {
-        "the target accepted the drop"
-    } else {
-        "the target did not accept the drop (its dragover handler did not call preventDefault)"
+/// and how it ended.
+fn replayed_note(replayed: Replayed) -> String {
+    let outcome = match replayed {
+        Replayed::Dropped => "the target accepted the drop",
+        Replayed::NotAccepted => {
+            "the target did not accept the drop (its dragover handler did not call preventDefault)"
+        }
+        Replayed::Refused => {
+            return "nothing was dropped: the page cancelled the drag (a dragstart handler called preventDefault), and the mouse moved to the target and was released there.".into();
+        }
     };
     format!(
         "Firefox's WebDriver input cannot drop an HTML5 drag, so dragstart, dragenter, dragover, drop and dragend were dispatched by script along the path; {outcome}."
@@ -1001,7 +1029,7 @@ impl OnTab<'_> {
 
     /// Drags `args.from` onto `args.to` (`drag`) with pointer actions. A
     /// native HTML5 drag the press starts is cancelled and replayed by
-    /// script along the rest of the path (`util::js::DRAG_ARM`): Firefox's
+    /// script along the rest of the path (`util::js::drag_arm`): Firefox's
     /// WebDriver input never drops it and leaves the page mid-drag.
     pub(crate) async fn drag(&self, args: &DragTool) -> ToolResult {
         let documents = args.documents_check();
@@ -1015,9 +1043,9 @@ impl OnTab<'_> {
         let measuring = page::run_snippet(self.tab, &drop);
         let end =
             args.drop_point(&unless_paused(self.session, self.id, "drag", measuring).await?)?;
-        let dragging = self.drag_between(start, end);
-        let (dropped, blocked) = unless_paused(self.session, self.id, "drag", dragging).await?;
-        let note = dropped.map(replayed_note);
+        let dragging = self.drag_between(&args.from, start, end);
+        let (replayed, blocked) = unless_paused(self.session, self.id, "drag", dragging).await?;
+        let note = replayed.map(replayed_note);
         let note = note.as_deref();
         dragged_reply(
             args,
@@ -1030,40 +1058,40 @@ impl OnTab<'_> {
         )
     }
 
-    /// Presses at `start` and drags to `end` ([`Self::drag`]): whether a
-    /// replayed HTML5 drag was dropped (`None`: not replayed), and what
+    /// Presses on `from` at `start` and drags to `end` ([`Self::drag`]):
+    /// how a replayed HTML5 drag ended (`None`: not replayed), and what
     /// blocked the page meanwhile (a dialog a drag handler opened), if
     /// anything. A replay a dialog blocked runs to its end, the drop
     /// included, once the dialog closes; the button is released then.
     async fn drag_between(
         &self,
+        from: &str,
         start: (f64, f64),
         end: (f64, f64),
-    ) -> Result<(Option<bool>, Option<DragBlocked>), BackendError> {
+    ) -> Result<(Option<Replayed>, Option<DragBlocked>), BackendError> {
         let path = drag_path(start, end);
         let (first, rest) = path.split_at(1);
-        page::run_snippet(self.tab, crate::util::js::DRAG_ARM).await?;
+        page::run_snippet(self.tab, &crate::util::js::drag_arm(from)).await?;
         if let Some(blocked) = page::drag_press(self.tab, start, first).await? {
             return Ok((None, Some(DragBlocked::Stopped(start, blocked))));
         }
         let replay = crate::util::js::html5_drag(rest, DRAG_STEP_PAUSE.as_millis());
-        let replayed = match page::run_snippet_unless_blocked(self.tab, &replay).await? {
-            Ok(replayed) => replayed,
+        let answer = match page::run_snippet_unless_blocked(self.tab, &replay).await? {
+            Ok(answer) => answer,
             Err(blocked) => {
                 page::release_later(self.tab);
                 return Ok((None, Some(DragBlocked::Dropped(blocked))));
             }
         };
-        let simulated = replayed["status"].as_str() == Some("simulated");
-        // A replayed drag only needs the button back up, at the target.
-        let release = if simulated {
-            &path[path.len() - 1..]
-        } else {
-            rest
+        let replayed = Replayed::of(&answer);
+        // A replayed drag only needs the button back up, at the target; when
+        // there was none the mouse goes on, as on Chrome.
+        let release = match replayed {
+            Some(Replayed::Dropped | Replayed::NotAccepted) => &path[path.len() - 1..],
+            Some(Replayed::Refused) | None => rest,
         };
         let blocked = page::drag_release(self.tab, release).await?;
-        let dropped = simulated.then(|| replayed["dropped"].as_bool() == Some(true));
-        Ok((dropped, blocked.map(DragBlocked::Dropped)))
+        Ok((replayed, blocked.map(DragBlocked::Dropped)))
     }
 
     /// `point` once it is checked to be in the viewport, else why nothing
@@ -2741,6 +2769,34 @@ mod tests {
         let text = ts::text(&reply);
         assert!(
             text.contains("dispatched by script along the path; the target accepted the drop"),
+            "{text}"
+        );
+        ts::stop(&handler).await;
+    }
+
+    /// #401 (Firefox): a drag whose dragstart the page cancelled drops
+    /// nothing: the mouse goes on with the button held, as on Chrome, and
+    /// the reply says that the page refused it.
+    #[tokio::test]
+    async fn a_drag_the_page_cancels_goes_on_with_the_mouse() {
+        // Given a card whose dragstart the page cancels
+        let mock = MockFirefox::start(false).await.unwrap();
+        drag_page(&mock, json!({"status": "refused"}));
+        let handler = ts::handler(&mock);
+        // When it is dragged
+        let args = json!({"from": "#locked", "to": "#slot"});
+        let reply = drag(call("drag", args), &handler).await.unwrap();
+        // Then the mouse makes every step (the check's and the start's too)
+        let actions = pointer_actions(&mock);
+        let moves = actions
+            .iter()
+            .filter(|a| a["type"] == "pointerMove")
+            .count();
+        assert_eq!(moves, 12, "{actions:?}");
+        // And the reply says why nothing was dropped
+        let text = ts::text(&reply);
+        assert!(
+            text.contains("nothing was dropped: the page cancelled the drag"),
             "{text}"
         );
         ts::stop(&handler).await;

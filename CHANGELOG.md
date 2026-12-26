@@ -37,6 +37,11 @@ from a copy of its code: entries describe the differences from that release.
   `Shift+a` gives `A`, `Shift+1` `!`. And the punctuation keys have their
   `code` (`Slash`, `Minus`) and key code there, which were empty, so a page's
   shortcut that reads them runs (#402).
+- `drag` drops on Firefox when both elements are inside one same-origin
+  iframe or one open shadow root, as on Chrome: it dropped nothing, and in an
+  iframe said nothing of it (#400).
+- `drag` on Firefox no longer drops an element whose `dragstart` the page
+  cancels, which nobody could drag by hand: the reply says so (#401).
 
 ## [1.19.2] - 2026-12-25
 

@@ -127,6 +127,8 @@ status=$?
 # navigations' (document_matrix.py), each tab
 # must keep its own emulation, another origin's or a page's popup, and
 # hold it as it moves (emulate_matrix.py),
+# an HTML5 drag must give the page the same events wherever it is in the
+# tree, taken, not taken or cancelled (drag_matrix.py),
 # each key of a US keyboard that types must give the page its key and code,
 # with Shift the shifted one (key_matrix.py),
 # credential headers sent and answered must be hidden
@@ -173,6 +175,7 @@ checks=(
   "route_type_matrix.py:typed routes"
   "load_matrix.py:prepared loads"
   "cookie_matrix.py:cookie kinds"
+  "drag_matrix.py:HTML5 drags"
   "key_matrix.py:typing keys"
   "headers.py:header redaction"
   "secrets.py:secret masking"
