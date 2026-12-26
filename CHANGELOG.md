@@ -10,10 +10,14 @@ from a copy of its code: entries describe the differences from that release.
 
 ## [Unreleased]
 
-### Changed
+## [1.20.0] - 2026-12-26
 
-- The homepage of the crate and of the npm package is the new website,
-  <https://browsercontrol.dev>, and the README links to it.
+Eleven fixes: what the tools report, input that differs between the two
+browsers, and logins and ports nobody was told about.
+
+Two of them change what a caller may rely on: `--port` fails when another
+program has the port (#397), and every request of a headless Chrome the
+server launched goes through it (#393).
 
 ### Fixed
 
@@ -55,6 +59,11 @@ from a copy of its code: entries describe the differences from that release.
 - `--port` with a port another program has, not a Chrome, fails saying so: the
   server launched Chrome on another port without a word, where whoever
   expected it on that one never found it (#397).
+
+### Changed
+
+- The homepage of the crate and of the npm package is the new website,
+  <https://browsercontrol.dev>, and the README links to it.
 
 ## [1.19.2] - 2026-12-25
 
