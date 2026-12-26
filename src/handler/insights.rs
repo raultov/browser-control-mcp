@@ -8,7 +8,8 @@ use serde_json::{Value, json};
 
 /// The snippet: `{document, lcp, inp, cls, render_blocking, long_frames,
 /// long_scripts, slowest_resources, dom_size, images, third_parties,
-/// lcp_supported, inp_supported}`, at most 5 entries per list. A long
+/// totals, lcp_supported, inp_supported}`, at most 5 entries per list, and in
+/// `totals` what the findings say of the whole ones (#396). A long
 /// frame's parts are only those the browser reports (Chrome 157 adds
 /// `styleDuration` and `forcedStyleDuration`): a missing one is left out,
 /// never 0 (#152). `cls` holds every shift not caused by input, of which
@@ -75,9 +76,9 @@ const SNIPPET: &str = concat!(
     const shifts = take('layout-shift');
     const cls = shifts && { shifts: shifts.filter(s => !s.hadRecentInput).map(s => ({ value: s.value, at_ms: ms(s.startTime),
         moved: (s.sources || []).map(x => describe(x.node)).filter(Boolean).slice(0, 3) })) };
+    const allBlocking = resources.filter(r => r.renderBlockingStatus === 'blocking');
     const blocking = resources.some(r => 'renderBlockingStatus' in r)
-        ? top(resources.filter(r => r.renderBlockingStatus === 'blocking')
-            .map(r => ({ url: url(r.name), type: r.initiatorType, duration_ms: ms(r.duration), end_ms: ms(r.responseEnd) })), 'duration_ms')
+        ? top(allBlocking.map(r => ({ url: url(r.name), type: r.initiatorType, duration_ms: ms(r.duration), end_ms: ms(r.responseEnd) })), 'duration_ms')
         : null;
     // The browser keeps the frames since the page loaded: those that ended
     // before the profile started are not its (#159).
@@ -120,7 +121,7 @@ const SNIPPET: &str = concat!(
         return { nodes, max_depth: maxDepth, widest_element: widest, max_children: maxChildren };
     })();
     const dpr = window.devicePixelRatio || 1;
-    const images = top(Array.from(document.querySelectorAll('img')).map(img => {
+    const allImages = Array.from(document.querySelectorAll('img')).map(img => {
         const r = img.getBoundingClientRect();
         if (r.width <= 0 || r.height <= 0 || !img.complete || !img.naturalWidth) return null;
         const natural = img.naturalWidth * img.naturalHeight, shown = r.width * r.height * dpr * dpr;
@@ -131,7 +132,8 @@ const SNIPPET: &str = concat!(
             rendered_px: [Math.round(r.width), Math.round(r.height)],
             natural_px: [img.naturalWidth, img.naturalHeight],
             oversized, missing_dimensions: missing, _waste: Math.max(0, natural - shown) };
-    }).filter(Boolean), '_waste').map(({ _waste, ...rest }) => rest);
+    }).filter(Boolean);
+    const images = top(allImages.slice(), '_waste').map(({ _waste, ...rest }) => rest);
     const byOrigin = new Map();
     for (const r of resources) {
         let origin = null;
@@ -146,6 +148,8 @@ const SNIPPET: &str = concat!(
     const thirdParties = top(Array.from(byOrigin.values()), 'total_duration_ms');
     return { document: document_, lcp, inp, cls, render_blocking: blocking, long_frames: longFrames, long_scripts: scripts, slowest_resources: slowest,
         dom_size: domSize, images, third_parties: thirdParties,
+        totals: { images: allImages.length, render_blocking: allBlocking.length,
+            blocked_until_ms: ms(allBlocking.reduce((last, r) => Math.max(last, r.responseEnd), 0)) },
         lcp_supported: types.includes('largest-contentful-paint'), inp_supported: types.includes('event') };
 })"#
 );
@@ -206,9 +210,9 @@ fn annotated(mut found: Value, render_blocking: &str) -> Value {
         cls_finding(&found["cls"]),
         server_finding(&found["document"]),
         compression_finding(&found["document"]),
-        blocking_finding(&found["render_blocking"]),
+        blocking_finding(&found["render_blocking"], &found["totals"]),
         dom_finding(&found["dom_size"]),
-        image_finding(&found["images"]),
+        image_finding(&found["images"], &found["totals"]),
     ]
     .into_iter()
     .flatten()
@@ -216,6 +220,7 @@ fn annotated(mut found: Value, render_blocking: &str) -> Value {
     let Some(object) = found.as_object_mut() else {
         return found;
     };
+    object.remove("totals");
     object.remove("lcp_supported");
     object.remove("inp_supported");
     if !findings.is_empty() {
@@ -498,13 +503,14 @@ fn dom_finding(dom: &Value) -> Option<String> {
     ))
 }
 
-/// Images that are oversized or lack explicit `width`/`height` attributes.
-fn image_finding(images: &Value) -> Option<String> {
+/// Images that are oversized or lack explicit `width`/`height` attributes:
+/// how many the page has (`totals`), of which `images` lists 5 at most.
+fn image_finding(images: &Value, totals: &Value) -> Option<String> {
     let list = images.as_array().filter(|a| !a.is_empty())?;
     let first = list[0]["element"].as_str().unwrap_or("img");
     Some(format!(
         "{} image(s) are oversized or lack width/height attributes (first: {first})",
-        list.len()
+        totals["images"].as_u64()?
     ))
 }
 
@@ -595,16 +601,14 @@ fn compression_finding(document: &Value) -> Option<String> {
         .then(|| format!("the document ({decoded} bytes) is sent uncompressed"))
 }
 
-/// Requests that held the first render back.
-fn blocking_finding(blocking: &Value) -> Option<String> {
-    let requests = blocking.as_array().filter(|r| !r.is_empty())?;
-    let until = requests
-        .iter()
-        .filter_map(|r| r["end_ms"].as_f64())
-        .fold(0.0, f64::max);
+/// Requests that held the first render back: how many, and until when
+/// (`totals`), of which `blocking` lists 5 at most.
+fn blocking_finding(blocking: &Value, totals: &Value) -> Option<String> {
+    blocking.as_array().filter(|r| !r.is_empty())?;
     Some(format!(
-        "{} render-blocking request(s) delayed the first render until {until} ms",
-        requests.len()
+        "{} render-blocking request(s) delayed the first render until {} ms",
+        totals["render_blocking"].as_u64()?,
+        totals["blocked_until_ms"].as_f64()?
     ))
 }
 
@@ -672,9 +676,10 @@ mod tests {
     /// ISSUE-22: Chrome reports every section; nothing is noted missing.
     #[test]
     fn chrome_insights_are_complete() {
-        let found = fixture(include_str!(
+        let mut found = fixture(include_str!(
             "../../tests/fixtures/insights/chrome-wikipedia.json"
         ));
+        found["totals"] = json!({"images": 0, "render_blocking": 2, "blocked_until_ms": 160});
         let insights = annotate(found);
         assert!(insights.get("notes").is_none(), "{insights}");
         assert!(insights.get("lcp_supported").is_none(), "{insights}");
@@ -838,6 +843,7 @@ mod tests {
             "images": [{"element": "img#banner", "url": "http://a/b.jpg", "rendered_px": [200, 100],
                 "natural_px": [2000, 1000], "oversized": true, "missing_dimensions": true}],
             "third_parties": [{"origin": "https://cdn.example.com", "requests": 4, "transfer_size": 120000, "total_duration_ms": 410}],
+            "totals": {"images": 1, "render_blocking": 0, "blocked_until_ms": 0},
             "lcp_supported": true,
             "inp_supported": true
         });
@@ -857,6 +863,38 @@ mod tests {
                 "1 image(s) are oversized or lack width/height attributes (first: img#banner)"
             ])
         );
+    }
+
+    /// #396: the findings say how many requests block the render and how
+    /// many images lack a size, and until when, not how many are listed.
+    #[test]
+    fn findings_count_what_the_lists_leave_out() {
+        // Given a page with 8 blocking requests and 7 unsized images, whose
+        // lists hold 5 of each
+        let request =
+            json!({"url": "http://a/s.css", "type": "link", "duration_ms": 9, "end_ms": 20});
+        let image = json!({"element": "img", "oversized": false, "missing_dimensions": true});
+        let found = json!({"cls": {"shifts": []}, "render_blocking": vec![request; 5], "images": vec![image; 5],
+            "totals": {"images": 7, "render_blocking": 8, "blocked_until_ms": 31.5}});
+        // When it is annotated
+        let insights = annotate(found);
+        // Then the findings give the page's numbers
+        assert_eq!(
+            insights["findings"],
+            json!([
+                "8 render-blocking request(s) delayed the first render until 31.5 ms",
+                "7 image(s) are oversized or lack width/height attributes (first: img)"
+            ])
+        );
+        // And the counts are no section of the reply
+        assert!(insights.get("totals").is_none(), "{insights}");
+        // And the snippet counts before it cuts the lists
+        for counted in [
+            "images: allImages.length",
+            "render_blocking: allBlocking.length",
+        ] {
+            assert!(SNIPPET.contains(counted), "{counted}");
+        }
     }
 
     /// #152: the snippet reports the longest frames with the parts the

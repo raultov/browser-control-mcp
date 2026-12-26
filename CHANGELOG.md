@@ -15,6 +15,13 @@ from a copy of its code: entries describe the differences from that release.
 - The homepage of the crate and of the npm package is the new website,
   <https://browsercontrol.dev>, and the README links to it.
 
+### Fixed
+
+- The findings of `profile_page_performance` with `insights: true`, and of
+  `lighthouse_report`, count every render-blocking request and every
+  oversized or unsized image of the page: they said 5 for any larger number,
+  as many as the lists show (#396).
+
 ## [1.19.2] - 2026-12-25
 
 One fix, for who runs several servers on one machine: each drives its own
