@@ -33,6 +33,10 @@ from a copy of its code: entries describe the differences from that release.
 - `unused_code` no longer lists the page itself as a JavaScript file when its
   URL has a `#fragment` or a script changed it (`history.replaceState`), nor a
   same-origin frame's page (#404).
+- `press_key` with Shift types the shifted character on Chrome, as on Firefox:
+  `Shift+a` gives `A`, `Shift+1` `!`. And the punctuation keys have their
+  `code` (`Slash`, `Minus`) and key code there, which were empty, so a page's
+  shortcut that reads them runs (#402).
 
 ## [1.19.2] - 2026-12-25
 

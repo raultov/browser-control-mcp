@@ -423,15 +423,53 @@ fn function_key(name: &str) -> Option<u32> {
     rest.parse().ok().filter(|n| (1..=12).contains(n))
 }
 
+/// A key that types a character: that character, the one it types with
+/// Shift, its DOM `code` and its Windows key code.
+type CharacterKey = (char, char, &'static str, u32);
+
+/// The keys of a US keyboard that type neither a letter nor a space. Firefox reads the same keyboard for the characters
+/// BiDi's key actions name (#402).
+const CHARACTER_KEYS: [CharacterKey; 21] = [
+    ('`', '~', "Backquote", 192),
+    ('1', '!', "Digit1", 49),
+    ('2', '@', "Digit2", 50),
+    ('3', '#', "Digit3", 51),
+    ('4', '$', "Digit4", 52),
+    ('5', '%', "Digit5", 53),
+    ('6', '^', "Digit6", 54),
+    ('7', '&', "Digit7", 55),
+    ('8', '*', "Digit8", 56),
+    ('9', '(', "Digit9", 57),
+    ('0', ')', "Digit0", 48),
+    ('-', '_', "Minus", 189),
+    ('=', '+', "Equal", 187),
+    ('[', '{', "BracketLeft", 219),
+    (']', '}', "BracketRight", 221),
+    ('\\', '|', "Backslash", 220),
+    (';', ':', "Semicolon", 186),
+    ('\'', '"', "Quote", 222),
+    (',', '<', "Comma", 188),
+    ('.', '>', "Period", 190),
+    ('/', '?', "Slash", 191),
+];
+
+/// What the key typing `c` types with Shift held: `A` for `a`, `!` for `1`,
+/// and `c` itself when it is typed so already, or has no key.
+fn shifted(c: char) -> char {
+    let key = CHARACTER_KEYS.iter().find(|(plain, ..)| *plain == c);
+    key.map_or(c.to_ascii_uppercase(), |(_, shifted, ..)| *shifted)
+}
+
 /// A one-character key: it types itself.
 fn printable(c: char) -> Key {
     let upper = c.to_ascii_uppercase();
-    let (code, key_code) = if c.is_ascii_alphabetic() {
-        (format!("Key{upper}"), u32::from(upper))
-    } else if c.is_ascii_digit() {
-        (format!("Digit{c}"), u32::from(c))
-    } else {
-        (String::new(), 0)
+    let key = CHARACTER_KEYS
+        .iter()
+        .find(|(plain, shifted, ..)| [*plain, *shifted].contains(&c));
+    let (code, key_code) = match key {
+        Some((_, _, code, key_code)) => (code.to_string(), *key_code),
+        None if c.is_ascii_alphabetic() => (format!("Key{upper}"), u32::from(upper)),
+        None => (String::new(), 0),
     };
     Key {
         key: c.to_string(),
@@ -445,22 +483,29 @@ fn printable(c: char) -> Key {
 impl Key {
     /// The CDP `Input.dispatchKeyEvent` params of its press and release,
     /// with `held` down. A key types its text only without Control, Meta or
-    /// Alt (a shortcut such as Control+A types nothing).
+    /// Alt (a shortcut such as Control+A types nothing). With Shift a
+    /// character's key gives, and types, the shifted one, as on a keyboard
+    /// and on Firefox (#402): `A` for `a`.
     pub(crate) fn cdp_events(&self, held: &[Modifier]) -> [Value; 2] {
         let modifiers = cdp_modifiers(held);
         let shortcut = held.iter().any(|m| *m != Modifier::Shift);
+        let types_itself = self.text.as_deref() == Some(self.key.as_str());
+        let key = match types_itself && held.contains(&Modifier::Shift) {
+            true => self.key.chars().map(shifted).collect(),
+            false => self.key.clone(),
+        };
         let text = self.text.as_ref().filter(|_| !shortcut);
         let mut down = json!({
             "type": if text.is_some() { "keyDown" } else { "rawKeyDown" },
-            "key": self.key, "code": self.code, "modifiers": modifiers,
+            "key": key, "code": self.code, "modifiers": modifiers,
             "windowsVirtualKeyCode": self.key_code, "nativeVirtualKeyCode": self.key_code,
         });
         if let Some(text) = text {
-            down["text"] = json!(text);
+            down["text"] = json!(if types_itself { &key } else { text });
             down["unmodifiedText"] = json!(text);
         }
         let up = json!({
-            "type": "keyUp", "key": self.key, "code": self.code, "modifiers": modifiers,
+            "type": "keyUp", "key": key, "code": self.code, "modifiers": modifiers,
             "windowsVirtualKeyCode": self.key_code, "nativeVirtualKeyCode": self.key_code,
         });
         [down, up]
@@ -558,7 +603,49 @@ mod tests {
         let [shifted, _] = a.cdp_events(&[Modifier::Shift]);
         assert_eq!(
             (shifted["type"].clone(), shifted["text"].clone()),
-            (json!("keyDown"), json!("a"))
+            (json!("keyDown"), json!("A"))
+        );
+    }
+
+    /// #402: with Shift held a character's key gives what a US keyboard
+    /// types, as Firefox does; and each has its `code` and key code, which
+    /// a shortcut's handler may read.
+    #[test]
+    fn shift_types_the_shifted_character() {
+        // Given keys pressed with Shift, and what they give
+        for (name, gives, code, key_code) in [
+            ("a", "A", "KeyA", 65),
+            ("A", "A", "KeyA", 65),
+            ("1", "!", "Digit1", 49),
+            ("/", "?", "Slash", 191),
+            ("?", "?", "Slash", 191),
+            ("Space", " ", "Space", 32),
+            ("Tab", "Tab", "Tab", 9),
+        ] {
+            // When the events are made
+            let [down, up] = key(name).unwrap().cdp_events(&[Modifier::Shift]);
+            // Then both name the shifted key, and its place
+            assert_eq!((&down["key"], &up["key"]), (&json!(gives), &json!(gives)));
+            assert_eq!(down["code"], code, "{name}");
+            assert_eq!(down["windowsVirtualKeyCode"], key_code, "{name}");
+            // And it types that, what it types without Shift given apart
+            let typed = down.get("text").and_then(Value::as_str);
+            assert_eq!(typed, (gives != "Tab").then_some(gives), "{name}");
+        }
+        // And a shortcut names it too, typing nothing
+        let held = [Modifier::Control, Modifier::Shift];
+        let [down, _] = key("a").unwrap().cdp_events(&held);
+        assert_eq!((&down["key"], down.get("text")), (&json!("A"), None));
+        // And without Shift a key is itself, Enter still typing its line end
+        let [slash, _] = key("/").unwrap().cdp_events(&[]);
+        assert_eq!(
+            (&slash["key"], &slash["code"]),
+            (&json!("/"), &json!("Slash"))
+        );
+        let [enter, _] = key("Enter").unwrap().cdp_events(&[Modifier::Shift]);
+        assert_eq!(
+            (&enter["key"], &enter["text"]),
+            (&json!("Enter"), &json!("\r"))
         );
     }
 

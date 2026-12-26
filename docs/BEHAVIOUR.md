@@ -431,6 +431,13 @@ port's copy of an error can come later, and a rejection may be quoted
 without `(in promise)`). In a textarea or contenteditable, `fill_input`
 types a newline as the Enter key.
 
+`press_key` presses the keys of a US keyboard on both browsers: Shift with a
+character gives the one printed above it (`A` for `a`, `?` for `/`), in the
+page's `key` too when Control is held, and each has its `code` (#402: on
+Chrome 158 `Shift+a` typed `a`, and 32 of the 95 characters had no `code`).
+The deprecated `keyCode` is each browser's own: 189, 187 and 186 for `-`, `=`
+and `;` on Chrome, 173, 61 and 59 on Firefox.
+
 ## The checks of make e2e
 
 Four run at once (`E2E_JOBS=<n>` sets how many), except those that measure
@@ -725,7 +732,10 @@ viewport, wherever the frame is (with a border and padding, in a shadow
 root, a nested one or slotted, scaled or rotated, under a scaled ancestor,
 scrolled, inside a same-origin frame or one of another origin, under a
 layer without pointer events), and the top document for a point on its
-border, and `headers.py`:
+border, and `key_matrix.py`: each character of a US keyboard, pressed
+alone, with Shift and with Control and Shift, must give the page the `key`
+and the `code` of the keyboard, and the field the character typed or, for
+the shortcut, none (95 characters; 1.19.2 failed 68 on Chrome, #402), and `headers.py`:
 credential request, response and cookie headers are hidden and standard
 ones shown, by default and in one request's details, and `secrets.py`:
 a secret the page writes through its encoders into 34 places a tool reads
