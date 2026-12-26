@@ -30,6 +30,9 @@ from a copy of its code: entries describe the differences from that release.
   one event inside another, such as a timer that runs an inline script: it
   gave 501 ms of `total_blocking_time_ms` for a task of 301 ms, and listed it
   twice (#403).
+- `unused_code` no longer lists the page itself as a JavaScript file when its
+  URL has a `#fragment` or a script changed it (`history.replaceState`), nor a
+  same-origin frame's page (#404).
 
 ## [1.19.2] - 2026-12-25
 

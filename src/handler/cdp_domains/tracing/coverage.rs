@@ -129,20 +129,15 @@ impl Recording {
             .send_raw_command("CSS.stopRuleUsageTracking", json!({}))
             .await;
         stop(target).await;
-        let page = target
-            .send_raw_command(
-                "Runtime.evaluate",
-                json!({"expression": "location.href", "returnByValue": true}),
-            )
-            .await
+        let documents = crate::handler::snippet_value(target, DOCUMENT_URLS).await;
+        let documents: Vec<String> = documents
             .ok()
-            .and_then(|r| r.result)
-            .and_then(|r| r["result"]["value"].as_str().map(str::to_string))
+            .and_then(|urls| serde_json::from_value(urls).ok())
             .unwrap_or_default();
         let scripts = scripts.map_err(|e| format!("Profiler.takePreciseCoverage failed: {e}"))?;
         let rules = rules.map_err(|e| format!("CSS.stopRuleUsageTracking failed: {e}"))?;
         let sheets = self.sheets.lock().await.clone();
-        let mut rows = unused_js(&scripts.result.unwrap_or_default()["result"], &page);
+        let mut rows = unused_js(&scripts.result.unwrap_or_default()["result"], &documents);
         rows.extend(unused_css(
             &rules.result.unwrap_or_default()["ruleUsage"],
             &sheets,
@@ -190,13 +185,24 @@ fn script_bytes(functions: &[Value]) -> Option<(u64, u64)> {
     Some((total, unused))
 }
 
+/// The URLs of the page's documents (its own and its same-origin frames'),
+/// as V8 names their inline scripts: the one each was loaded from and the
+/// one it is at now, which a script may have changed since
+/// (`history.replaceState`), without their `#fragment` (#404).
+const DOCUMENT_URLS: &str = "(() => { const urls = new Set(), add = url => urls.add(String(url).split('#')[0]); \
+    const walk = win => { \
+        try { add(win.location.href); for (const entry of win.performance.getEntriesByType('navigation')) add(entry.name); } catch (e) {} \
+        for (let i = 0; i < win.length; i++) walk(win[i]); }; \
+    walk(window); return Array.from(urls); })()";
+
 /// The unused JavaScript of each external script (`http(s)`, not the
-/// page's inline scripts, which carry the page's URL), by URL.
-fn unused_js(scripts: &Value, page: &str) -> Vec<Unused> {
+/// inline scripts, which carry the URL of one of the page's `documents`),
+/// by URL.
+fn unused_js(scripts: &Value, documents: &[String]) -> Vec<Unused> {
     let mut by_url: Vec<Unused> = Vec::new();
     for script in scripts.as_array().into_iter().flatten() {
         let url = script["url"].as_str().unwrap_or_default();
-        if !url.starts_with("http") || url == page {
+        if !url.starts_with("http") || documents.iter().any(|own| own == url) {
             continue;
         }
         let functions = script["functions"].as_array().cloned().unwrap_or_default();
@@ -320,9 +326,11 @@ mod tests {
             ),
             script("http://a/app.js", json!([range(0, 10, 0)])),
             script("http://a/", json!([range(0, 500, 0)])),
+            script("http://a/frame", json!([range(0, 500, 0)])),
             script("", json!([range(0, 500, 0)])),
         ]);
-        let rows = unused_js(&scripts, "http://a/");
+        let documents = ["http://a/".to_string(), "http://a/frame".to_string()];
+        let rows = unused_js(&scripts, &documents);
         assert_eq!(
             rows,
             [Unused {
@@ -331,6 +339,18 @@ mod tests {
                 total: 110,
                 unused: 60
             }]
+        );
+    }
+
+    /// #404: the page's inline scripts are told by the URL each document
+    /// was loaded from as by the one it is at, without the fragment, which
+    /// V8's URLs lack.
+    #[test]
+    fn documents_are_named_without_their_fragment() {
+        assert!(DOCUMENT_URLS.contains("split('#')[0]"), "{DOCUMENT_URLS}");
+        assert!(
+            DOCUMENT_URLS.contains("getEntriesByType('navigation')) add(entry.name)"),
+            "{DOCUMENT_URLS}"
         );
     }
 
