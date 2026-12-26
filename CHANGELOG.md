@@ -42,6 +42,10 @@ from a copy of its code: entries describe the differences from that release.
   iframe said nothing of it (#400).
 - `drag` on Firefox no longer drops an element whose `dragstart` the page
   cancels, which nobody could drag by hand: the reply says so (#401).
+- The debugger of a Firefox the server launches is its own when another
+  Firefox takes the port first (two servers launching at once): it launches
+  again on another port, where every debugger tool failed with `Firefox's
+  debugger does not know this tab` (#394).
 
 ## [1.19.2] - 2026-12-25
 

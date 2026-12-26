@@ -19,6 +19,7 @@
 //! One task reads the connection every tab's debugger shares, so a tab
 //! follows a worker before what the worker logs next is given out.
 
+use super::parent;
 use super::session::FirefoxTab;
 use super::workers::{Worker, WorkerConsole};
 use crate::handler::cdp_domains::event_pump::ListenerHandles;
@@ -352,12 +353,8 @@ const USER_CONTEXT_ID: &str = r#"(() => {
 
 /// The console actor of Firefox's parent process.
 async fn parent_console(client: &RdpClient) -> Option<String> {
-    let process = client.request("root", "getProcess", json!({"id": 0})).await;
-    let process = process.ok()?.body;
-    let descriptor = process["processDescriptor"]["actor"].as_str()?;
-    let target = client.request(descriptor, "getTarget", json!({})).await;
-    let target = target.ok()?.body;
-    str_field(&target["process"], "consoleActor").map(str::to_string)
+    let process = parent::process(client).await?;
+    str_field(&process, "consoleActor").map(str::to_string)
 }
 
 /// The container of the tab showing the BiDi `context`, asked on `parent`,

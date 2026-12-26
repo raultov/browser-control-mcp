@@ -470,6 +470,9 @@ impl FirefoxTabs {
     }
 }
 
+/// How many times Firefox is launched for a debugger port of its own.
+const LAUNCHES: usize = 3;
+
 /// Whether `spec` launches a Firefox of its own, headless, on a fresh
 /// profile: the ones `--idle-timeout` may stop.
 fn owns_a_fresh_headless_browser(spec: &FirefoxSpec) -> bool {
@@ -592,16 +595,30 @@ impl FirefoxSession {
             Box::pin(self.restart_session(&browser)).await?;
             return Ok((browser, true));
         }
-        let config = self
-            .spec
-            .lock()
-            .await
-            .config()
-            .map_err(BackendError::InvalidArgument)?;
-        let browser = Arc::new(Browser::ensure(config).await.map_err(lifecycle_error)?);
+        let browser = Arc::new(self.ensure().await?);
         self.start(&browser).await?;
         *slot = Some(browser.clone());
         Ok((browser, true))
+    }
+
+    /// Launches the browser, or attaches to it. One launched without its
+    /// debugger, whose port another Firefox took first, is launched again on
+    /// another port (#394).
+    async fn ensure(&self) -> Result<Browser, BackendError> {
+        let spec = self.spec.lock().await;
+        let checked = spec.has_debugger() && spec.firefox.firefox_port.is_none();
+        for _ in 0..LAUNCHES {
+            let config = spec.config().map_err(BackendError::InvalidArgument)?;
+            let browser = Browser::ensure(config).await.map_err(lifecycle_error)?;
+            if !checked || !super::parent::is_anothers(&browser).await {
+                return Ok(browser);
+            }
+            tracing::warn!("another Firefox took the debugger port; launching again");
+            browser.stop().await.map_err(lifecycle_error)?;
+        }
+        Err(BackendError::Launch(format!(
+            "Firefox: another Firefox took its debugger port in each of {LAUNCHES} launches: try again"
+        )))
     }
 
     /// Whether the pump's connection to Firefox is still open.

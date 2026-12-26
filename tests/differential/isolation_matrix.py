@@ -667,29 +667,49 @@ def browser_restart(cell):
 
 # Chrome, whose port another program's (tests/chrome.sh) takes first, when it
 # is given one.
+# Runs another program's browser on the port the server gives its own, then
+# that one: each browser's flag naming the port, and the other's settings.
 RACED = """#!/usr/bin/env bash
-port=$(printf '%%s\\n' "$@" | sed -n 's/^--remote-debugging-port=//p')
-echo "$port" > '%(home)s/asked'
-export CHROME_PATH='%(chrome)s'
-[ "$port" = 0 ] || CHROME_PORT="$port" BROWSER_CONTROL_MCP_E2E_HOME='%(home)s' '%(script)s' start > /dev/null
-exec "$CHROME_PATH" "$@"
+port=$(printf '%%s\\n' "$@" | sed -n 's/^%(flag)s//p')
+[ -f '%(home)s/asked' ] || echo "$port" > '%(home)s/asked'
+export %(path)s='%(browser)s'
+[ "${port:-0}" = 0 ] || %(ports)s BROWSER_CONTROL_MCP_E2E_HOME='%(home)s' '%(script)s' start > /dev/null
+exec "$%(path)s" "$@"
 """
 
 
-def browser_port_taken(cell):
-    """Two programs launching a Chrome at once: each drives its own."""
-    home, script = tempfile.mkdtemp(prefix="bcm-raced-"), os.path.join(ROOT, "tests", "chrome.sh")
-    chrome = subprocess.run([script, "path"], check=True, capture_output=True, text=True).stdout.strip()
-    raced = os.path.join(home, "chrome")
+def raced_wrapper(browser, home, script):
+    """The RACED script of `browser`: its path, and the variable naming it."""
+    if browser == "chrome":
+        found = subprocess.run([script, "path"], check=True, capture_output=True, text=True).stdout.strip()
+        flag, path, ports = "--remote-debugging-port=", "CHROME_PATH", 'CHROME_PORT="$port"'
+    else:
+        found = os.environ.get("FIREFOX_PATH") or shutil.which("firefox")
+        flag, path, ports = "ws:", "FIREFOX_PATH", 'RDP_PORT="$port" FIREFOX_PORT=%d' % free_port()
+    raced = os.path.join(home, "raced")
     with open(raced, "w") as wrapper:
-        wrapper.write(RACED % {"home": home, "chrome": chrome, "script": script})
+        wrapper.write(RACED % {"home": home, "flag": flag, "path": path, "browser": found, "ports": ports, "script": script})
     os.chmod(raced, 0o755)
-    on = Running(cell.options, env=dict(os.environ, CHROME_PATH=raced))
+    return path, raced
+
+
+def browser_port_taken(cell):
+    """Two programs launching a browser at once: each drives its own, its
+    debugger too (Chrome's one port; Firefox's debugger port, #394)."""
+    browser = cell.options.browser
+    base = os.path.expanduser("~/snap/firefox/common")
+    home = tempfile.mkdtemp(prefix="bcm-raced-", dir=base if browser == "firefox" and os.path.isdir(base) else None)
+    script = os.path.join(ROOT, "tests", browser + ".sh")
+    path, raced = raced_wrapper(browser, home, script)
+    on = Running(cell.options, env=dict(os.environ, TMPDIR=home, **{path: raced}))
     try:
         on.call("navigate", url=cell.site + "/page")
+        on.call("search_scripts", query="x")
         with open(os.path.join(home, "asked")) as file:
             port = int(file.read())
-        if port:
+        if browser == "firefox":
+            expect("another Firefox ran on the port", os.path.exists(os.path.join(home, "firefox.pid")), True)
+        elif port:
             with urllib.request.urlopen("http://127.0.0.1:%d/json/list" % port, timeout=10) as reply:
                 pages = [page["url"] for page in json.load(reply)]
             expect("the page is in the other program's Chrome", cell.site + "/page" in pages, False)
@@ -845,7 +865,6 @@ CELLS = {
 # The cells a browser cannot run, and why: skipped, not failed.
 GAPS = {
     ("firefox", "attached/kill"): "Firefox keeps the user context, and its tabs",
-    ("firefox", "browser/port-taken"): "it picks its own; only its debugger port can be taken, and then the debugger tools fail",
 }
 
 

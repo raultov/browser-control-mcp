@@ -17,6 +17,7 @@ pub(crate) mod launch;
 pub(crate) mod lighthouse;
 pub(crate) mod login_prompt;
 pub(crate) mod page;
+pub(crate) mod parent;
 pub(crate) mod performance;
 pub(crate) mod proxy;
 pub(crate) mod pump;
