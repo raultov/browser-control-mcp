@@ -881,9 +881,14 @@ pub(crate) fn firefox_sheet_rules(applied: &Value) -> Vec<SheetRules> {
 }
 
 /// Finds, in the page, the sheet of each of `sheets`: among the sheets of
-/// the root of the element `element` (a JavaScript expression) and of its
-/// document, adopted ones and `@import`ed ones included, one holding every
-/// rule of it (at any depth: grouping and nested rules). An id is one
+/// each root a rule on the element `element` (a JavaScript expression) or
+/// one it inherits from can be in, adopted ones and `@import`ed ones
+/// included, one holding every rule of it (at any depth: grouping and
+/// nested rules). Those roots are, lowest priority first, the open shadow
+/// root (`:host`) and those of the slots (`::slotted`) of each ancestor,
+/// then of the element, then the root it is in, that of each host over it
+/// (`::part`) and the document (#413: only the root it is in and the
+/// document were looked at, so a `:host` rule was the page's). An id is one
 /// sheet, so a sheet goes to one id: an id that only one sheet left can
 /// hold takes it first, then the others take, from the lowest priority up,
 /// the first sheet left that holds their rules (of two sheets holding the
@@ -895,8 +900,14 @@ pub(crate) fn firefox_sheet_rules(applied: &Value) -> Vec<SheetRules> {
 pub(crate) fn sheet_lookup(element: &str, sheets: &[SheetRules]) -> String {
     let wanted: Vec<Value> = sheets.iter().map(|s| json!([s.id, s.rules])).collect();
     let wanted = Value::Array(wanted).to_string();
+    let composed = crate::util::js::COMPOSED;
     format!(
-        "(() => {{ const el = {element}; if (!el) return null; const doc = el.ownerDocument, root = el.getRootNode(); \
+        "(() => {{ const el = {element}; if (!el) return null; const doc = el.ownerDocument; {composed} \
+         const roots = new Set(), chain = []; for (let node = el; node; node = flatParent(node)) chain.unshift(node); \
+         for (const node of chain) {{ if (node.shadowRoot) roots.add(node.shadowRoot); \
+           const slots = []; for (let slot = node.assignedSlot; slot; slot = slot.assignedSlot) slots.unshift(slot.getRootNode()); \
+           for (const root of slots) roots.add(root); }} \
+         for (let root = el.getRootNode(); root; root = root.host && root.host.getRootNode()) {{ roots.delete(root); roots.add(root); }} \
          const wanted = {wanted}, selectors = new Set(wanted.flatMap(([, rules]) => rules.map(([sel]) => sel))); \
          const keysOf = rules => {{ const keys = new Set(); const walk = (list, depth) => {{ for (const r of list) {{ \
            if (r.style && selectors.has(r.selectorText)) keys.add(r.selectorText + '\\n' + r.style.cssText); \
@@ -906,7 +917,7 @@ pub(crate) fn sheet_lookup(element: &str, sheets: &[SheetRules]) -> String {
            let rules = null; try {{ rules = sheet.cssRules; }} catch (e) {{}} \
            if (rules && depth < 4) for (const r of rules) if (r.styleSheet) add(r.styleSheet, depth + 1); \
            sheets.push({{ sheet, keys: rules ? keysOf(rules) : null }}); }}; \
-         for (const r of root === doc ? [doc] : [root, doc]) for (const s of [...(r.styleSheets || []), ...(r.adoptedStyleSheets || [])]) add(s, 0); \
+         for (const r of roots) for (const s of [...(r.styleSheets || []), ...(r.adoptedStyleSheets || [])]) add(s, 0); \
          const holding = new Map(wanted.map(([id, rules]) => [id, sheets.filter(s => s.keys && rules.every(([sel, text]) => s.keys.has(sel + '\\n' + text)))])); \
          const out = {{}}, taken = new Set(); \
          const give = (id, s) => {{ out[id] = s.sheet.href || doc.URL; taken.add(s); }}; \
@@ -2065,6 +2076,12 @@ mod tests {
             "if (left.length === 1) { give(id, left[0]); given = true; }",
             "for (const [id] of wanted.slice().reverse())",
             "if (unread.length === 1 && lost.length === 1)",
+            // #413: `:host` and `::slotted` rules are in the roots inside,
+            // `::part` ones in those of the hosts outside
+            "if (node.shadowRoot) roots.add(node.shadowRoot);",
+            "slot = slot.assignedSlot) slots.unshift(slot.getRootNode());",
+            "root = root.host && root.host.getRootNode())",
+            "for (const r of roots) for (const s of",
         ] {
             assert!(snippet.contains(part), "{part}");
         }

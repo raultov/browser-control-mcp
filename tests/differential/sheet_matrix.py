@@ -17,7 +17,10 @@ and be left out for a rule that is written nowhere: #336 found Firefox
 giving a rule the page added with `insertRule` the position of the
 sheet's first rule. A rule the page added, moved or changed through the
 CSSOM (`insertRule`, `deleteRule`, its `style`) has none, and neither does
-a constructed sheet's; Firefox does not tell which rules of a sheet the
+a constructed sheet's. A rule can be in another root than its element: a
+`:host` one in the element's shadow root, a `::slotted` one in that of its
+slot, a `::part` one outside its host (#413: Firefox's were named the
+page's). Firefox does not tell which rules of a sheet the
 page changed are still those of its source, so it gives none for any rule
 of such a sheet (`{"chrome": ..., "firefox": None}`).
 
@@ -60,11 +63,18 @@ INSERT = "document.styleSheets[0].insertRule(%s, %d)"
 CHANGED = {"chrome": (1, 0), "firefox": None}
 
 
-def cell(sheets, head, rules, script=""):
+# A shadow root on `host`, holding `html`.
+ROOT_OF = "%s.attachShadow({mode: 'open'}).innerHTML = %s;"
+# Puts the element `#t` in a new host `h`.
+HOSTED = "const el = t, h = document.createElement('x-h'); h.id = 'h'; el.replaceWith(h); h.append(el); "
+
+
+def cell(sheets, head, rules, script="", at="#t"):
     """A cell: its sheets (path: text), the page's head, the rules that
-    match `#t`, each (selector, the path of its sheet or "page", its
-    position (line, column) or None), and a script the body runs."""
-    return sheets, head, rules, script
+    match the element `at`, each (selector, the path of its sheet or
+    "page", its position (line, column) or None), and a script the body
+    runs."""
+    return sheets, head, rules, script, at
 
 
 CELLS = {
@@ -130,6 +140,29 @@ CELLS = {
     "constructed-inserted": cell({}, "", [(".card", "page", None), (".card", "page", None)],
                                  "const sheet = new CSSStyleSheet(); sheet.replaceSync(%s); sheet.insertRule(%s, 0); "
                                  "document.adoptedStyleSheets = [sheet];" % (json.dumps("\n" + MARGIN), json.dumps(RED))),
+    # Rules in another root than the element's (#413)
+    "host-rule": cell({"/a.css": RED, "/h.css": "span { top: 0px; }\n:host { margin: 0px; }"}, "<link rel=stylesheet href=/a.css>",
+                      [(".card", "/a.css", (0, 0)), (":host", "/h.css", (1, 0))],
+                      ROOT_OF % ("t", "'<link rel=stylesheet href=/h.css><span></span>'")),
+    "host-rule-inline": cell({"/a.css": RED}, "<link rel=stylesheet href=/a.css>",
+                             [(".card", "/a.css", (0, 0)), (":host", "page", (0, 0))],
+                             ROOT_OF % ("t", "'<style>:host { margin: 0px; }</style>'")),
+    "host-rule-twice": cell({"/h.css": ":host { margin: 0px; }", "/i.css": ":host { margin: 0px; }\n:host { top: 0px; }"}, "",
+                            [(":host", "/h.css", (0, 0)), (":host", "/i.css", (0, 0)), (":host", "/i.css", (1, 0))],
+                            ROOT_OF % ("t", "'<link rel=stylesheet href=/i.css><link rel=stylesheet href=/h.css>'")),
+    "slotted-rule": cell({"/a.css": RED, "/s.css": "::slotted(.card) { margin: 0px; }"}, "<link rel=stylesheet href=/a.css>",
+                         [(".card", "/a.css", (0, 0)), ("::slotted(.card)", "/s.css", (0, 0))],
+                         HOSTED + ROOT_OF % ("h", "'<link rel=stylesheet href=/s.css><slot></slot>'")),
+    "slotted-in-a-slot": cell({"/s.css": "::slotted(.card) { margin: 0px; }", "/u.css": "::slotted(.card) { margin: 0px; }"}, "",
+                              [("::slotted(.card)", "/s.css", (0, 0)), ("::slotted(.card)", "/u.css", (0, 0))],
+                              HOSTED + ROOT_OF % ("h", "'<link rel=stylesheet href=/s.css><x-i id=i><slot></slot></x-i>'")
+                              + ROOT_OF % ("h.shadowRoot.getElementById('i')", "'<link rel=stylesheet href=/u.css><slot></slot>'")),
+    "part-rule": cell({"/a.css": "x-h::part(p) { margin: 0px; }", "/p.css": "\nb { top: 0px; }"}, "<link rel=stylesheet href=/a.css>",
+                      [("x-h::part(p)", "/a.css", (0, 0)), ("b", "/p.css", (1, 0))],
+                      HOSTED + ROOT_OF % ("h", "'<link rel=stylesheet href=/p.css><b id=p part=p>x</b>'"), "#h >>> #p"),
+    "part-rule-between": cell({"/m.css": "x-i::part(p) { margin: 0px; }"}, "", [("x-i::part(p)", "/m.css", (0, 0))],
+                              HOSTED + ROOT_OF % ("h", "'<link rel=stylesheet href=/m.css><x-i id=i></x-i>'")
+                              + ROOT_OF % ("h.shadowRoot.getElementById('i')", "'<b id=p part=p>x</b>'"), "#h >>> #i >>> #p"),
 }
 
 
@@ -171,13 +204,14 @@ def serve():
                 origin = {"host": OTHER["origin"], "port": OTHER["port"], "same": here,
                           "back": "http://127.0.0.1:%d" % self.server.server_port}[kind]
                 return self.answer("<!doctype html><iframe src='%s/frames/%s'></iframe>" % (origin, rest), "text/html")
-            sheets, head, _, script = CELLS.get(cell, ({}, "", [], ""))
+            sheets, head, _, script, _ = CELLS.get(cell, ({}, "", [], "", ""))
             # Each cell's sheets are under its own path
             if path:
                 body, kind = sheets.get("/" + path), "text/css"
                 body = body and body.replace("@import '/", "@import '/%s/" % cell)
             else:
-                head = head.replace("href=/", "href=/%s/" % cell).replace("href=OTHER/", "href=%s/%s/" % (OTHER["origin"], cell))
+                own = lambda text: text.replace("href=/", "href=/%s/" % cell)
+                head, script = own(head).replace("href=OTHER/", "href=%s/%s/" % (OTHER["origin"], cell)), own(script)
                 body, kind = ("<!doctype html><html><head>%s</head><body><div id=t class=card>x</div><script>%s</script></body></html>"
                               % (head, script)), "text/html"
             if body is None:
@@ -203,13 +237,13 @@ def run_cell(server, base, cell, browser, framed):
     wanted = [(selector, sheet, position.get(browser) if isinstance(position, dict) else position)
               for selector, sheet, position in CELLS[cell][2]]
     page = "%s/%s" % (base, cell)
-    selector = "#t"
+    selector = CELLS[cell][4]
     if framed:
         server.call("navigate", {"url": "%s/framing/%s" % (OTHER["origin"], cell)})
         frame = re.search(r"\[frame=(f\d+)\]", server.call("snapshot", {}).text)
         if not frame:
             return False, "the snapshot names no frame"
-        selector = "%s >>> #t" % frame.group(1)
+        selector = "%s >>> %s" % (frame.group(1), selector)
     else:
         server.call("navigate", {"url": page})
     reply = server.call("get_css_styles", {"selector": selector})

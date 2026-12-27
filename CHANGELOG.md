@@ -52,6 +52,9 @@ from a copy of its code: entries describe the differences from that release.
   it lost them some seconds later (#411). Nor does removing such a frame take
   the time zone, the locale or the emulated media from another one of its
   site, or the position from the whole tab.
+- `get_css_styles` on Firefox names the stylesheet of a `:host` or a
+  `::slotted` rule, and of a `::part` rule in a shadow root between: it named
+  the page (#413).
 
 ## [1.20.0] - 2026-12-26
 
