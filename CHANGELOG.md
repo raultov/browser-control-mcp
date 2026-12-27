@@ -10,6 +10,11 @@ from a copy of its code: entries describe the differences from that release.
 
 ## [Unreleased]
 
+## [1.20.2] - 2026-12-27
+
+Messages nested deep in JSON are read: console calls on Firefox, and what the
+raw tools ask for, on both browsers.
+
 ### Changed
 
 - `cdp-browser-lite` 0.4.8 (`cdp-lite` 0.3.5) and `bidi-browser-lite` 0.1.11
