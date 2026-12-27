@@ -181,11 +181,14 @@ implementation uses its own protocol.
   `form_names_matrix.py`). A tool that reads the tree, or a new
   place in it, adds its column or row to
   `tests/differential/tree_matrix.py` in the same commit.
-- **No reply nests with the page.** The protocol clients drop a reply
-  over 128 levels of JSON, and its command then waits for its timeout. A
-  command that describes a tree (`DOM.describeNode` or `DOM.getDocument`
-  with a depth of -1) passes that on a page some 60 levels deep: ask for a
-  flat form (`DOMSnapshot.captureSnapshot`), or for the value as text.
+- **No reply nests with the page.** The protocol clients read a message up
+  to 320 levels of JSON deep: past that a command fails
+  (`UnreadableReply`) and an event is lost, and Chrome refuses a reply over
+  some 300. A command that describes a tree (`DOM.describeNode` or
+  `DOM.getDocument` with a depth of -1) passes that on a page some 150
+  levels deep: ask for a flat form (`DOMSnapshot.captureSnapshot`), or for
+  the value as text. `tests/differential/deep_message_matrix.py` holds what
+  the raw tools get.
 - **Disabled is the browser's.** A snippet asks `matches(':disabled')`,
   never the `disabled` property alone, which misses a control its
   `<fieldset>` disables (#364). A tool that looks at it adds its check to
@@ -233,7 +236,7 @@ implementation uses its own protocol.
   browser left a `Date` and a `Proxy` without the value `JSON.stringify`
   gives (#88, #246). The form crosses the connection as one string and
   the reply holds it as it is, never parsed into a tree (#270: the
-  protocol clients' parsers stop at 128 levels). A value without a form
+  protocol clients' parsers stop at 320 levels). A value without a form
   is described, not previewed (1.1.0: the previews were the family of
   #252, #258, #264, and the agent's code converts a Map with `[...map]`).
   `evaluate_on_call_frame` reads a value the same way: on Firefox its

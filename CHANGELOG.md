@@ -10,6 +10,23 @@ from a copy of its code: entries describe the differences from that release.
 
 ## [Unreleased]
 
+### Changed
+
+- `cdp-browser-lite` 0.4.8 (`cdp-lite` 0.3.5) and `bidi-browser-lite` 0.1.11
+  (`bidi-lite` 0.1.10).
+
+### Fixed
+
+- `get_console_logs` on Firefox lists a call with a value nested some 60 to 158
+  levels deep: it was left out without a word (raultov/bidi-lite#4).
+- `send_cdp_command`, `send_bidi_command` and `send_rdp_request` hand over a
+  reply nested 128 to 320 levels of JSON deep, such as `DOM.getDocument` with
+  `depth: -1` on a page 80 elements deep: they took 10 s and failed. One nested
+  deeper fails at once and says why. Events that deep reach
+  `get_custom_events`, such as `DOM.setChildNodes`: they were lost (#416).
+- After a reply of Firefox's debugger that could not be read, its actor answers
+  the next request: every later one to it timed out too.
+
 ## [1.20.1] - 2026-12-27
 
 Fixes only: input that missed its element inside iframes, what `snapshot`

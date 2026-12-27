@@ -197,6 +197,35 @@ mod tests {
         assert!(text.contains("Note: requests now pause"), "{text}");
     }
 
+    /// raultov/cdp-lite#5: a reply nested over 128 levels of JSON (the tree of
+    /// a page some 60 elements deep) is handed over: its command waited 10 s and
+    /// failed. One nested deeper than is read fails at once, saying so.
+    #[tokio::test]
+    async fn a_deep_reply_is_handed_over() {
+        use crate::handler::cdp_domains::tests::{
+            call, mock_handler, reply_text, spawn_recording_mock,
+        };
+        // Given a page 100 elements deep, and an object nested over any limit
+        let mock = spawn_recording_mock().await;
+        let nested = |levels: usize| (0..levels).fold(json!("LEAF"), |tree, _| json!([tree]));
+        let (document, value) = (nested(200), nested(400));
+        mock.respond_with("DOM.getDocument", move |_| json!({"root": document}));
+        mock.respond_with("Runtime.evaluate", move |_| json!({"result": value}));
+        let handler = mock_handler(mock.http_port);
+        let send = |args| SendCdpCommandTool::handle(call("send_cdp_command", args), &handler);
+        // When the agent asks for its tree / Then it gets the leaf
+        let started = std::time::Instant::now();
+        let args = json!({"method": "DOM.getDocument", "params": {"depth": -1}});
+        let reply = send(args).await.unwrap();
+        assert!(reply_text(&reply).contains("LEAF"));
+        // And for the object, the reason
+        let args = json!({"method": "Runtime.evaluate", "params": {"expression": "o"}});
+        let error = send(args).await.unwrap_err().to_string();
+        assert!(error.contains("could not be read"), "{error}");
+        // And neither waited for the timeout
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+    }
+
     /// AUD-RW-18: params given as a JSON object (clients that do not check
     /// the schema send them so) are sent as that object; params that are
     /// no object are refused before anything is sent, and the schema still

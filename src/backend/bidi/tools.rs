@@ -4700,6 +4700,36 @@ mod tests {
         );
     }
 
+    /// raultov/bidi-lite#4: a console call with a value nested over 128 levels
+    /// of JSON (an array some 60 levels deep) is listed: its event was lost.
+    #[tokio::test]
+    async fn a_deep_console_argument_is_listed() {
+        // Given a Firefox tab
+        let mock = ts::firefox_with_debugger().await;
+        let handler = ts::handler(&mock);
+        handler
+            .firefox(None)
+            .await
+            .unwrap()
+            .browser()
+            .await
+            .unwrap();
+        // When the page logs an array 100 levels deep
+        let deep = (0..100).fold(
+            json!({"type": "string", "value": "x"}),
+            |value, _| json!({"type": "array", "value": [value]}),
+        );
+        let args = json!([{"type": "string", "value": "DEEP"}, deep]);
+        let call = json!({"type": "console", "method": "log", "level": "info", "text": "DEEP",
+            "args": args, "timestamp": 1_791_822_789_737_u64,
+            "source": {"context": "ctx-0", "realm": "r"}});
+        mock.bidi().emit("log.entryAdded", call);
+        // Then it is listed, the array as the console previews it
+        let reply = until_contains(&handler, "get_console_logs", json!({}), "DEEP").await;
+        assert!(reply.contains("DEEP [Array(1)]"), "{reply}");
+        ts::stop(&handler).await;
+    }
+
     /// FWS-03 / FWS-04: page errors reach the console with honest labels,
     /// once even when BiDi reports them too.
     #[tokio::test]

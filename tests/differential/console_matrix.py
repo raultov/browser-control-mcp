@@ -40,6 +40,8 @@ TIME = r"t: [\d.]+ ?ms"
 # expression each, matched whole).
 CELLS = {
     "log": ("console.log('x', 1)", ["x 1"]),
+    # Nested over 128 levels of JSON on Firefox, whose event was lost.
+    "log-deep": ("let a = [1]; for (let i = 1; i < 150; i++) a = [a]; console.log('x', a)", [r"x \[Array\(1\)\]"]),
     "log-bare": ("console.log()", []),
     "info-bare": ("console.info()", []),
     "warn-bare": ("console.warn()", []),

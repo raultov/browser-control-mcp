@@ -109,7 +109,7 @@ server only when a sentence of the README is broken too (see the README's
 ## snapshot
 
 - outline of the page: role, name, states, value and a ref (`e12`) per element, through open shadow roots and same-origin iframes, and on Chrome closed shadow roots too (pages up to 20 000 elements; their elements are reached by ref, not by `>>>`)
-- Chrome's closed shadow roots are found in `DOMSnapshot.captureSnapshot`, which is flat, whatever the depth of the page. `DOM.describeNode`, used before, nests two levels of JSON per level of the page: from some 60 levels on its reply was deeper than the 128 the protocol client parses, so it was dropped, each outline took 10 s and had no closed root, and at 200 Chrome itself refused it (measured on Chrome 158: 80 levels, 10 004 ms before and under 10 ms now; `tree_matrix.py` has a page 100 levels deep and closed roots 100 and 300 deep). The agent's own `send_cdp_command` meets the same limit: `DOM.getDocument` with `depth: -1` times out on such a page, so ask for `DOMSnapshot.captureSnapshot`
+- Chrome's closed shadow roots are found in `DOMSnapshot.captureSnapshot`, which is flat, whatever the depth of the page. `DOM.describeNode`, used before, nests two levels of JSON per level of the page: from some 60 levels on its reply was deeper than the 128 the protocol client parsed then, so it was dropped, each outline took 10 s and had no closed root, and at 200 Chrome itself refused it (measured on Chrome 158: 80 levels, 10 004 ms before and under 10 ms now; `tree_matrix.py` has a page 100 levels deep and closed roots 100 and 300 deep). The agent's own `send_cdp_command` gets a tree nested up to 320 levels of JSON (before `cdp-lite` 0.3.5 `DOM.getDocument` with `depth: -1` took 10 s and failed on a page 80 levels deep), and Chrome 158 refuses one over some 300 (`CBOR: stack limit exceeded`), a page some 150 levels deep: ask for `DOMSnapshot.captureSnapshot` there. An event that deep crashes the tab, in Chrome itself (`DOM.requestChildNodes` with `depth: -1`), and the reply says so (#416)
 - frames of another origin are read too (at most 20, 5 deep), their iframe marked `[frame=f2]` and their refs prefixed (`f2e5`), and `selector: "f2"` outlines one
 - tables without headers (`th`, `thead`, `caption`) are layout and leave only their content, and a cell is named by its text only when it holds nothing else
 - comboboxes, spinbuttons and sliders built with ARIA show their value (the field's text, `aria-valuetext` or `aria-valuenow`, the option a button-like combobox shows), progress bars and meters theirs (`40/100`), and a `<details>` summary `[expanded=true|false]`
@@ -241,6 +241,7 @@ Values that cannot be handed over: An invalid `Date` has no JSON form (`"descrip
 - a call whose first argument is a string reads it as a format, as Chrome's DevTools does: `%s`, `%d` and `%i` (whole), `%f`, `%o` (the value as listed, a string quoted), `%O` (an object's class), `%c` and `%_` (nothing), `%%`, and a terminal colour sequence (`\x1b[31m`) removed; a specifier without an argument stays as written, a value `%s` brings in is read again, and the arguments the format does not use follow it (#344: Chrome listed `%s is %d years Bob 42`; `console.dir` and `console.table` read no format)
 - Firefox substitutes the format itself before reporting the call, then it is read the same way (so `100%%` alone is `100%`); what Firefox substituted keeps its form (README, "Not promised"; `console_matrix.py` skips `format-object` and `format-float` on Firefox 162), and so does a worker's
 - on Firefox each argument is listed on its own (#347: one that WebDriver BiDi does not serialize made the whole call Firefox's own text, `Object(1) Map(0)`): a map or a set as `Map(1)`, an error or a date as Firefox's text gives it when it is the only such argument (`{k: 'alpha7'} Error: e`), else as Chrome describes it (`Error`, the date's ISO text), and inside a preview by its kind (`{k: Map(1)}`); Chrome lists an error with its stack
+- on Firefox a call with a value nested up to some 158 levels deep is listed (its event takes two levels of JSON per level of the value; `console_matrix.py` has one of 150, on both browsers): with `bidi-lite` before 0.1.10 one of 62 was lost without a word. One nested deeper still is; Chrome sends a preview of the value, so it lists any
 - `include_details: true` gives the JSON with every field
 - a message keeps at most 10 000 characters
 - Firefox: page errors, CSS warnings and platform messages need the debugger port
@@ -515,6 +516,11 @@ text exactly then (37 places; 1.20.0 failed 16 of the first 36 on each browser, 
 #415), and a text or a URL given with a selector
 in a frame of another origin must be the page's, not the frame's (18
 cells; 1.14.0 failed them all on each browser, #365), and
+`deep_message_matrix.py`: a reply, an event or a debugger's frame nested up
+to 320 levels of JSON deep must reach the raw tools, and one deeper, or that
+Chrome refuses, must fail within 3 s and leave the actor it came from
+answering (4 cells on each browser; 1.20.1 failed 3 on Chrome and 4 on
+Firefox, #416), and
 `form_names_matrix.py`: a page with a form that holds a field named like a
 property of the form (`id`, `children`, `disabled`...) must be read by
 `snapshot`, `audit_page`, `click_element`, `scroll` and `get_css_styles`

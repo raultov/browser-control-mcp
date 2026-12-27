@@ -253,6 +253,7 @@ pub(crate) fn error_kind(error: &CdpError) -> &'static str {
         CdpError::ProtocolError { .. } => "protocol error",
         CdpError::Disconnected => "disconnected",
         CdpError::Lagged { .. } => "lagged",
+        CdpError::UnreadableReply { .. } => "unreadable reply",
         _ => "other",
     }
 }
