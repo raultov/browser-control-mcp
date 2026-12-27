@@ -12,7 +12,11 @@ drag. The page must see the events of that ending alone, with the data the
 card gave, at the slot's middle in its own viewport, and the events must be
 of the frame's own classes; a refused drag must go on with the mouse, which
 is released over the slot (it is after a replayed drag too, where Chrome's
-page sees no mouse).
+page sees no mouse). Last, the card and the slot are put at DISTANCES: a
+slot less than 45 px away got nothing on Firefox, whose drag starts some
+pixels from the press, after the server had looked for it (#407), and one
+smaller than a step of a long drag got nothing on Chrome, where an element
+the drag enters may take it only from the next move on.
 
 Usage (from the repository root):
     python3 -I tests/differential/drag_matrix.py [--browser chrome|firefox]
@@ -43,6 +47,11 @@ function board(root) {
   const holder = document.createElement('div');
   holder.innerHTML = '<div id=card draggable=true style="width:80px;height:40px;background:#ccc">card</div>'
     + '<div id=slot style="width:200px;height:80px;background:#eef"><p>slot</p></div>';
+  const near = /\\/(down|across)-(\\d+)/.exec(location.pathname), far = /\\/far-(\\d+)/.exec(location.pathname);
+  if (far) holder.children[1].style.cssText += ';width:80px;height:40px;margin-top:' + far[1] + 'px';
+  if (near) for (const box of holder.children) box.style.cssText += ';overflow:hidden;font-size:6px;'
+    + (near[1] === 'down' ? 'width:80px;height:' + near[2] + 'px' : 'float:left;height:40px;width:' + near[2] + 'px');
+  if (near) holder.querySelector('p').style.margin = 0;
   root.append(holder);
   const card = holder.querySelector('#card'), slot = holder.querySelector('#slot');
   card.addEventListener('dragstart', e => {
@@ -87,6 +96,12 @@ PLACES = {
     "iframe-shadow-root": (frame("shadow-root"), "#f >>> #h >>> "),
     "nested-iframe": (frame("inner"), "#f >>> #g >>> "),
 }
+# The slot right under the card or beside it, their middles this many CSS
+# pixels apart (the rows of a list, the cells of a board).
+DISTANCES = ["down-%d" % px for px in (12, 16, 22, 30, 36, 42, 45, 60)] + ["across-%d" % px for px in (14, 30, 44)]
+# A slot 40 px high this many below the card.
+DISTANCES += ["far-%d" % px for px in (260, 500, 700)]
+PLACES.update({distance: (IN_BODY, "") for distance in DISTANCES})
 INNER = {"inner": frame("document", "g")}
 
 # Each ending, and all the page must see of it.

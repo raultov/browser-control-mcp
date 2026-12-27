@@ -6,7 +6,7 @@
 //!
 //! A [`CdpTarget`] entered into a frame ([`enter_frame`]) sends its script
 //! commands (`Runtime.*`, `DOM.*`, `CSS.*`) there and its mouse events to
-//! the tab, offset by where the frame shows in the page: the tools run
+//! the tab, at the point where the page shows it: the tools run
 //! unchanged, with their checks in the frame and their input where a user's
 //! would go.
 
@@ -288,11 +288,55 @@ pub(crate) struct FrameRoute {
     /// Each `<iframe>` from the page down to the frame: where its script
     /// runs and its ref there.
     levels: Vec<(FrameScope, String)>,
-    /// Where the frame's content shows in the page's viewport, measured at
-    /// the first mouse event (after the tool scrolled its element into view).
-    offset: tokio::sync::Mutex<Option<(f64, f64)>>,
+    /// Where each frame's content shows in the document holding it, in the
+    /// order of `levels`, measured at the first mouse event (after the tool
+    /// scrolled its element into view).
+    placed: tokio::sync::Mutex<Option<Vec<Placement>>>,
     /// Set once mouse input is known to reach the frame ([`Self::reach`]).
     reached: std::sync::atomic::AtomicBool,
+}
+
+/// Where a frame's content shows in the viewport of the document holding
+/// it (`util::js::frame_origin`): its corner, and what a pixel to the right
+/// and one down in the frame is there. An offset alone put a click in a
+/// frame shown smaller, or zoomed, on another of its elements (#406).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Placement {
+    corner: (f64, f64),
+    across: (f64, f64),
+    down: (f64, f64),
+}
+
+impl Placement {
+    /// What the snippet answered, or `None` when the `<iframe>` is gone.
+    fn of(answer: &Value) -> Option<Self> {
+        let pair = |x: &Value, y: &Value| Some((x.as_f64()?, y.as_f64()?));
+        let along = |key: &str| pair(&answer[key][0], &answer[key][1]);
+        Some(Self {
+            corner: pair(&answer["x"], &answer["y"])?,
+            across: along("across")?,
+            down: along("down")?,
+        })
+    }
+
+    /// The point `(x, y)` of the frame's viewport in the viewport of the
+    /// document holding it.
+    fn out(&self, (x, y): (f64, f64)) -> (f64, f64) {
+        (
+            self.corner.0 + x * self.across.0 + y * self.down.0,
+            self.corner.1 + x * self.across.1 + y * self.down.1,
+        )
+    }
+}
+
+/// Moves the point `x`, `y` of `params`, if it has one, out of the frames
+/// `placed` (outermost first): where it is in the page.
+fn move_out(params: &mut Value, placed: &[Placement]) -> Option<(f64, f64)> {
+    let inner = (params["x"].as_f64()?, params["y"].as_f64()?);
+    let point = placed.iter().rev().fold(inner, |at, frame| frame.out(at));
+    params["x"] = json!(point.0);
+    params["y"] = json!(point.1);
+    Some(point)
 }
 
 /// Most `mouseMoved` probes [`FrameRoute::reach`] sends, [`PROBE_PAUSE`]
@@ -312,7 +356,7 @@ impl FrameRoute {
         Self {
             scope: route.frame,
             levels,
-            offset: tokio::sync::Mutex::default(),
+            placed: tokio::sync::Mutex::default(),
             reached: std::sync::atomic::AtomicBool::default(),
         }
     }
@@ -365,32 +409,27 @@ impl FrameRoute {
         }
     }
 
-    /// Where the frame's content starts in the page's viewport: the sum of
-    /// each `<iframe>`'s content origin in its own document.
-    async fn offset(&self) -> CdpResult<(f64, f64)> {
-        let mut known = self.offset.lock().await;
-        if let Some(offset) = *known {
-            return Ok(offset);
+    /// Where each frame down to this one shows in the document holding it,
+    /// outermost first.
+    async fn placed(&self) -> CdpResult<Vec<Placement>> {
+        let mut known = self.placed.lock().await;
+        if let Some(placed) = known.as_ref() {
+            return Ok(placed.clone());
         }
-        let mut offset = (0.0, 0.0);
+        let mut placed = Vec::with_capacity(self.levels.len());
         for (scope, owner) in &self.levels {
-            let origin = scope
-                .value(&crate::util::js::frame_origin(owner))
-                .await
-                .ok()
-                .filter(|o| o["status"] == "ok");
-            let Some(origin) = origin else {
+            let answer = scope.value(&crate::util::js::frame_origin(owner)).await;
+            let Some(frame) = answer.ok().as_ref().and_then(Placement::of) else {
                 return Err(CdpError::ProtocolError {
                     code: -32000,
                     message: "The iframe of the frame is gone from the page: take a new snapshot."
                         .into(),
                 });
             };
-            offset.0 += origin["x"].as_f64().unwrap_or_default();
-            offset.1 += origin["y"].as_f64().unwrap_or_default();
+            placed.push(frame);
         }
-        *known = Some(offset);
-        Ok(offset)
+        *known = Some(placed.clone());
+        Ok(placed)
     }
 
     /// The events of `domain` from where its commands go ([`Self::send`]):
@@ -400,8 +439,8 @@ impl FrameRoute {
     }
 
     /// Sends `method` for a target entered into the frame: script commands
-    /// to the frame, mouse events to `tab` offset into the frame, anything
-    /// else (keys, page commands) to `tab`.
+    /// to the frame, mouse events to `tab` at the frame's point in the page,
+    /// anything else (keys, page commands) to `tab`.
     pub(crate) async fn send(
         &self,
         tab: &Tab,
@@ -412,11 +451,9 @@ impl FrameRoute {
             "Runtime.evaluate" => self.scope.evaluate(params).await,
             _ if in_the_frame(method) => self.scope.send(method, params).await,
             "Input.dispatchMouseEvent" | "Input.dispatchDragEvent" => {
-                let (x, y) = self.offset().await?;
-                shift(&mut params, "x", x);
-                shift(&mut params, "y", y);
-                if let (Some(x), Some(y)) = (params["x"].as_f64(), params["y"].as_f64()) {
-                    self.reach(tab, (x, y)).await;
+                let placed = self.placed().await?;
+                if let Some(point) = move_out(&mut params, &placed) {
+                    self.reach(tab, point).await;
                 }
                 tab.send_raw_command(method, params).await
             }
@@ -433,13 +470,6 @@ const FRAME_DOMAINS: [&str; 3] = ["Runtime", "DOM", "CSS"];
 fn in_the_frame(name: &str) -> bool {
     let domain = name.split('.').next().unwrap_or(name);
     FRAME_DOMAINS.contains(&domain)
-}
-
-/// Adds `by` to the number `params[key]`, if there is one.
-fn shift(params: &mut Value, key: &str, by: f64) {
-    if let Some(at) = params[key].as_f64() {
-        params[key] = json!(at + by);
-    }
 }
 
 /// How Chrome reaches the frames of `target`'s tab, and the tab's key in
@@ -629,7 +659,7 @@ mod tests {
             let value = if params.get("returnByValue").is_none() {
                 json!({"type": "object", "objectId": "IFRAME"})
             } else {
-                json!({"type": "object", "value": {"status": "ok", "x": 100, "y": 200}})
+                json!({"type": "object", "value": {"status": "ok", "x": 100, "y": 200, "across": [1, 0], "down": [0, 1]}})
             };
             json!({"result": {"result": value}})
         });
@@ -664,7 +694,7 @@ mod tests {
                 let probes = seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 json!({"type": "boolean", "value": probes >= 1})
             } else {
-                json!({"type": "object", "value": {"status": "ok", "x": 100, "y": 200}})
+                json!({"type": "object", "value": {"status": "ok", "x": 100, "y": 200, "across": [1, 0], "down": [0, 1]}})
             };
             json!({"result": {"result": value}})
         });
@@ -841,7 +871,7 @@ mod tests {
             } else if expression.contains("const focusBlocked") {
                 json!({"type": "object", "value": {"status": "focused"}})
             } else {
-                json!({"type": "object", "value": {"status": "ok", "x": 100, "y": 200}})
+                json!({"type": "object", "value": {"status": "ok", "x": 100, "y": 200, "across": [1, 0], "down": [0, 1]}})
             };
             json!({"result": {"result": value}})
         });
@@ -942,18 +972,32 @@ mod tests {
         }
     }
 
-    /// ISSUE-27: mouse coordinates move by the frame's offset; others stay.
+    /// ISSUE-27, #406: a mouse event's point moves to where the frame shows
+    /// it in the page, through each frame it is in and the scale each is
+    /// shown at; an event without a point stays as it is.
     #[test]
-    fn mouse_events_are_offset_into_the_frame() {
+    fn mouse_events_move_to_where_the_frame_shows_them() {
+        // Given a frame at (100, 7.5) of a frame shown at half its size
+        let half = json!({"status": "ok", "x": 10, "y": 20, "across": [0.5, 0], "down": [0, 0.5]});
+        let plain = json!({"status": "ok", "x": 100, "y": 7.5, "across": [1, 0], "down": [0, 1]});
+        let placed = [&half, &plain].map(|answer| Placement::of(answer).unwrap());
+        // When an event at (10, 20) of the inner one is sent
         let mut params = json!({"type": "mousePressed", "x": 10.0, "y": 20, "button": "left"});
-        shift(&mut params, "x", 100.0);
-        shift(&mut params, "y", 7.5);
+        let point = move_out(&mut params, &placed);
+        // Then it goes to (110, 27.5) of the outer one, halved in the page
+        assert_eq!(point, Some((65.0, 33.75)));
         assert_eq!(
             (params["x"].clone(), params["y"].clone()),
-            (json!(110.0), json!(27.5))
+            (json!(65.0), json!(33.75))
         );
+        // And a turned frame swaps the axes
+        let turned =
+            Placement::of(&json!({"x": 150, "y": 0, "across": [0, 1], "down": [-1, 0]})).unwrap();
+        assert_eq!(turned.out((50.0, 80.0)), (70.0, 50.0));
         let mut keys = json!({"type": "keyDown", "key": "a"});
-        shift(&mut keys, "x", 100.0);
+        assert_eq!(move_out(&mut keys, &placed), None);
         assert!(keys.get("x").is_none());
+        // And a frame gone from the page is placed nowhere
+        assert_eq!(Placement::of(&json!({"status": "missing"})), None);
     }
 }

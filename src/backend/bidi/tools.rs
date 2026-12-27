@@ -13,7 +13,7 @@ use crate::handler::cdp_domains::input::click_element::{
     ClickElementTool, ClickOptions, PointCheck, Reached, clicked_reply, ready_point,
 };
 use crate::handler::cdp_domains::input::drag::{
-    DRAG_STEP_PAUSE, DragBlocked, DragTool, Dragged, drag_path, dragged_reply,
+    DRAG_STEP_PAUSE, DragBlocked, DragTool, Dragged, drag_path, dragged_reply, past_threshold,
 };
 use crate::handler::cdp_domains::input::fill_form::{FillFormTool, FormOps};
 use crate::handler::cdp_domains::input::fill_input::{FillInputTool, FillOps, Filled, fill_with};
@@ -1062,7 +1062,9 @@ impl OnTab<'_> {
     /// how a replayed HTML5 drag ended (`None`: not replayed), and what
     /// blocked the page meanwhile (a dialog a drag handler opened), if
     /// anything. A replay a dialog blocked runs to its end, the drop
-    /// included, once the dialog closes; the button is released then.
+    /// included, once the dialog closes; the button is released then. The
+    /// look for the drag comes once the mouse is far enough from the press
+    /// for Firefox to have started one ([`past_threshold`]).
     async fn drag_between(
         &self,
         from: &str,
@@ -1070,7 +1072,7 @@ impl OnTab<'_> {
         end: (f64, f64),
     ) -> Result<(Option<Replayed>, Option<DragBlocked>), BackendError> {
         let path = drag_path(start, end);
-        let (first, rest) = path.split_at(1);
+        let (first, rest) = past_threshold(&path, start);
         page::run_snippet(self.tab, &crate::util::js::drag_arm(from)).await?;
         if let Some(blocked) = page::drag_press(self.tab, start, first).await? {
             return Ok((None, Some(DragBlocked::Stopped(start, blocked))));
@@ -2811,7 +2813,7 @@ mod tests {
         let mock = MockFirefox::start(false).await.unwrap();
         mock.bidi().respond_with("script.evaluate", |params| {
             let expression = params["expression"].as_str().unwrap_or_default();
-            if expression.contains(".contentWindow") {
+            if expression.contains("return el.contentWindow") {
                 return evaluate_success(json!({"type": "window", "value": {"context": "ctx-9"}}));
             }
             evaluate_success(ts::remote(&json!({"status": "ok", "x": 5, "y": 7})))

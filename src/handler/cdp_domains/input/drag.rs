@@ -46,6 +46,28 @@ pub(crate) fn drag_path(start: (f64, f64), end: (f64, f64)) -> Vec<(f64, f64)> {
         .collect()
 }
 
+/// How far the mouse is from the press, in CSS pixels, when a browser has
+/// started the drag of what it pressed: Firefox starts one past 4 px, or
+/// past the desktop's own threshold (8 px on GTK).
+const DRAG_THRESHOLD: f64 = 10.0;
+
+/// The viewport points a held mouse moves to, one after the other.
+type Moves<'a> = &'a [(f64, f64)];
+
+/// `path` from `start`, as [`drag_path`] gives it, in two: the moves that
+/// take the mouse [`DRAG_THRESHOLD`] away, at least one, and the rest,
+/// at least the last point (again, when the whole path is shorter).
+/// Whether the page has a drag of its own is known between them: with one
+/// move alone, a tenth of a short path, the drag started after the look
+/// for it, and dropped nothing (#407).
+pub(crate) fn past_threshold(path: Moves<'_>, start: (f64, f64)) -> (Moves<'_>, Moves<'_>) {
+    let away = |&(x, y): &(f64, f64)| (x - start.0).hypot(y - start.1) >= DRAG_THRESHOLD;
+    let last = path.len().saturating_sub(1);
+    let first = path.iter().position(away).unwrap_or(last);
+    let sent = path.len().min(first + 1);
+    (&path[..sent], &path[sent.min(last)..])
+}
+
 /// What blocked the page during a drag (a dialog one of its handlers
 /// opened, a pause), and how far the drag got.
 #[derive(Debug)]
@@ -174,9 +196,13 @@ impl DragTool {
 
 /// Presses the left button at `start`, moves along [`drag_path`] with it
 /// held and releases it at `end`: Chrome turns these into pointer events
-/// and, over a `draggable` element, into HTML5 drag and drop. What blocked
-/// the page meanwhile, if anything: the events after it are not sent
-/// (Chrome drops the input sent while a dialog is open).
+/// and, over a `draggable` element, into HTML5 drag and drop. The last
+/// move is sent twice: the element a drag enters gets a `dragenter`, and
+/// the `dragover` by which it takes the drop only with the next move, so a
+/// target smaller than the last step got nothing (a hand on the target
+/// keeps sending them). What blocked the page meanwhile, if anything: the
+/// events after it are not sent (Chrome drops the input sent while a dialog
+/// is open).
 async fn drag_between(
     target: &CdpTarget,
     start: (f64, f64),
@@ -186,7 +212,7 @@ async fn drag_between(
     let event = |kind: &str, (x, y): (f64, f64), buttons: u8| json!({"type": kind, "x": x, "y": y, "button": "left", "buttons": buttons, "clickCount": 1});
     let first = json!({"type": "mouseMoved", "x": start.0, "y": start.1, "button": "none"});
     // Every move, the first included, comes after a pause, as the release.
-    let held = drag_path(start, end).into_iter();
+    let held = drag_path(start, end).into_iter().chain([end]);
     let steps = [
         (false, first, start),
         (false, event("mousePressed", start, 1), start),
@@ -257,7 +283,10 @@ mod tests {
             .collect();
         let kinds: Vec<&str> = events.iter().filter_map(|e| e["type"].as_str()).collect();
         // (the first move is the check's, with the mouse on 'from': #255)
-        assert_eq!(kinds.len(), 4 + DRAG_STEPS as usize, "{kinds:?}");
+        // and the last is sent twice: a drag's target takes it from the
+        // move after the one that enters it on
+        assert_eq!(kinds.len(), 5 + DRAG_STEPS as usize, "{kinds:?}");
+        assert_eq!(events[events.len() - 3], events[events.len() - 2]);
         assert_eq!(&kinds[..3], ["mouseMoved", "mouseMoved", "mousePressed"]);
         assert_eq!(kinds.last(), Some(&"mouseReleased"));
         assert_eq!(
@@ -364,5 +393,25 @@ mod tests {
         assert_eq!(path.len(), DRAG_STEPS as usize);
         assert_eq!(path[0], (2.0, 1.0));
         assert_eq!(path.last(), Some(&(15.0, 5.0)));
+    }
+
+    /// #407: Firefox starts a drag some pixels from the press: the moves
+    /// that take the mouse that far come before the look for the page's own
+    /// drag, however short the path is, and at least its last point after.
+    #[test]
+    fn a_drag_is_looked_for_once_the_mouse_is_far_enough() {
+        let split = |down: f64| {
+            let path = drag_path((100.0, 15.0), (100.0, 15.0 + down));
+            let (first, rest) = past_threshold(&path, (100.0, 15.0));
+            assert!(first.len() + rest.len() >= path.len(), "{down}");
+            assert_eq!(rest.last(), path.last(), "{down}");
+            (first.len(), first.last().map(|at| at.1 - 15.0), rest.len())
+        };
+        // Given a target as far as a long list's, one move is enough
+        assert_eq!(split(300.0), (1, Some(30.0), 9));
+        // When it is the next row, 30 px below, Then four are sent before
+        assert_eq!(split(30.0), (4, Some(12.0), 6));
+        // And a path shorter than that is sent whole, its end twice
+        assert_eq!(split(8.0), (10, Some(8.0), 1));
     }
 }

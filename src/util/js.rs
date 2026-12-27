@@ -122,23 +122,64 @@ pub fn frame_owner(owner: &str, scroll: bool, then: &str) -> String {
     )
 }
 
-/// Where the content of the `<iframe>` whose ref is `owner` starts, in
-/// CSS pixels of the viewport of the window holding it (climbing its
-/// same-origin frames): `{status: 'ok', x, y}`, or `missing`. Input to a
-/// frame of another origin is sent there, offset by it.
+/// How a point goes through an `<iframe>`, for every snippet that takes
+/// one out of a frame or into it. Each added the frame's rect and border
+/// with code of its own, without its padding, a CSS transform or `zoom`:
+/// a click went to another element of the frame (#406; #291 was the same
+/// for a frame of another origin). `frameMap(frame)`: `{out, into}`, a
+/// point of the frame's viewport as one of the viewport holding it, and
+/// back. The transforms over the frame are the browser's own: the
+/// `offsetX`/`offsetY` of events of a type of the server's, made in the
+/// frame element's own window (Firefox gives `0, 0` for one made in
+/// another), at three points far apart, as they are whole pixels. They
+/// leave CSS `zoom` out on both browsers (Chrome 158, Firefox 162), which
+/// `currentCSSZoom` gives. The middle of the frame's rect is the middle of
+/// its box whatever turns it (a perspective apart, which is not followed).
+/// `framesOver(win)`: the same-origin frames `win` is in, innermost
+/// first, each `{frame, out, into}`; `outOf(frames, point)` and
+/// `intoFrames(frames, point)` go through them all, and `boxOut(frames,
+/// box)` gives what holds a box once out. Measure after any scroll.
+/// `tests/differential/frame_point_matrix.py` holds the layouts.
+const FRAME_POINTS: &str = "const frameMap = frame => { \
+        const win = frame.ownerDocument.defaultView, style = win.getComputedStyle(frame), r = frame.getBoundingClientRect(); \
+        const type = 'browser-control-mcp-point', far = 100000, zoom = frame.currentCSSZoom || 1; let at = [0, 0]; \
+        const note = e => { at = [e.offsetX / zoom, e.offsetY / zoom]; e.stopImmediatePropagation(); }; \
+        const offset = (x, y) => { frame.dispatchEvent(new win.MouseEvent(type, { clientX: x, clientY: y })); return at; }; \
+        frame.addEventListener(type, note); \
+        const start = offset(0, 0), right = offset(far, 0), down = offset(0, far); \
+        frame.removeEventListener(type, note); \
+        const a = (right[0] - start[0]) / far, b = (down[0] - start[0]) / far, c = (right[1] - start[1]) / far, d = (down[1] - start[1]) / far; \
+        const det = a * d - b * c, turned = Math.abs(b) + Math.abs(c) > 0.0001, px = name => parseFloat(style[name]) || 0; \
+        const dx = px('borderLeftWidth') + px('paddingLeft') - (turned ? frame.offsetWidth : r.width * Math.abs(a)) / 2; \
+        const dy = px('borderTopWidth') + px('paddingTop') - (turned ? frame.offsetHeight : r.height * Math.abs(d)) / 2; \
+        const cx = r.left + r.width / 2, cy = r.top + r.height / 2; \
+        return { out: ([x, y]) => [cx + (d * (x + dx) - b * (y + dy)) / det, cy + (a * (y + dy) - c * (x + dx)) / det], \
+            into: ([x, y]) => [a * (x - cx) + b * (y - cy) - dx, c * (x - cx) + d * (y - cy) - dy] }; }; \
+    const framesOver = win => { const frames = []; \
+        for (let w = win; w.frameElement; w = w.frameElement.ownerDocument.defaultView) frames.push({ frame: w.frameElement, ...frameMap(w.frameElement) }); \
+        return frames; }; \
+    const outOf = (frames, point) => frames.reduce((at, f) => f.out(at), point); \
+    const intoFrames = (frames, point) => frames.reduceRight((at, f) => f.into(at), point); \
+    const boxOut = (frames, box) => { \
+        const corners = [[box.left, box.top], [box.right, box.top], [box.left, box.bottom], [box.right, box.bottom]].map(corner => outOf(frames, corner)); \
+        const xs = corners.map(corner => corner[0]), ys = corners.map(corner => corner[1]); \
+        return { left: Math.min(...xs), top: Math.min(...ys), right: Math.max(...xs), bottom: Math.max(...ys) }; };";
+
+/// Where the content of the `<iframe>` whose ref is `owner` shows, in CSS
+/// pixels of the viewport of the topmost window its script reaches
+/// (through its same-origin frames): `{status: 'ok', x, y, across, down}`,
+/// or `missing`. `x`, `y`: the content's corner; `across` and `down`: what
+/// a pixel to the right and one down in the frame is there (`[1, 0]` and
+/// `[0, 1]` without a transform). Input to a frame of another origin is
+/// sent to the page at the point they give.
 pub fn frame_origin(owner: &str) -> String {
-    status_of(owner, FRAME_ORIGIN)
+    status_of(owner, &[FRAME_POINTS, FRAME_ORIGIN].join(" "))
 }
 
-const FRAME_ORIGIN: &str = "let win = el.ownerDocument.defaultView; \
-         const r = el.getBoundingClientRect(), style = win.getComputedStyle(el); \
-         let x = r.left + el.clientLeft + parseFloat(style.paddingLeft), y = r.top + el.clientTop + parseFloat(style.paddingTop); \
-         while (win.frameElement) { \
-             const frame = win.frameElement, f = frame.getBoundingClientRect(); \
-             x += f.left + frame.clientLeft; y += f.top + frame.clientTop; \
-             win = frame.ownerDocument.defaultView; \
-         } \
-         return { status: 'ok', x, y };";
+const FRAME_ORIGIN: &str = "const frames = [frameMap(el), ...framesOver(el.ownerDocument.defaultView)]; \
+         const [x, y] = outOf(frames, [0, 0]), step = 1000; \
+         const along = point => { const at = outOf(frames, point); return [(at[0] - x) / step, (at[1] - y) / step]; }; \
+         return { status: 'ok', x, y, across: along([step, 0]), down: along([0, step]) };";
 
 /// The page's composed tree, for every snippet that walks it: the open
 /// shadow roots, the slots and the hit test through them. Each tool that
@@ -174,25 +215,17 @@ pub(crate) const COMPOSED: &str = "const rootsIn = (scope, rootOf) => { const ro
 /// pixels), or `null` when the point is in this document or one of its
 /// same-origin frames (on the frame's border or padding too), which input
 /// sent here reaches. Firefox sends a tab's input to the top document,
-/// never into a frame of another process (#287). The point in the frame is
-/// the browser's own: the `offsetX`/`offsetY` of an event of a type of the
-/// server's, which goes through the CSS transforms over the frame (#291).
+/// never into a frame of another process (#287). The point in the frame
+/// goes through the CSS transforms over it (`FRAME_POINTS`, #291).
 pub fn frame_at((x, y): (f64, f64)) -> String {
     format!(
-        "(() => {{ {COMPOSED} let doc = document, x = {x}, y = {y}; \
-         const offset = (el, x, y) => {{ let at = null; const type = 'browser-control-mcp-point'; \
-             const note = e => {{ at = [e.offsetX, e.offsetY]; e.stopImmediatePropagation(); }}; \
-             el.addEventListener(type, note); \
-             const {{ MouseEvent }} = el.ownerDocument.defaultView; \
-             try {{ el.dispatchEvent(new MouseEvent(type, {{ clientX: x, clientY: y }})); }} finally {{ el.removeEventListener(type, note); }} \
-             return at; }}; \
+        "(() => {{ {COMPOSED} {FRAME_POINTS} let doc = document, x = {x}, y = {y}; \
          for (let depth = 0; depth < 32; depth++) {{ \
              const el = deepestAt(doc, x, y); \
              if (!el || (el.localName !== 'iframe' && el.localName !== 'frame') || !el.contentWindow) return null; \
-             const style = el.ownerDocument.defaultView.getComputedStyle(el), at = offset(el, x, y); \
-             if (!at) return null; \
+             const style = el.ownerDocument.defaultView.getComputedStyle(el); \
              const pad = side => parseFloat(style['padding' + side]); \
-             const inner = [Math.floor(at[0] - pad('Left')), Math.floor(at[1] - pad('Top'))]; \
+             const inner = frameMap(el).into([x, y]).map(at => Math.floor(at + 0.01)); \
              const width = el.clientWidth - pad('Left') - pad('Right'), height = el.clientHeight - pad('Top') - pad('Bottom'); \
              if (inner[0] < 0 || inner[1] < 0 || inner[0] >= width || inner[1] >= height) return null; \
              let content = null; try {{ content = el.contentDocument; }} catch (e) {{}} \
@@ -307,15 +340,19 @@ pub fn scroll_by(left: &str, top: &str) -> String {
 /// would get it. The control's own label (or the element its
 /// `aria-labelledby` names) does not count as covering it: styled
 /// checkboxes and switches hide the input under their label's decoration,
-/// and clicking a label clicks its control. An element inside iframes is
-/// checked in its own document, then each frame in its parent's, and the
-/// point is the top window's.
+/// and clicking a label clicks its control. The point is the top
+/// window's, a whole pixel of it: for an element inside iframes it is taken
+/// out of them (`FRAME_POINTS`) and checked as the input goes, from the
+/// top window down through each frame to the element's document, so what is
+/// checked is where the click lands (#406). In a frame shown smaller a
+/// pixel of the page is several of the frame's: when the nearest whole
+/// point misses the element, the ones around it are tried.
 pub fn click_point(selector: &str) -> String {
-    status_of(selector, CLICK_POINT)
+    status_of(selector, &[FRAME_POINTS, CLICK_POINT].join(" "))
 }
 
 const CLICK_POINT: &str = "el.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' }); \
-    let win = el.ownerDocument.defaultView; \
+    const win = el.ownerDocument.defaultView; \
     const shown = node => Array.from(node.getClientRects()).some(r => r.width > 0 && r.height > 0); \
     const label = () => { \
         const own = Array.from(el.labels || []).find(shown); \
@@ -323,47 +360,60 @@ const CLICK_POINT: &str = "el.scrollIntoView({ behavior: 'instant', block: 'cent
         const css = el.id && own.htmlFor === el.id ? 'label[for=\"' + CSS.escape(el.id) + '\"]' : own.id ? '#' + CSS.escape(own.id) : null; \
         return { css, text: own.textContent.replace(/\\s+/g, ' ').trim().slice(0, 60) }; \
     }; \
-    const box = Array.from(el.getClientRects()).find(r => r.width > 0 && r.height > 0); \
-    if (!box || win.getComputedStyle(el).visibility !== 'visible') return { status: 'hidden', label: label() }; \
+    const shape = Array.from(el.getClientRects()).find(r => r.width > 0 && r.height > 0); \
+    if (!shape || win.getComputedStyle(el).visibility !== 'visible') return { status: 'hidden', label: label() }; \
     const disabled = el.matches(':disabled') || !!el.closest('button:disabled'); \
-    const left = Math.max(box.left, 0), right = Math.min(box.right, win.innerWidth); \
-    const top = Math.max(box.top, 0), bottom = Math.min(box.bottom, win.innerHeight); \
+    const left = Math.max(shape.left, 0), right = Math.min(shape.right, win.innerWidth); \
+    const top = Math.max(shape.top, 0), bottom = Math.min(shape.bottom, win.innerHeight); \
     if (right <= left || bottom <= top) return { status: 'outside', label: label() }; \
     const mid = (low, high) => { const c = Math.round((low + high) / 2); \
         return c >= high && c - 1 >= low ? c - 1 : c < low && c + 1 < high ? c + 1 : c; }; \
-    let x = mid(left, right), y = mid(top, bottom); \
+    const middle = [mid(left, right), mid(top, bottom)]; \
     const name = node => { \
         const kind = typeof node.className === 'string' && node.className.trim() ? '.' + node.className.trim().split(/\\s+/)[0] : ''; \
         return node.tagName.toLowerCase() + (node.id ? '#' + node.id : '') + kind; \
     }; \
     const covered = hit => { \
-        if (!hit.contains(el)) return { status: 'covered', by: name(hit), x, y }; \
+        if (!hit.contains(el)) return { status: 'covered', by: name(hit) }; \
         let off = null; \
         for (let node = el; node && node !== hit; node = node.parentElement) { \
             if (win.getComputedStyle(node).pointerEvents !== 'none') break; \
             off = node === el ? '' : name(node); \
         } \
-        return { status: 'unreachable', by: name(hit), off, x, y }; \
+        return { status: 'unreachable', by: name(hit), off }; \
     }; \
     const root = el.getRootNode(); \
     const named = (el.getAttribute('aria-labelledby') || '').split(/\\s+/).filter(Boolean).map(id => root.getElementById ? root.getElementById(id) : null); \
     const labelOf = hit => Array.from(el.labels || []).concat(named).some(label => label && (label === hit || label.contains(hit))); \
-    const hit = root.elementFromPoint(x, y); \
-    if (hit && hit !== el && !el.contains(hit) && !labelOf(hit)) return covered(hit); \
-    while (win.frameElement) { \
-        const frame = win.frameElement, r = frame.getBoundingClientRect(); \
-        x = Math.round(x + r.left + frame.clientLeft); y = Math.round(y + r.top + frame.clientTop); \
-        win = frame.ownerDocument.defaultView; \
-        if (x < 0 || y < 0 || x >= win.innerWidth || y >= win.innerHeight) return { status: 'outside' }; \
-        const over = frame.getRootNode().elementFromPoint(x, y); \
-        if (over && over !== frame) return { status: 'covered', by: name(over), x, y }; \
+    const frames = framesOver(win), inside = (view, [x, y]) => x >= 0 && y >= 0 && x < view.innerWidth && y < view.innerHeight; \
+    const refusal = point => { \
+        let at = point; \
+        for (const { frame, into } of frames.slice().reverse()) { \
+            if (!inside(frame.ownerDocument.defaultView, at)) return { status: 'outside' }; \
+            const over = frame.getRootNode().elementFromPoint(at[0], at[1]); \
+            if (over && over !== frame) return { status: 'covered', by: name(over) }; \
+            at = into(at); \
+            if (!inside(frame.contentWindow, at)) return { status: 'outside' }; \
+        } \
+        const hit = root.elementFromPoint(at[0], at[1]); \
+        return hit && hit !== el && !el.contains(hit) && !labelOf(hit) ? covered(hit) : null; \
+    }; \
+    const [px, py] = outOf(frames, middle), points = [[Math.round(px), Math.round(py)]]; \
+    if (frames.length) for (const x of [Math.floor(px), Math.ceil(px)]) for (const y of [Math.floor(py), Math.ceil(py)]) points.push([x, y]); \
+    const box = boxOut(frames, { left, top, right, bottom }); \
+    let refused = null; \
+    for (const [x, y] of points) { \
+        const why = refusal([x, y]); \
+        if (!why) return { status: 'ok', x, y, disabled, width: box.right - box.left, height: box.bottom - box.top }; \
+        refused = refused || { ...why, x, y }; \
     } \
-    return { status: 'ok', x, y, disabled, width: right - left, height: bottom - top };";
+    return refused;";
 
 /// Scrolls the first element matching `selector` into view (so lazily
 /// drawn content is drawn) and measures it for `capture_screenshot`:
 /// `{status: 'ok', x, y, width, height, cut}` in CSS pixels of the top
-/// document (an element inside iframes is offset by each frame), cut to
+/// document (for an element inside iframes, what its box covers there,
+/// `FRAME_POINTS`), cut to
 /// the page (`cut: true` when part of it was outside), or `missing`, or
 /// `hidden` (no visible box), or `outside` (no part of it in the page,
 /// with its `x` and `y`, even once scrolled to). Document coordinates, so
@@ -373,7 +423,7 @@ const CLICK_POINT: &str = "el.scrollIntoView({ behavior: 'instant', block: 'cent
 /// page was left scrolled); nothing is scrolled for a hidden element, and
 /// they are put back at once for one outside the page.
 pub fn element_box(selector: &str) -> String {
-    status_of(selector, ELEMENT_BOX)
+    status_of(selector, &[FRAME_POINTS, ELEMENT_BOX].join(" "))
 }
 
 /// The key, on the evaluating window, of the scroll positions
@@ -386,17 +436,16 @@ pub const RESTORE_SCROLL: &str = "(() => { const key = Symbol.for('browser-contr
     for (const [node, left, top] of saved) { try { node.scrollTo({ left, top, behavior: 'instant' }); } catch (e) {} } \
     return saved.length; })()";
 
-const ELEMENT_BOX: &str = "let win = el.ownerDocument.defaultView; \
+const ELEMENT_BOX: &str = "const win = el.ownerDocument.defaultView; \
     const r = el.getBoundingClientRect(); \
     if (r.width === 0 || r.height === 0 || win.getComputedStyle(el).visibility !== 'visible') return { status: 'hidden' }; \
-    const place = () => { const b = el.getBoundingClientRect(); let x = b.left, y = b.top, w = win; \
-        while (w.frameElement) { const frame = w.frameElement, f = frame.getBoundingClientRect(); \
-            x += f.left + frame.clientLeft; y += f.top + frame.clientTop; w = frame.ownerDocument.defaultView; } \
+    const place = () => { const b = boxOut(framesOver(win), el.getBoundingClientRect()); let w = win; \
+        while (w.frameElement) w = w.frameElement.ownerDocument.defaultView; \
         const page = w.document.documentElement, body = w.document.body; \
         const pageW = Math.max(page.scrollWidth, page.clientWidth, body ? body.scrollWidth : 0), pageH = Math.max(page.scrollHeight, page.clientHeight, body ? body.scrollHeight : 0); \
-        x += w.scrollX; y += w.scrollY; \
-        const left = Math.max(x, 0), upper = Math.max(y, 0), right = Math.min(x + b.width, pageW), lower = Math.min(y + b.height, pageH); \
-        return { x, y, left, upper, width: right - left, height: lower - upper, cut: left > x || upper > y || right < x + b.width || lower < y + b.height }; }; \
+        const x = b.left + w.scrollX, y = b.top + w.scrollY, endX = b.right + w.scrollX, endY = b.bottom + w.scrollY; \
+        const left = Math.max(x, 0), upper = Math.max(y, 0), right = Math.min(endX, pageW), lower = Math.min(endY, pageH); \
+        return { x, y, left, upper, width: right - left, height: lower - upper, cut: left > x || upper > y || right < endX || lower < endY }; }; \
     const saved = []; \
     for (let w = win; ; w = w.frameElement.ownerDocument.defaultView) { saved.push([w, w.scrollX, w.scrollY]); if (!w.frameElement) break; } \
     for (let node = el, w = win, kept = 0; kept < 50; ) { \
@@ -427,22 +476,18 @@ pub fn in_two_documents(a: &str, b: &str) -> String {
 }
 
 /// The viewport centre of the first element matching `selector`, where
-/// `drag` drops: `{status: 'ok', x, y}` in the top window (offset by the
-/// frames it is in), or `missing`, `hidden` or `outside`. Nothing is
+/// `drag` drops: `{status: 'ok', x, y}` in the top window (out of the
+/// frames it is in, `FRAME_POINTS`), or `missing`, `hidden` or `outside`. Nothing is
 /// scrolled, so the element being dragged stays where it was checked.
 pub fn drop_point(selector: &str) -> String {
-    status_of(selector, DROP_POINT)
+    status_of(selector, &[FRAME_POINTS, DROP_POINT].join(" "))
 }
 
-const DROP_POINT: &str = "let win = el.ownerDocument.defaultView; \
+const DROP_POINT: &str = "let win = el.ownerDocument.defaultView; const frames = framesOver(win); \
     const box = Array.from(el.getClientRects()).find(r => r.width > 0 && r.height > 0); \
     if (!box || win.getComputedStyle(el).visibility !== 'visible') return { status: 'hidden' }; \
-    let x = (box.left + box.right) / 2, y = (box.top + box.bottom) / 2; \
-    while (win.frameElement) { \
-        const frame = win.frameElement, f = frame.getBoundingClientRect(); \
-        x += f.left + frame.clientLeft; y += f.top + frame.clientTop; \
-        win = frame.ownerDocument.defaultView; \
-    } \
+    const [x, y] = outOf(frames, [(box.left + box.right) / 2, (box.top + box.bottom) / 2]); \
+    while (win.frameElement) win = win.frameElement.ownerDocument.defaultView; \
     if (x < 0 || y < 0 || x >= win.innerWidth || y >= win.innerHeight) return { status: 'outside' }; \
     return { status: 'ok', x: Math.round(x), y: Math.round(y) };";
 
@@ -493,15 +538,11 @@ pub fn html5_drag(path: &[(f64, f64)], pause_ms: u128) -> String {
     let points: Vec<[f64; 2]> = path.iter().map(|&(x, y)| [x, y]).collect();
     let path = serde_json::to_string(&points).unwrap_or_else(|_| "[]".to_string());
     format!(
-        "(async () => {{ {COMPOSED} const key = Symbol.for('browser-control-mcp.drag'), state = window[key] || {{}}; \
+        "(async () => {{ {COMPOSED} {FRAME_POINTS} const key = Symbol.for('browser-control-mcp.drag'), state = window[key] || {{}}; \
          if (state.disarm) state.disarm(); delete window[key]; \
-         const source = state.source; let path = {path}; \
-         if (!source || !path.length) return {{ status: 'pointer' }}; \
-         const doc = source.ownerDocument, win = doc.defaultView; \
-         for (let w = win; w.frameElement; w = w.frameElement.ownerDocument.defaultView) {{ \
-             const frame = w.frameElement, r = frame.getBoundingClientRect(); \
-             path = path.map(([x, y]) => [x - r.left - frame.clientLeft, y - r.top - frame.clientTop]); \
-         }} \
+         const source = state.source, points = {path}; \
+         if (!source || !points.length) return {{ status: 'pointer' }}; \
+         const doc = source.ownerDocument, win = doc.defaultView, frames = framesOver(win), path = points.map(point => intoFrames(frames, point)); \
          const data = new win.DataTransfer(), wait = () => new Promise(resolve => {{ if (!document.hidden) return setTimeout(resolve, {pause_ms}); \
              const channel = new MessageChannel(); channel.port1.onmessage = () => resolve(); channel.port2.postMessage(0); }}); \
          const fire = (node, type, [x, y]) => node.dispatchEvent(new win.DragEvent(type, {{ bubbles: true, cancelable: true, composed: true, dataTransfer: data, clientX: x, clientY: y }})); \
@@ -707,7 +748,7 @@ pub fn prepare_fill(selector: &str, text: &str, mode: FillMode) -> String {
         selector,
         text,
         mode,
-        &format!("{FOCUS_BLOCKED} {PREPARE_FILL}"),
+        &format!("{FOCUS_BLOCKED} {FRAME_POINTS} {PREPARE_FILL}"),
     )
 }
 
@@ -794,9 +835,9 @@ const PREPARE_FILL: &str = "const W = el.ownerDocument.defaultView; \
         while (box && !(box.getBoundingClientRect().width >= 20 && box.getBoundingClientRect().height >= 10)) box = box.parentElement; \
         if (!box) return null; \
         box.scrollIntoView({ behavior: 'instant', block: 'nearest' }); \
-        let win = el.ownerDocument.defaultView; const r = box.getBoundingClientRect(); \
-        let x = (Math.max(r.left, 0) + Math.min(r.right, win.innerWidth)) / 2, y = (Math.max(r.top, 0) + Math.min(r.bottom, win.innerHeight)) / 2; \
-        while (win.frameElement) { const frame = win.frameElement, f = frame.getBoundingClientRect(); x += f.left + frame.clientLeft; y += f.top + frame.clientTop; win = frame.ownerDocument.defaultView; } \
+        const win = el.ownerDocument.defaultView, r = box.getBoundingClientRect(); \
+        const middle = [(Math.max(r.left, 0) + Math.min(r.right, win.innerWidth)) / 2, (Math.max(r.top, 0) + Math.min(r.bottom, win.innerHeight)) / 2]; \
+        const [x, y] = outOf(framesOver(win), middle); \
         return { x: Math.round(x), y: Math.round(y) }; })() : null; \
     if (field && el.matches(':disabled')) return { status: 'not_editable', reason: 'disabled' }; \
     if (field && el.readOnly) return { status: 'not_editable', reason: 'read-only' }; \
@@ -1357,7 +1398,7 @@ mod tests {
     fn click_point_tells_an_unreachable_element_from_a_covered_one() {
         let snippet = click_point("#b");
         assert!(snippet.contains("if (!hit.contains(el)) return { status: 'covered'"));
-        assert!(snippet.contains("return { status: 'unreachable', by: name(hit), off, x, y };"));
+        assert!(snippet.contains("return { status: 'unreachable', by: name(hit), off };"));
         // (the outermost of the element's chain that takes none: it is inherited)
         assert!(
             snippet.contains("if (win.getComputedStyle(node).pointerEvents !== 'none') break;")
@@ -1367,22 +1408,53 @@ mod tests {
         assert!(snippet.contains("Array.from(el.labels || []).find(shown)"));
     }
 
-    /// ISSUE-3: a click inside iframes is checked in each document up to
-    /// the top window, whose coordinates it returns.
+    /// ISSUE-3, #406: a click inside iframes is taken out to the top
+    /// window, whose whole pixel it returns, and checked there and in each
+    /// document on the way back down to the element.
     #[test]
     fn click_point_climbs_out_of_frames() {
         let expression = click_point("#fr >>> #b");
-        assert!(
-            expression.contains("while (win.frameElement)"),
-            "{expression}"
-        );
-        assert!(expression.contains("frame.clientLeft"), "{expression}");
-        assert!(
-            expression.contains("const root = el.getRootNode();")
-                && expression.contains("root.elementFromPoint(x, y)"),
-            "{expression}"
-        );
-        assert!(expression.contains("over !== frame"), "{expression}");
+        for part in [
+            "const [px, py] = outOf(frames, middle), points = [[Math.round(px), Math.round(py)]];",
+            "const refusal = point => { let at = point; for (const { frame, into } of frames.slice().reverse()) {",
+            "over !== frame",
+            "at = into(at);",
+            "const root = el.getRootNode();",
+            "const hit = root.elementFromPoint(at[0], at[1]);",
+        ] {
+            assert!(expression.contains(part), "{part}: {expression}");
+        }
+    }
+
+    /// #406: every snippet that takes a point out of a frame, or into it,
+    /// goes through the one conversion, which has the frame's border,
+    /// padding, transforms and zoom; none adds a frame's rect of its own.
+    #[test]
+    fn points_go_through_frames_by_one_conversion() {
+        // Given each snippet with a point in a frame
+        for snippet in [
+            click_point("#a"),
+            element_box("#a"),
+            drop_point("#a"),
+            html5_drag(&[(1.0, 2.0)], 40),
+            prepare_fill("#a", "x", FillMode::Replace),
+            frame_origin("e3"),
+            frame_at((1.0, 2.0)),
+        ] {
+            // Then it declares the conversion, once, and only that reads a
+            // frame's rect
+            assert_eq!(snippet.matches(FRAME_POINTS).count(), 1, "{snippet}");
+            let rest = snippet.replace(FRAME_POINTS, "");
+            assert!(!rest.contains("frame.getBoundingClientRect"), "{rest}");
+            assert!(!rest.contains("frame.clientLeft"), "{rest}");
+        }
+        for part in [
+            "px('borderLeftWidth') + px('paddingLeft')",
+            "zoom = frame.currentCSSZoom || 1",
+            "e.offsetX / zoom",
+        ] {
+            assert!(FRAME_POINTS.contains(part), "{part}");
+        }
     }
 
     /// #224: the point is a whole pixel inside the element's box, which
@@ -1395,7 +1467,7 @@ mod tests {
         // Then a rounded centre on the box's far edge steps back inside it
         assert!(
             expression.contains("c >= high && c - 1 >= low ? c - 1")
-                && expression.contains("let x = mid(left, right), y = mid(top, bottom);"),
+                && expression.contains("const middle = [mid(left, right), mid(top, bottom)];"),
             "{expression}"
         );
     }
@@ -1477,7 +1549,7 @@ mod tests {
             "{arm}"
         );
         let html5 = html5_drag(&[(1.0, 2.0), (3.0, 4.0)], 40);
-        assert!(html5.contains("path = [[1.0,2.0],[3.0,4.0]]"), "{html5}");
+        assert!(html5.contains("points = [[1.0,2.0],[3.0,4.0]]"), "{html5}");
         assert!(
             html5.contains("dropped = !fire(node, 'dragover', point)"),
             "{html5}"
@@ -1502,7 +1574,7 @@ mod tests {
     }
 
     /// ISSUE-33: the box of an element to capture is scrolled into view,
-    /// offset by the frames it is in and given in document coordinates.
+    /// taken out of the frames it is in and given in document coordinates.
     #[test]
     fn element_box_is_in_document_coordinates() {
         let expression = element_box("#chart");
@@ -1511,7 +1583,14 @@ mod tests {
             expression.contains("while (w.frameElement)"),
             "{expression}"
         );
-        assert!(expression.contains("x += w.scrollX"), "{expression}");
+        assert!(
+            expression.contains("boxOut(framesOver(win), el.getBoundingClientRect())"),
+            "{expression}"
+        );
+        assert!(
+            expression.contains("const x = b.left + w.scrollX, y = b.top + w.scrollY"),
+            "{expression}"
+        );
     }
 
     /// ISSUE-89: nothing is scrolled for an element that is hidden or
@@ -1638,7 +1717,7 @@ mod tests {
         );
         assert!(
             expression.contains(
-                "return { status: 'ok', x, y, disabled, width: right - left, height: bottom - top };"
+                "return { status: 'ok', x, y, disabled, width: box.right - box.left, height: box.bottom - box.top };"
             ),
             "{expression}"
         );
@@ -1674,8 +1753,8 @@ mod tests {
     }
 
     /// ISSUE-27: the iframe of a ref is scrolled into view only when asked
-    /// (a snapshot moves nothing), and its content origin includes its
-    /// border and padding.
+    /// (a snapshot moves nothing). #406: where its content shows is its
+    /// corner and the steps across and down it, out of the frames over it.
     #[test]
     fn frame_owner_and_origin() {
         let quiet = frame_owner("e3", false, ".contentWindow");
@@ -1685,10 +1764,15 @@ mod tests {
         assert!(frame_owner("e3", true, "").contains("if (true) el.scrollIntoView("));
         let origin = frame_origin("e3");
         assert!(
-            origin.contains("el.clientLeft + parseFloat(style.paddingLeft)"),
+            origin.contains(
+                "const frames = [frameMap(el), ...framesOver(el.ownerDocument.defaultView)];"
+            ),
             "{origin}"
         );
-        assert!(origin.contains("while (win.frameElement)"), "{origin}");
+        assert!(
+            origin.contains("across: along([step, 0]), down: along([0, step])"),
+            "{origin}"
+        );
     }
 
     /// #287: the frame of another origin under a point is found through
@@ -1713,8 +1797,8 @@ mod tests {
 
     /// #291: a frame of another origin in an open shadow root is found
     /// (the document's hit test names its host), and the point in a frame
-    /// under a CSS transform is the one the browser maps it to: the
-    /// `offsetX`/`offsetY` of an event of the server's own type, which no
+    /// under a CSS transform is the one the browser maps it to: from the
+    /// `offsetX`/`offsetY` of events of the server's own type, which no
     /// page listens for (a scaled frame got the click at the point in the
     /// top viewport), made in the frame element's own window (Firefox
     /// gives `0, 0` for one made in the window above it).
@@ -1728,19 +1812,23 @@ mod tests {
             "{found}"
         );
         assert!(
-            found.contains("const { MouseEvent } = el.ownerDocument.defaultView;"),
+            found.contains("const win = frame.ownerDocument.defaultView,"),
             "{found}"
         );
         assert!(
-            found.contains("new MouseEvent(type, { clientX: x, clientY: y })"),
+            found.contains("new win.MouseEvent(type, { clientX: x, clientY: y })"),
             "{found}"
         );
         assert!(
-            found.contains("at = [e.offsetX, e.offsetY]; e.stopImmediatePropagation();"),
+            found.contains(
+                "at = [e.offsetX / zoom, e.offsetY / zoom]; e.stopImmediatePropagation();"
+            ),
             "{found}"
         );
-        assert!(found.contains("Math.floor(at[0] - pad('Left'))"), "{found}");
-        assert!(!found.contains("getBoundingClientRect"), "{found}");
+        assert!(
+            found.contains("frameMap(el).into([x, y]).map(at => Math.floor(at + 0.01))"),
+            "{found}"
+        );
     }
 
     /// ISSUE-35: before an element is focused for typing, each iframe it

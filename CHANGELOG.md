@@ -10,6 +10,21 @@ from a copy of its code: entries describe the differences from that release.
 
 ## [Unreleased]
 
+### Fixed
+
+- `click_element`, `hover`, `drag` and an element's `capture_screenshot` act on
+  the element the selector names in a same-origin iframe with padding, a CSS
+  scale, a rotation or `zoom`, of its own or of an ancestor: the click went to
+  another element of the frame, or to none, and was reported as done. So do
+  the first three on Chrome in such a frame of another origin (`f2e5`), and a
+  click with `x` and `y` over one that is zoomed, on both browsers (#406).
+- `drag` on Firefox drops on a target less than about 45 px away, such as the
+  next row of a list: the page got a `dragstart` and no drop, and the reply
+  said the element was dragged onto it (#407).
+- `drag` on Chrome drops on a target smaller than a tenth of the way to it,
+  such as one 40 px high 300 px away: the last move entered it and nothing
+  took the drop, and the reply said it was dragged onto it.
+
 ## [1.20.0] - 2026-12-26
 
 Eleven fixes: what the tools report, input that differs between the two

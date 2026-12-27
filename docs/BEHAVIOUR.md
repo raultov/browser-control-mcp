@@ -154,6 +154,7 @@ server only when a sentence of the README is broken too (see the README's
 - an element a CSS selector does not find yet, or a disabled control, is checked again for up to 2 s, as pages add elements and enable buttons a moment after the previous action (a ref that names nothing, a hidden or a covered element fail at once)
 - the mouse then goes to the point and the element is checked there again, as a hand reaches it before pressing: an element the mouse's arrival moves (a `:hover` menu above it closes and lifts it) is followed to its new point, at most 3 times, then the click fails without a press, and one covered once the mouse is on it fails as covered (also for `hover`, `drag`'s `from` and a `scroll` wheel)
 - `host >>> inner` selectors reach open shadow roots and same-origin iframes (also in `fill_input`, `scroll`, `wait_for`)
+- in an iframe, the point is taken out to the page through the frame's border, padding, CSS transforms and `zoom`, its own and its ancestors', and checked from the page down as the input goes; in a frame shown so small that a pixel of the page holds several elements, the whole points around are tried (also for `hover`, `drag` and an element's `capture_screenshot`; `frame_point_matrix.py`: 16 layouts of a same-origin frame, of one inside another and of one of another origin, on both browsers, #406). A CSS perspective over the frame is not followed. Firefox 162 can leave a frame of a zoomed frame white in the picture of an element inside it
 - a dialog or debugger pause the click causes is noted in a successful reply (`{dialog}` or `{paused, location}`), also when its handler blocks the page after an `await` or a timer, while one a hover handler opens as the mouse reaches the element fails the click, saying nothing was clicked (also for `drag`'s `from` and a `scroll` wheel; `dialog_matrix.py`, on both browsers), while the page is watched to settle (on Chrome 158 the `beforeunload` of a `history.back()` the click's handler calls opens only once the reply came: the next call names it)
 - `report_changes: true` (also on `hover`) adds to the reply the `snapshot` lines that changed while the call ran: `+` a new line, with its ref, `-` one that is gone, `none` when nothing changed
 - the two outlines are compared without refs and without any field's value
@@ -449,6 +450,12 @@ mouse goes on to the target with the button held and is released there, and
 the reply says the page cancelled it (#401: it was dropped, and the reply
 said the target took it). After a replayed drag the button is released over
 the target, a `mouseup` Chrome's page does not see.
+The replay needs Firefox's own `dragstart`, which comes some pixels from the
+press: the server looks for it once the mouse is 10 px away, however near
+the target is (#407: after one move, a tenth of the way, it saw none for a
+target less than 45 px away, and nothing was dropped). On Chrome the last
+move is sent twice, as an element a drag enters takes it only from the next
+move on: one that only the last tenth of the way reached got nothing.
 
 ## The checks of make e2e
 
@@ -746,11 +753,17 @@ viewport, wherever the frame is (with a border and padding, in a shadow
 root, a nested one or slotted, scaled or rotated, under a scaled ancestor,
 scrolled, inside a same-origin frame or one of another origin, under a
 layer without pointer events), and the top document for a point on its
-border, and `drag_matrix.py`: an HTML5 drag in each place of the tree (the
+border, and `click_element`, `hover`, `drag` and `capture_screenshot` by
+selector must act on the element named in a frame of the page's origin, of
+another and inside another, plain, with a border or padding, scaled,
+zoomed, turned, mirrored or skewed (169 cells, #406;
+1.20.0 failed 136 on Chrome and 98 on Firefox), and `drag_matrix.py`: an HTML5 drag in each place of the tree (the
 document, a shadow root, a nested one, slotted, an iframe, a nested one, a
 shadow root in one), which the target takes, does not take, or the page
 cancels, must give the page the same events, data and drop point (21 cells,
-#400, #401; 1.19.2 failed 17 on Firefox), and `key_matrix.py`: each character of a US keyboard, pressed
+#400, #401; 1.19.2 failed 17 on Firefox), and so must one onto a target 12
+to 60 px away, or 40 px high and up to 700 px away (42 cells, #407; 1.20.0
+failed 27 on Firefox and 7 on Chrome), and `key_matrix.py`: each character of a US keyboard, pressed
 alone, with Shift and with Control and Shift, must give the page the `key`
 and the `code` of the keyboard, and the field the character typed or, for
 the shortcut, none (95 characters; 1.19.2 failed 68 on Chrome, #402), and `headers.py`:
