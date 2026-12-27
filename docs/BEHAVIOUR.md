@@ -109,6 +109,7 @@ server only when a sentence of the README is broken too (see the README's
 ## snapshot
 
 - outline of the page: role, name, states, value and a ref (`e12`) per element, through open shadow roots and same-origin iframes, and on Chrome closed shadow roots too (pages up to 20 000 elements; their elements are reached by ref, not by `>>>`)
+- Chrome's closed shadow roots are found in `DOMSnapshot.captureSnapshot`, which is flat, whatever the depth of the page. `DOM.describeNode`, used before, nests two levels of JSON per level of the page: from some 60 levels on its reply was deeper than the 128 the protocol client parses, so it was dropped, each outline took 10 s and had no closed root, and at 200 Chrome itself refused it (measured on Chrome 158: 80 levels, 10 004 ms before and under 10 ms now; `tree_matrix.py` has a page 100 levels deep and closed roots 100 and 300 deep). The agent's own `send_cdp_command` meets the same limit: `DOM.getDocument` with `depth: -1` times out on such a page, so ask for `DOMSnapshot.captureSnapshot`
 - frames of another origin are read too (at most 20, 5 deep), their iframe marked `[frame=f2]` and their refs prefixed (`f2e5`), and `selector: "f2"` outlines one
 - tables without headers (`th`, `thead`, `caption`) are layout and leave only their content, and a cell is named by its text only when it holds nothing else
 - comboboxes, spinbuttons and sliders built with ARIA show their value (the field's text, `aria-valuetext` or `aria-valuenow`, the option a button-like combobox shows), progress bars and meters theirs (`40/100`), and a `<details>` summary `[expanded=true|false]`
@@ -565,16 +566,19 @@ an iframe; 1.14.0 failed 7 on each browser, #361), and
 place of the page's tree (the document, an open shadow root, a nested
 one, a slot, a same-origin iframe, a shadow root in one, a nested
 iframe, a `visibility: visible` part of a `visibility: hidden` parent, a
-page served as XHTML, and an iframe showing one or an SVG image: 1.20.0
-failed 11 cells of these three on each browser, #414, #415)
+page served as XHTML, an iframe showing one or an SVG image, and 100 levels
+deep: 1.20.0 failed 11 cells of the XHTML and SVG ones on each browser, #414,
+#415, and 2 of the deep one on Chrome)
 must be found there by each tool that reads the tree (`wait_for`
 by text and by selector, `inspect_dom`, `snapshot`, `find_in_snapshot`,
 a click by selector and by ref, `get_css_styles`, `audit_page`,
 `get_performance_metrics`, which must also count the page's frames there,
 two more for a frame of another origin holding one, and one more for an
-`<object>` and for an `<embed>` document): 104 cells; the
-three of `audit_page` in an iframe are skipped, as it states it does not
-audit them, and on Chrome the three of an `<embed>` in a shadow root.
+`<object>` and for an `<embed>` document), and Chrome's outline must list
+them, within 3 s, in a closed shadow root (alone, in another, in an open one,
+100 and 300 levels deep; 1.20.0 failed 6 of these 15); the cells of
+`audit_page` in an iframe are skipped, as it states it does not
+audit them, and on Chrome those of an `<embed>` in a shadow root.
 1.6.0 failed three on each browser (`wait_for` on a text node
 of a shadow root, #311), 1.9.0 the seven of a frame of another origin on
 Chrome (#328), 1.10.0 16 on Chrome and 19 on Firefox (the `<object>` and

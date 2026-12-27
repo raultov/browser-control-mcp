@@ -14,7 +14,9 @@ origin counted 2 on Chrome (#328), an `<object>` or `<embed>` document not
 counted (#333), a visible button in a `visibility: hidden` parent left out
 of the snapshot (#335), a page served as XHTML without roles or refs, as
 its tags are in lower case (#414), a frame showing an SVG image, whose
-document has no body, taken for one of another origin (#415). Here one button, one text and one image without
+document has no body, taken for one of another origin (#415), a page nested
+over 60 levels deep, whose outline took 10 s on Chrome and had no closed
+shadow root. Here one button, one text and one image without
 `alt` are put in each place of the tree, and every tool must find them
 there, and `get_performance_metrics` must count exactly one frame more for
 a frame added there, an `<object>` or an `<embed>` document, and two for a
@@ -51,8 +53,12 @@ MARK = ("MARK-text<button id=m onclick=\"top.document.title = 'clicks:' + (top.c
 SHADOW = "<div id=h></div><script>document.getElementById('h').attachShadow({mode: 'open'}).innerHTML = %s</script>"
 
 
-def shadow(content):
-    return SHADOW % json.dumps(content)
+def shadow(content, mode="open"):
+    return (SHADOW % json.dumps(content)).replace("'open'", "'%s'" % mode)
+
+
+def deep(content, levels=100):
+    return "<div>" * levels + content + "</div>" * levels
 
 
 def frame(body, name="f"):
@@ -74,6 +80,10 @@ XML = {
             "height='100'><div xmlns='http://www.w3.org/1999/xhtml'>%s</div></foreignObject></svg>" % XMARK),
 }
 
+CLOSED_IN = "<div id=h></div><script>const outer = document.getElementById('h').attachShadow({mode: %r}); " \
+            "outer.innerHTML = '<p>x</p><div><b>x</b><span id=k></span></div>'; " \
+            "outer.getElementById('k').attachShadow({mode: 'closed'}).innerHTML = " + json.dumps(MARK) + "</script>"
+
 # Each place: the page's body, and the selector that reaches the button.
 PLACES = {
     "document": (MARK, "#m"),
@@ -86,6 +96,14 @@ PLACES = {
     "nested-iframe": (frame(frame(MARK, "g")), "#f >>> #g >>> #m"),
     "visible-in-invisible": ("<div style='visibility:hidden'>hidden-text<div style='visibility:visible'>%s</div></div>"
                              % MARK, "#m"),
+    "deep": (deep(MARK), "#m"),
+    # Closed shadow roots, which only Chrome's outline enters (and no
+    # selector): by themselves, in another, in an open one and deep.
+    "closed-root": (shadow(MARK, "closed"), None),
+    "closed-in-closed": (CLOSED_IN % "closed", None),
+    "closed-in-open": (CLOSED_IN % "open", None),
+    "closed-deep": (deep(shadow(MARK, "closed")), None),
+    "closed-very-deep": (deep(shadow(MARK, "closed"), 300), None),
     "xhtml": ("", "#m"),
     "xhtml-iframe": ("<iframe id=f src=/xhtml width=400 height=200></iframe>", "#f >>> #m"),
     "svg-iframe": ("<iframe id=f src=/svg width=400 height=200></iframe>", "#f >>> #m"),
@@ -100,6 +118,9 @@ GAPS = {
     ("xhtml-iframe", "audit_page"): "audit_page does not audit the content of iframes",
     ("svg-iframe", "audit_page"): "audit_page does not audit the content of iframes",
 }
+# What reaches a closed shadow root (README, `snapshot` row), on Chrome.
+OUTLINES = ("snapshot", "find_in_snapshot", "click-ref")
+CLOSED = "only Chrome's snapshot enters a closed shadow root"
 EMBED_IN_SHADOW = "Chrome gives an <embed> in a shadow root no window the page can reach"
 BROWSER_GAPS = {
     ("chrome", "shadow-root", "get_performance_metrics-embed"): EMBED_IN_SHADOW,
@@ -131,6 +152,10 @@ def serve():
     return httpd
 
 
+# The most an outline of these small pages may take, in ms.
+OUTLINE_LIMIT = 3000
+
+
 def title(server):
     reply = server.call("evaluate_js", {"expression": "document.title"})
     return json.loads(reply.text).get("value")
@@ -152,7 +177,10 @@ def inspect_dom(server, selector):
 
 
 def snapshot(server, selector):
-    text = server.call("snapshot", {}).text
+    reply = server.call("snapshot", {})
+    if reply.ms > OUTLINE_LIMIT:
+        return False, "it took %d ms" % reply.ms
+    text = reply.text
     lines = [line.strip() for line in text.splitlines() if "MARK" in line]
     ok = any(re.search(r'button "MARK-btn" \[ref=\w+\]', line) for line in lines) and any("MARK-text" in line for line in lines)
     return ok, " | ".join(lines)[:160]
@@ -160,7 +188,8 @@ def snapshot(server, selector):
 
 def find_in_snapshot(server, selector):
     reply = server.call("find_in_snapshot", {"text": "MARK-btn"})
-    return not reply.is_error and 'button "MARK-btn"' in reply.text, reply.short(120)
+    in_time = reply.ms <= OUTLINE_LIMIT
+    return in_time and not reply.is_error and 'button "MARK-btn"' in reply.text, "%d ms: %s" % (reply.ms, reply.short(120))
 
 
 def click_selector(server, selector):
@@ -322,6 +351,8 @@ def main():
                     continue
                 name = "%s:%s" % (place, tool)
                 gap = GAPS.get((place, tool)) or BROWSER_GAPS.get((args.browser, place, tool))
+                if selector is None and (args.browser != "chrome" or tool not in OUTLINES):
+                    gap = CLOSED
                 if gap:
                     print("SKIP %-36s %s" % (name, gap), flush=True)
                     continue

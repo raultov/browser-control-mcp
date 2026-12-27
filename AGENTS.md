@@ -181,6 +181,11 @@ implementation uses its own protocol.
   `form_names_matrix.py`). A tool that reads the tree, or a new
   place in it, adds its column or row to
   `tests/differential/tree_matrix.py` in the same commit.
+- **No reply nests with the page.** The protocol clients drop a reply
+  over 128 levels of JSON, and its command then waits for its timeout. A
+  command that describes a tree (`DOM.describeNode` or `DOM.getDocument`
+  with a depth of -1) passes that on a page some 60 levels deep: ask for a
+  flat form (`DOMSnapshot.captureSnapshot`), or for the value as text.
 - **Disabled is the browser's.** A snippet asks `matches(':disabled')`,
   never the `disabled` property alone, which misses a control its
   `<fieldset>` disables (#364). A tool that looks at it adds its check to

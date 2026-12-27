@@ -52,6 +52,11 @@ from a copy of its code: entries describe the differences from that release.
   it lost them some seconds later (#411). Nor does removing such a frame take
   the time zone, the locale or the emulated media from another one of its
   site, or the position from the whole tab.
+- `snapshot` and `find_in_snapshot` on Chrome no longer take 10 s on a page
+  nested some 60 levels deep or more, and list its closed shadow roots, which
+  they left out. A page with thousands of closed roots is outlined about three
+  times faster; one built whole inside a closed root, slower (10 000 elements:
+  about 240 ms, up from 80).
 - `get_css_styles` on Firefox names the stylesheet of a `:host` or a
   `::slotted` rule, and of a `::part` rule in a shadow root between: it named
   the page (#413).
