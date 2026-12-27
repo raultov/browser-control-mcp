@@ -1,5 +1,5 @@
 use crate::handler::McpHandler;
-use crate::util::outline::SNAPSHOT_MAX_CHARS;
+use crate::util::outline::{SNAPSHOT_LIMITS, SNAPSHOT_MAX_CHARS};
 use rust_mcp_sdk::{
     macros,
     schema::{CallToolError, CallToolRequestParams, CallToolResult},
@@ -29,7 +29,7 @@ impl SnapshotTool {
     /// `handler::frames::TabFrames::snapshot`).
     pub(crate) fn expression(&self) -> String {
         let (selector, depth) = (self.selector.as_deref(), self.depth);
-        crate::util::outline::snapshot(selector, depth, SNAPSHOT_MAX_CHARS, 0)
+        crate::util::outline::snapshot(selector, depth, SNAPSHOT_LIMITS, 0)
     }
 
     /// The reply from the outline (shared by every browser).

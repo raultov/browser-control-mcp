@@ -43,6 +43,31 @@ pub const SNAPSHOT_MAX_OPTIONS: usize = 25;
 /// lists: all of them, in practice.
 pub const FIND_MAX_OPTIONS: usize = 10_000;
 
+/// How much of a page an outline holds: how many characters, and how many
+/// options of each native `<select>`. A search keeps its options however
+/// few characters are left for a frame (#412: they told a search from a
+/// snapshot, so a frame at the end of a very long page lost its options
+/// past the 25th).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    /// Most characters.
+    pub chars: usize,
+    /// Most options of a native `<select>`.
+    pub options: usize,
+}
+
+/// What `snapshot` returns at most.
+pub const SNAPSHOT_LIMITS: Limits = Limits {
+    chars: SNAPSHOT_MAX_CHARS,
+    options: SNAPSHOT_MAX_OPTIONS,
+};
+
+/// What `find_in_snapshot` searches at most.
+pub const FIND_LIMITS: Limits = Limits {
+    chars: FIND_MAX_CHARS,
+    options: FIND_MAX_OPTIONS,
+};
+
 /// Deepest level walked when no `depth` is given.
 const MAX_DEPTH: u32 = 1000;
 
@@ -113,7 +138,7 @@ const FROM_CONTENT = new Set(['button', 'link', 'heading', 'tab', 'menuitem', 'm
     'option', 'switch', 'clickable', 'checkbox', 'radio']);
 const flatText = node => {
     if (node.nodeType === 3) return node.data;
-    if (node.nodeType !== 1 || ['SCRIPT', 'STYLE', 'TEMPLATE'].includes(node.tagName)) return '';
+    if (node.nodeType !== 1 || ['SCRIPT', 'STYLE', 'TEMPLATE'].includes(tagOf(node))) return '';
     return flatChildren(node, host => host.shadowRoot).map(flatText).join(' ');
 };
 const textOf = el => clean(el.innerText !== undefined ? el.innerText : el.textContent)
@@ -121,14 +146,13 @@ const textOf = el => clean(el.innerText !== undefined ? el.innerText : el.textCo
 const TEXT_INPUTS = new Set(['text', 'search', 'email', 'tel', 'url', 'number']);
 const valueText = el => {
     const role = (el.getAttribute('role') || '').trim().split(/\s+/)[0];
-    if (el.tagName === 'TEXTAREA' || (el.tagName === 'INPUT' && TEXT_INPUTS.has(el.type))) return el.value;
-    if (el.tagName === 'INPUT' && el.type === 'range') return el.getAttribute('aria-valuetext') || el.value;
-    if (el.tagName === 'SELECT') return Array.from(el.selectedOptions).map(o => o.label).join(' ');
+    if (tagOf(el) === 'TEXTAREA' || (tagOf(el) === 'INPUT' && TEXT_INPUTS.has(el.type))) return el.value;
+    if (tagOf(el) === 'INPUT' && el.type === 'range') return el.getAttribute('aria-valuetext') || el.value;
+    if (tagOf(el) === 'SELECT') return Array.from(el.selectedOptions).map(o => o.label).join(' ');
     if (role === 'listbox') return Array.from(el.querySelectorAll('[role=option][aria-selected=true]')).map(o => o.textContent).join(' ');
     if (['slider', 'spinbutton', 'scrollbar'].includes(role)) return el.getAttribute('aria-valuetext') || el.getAttribute('aria-valuenow') || '';
     return null;
 };
-const styleOf = (el, pseudo) => (el.ownerDocument.defaultView || window).getComputedStyle(el, pseudo);
 const pseudoText = (el, which) => {
     const content = styleOf(el, which).content || '';
     const shown = content.includes(' / ') ? content.slice(content.lastIndexOf(' / ')) : content;
@@ -143,23 +167,24 @@ const textAlternative = (node, root, hiddenToo, named) => {
         const style = node.parentElement && styleOf(node.parentElement);
         return !style ? node.data : hiddenToo || style.visibility === 'visible' ? transformed(node.data, style) : '';
     }
-    if (node.nodeType !== 1 || node === named || ['SCRIPT', 'STYLE', 'TEMPLATE', 'NOSCRIPT'].includes(node.tagName)) return '';
+    if (node.nodeType !== 1 || node === named || ['SCRIPT', 'STYLE', 'TEMPLATE', 'NOSCRIPT'].includes(tagOf(node))) return '';
     if (node !== root && !hiddenToo && (node.getAttribute('aria-hidden') === 'true' || styleOf(node).display === 'none')) return '';
     const label = clean(node.getAttribute('aria-label')); if (label) return label;
-    if (node.tagName === 'IMG' || node.tagName === 'AREA' || (node.tagName === 'INPUT' && node.type === 'image')) return node.getAttribute('alt') || node.getAttribute('title') || '';
-    if (node.tagName === 'INPUT' && ['button', 'submit', 'reset'].includes(node.type)) return node.value || { submit: 'Submit', reset: 'Reset' }[node.type] || '';
+    if (tagOf(node) === 'IMG' || tagOf(node) === 'AREA' || (tagOf(node) === 'INPUT' && node.type === 'image')) return node.getAttribute('alt') || node.getAttribute('title') || '';
+    if (tagOf(node) === 'INPUT' && ['button', 'submit', 'reset'].includes(node.type)) return node.value || { submit: 'Submit', reset: 'Reset' }[node.type] || '';
     const value = valueText(node); if (value !== null) return value;
     if (node.tagName.toLowerCase() === 'svg') { const title = Array.from(node.children).find(c => c.tagName.toLowerCase() === 'title'); return title ? title.textContent : ''; }
-    if (node.tagName === 'BR') return ' ';
+    if (tagOf(node) === 'BR') return ' ';
     const spaced = child => child.nodeType === 1 && !['inline', 'contents', 'none'].includes(styleOf(child).display);
-    const parts = flatChildren(node, host => host.shadowRoot)
+    const children = flatChildren(node, host => host.shadowRoot), generated = which => hiddenToo || hidesContents(node) ? '' : pseudoText(node, which);
+    const parts = (hiddenToo ? children : shownChildren(node, children))
         .map(child => { const text = textAlternative(child, root, hiddenToo, named); return spaced(child) ? ' ' + text + ' ' : text; });
-    const text = hiddenToo ? parts.join('') : pseudoText(node, '::before') + parts.join('') + pseudoText(node, '::after');
+    const text = generated('::before') + parts.join('') + generated('::after');
     return clean(text) ? text : node.getAttribute('title') || '';
 };
 const unrendered = el => styleOf(el).display !== 'contents'
     && !(el.checkVisibility ? el.checkVisibility({ visibilityProperty: true }) : el.getClientRects().length > 0);
-const referencedText = el => clean(textAlternative(el, el, unrendered(el)));
+const referencedText = el => inHiddenContents(el) ? '' : clean(textAlternative(el, el, unrendered(el)));
 const contentText = (el, named) => clean(textAlternative(el, el, false, named));
 const idText = (el, attribute) => {
     const root = el.getRootNode(), ids = el.getAttribute(attribute);
@@ -170,9 +195,9 @@ const ownText = el => {
     const parts = [];
     const take = node => {
         if (node.nodeType === 3) { parts.push(node.data); return; }
-        if (node.nodeType !== 1 || ['SCRIPT', 'STYLE', 'TEMPLATE'].includes(node.tagName)) return;
+        if (node.nodeType !== 1 || ['SCRIPT', 'STYLE', 'TEMPLATE'].includes(tagOf(node))) return;
         const nested = (node.getAttribute('role') || '').trim().split(/\s+/)[0];
-        if (['group', 'tree', 'treeitem'].includes(nested) || (!nested && (node.tagName === 'UL' || node.tagName === 'OL'))) return;
+        if (['group', 'tree', 'treeitem'].includes(nested) || (!nested && (tagOf(node) === 'UL' || tagOf(node) === 'OL'))) return;
         node.childNodes.forEach(take);
     };
     el.childNodes.forEach(take);
@@ -196,9 +221,9 @@ const labelsOf = el => {
 const nameOf = (el, role) => {
     const named = idText(el, 'aria-labelledby'); if (named) return named;
     const label = clean(el.getAttribute('aria-label')); if (label) return label;
-    const labels = labelsOf(el); if (labels.length) { const named = clean(labels.map(label => contentText(label, el)).join(' ')); if (named) return named; }
-    if (el.tagName === 'IMG' || el.tagName === 'AREA' || (el.tagName === 'INPUT' && el.type === 'image')) return clean(el.getAttribute('alt'));
-    if (el.tagName === 'INPUT' && ['button', 'submit', 'reset'].includes(el.type)) return clean(el.value) || el.type;
+    const labels = labelsOf(el); if (labels.length) { const named = clean(labels.map(label => inHiddenContents(label) ? '' : contentText(label, el)).join(' ')); if (named) return named; }
+    if (tagOf(el) === 'IMG' || tagOf(el) === 'AREA' || (tagOf(el) === 'INPUT' && el.type === 'image')) return clean(el.getAttribute('alt'));
+    if (tagOf(el) === 'INPUT' && ['button', 'submit', 'reset'].includes(el.type)) return clean(el.value) || el.type;
     if (FROM_CONTENT.has(role)) { const named = contentText(el); if (named) return named; }
     if (role === 'treeitem') { const own = ownText(el); if (own) return own; }
     return clean(el.getAttribute('title') || el.getAttribute('placeholder'));
@@ -218,14 +243,21 @@ pub(crate) fn element_helpers(floor: u64) -> String {
 /// [`ELEMENT_HELPERS`] (they use its `clean` and `cut`): `selectorOf(el)`,
 /// the shortest id or `tag:nth-of-type` path (at most 5 steps, `host >>>
 /// inner` across open shadow roots), and `snippetOf(el)`, its opening tag
-/// (150 characters at most). For `audit_page` and `get_issues`.
+/// (150 characters at most). For `audit_page` and `get_issues`. A form's
+/// field takes the place of the form's property of its name, so neither
+/// reads one a field is likely called (#410: with one named `children`,
+/// its siblings were not counted; `id` hid the form's own).
 pub(crate) const ELEMENT_LOCATORS: &str = r#"const esc = text => window.CSS && CSS.escape ? CSS.escape(text) : text.replace(/[^\w-]/g, '\\$&');
 const selectorOf = el => {
     const root = el.getRootNode(), parts = [];
     for (let node = el; node && node.nodeType === 1 && parts.length < 5; node = node.parentElement) {
-        if (node.id && root.querySelectorAll && root.querySelectorAll('#' + esc(node.id)).length === 1) { parts.unshift('#' + esc(node.id)); break; }
-        const siblings = node.parentNode && node.parentNode.children ? Array.from(node.parentNode.children).filter(c => c.tagName === node.tagName) : [];
-        parts.unshift(node.tagName.toLowerCase() + (siblings.length > 1 ? ':nth-of-type(' + (siblings.indexOf(node) + 1) + ')' : ''));
+        const id = node.getAttribute('id');
+        if (id && root.querySelectorAll && root.querySelectorAll('#' + esc(id)).length === 1) { parts.unshift('#' + esc(id)); break; }
+        const alike = other => other.localName === node.localName && other.namespaceURI === node.namespaceURI;
+        let at = 1, others = false;
+        for (let s = node.previousElementSibling; s; s = s.previousElementSibling) if (alike(s)) at++;
+        for (let s = node.nextElementSibling; s && !others; s = s.nextElementSibling) others = alike(s);
+        parts.unshift(node.localName + (at > 1 || others ? ':nth-of-type(' + at + ')' : ''));
     }
     return (root.host ? selectorOf(root.host) + ' >>> ' : '') + parts.join(' > ');
 };
@@ -268,7 +300,7 @@ const OUTLINE: &str = r#"const outline = (root, maxDepth, maxChars, maxOptions, 
         const modal = modalOf(node.ownerDocument);
         return !!modal && !holds(modal, node) && !(node.nodeType === 1 && holds(node, modal));
     };
-    const inertFrom = el => { for (let n = el; n; n = up(n)) if (n.nodeType === 1 && n.inert) return true; return false; };
+    const inertFrom = el => { for (let n = el; n; n = up(n)) if (n.nodeType === 1 && n.inert === true) return true; return false; };
     const push = (depth, text) => {
         if (truncated) return;
         const line = '  '.repeat(depth) + '- ' + text;
@@ -290,7 +322,7 @@ const OUTLINE: &str = r#"const outline = (root, maxDepth, maxChars, maxOptions, 
         HEADER: 'banner', FOOTER: 'contentinfo', ASIDE: 'complementary', VIDEO: 'video', AUDIO: 'audio' };
     const firstRole = el => (el.getAttribute('role') || '').trim().split(/\s+/)[0];
     const SECTIONING = new Set(['ARTICLE', 'ASIDE', 'MAIN', 'NAV', 'SECTION']);
-    const sectioned = el => { for (let n = flatParent(el); n; n = flatParent(n)) if (SECTIONING.has(n.tagName)) return true; return false; };
+    const sectioned = el => { for (let n = flatParent(el); n; n = flatParent(n)) if (SECTIONING.has(tagOf(n))) return true; return false; };
     const SCOPED = { HEADER: 'sectionheader', FOOTER: 'sectionfooter' };
     const layoutTables = new Map();
     const layoutTable = table => {
@@ -298,7 +330,7 @@ const OUTLINE: &str = r#"const outline = (root, maxDepth, maxChars, maxOptions, 
         if (!layoutTables.has(table)) {
             const role = firstRole(table);
             const headed = table.caption || table.tHead || table.hasAttribute('summary')
-                || Array.from(table.rows).some(row => Array.from(row.cells).some(cell => cell.tagName === 'TH'));
+                || Array.from(table.rows).some(row => Array.from(row.cells).some(cell => tagOf(cell) === 'TH'));
             layoutTables.set(table, role === 'presentation' || role === 'none' || (!role && !headed));
         }
         return layoutTables.get(table);
@@ -332,7 +364,7 @@ const OUTLINE: &str = r#"const outline = (root, maxDepth, maxChars, maxOptions, 
         const explicit = firstRole(el);
         if (explicit === 'presentation' || explicit === 'none') return null;
         if (explicit) return explicit;
-        const tag = el.tagName;
+        const tag = tagOf(el);
         if ((tag === 'TABLE' || tag === 'TR' || tag === 'TD') && layoutTable(tag === 'TABLE' ? el : el.closest('table'))) return null;
         if (tag === 'A' || tag === 'AREA') return el.hasAttribute('href') ? 'link' : null;
         if (tag === 'INPUT') return el.type === 'hidden' ? null : INPUTS[el.type] || 'textbox';
@@ -376,8 +408,8 @@ const OUTLINE: &str = r#"const outline = (root, maxDepth, maxChars, maxOptions, 
         const out = [], flag = (on, state) => { if (on) out.push('[' + state + ']'); };
         const box = el.type === 'checkbox' || el.type === 'radio';
         flag(box ? el.checked : el.getAttribute('aria-checked') === 'true', 'checked');
-        flag(el.disabled || matches(el, ':disabled') || el.getAttribute('aria-disabled') === 'true', 'disabled');
-        flag(el.required || el.getAttribute('aria-required') === 'true' && REQUIRABLE.has(role), 'required');
+        flag(el.disabled === true || matches(el, ':disabled') || el.getAttribute('aria-disabled') === 'true', 'disabled');
+        flag(el.required === true || el.getAttribute('aria-required') === 'true' && REQUIRABLE.has(role), 'required');
         flag(draggable(el), 'draggable');
         let why = '';
         if (invalid(el)) {
@@ -393,22 +425,22 @@ const OUTLINE: &str = r#"const outline = (root, maxDepth, maxChars, maxOptions, 
         const politeness = live(el);
         if (politeness) out.push('[live=' + politeness + ']');
         flag((role === 'option' && el.selected) || el.getAttribute('aria-selected') === 'true', 'selected');
-        const summary = el.tagName === 'SUMMARY' && el.parentElement && el.parentElement.tagName === 'DETAILS' && !el.hasAttribute('aria-expanded');
+        const summary = tagOf(el) === 'SUMMARY' && el.parentElement && tagOf(el.parentElement) === 'DETAILS' && !el.hasAttribute('aria-expanded');
         const expanded = summary ? (el.parentElement.open ? 'true' : 'false') : el.getAttribute('aria-expanded');
         if (expanded) out.push('[expanded=' + expanded + ']');
         flag(role === 'dialog' && el.matches(':modal'), 'modal');
-        if (MEDIA.has(el.tagName)) out.push(...mediaStates(el));
-        if (role === 'heading') out.push('[level=' + (el.getAttribute('aria-level') || (/^H[1-6]$/.test(el.tagName) ? headingLevel(el) : '2')) + ']');
+        if (MEDIA.has(tagOf(el))) out.push(...mediaStates(el));
+        if (role === 'heading') out.push('[level=' + (el.getAttribute('aria-level') || (/^H[1-6]$/.test(tagOf(el)) ? headingLevel(el) : '2')) + ']');
         if (role === 'link') out.push('[href=' + cut(el.getAttribute('href') || '', 120) + ']');
-        const field = el.tagName === 'INPUT' || el.tagName === 'TEXTAREA';
+        const field = tagOf(el) === 'INPUT' || tagOf(el) === 'TEXTAREA';
         const placeholder = field ? clean(el.getAttribute('placeholder')) : '';
         if (placeholder && placeholder !== name) out.push('[placeholder=' + JSON.stringify(cut(placeholder, 100)) + ']');
         return out;
     };
     const valueOf = (el, role, name) => {
-        if ((el.tagName === 'PROGRESS' || el.tagName === 'METER') && (el.tagName === 'METER' || el.hasAttribute('value'))) return el.value + '/' + el.max;
-        if (el.tagName === 'SELECT' && !el.multiple) { const option = el.selectedOptions[0]; return option ? clean(option.label) : ''; }
-        const field = el.tagName === 'INPUT' || el.tagName === 'TEXTAREA';
+        if ((tagOf(el) === 'PROGRESS' || tagOf(el) === 'METER') && (tagOf(el) === 'METER' || el.hasAttribute('value'))) return el.value + '/' + el.max;
+        if (tagOf(el) === 'SELECT' && !el.multiple) { const option = el.selectedOptions[0]; return option ? clean(option.label) : ''; }
+        const field = tagOf(el) === 'INPUT' || tagOf(el) === 'TEXTAREA';
         if (field && ['textbox', 'searchbox', 'spinbutton', 'slider', 'combobox'].includes(role)) return el.type !== 'password' ? el.value : '';
         if (['spinbutton', 'slider', 'progressbar', 'scrollbar', 'meter'].includes(role)) return clean(el.getAttribute('aria-valuetext') || el.getAttribute('aria-valuenow') || '');
         if (role === 'combobox') { const shown = textOf(el); return shown !== name ? shown : ''; }
@@ -427,28 +459,32 @@ const OUTLINE: &str = r#"const outline = (root, maxDepth, maxChars, maxOptions, 
             push(d, parts.join(' '));
         };
         for (const child of select.children) {
-            if (child.tagName === 'OPTION') option(child, select, depth);
-            if (child.tagName !== 'OPTGROUP') continue;
+            if (tagOf(child) === 'OPTION') option(child, select, depth);
+            if (tagOf(child) !== 'OPTGROUP') continue;
             if (listed < maxOptions) push(depth, 'group ' + JSON.stringify(cut(clean(child.label), 100)));
-            for (const o of child.children) if (o.tagName === 'OPTION') option(o, child, depth + 1);
+            for (const o of child.children) if (tagOf(o) === 'OPTION') option(o, child, depth + 1);
         }
         if (more) push(depth, 'text: … ' + more + ' more options (find_in_snapshot searches them; fill_input picks one by its label or value)');
     };
     const childrenOf = node => flatChildren(node, shadowOf);
     const SKIP = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'HEAD', 'META', 'LINK', 'TITLE']);
     const walk = (node, depth, invisible) => {
-        for (const child of childrenOf(node)) {
+        for (const child of shownChildren(node, childrenOf(node))) {
             if (truncated) return;
             if (child.nodeType === 3) { if (!invisible && !outsideModal(child)) addText(child.data, depth); }
-            else if (child.nodeType === 1 && !SKIP.has(child.tagName)) visit(child, depth);
+            else if (child.nodeType === 1 && !SKIP.has(tagOf(child))) visit(child, depth);
         }
     };
-    const rendered = (el, contents) => contents || (el.checkVisibility ? el.checkVisibility() : el.getClientRects().length > 0);
+    const walkDocument = (doc, depth) => {
+        const top = doc.body || doc.documentElement, style = top && styleOf(top);
+        if (style && rendered(top, style.display === 'contents') && !inHiddenContents(top)) walk(top, depth, style.visibility !== 'visible');
+        flush();
+    };
     const visit = (el, depth) => {
         const view = el.ownerDocument.defaultView, style = view.getComputedStyle(el);
         const contents = style.display === 'contents', invisible = style.visibility !== 'visible';
         if (el.getAttribute('aria-hidden') === 'true' || !rendered(el, contents)) return;
-        if (el.inert || outsideModal(el)) return;
+        if (el.inert === true || outsideModal(el)) return;
         let role = invisible ? null : roleOf(el);
         const parent = el.parentElement;
         if (!role && !invisible && style.cursor === 'pointer' && parent && view.getComputedStyle(parent).cursor !== 'pointer') role = 'clickable';
@@ -461,23 +497,23 @@ const OUTLINE: &str = r#"const outline = (root, maxDepth, maxChars, maxOptions, 
         }
         flush();
         const holder = role === 'clickable' && !!el.querySelector(INTERACTIVE);
-        const name = nameOf(el, holder ? 'group' : role) || (MEDIA.has(el.tagName) ? mediaName(el) : '');
+        const name = nameOf(el, holder ? 'group' : role) || (MEDIA.has(tagOf(el)) ? mediaName(el) : '');
         const value = noValues ? '' : valueOf(el, role, name), at = lines.length;
         const parts = [role];
         if (name) parts.push(JSON.stringify(cut(name, 100)));
         parts.push(...details(el, role, name), '[ref=' + refOf(el) + ']');
         push(depth, parts.join(' ') + (value ? ': ' + JSON.stringify(cut(value, 100)) : ''));
         if (role === 'iframe') {
-            if (depth >= maxDepth) return;
+            if (depth >= maxDepth || hidesContents(el)) return;
             let doc = null; try { doc = el.contentDocument; } catch (e) {}
-            if (!doc || !doc.body) {
+            if (!doc) {
                 push(depth + 1, 'text: (another origin: not readable)');
                 if (!truncated) foreign.push(refOf(el));
             }
-            else { walk(doc.body, depth + 1); flush(); }
+            else walkDocument(doc, depth + 1);
             return;
         }
-        if (role === 'combobox' && el.tagName === 'SELECT') {
+        if (role === 'combobox' && tagOf(el) === 'SELECT') {
             if (depth < maxDepth) listOptions(el, depth + 1);
             return;
         }
@@ -488,35 +524,26 @@ const OUTLINE: &str = r#"const outline = (root, maxDepth, maxChars, maxOptions, 
         if (role === 'treeitem' && name) dropText(at, depth, name);
     };
     const start = root.nodeType === 9 ? root.body || root.documentElement : root;
-    if (start && !inertFrom(start)) { if (root.nodeType === 9) walk(start, 0); else visit(start, 0); }
+    if (start && !inertFrom(start)) { if (root.nodeType === 9) walkDocument(root, 0); else if (!inHiddenContents(start)) visit(start, 0); }
     flush();
     return { lines, truncated, foreign };
 };"#;
 
 /// `snapshot`'s outline of the page, or of the element `selector` names
-/// (CSS, `>>>`, or a ref), at most `depth` levels deep and `max_chars`
-/// long, its new refs numbered above `floor`: `{status: 'missing'}` or
+/// (CSS, `>>>`, or a ref), at most `depth` levels deep and within
+/// `limits`, its new refs numbered above `floor`: `{status: 'missing'}` or
 /// `{status: 'ok', url, title, text, truncated, foreign, refs}`
 /// (`foreign`: see the outline; `refs`: the highest ref number given).
-pub fn snapshot(
-    selector: Option<&str>,
-    depth: Option<u32>,
-    max_chars: usize,
-    floor: u64,
-) -> String {
+pub fn snapshot(selector: Option<&str>, depth: Option<u32>, limits: Limits, floor: u64) -> String {
     let helpers = element_helpers(floor);
     let target = selector.map_or_else(|| "null".to_string(), string_literal);
     let depth = depth.unwrap_or(MAX_DEPTH);
-    // A budget above the snapshot's is a whole page read for a search.
-    let options = match max_chars > SNAPSHOT_MAX_CHARS {
-        true => FIND_MAX_OPTIONS,
-        false => SNAPSHOT_MAX_OPTIONS,
-    };
+    let Limits { chars, options } = limits;
     format!(
         "(() => {{ {RESOLVE} {helpers} {OUTLINE} const target = {target}; \
          const root = target === null ? document : resolve(target); \
          if (!root) return {{ status: 'missing' }}; \
-         const result = outline(root, {depth}, {max_chars}, {options}); \
+         const result = outline(root, {depth}, {chars}, {options}); \
          return {{ status: 'ok', url: location.href, title: document.title, text: result.lines.join('\\n'), truncated: result.truncated, foreign: result.foreign, refs: refCount() }}; }})()"
     )
 }
@@ -595,6 +622,14 @@ fn filter_call(lines: &str, text: Option<&str>, regex: Option<&str>) -> String {
 mod tests {
     use super::*;
 
+    /// A snapshot's limits with room for `chars` characters alone.
+    fn few(chars: usize) -> Limits {
+        Limits {
+            chars,
+            ..SNAPSHOT_LIMITS
+        }
+    }
+
     /// The first JSON string literal after `marker` in `expression`.
     fn literal_after(expression: &str, marker: &str) -> String {
         let start = expression.find(marker).unwrap() + marker.len();
@@ -607,7 +642,7 @@ mod tests {
     /// map the resolver reads, and never prints a password.
     #[test]
     fn outline_follows_the_rendered_tree() {
-        let expression = snapshot(None, None, SNAPSHOT_MAX_CHARS, 0);
+        let expression = snapshot(None, None, SNAPSHOT_LIMITS, 0);
         for needle in [
             "node.shadowRoot",
             "assignedNodes({ flatten: true })",
@@ -637,7 +672,7 @@ mod tests {
             "const layoutTable",
             "table.tHead",
             "table.caption",
-            "cell.tagName === 'TH'",
+            "tagOf(cell) === 'TH'",
         ] {
             assert!(OUTLINE.contains(needle), "{needle}");
         }
@@ -754,7 +789,7 @@ mod tests {
             "{read}"
         );
         // The snapshot still reads them
-        assert!(snapshot(None, None, 100, 0).contains("outline(root, 1000, 100, 25);"));
+        assert!(snapshot(None, None, few(100), 0).contains("outline(root, 1000, 100, 25);"));
     }
 
     /// #314: a field is `[required]` from the native `required`, or from
@@ -763,7 +798,7 @@ mod tests {
     #[test]
     fn aria_required_fields_are_required() {
         assert!(
-            OUTLINE.contains("flag(el.required || el.getAttribute('aria-required') === 'true' && REQUIRABLE.has(role), 'required');"),
+            OUTLINE.contains("flag(el.required === true || el.getAttribute('aria-required') === 'true' && REQUIRABLE.has(role), 'required');"),
             "{OUTLINE}"
         );
         assert!(
@@ -801,7 +836,7 @@ mod tests {
         );
         assert!(
             crate::util::js::COMPOSED
-                .contains("node.tagName === 'SLOT' ? node.assignedNodes({ flatten: true }) : []"),
+                .contains("tagOf(node) === 'SLOT' ? node.assignedNodes({ flatten: true }) : []"),
             "the flat tree's children are the shared ones"
         );
         assert!(
@@ -834,7 +869,7 @@ mod tests {
     #[test]
     fn a_control_of_a_disabled_fieldset_is_disabled() {
         assert!(
-            OUTLINE.contains("flag(el.disabled || matches(el, ':disabled') || "),
+            OUTLINE.contains("flag(el.disabled === true || matches(el, ':disabled') || "),
             "{OUTLINE}"
         );
     }
@@ -846,7 +881,7 @@ mod tests {
     #[test]
     fn native_select_lists_its_options() {
         assert!(
-            OUTLINE.contains("if (role === 'combobox' && el.tagName === 'SELECT') {"),
+            OUTLINE.contains("if (role === 'combobox' && tagOf(el) === 'SELECT') {"),
             "{OUTLINE}"
         );
         assert!(
@@ -861,7 +896,7 @@ mod tests {
             ),
             "{OUTLINE}"
         );
-        let snap = snapshot(None, None, SNAPSHOT_MAX_CHARS, 0);
+        let snap = snapshot(None, None, SNAPSHOT_LIMITS, 0);
         assert!(
             snap.contains(&format!(
                 "outline(root, 1000, {SNAPSHOT_MAX_CHARS}, {SNAPSHOT_MAX_OPTIONS})"
@@ -876,7 +911,7 @@ mod tests {
             "{search}"
         );
         // The whole page read for a search across frames sees them all too
-        let whole = snapshot(None, None, FIND_MAX_CHARS, 0);
+        let whole = snapshot(None, None, FIND_LIMITS, 0);
         assert!(whole.contains(&format!(", {FIND_MAX_OPTIONS})")), "{whole}");
     }
 
@@ -891,7 +926,7 @@ mod tests {
             "{OUTLINE}"
         );
         assert!(
-            OUTLINE.contains("if ((el.tagName === 'PROGRESS' || el.tagName === 'METER') && "),
+            OUTLINE.contains("if ((tagOf(el) === 'PROGRESS' || tagOf(el) === 'METER') && "),
             "{OUTLINE}"
         );
         assert!(
@@ -903,7 +938,7 @@ mod tests {
             "{OUTLINE}"
         );
         assert!(
-            OUTLINE.contains("if (el.inert || outsideModal(el)) return;"),
+            OUTLINE.contains("if (el.inert === true || outsideModal(el)) return;"),
             "{OUTLINE}"
         );
         assert!(OUTLINE.contains("if (child.nodeType === 3) { if (!invisible && !outsideModal(child)) addText(child.data, depth); }"), "{OUTLINE}");
@@ -930,10 +965,10 @@ mod tests {
             "el.readyState < 3 || matches(el, ':buffering')",
             "if (el.paused || el.ended) out.push('[time=' + seconds(el.currentTime) + (isFinite(el.duration) ? '/' + seconds(el.duration) : '') + ']');",
             "(Math.round(t * 10) / 10).toFixed(1)",
-            "if (MEDIA.has(el.tagName)) out.push(...mediaStates(el));",
+            "if (MEDIA.has(tagOf(el))) out.push(...mediaStates(el));",
             "if (!src || /^(data|blob):/i.test(src)) return '';",
             "src.split(/[?#]/)[0]",
-            "nameOf(el, holder ? 'group' : role) || (MEDIA.has(el.tagName) ? mediaName(el) : '')",
+            "nameOf(el, holder ? 'group' : role) || (MEDIA.has(tagOf(el)) ? mediaName(el) : '')",
         ] {
             assert!(OUTLINE.contains(needle), "{needle}");
         }
@@ -1013,7 +1048,7 @@ mod tests {
             OUTLINE.contains("return { lines, truncated, foreign };"),
             "{OUTLINE}"
         );
-        let budget = snapshot(None, None, 1234, 0);
+        let budget = snapshot(None, None, few(1234), 0);
         assert!(budget.contains("outline(root, 1000, 1234, "), "{budget}");
         assert!(budget.contains("foreign: result.foreign"), "{budget}");
         let lines = find_in_lines(&["- button \"a\" [ref=f2e1]"], Some("a"), None);
@@ -1037,7 +1072,9 @@ mod tests {
             .nth(1)
             .and_then(|rest| rest.split("return;\n        }").next())
             .unwrap();
-        let stop = frame.find("if (depth >= maxDepth) return;").unwrap();
+        let stop = frame
+            .find("if (depth >= maxDepth || hidesContents(el)) return;")
+            .unwrap();
         assert!(stop < frame.find("foreign.push").unwrap(), "{frame}");
         assert!(stop < frame.find("(another origin: not readable)").unwrap());
     }
@@ -1052,7 +1089,7 @@ mod tests {
             "CSS.supports('selector(:heading(1))')",
             "if (!headingSelector) return tag;",
             "for (let n = 1; n <= 9; n++) if (el.matches(':heading(' + n + ')')) return n;",
-            "el.getAttribute('aria-level') || (/^H[1-6]$/.test(el.tagName) ? headingLevel(el) : '2')",
+            "el.getAttribute('aria-level') || (/^H[1-6]$/.test(tagOf(el)) ? headingLevel(el) : '2')",
         ] {
             assert!(
                 element_helpers(0).contains(needle) || OUTLINE.contains(needle),
@@ -1091,7 +1128,6 @@ mod tests {
         for needle in [
             "invisible = style.visibility !== 'visible'",
             "!rendered(el, contents)) return;",
-            "el.checkVisibility ? el.checkVisibility() : ",
             "let role = invisible ? null : roleOf(el);",
             "walk(el, depth, invisible);",
             "if (!invisible && !outsideModal(child)) addText(child.data, depth);",
@@ -1099,6 +1135,71 @@ mod tests {
             assert!(OUTLINE.contains(needle), "{needle}");
         }
         assert!(!OUTLINE.contains("visibilityProperty"), "{OUTLINE}");
+    }
+
+    /// #408: what an element shown hides of its contents (a closed
+    /// `<details>`, `content-visibility: hidden`) is no line, its own text
+    /// and `display: contents` children included, and names nothing; a
+    /// hidden `<body>`'s text neither. #415: only a frame whose document
+    /// the page cannot read is of another origin: one without a body (an
+    /// SVG image) is walked from its root.
+    #[test]
+    fn hidden_contents_are_left_out() {
+        for needle in [
+            "for (const child of shownChildren(node, childrenOf(node)))",
+            "if (depth >= maxDepth || hidesContents(el)) return;",
+            "if (!doc) {",
+            "else walkDocument(doc, depth + 1);",
+            "if (root.nodeType === 9) walkDocument(root, 0); else if (!inHiddenContents(start)) visit(start, 0);",
+            "const top = doc.body || doc.documentElement",
+            "walk(top, depth, style.visibility !== 'visible');",
+        ] {
+            assert!(OUTLINE.contains(needle), "{needle}");
+        }
+        for needle in [
+            "(hiddenToo ? children : shownChildren(node, children))",
+            "hiddenToo || hidesContents(node) ? '' : pseudoText(node, which)",
+            "const referencedText = el => inHiddenContents(el) ? '' : ",
+        ] {
+            assert!(ELEMENT_HELPERS.contains(needle), "{needle}");
+        }
+    }
+
+    /// #410: a form's field takes the place of the form's property of its
+    /// name: a selector counts siblings without `children` and reads the
+    /// `id` attribute, and a field named `required`, `disabled` or `inert`
+    /// says nothing of its form.
+    #[test]
+    fn a_forms_fields_do_not_stand_for_its_properties() {
+        for needle in [
+            "const id = node.getAttribute('id');",
+            "node.previousElementSibling",
+            "node.nextElementSibling",
+            "node.localName + (at > 1 || others ? ':nth-of-type(' + at + ')' : '')",
+        ] {
+            assert!(ELEMENT_LOCATORS.contains(needle), "{needle}");
+        }
+        assert!(!ELEMENT_LOCATORS.contains(".children"));
+        for needle in [
+            "el.disabled === true ||",
+            "el.required === true ||",
+            "el.inert === true ||",
+            "n.inert === true)",
+        ] {
+            assert!(OUTLINE.contains(needle), "{needle}");
+        }
+    }
+
+    /// #414: a page served as XHTML names its tags in lower case: they are
+    /// compared through `tagOf` alone.
+    #[test]
+    fn tags_are_compared_in_one_case() {
+        for script in [OUTLINE, ELEMENT_HELPERS] {
+            let bare = script
+                .replace(".tagName.toLowerCase()", "")
+                .replace(".tagName[1]", "");
+            assert!(!bare.contains(".tagName"), "{bare}");
+        }
     }
 
     /// #329: an element named by its content, and a field by its labels,
@@ -1110,7 +1211,7 @@ mod tests {
     fn names_from_content_are_the_browsers() {
         for needle in [
             "if (FROM_CONTENT.has(role)) { const named = contentText(el);",
-            "labels.map(label => contentText(label, el))",
+            "labels.map(label => inHiddenContents(label) ? '' : contentText(label, el))",
             "const contentText = (el, named) => clean(textAlternative(el, el, false, named));",
             "node === named",
             "attr\\(",
@@ -1126,7 +1227,7 @@ mod tests {
     #[test]
     fn scope_and_search_are_literals() {
         let crafted = r#"a"); window.__pwned = 1; ("#;
-        let scoped = snapshot(Some(crafted), Some(2), SNAPSHOT_MAX_CHARS, 0);
+        let scoped = snapshot(Some(crafted), Some(2), SNAPSHOT_LIMITS, 0);
         assert_eq!(literal_after(&scoped, "const target = "), crafted);
         assert!(scoped.contains("outline(root, 2, "), "{scoped}");
         let found = find(Some(crafted), None, 0);

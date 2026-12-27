@@ -24,6 +24,26 @@ from a copy of its code: entries describe the differences from that release.
 - `drag` on Chrome drops on a target smaller than a tenth of the way to it,
   such as one 40 px high 300 px away: the last move entered it and nothing
   took the drop, and the reply said it was dragged onto it.
+- `snapshot` and `find_in_snapshot` leave out the text right inside a closed
+  `<details>`, a `content-visibility: hidden` or a `hidden="until-found"`
+  element: it was listed as shown. Such text names no element either (nor
+  does a label inside one), as in the browsers, `audit_page` does not check
+  its contrast, and the text of a hidden `<body>` is not listed (#408).
+- `wait_for` no longer sees a text hidden in those ways in a shadow root, nor
+  the text of a hidden iframe or `<body>`.
+- The selector `audit_page` and `get_issues` give names the element of its
+  ref in a form with a field named `children`, and is not longer than needed
+  in one with a field named `id`; and `snapshot` no longer marks a form
+  `[disabled]` or `[required]`, or leaves it out, for a field named
+  `disabled`, `required` or `inert` (#410).
+- `find_in_snapshot` finds every option of a `<select>` in a frame of another
+  origin at the end of a very long page: it searched the first 25 (#412).
+- `snapshot` and `audit_page` read a page or an iframe served as
+  `application/xhtml+xml` as they read an HTML one: headings, fields and
+  buttons had no role and no ref (#414).
+- `snapshot` no longer marks an iframe that shows an SVG image of the page's
+  own origin as a frame of another origin, and `wait_for` reads its text
+  (#415).
 
 ## [1.20.0] - 2026-12-26
 

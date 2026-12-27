@@ -108,8 +108,9 @@ status=$?
 # of cookie as the page's own requests show, and select it by its domain,
 # not by a part of an IP address, from another site too, and set one for a domain and its
 # subdomains, or none when it has expired (cookie_matrix.py),
-# wait_for must see a shown text wherever it is, and no hidden one
-# (wait_text_matrix.py),
+# wait_for must see, and snapshot list, a shown text wherever it is, and no
+# hidden one (wait_text_matrix.py), a form's fields named like its
+# properties must change no reply (form_names_matrix.py),
 # get_css_styles must leave unmarked the declaration whose value the
 # browser computed, however the cascade orders it (cascade_matrix.py),
 # and name each rule's sheet, however two sheets share rules, and place it
@@ -171,7 +172,8 @@ checks=(
   "heading_matrix.py:heading levels"
   "document_matrix.py:current document's errors"
   "emulate_matrix.py:emulation per tab"
-  "wait_text_matrix.py:wait_for text"
+  "wait_text_matrix.py:shown and hidden text"
+  "form_names_matrix.py:fields named as properties"
   "route_type_matrix.py:typed routes"
   "load_matrix.py:prepared loads"
   "cookie_matrix.py:cookie kinds"

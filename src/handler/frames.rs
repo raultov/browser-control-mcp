@@ -11,6 +11,7 @@
 //! `f2 >>> css` a CSS selector inside it. Every selector argument takes
 //! them; this table maps the number back to the frame.
 
+use crate::util::outline::{FIND_LIMITS, Limits, SNAPSHOT_LIMITS};
 use rust_mcp_sdk::schema::CallToolError;
 use serde_json::Value;
 use std::sync::RwLock;
@@ -424,8 +425,20 @@ pub(crate) struct TabFrames<'a, R> {
 pub(crate) struct Bounds {
     /// Most nesting levels (`None`: all).
     pub(crate) depth: Option<u32>,
-    /// Most characters overall.
-    pub(crate) budget: usize,
+    /// Most characters overall, and options of a native `<select>`.
+    pub(crate) limits: Limits,
+}
+
+impl Bounds {
+    /// What is left of them for a frame: `depth` levels and `chars`
+    /// characters, and as many options.
+    fn cut(self, depth: Option<u32>, chars: usize) -> Self {
+        let limits = Limits {
+            chars,
+            ..self.limits
+        };
+        Self { depth, limits }
+    }
 }
 
 impl<R: FrameReader> TabFrames<'_, R> {
@@ -472,7 +485,7 @@ impl<R: FrameReader> TabFrames<'_, R> {
     ) -> Result<Value, CallToolError> {
         let bounds = Bounds {
             depth,
-            budget: crate::util::outline::SNAPSHOT_MAX_CHARS,
+            limits: SNAPSHOT_LIMITS,
         };
         let (base, scope) = match selector.and_then(in_frame) {
             None => ((0, None), selector),
@@ -483,7 +496,7 @@ impl<R: FrameReader> TabFrames<'_, R> {
             }
         };
         let refs = self.refs(base.0);
-        let expression = crate::util::outline::snapshot(scope, depth, bounds.budget, refs.floor());
+        let expression = crate::util::outline::snapshot(scope, depth, bounds.limits, refs.floor());
         let outcome = self.reader.outline(base.1.as_ref(), &expression).await?;
         refs.saw(&outcome);
         Ok(self.with_frames(base, outcome, bounds).await)
@@ -505,9 +518,9 @@ impl<R: FrameReader> TabFrames<'_, R> {
         }
         let bounds = Bounds {
             depth: None,
-            budget: crate::util::outline::FIND_MAX_CHARS,
+            limits: FIND_LIMITS,
         };
-        let page = crate::util::outline::snapshot(None, None, bounds.budget, refs.floor());
+        let page = crate::util::outline::snapshot(None, None, bounds.limits, refs.floor());
         let page = self.reader.outline(None, &page).await?;
         refs.saw(&page);
         let whole = self.with_frames((0, None), page, bounds).await;
@@ -549,12 +562,13 @@ impl<R: FrameReader> TabFrames<'_, R> {
             else {
                 continue;
             };
-            let room = bounds.budget.saturating_sub(text.len());
+            let room = bounds.limits.chars.saturating_sub(text.len());
             if room < MIN_ROOM {
                 truncated = true;
                 break;
             }
-            let Some((number, frame, child)) = self.read(&next, left, room).await else {
+            let Some((number, frame, child)) = self.read(&next, bounds.cut(left, room)).await
+            else {
                 continue;
             };
             read += 1;
@@ -568,26 +582,18 @@ impl<R: FrameReader> TabFrames<'_, R> {
                 next.nesting + 1,
             ));
         }
-        if text.len() > bounds.budget {
-            let cut = text[..text.floor_char_boundary(bounds.budget)]
-                .rfind('\n')
-                .unwrap_or(0);
-            text.truncate(cut);
-            truncated = true;
-        }
+        truncated |= cut_to_lines(&mut text, bounds.limits.chars);
         outcome["text"] = Value::String(text);
         outcome["truncated"] = Value::Bool(truncated);
         outcome
     }
 
-    /// Reads the frame `next` is about, `depth` levels deep (`None`: all)
-    /// and at most `room` characters: its number, the frame, and its
-    /// outline; `None` when it cannot be reached.
+    /// Reads the frame `next` is about, within `bounds`: its number, the
+    /// frame, and its outline; `None` when it cannot be reached.
     async fn read(
         &self,
         next: &Pending<R::Frame>,
-        depth: Option<u32>,
-        room: usize,
+        bounds: Bounds,
     ) -> Option<(usize, R::Frame, Value)> {
         let found = self
             .reader
@@ -604,12 +610,23 @@ impl<R: FrameReader> TabFrames<'_, R> {
         let expression = format!(
             "({}, {})",
             crate::util::js::frame_mark(number),
-            crate::util::outline::snapshot(None, depth, room, refs.floor())
+            crate::util::outline::snapshot(None, bounds.depth, bounds.limits, refs.floor())
         );
         let child = self.reader.evaluate(Some(&frame), &expression).await.ok()?;
         refs.saw(&child);
         Some((number, frame, child))
     }
+}
+
+/// Cuts `text` after its last whole line within `max` characters, and says
+/// whether it was longer.
+fn cut_to_lines(text: &mut String, max: usize) -> bool {
+    if text.len() <= max {
+        return false;
+    }
+    let within = &text[..text.floor_char_boundary(max)];
+    text.truncate(within.rfind('\n').unwrap_or(0));
+    true
 }
 
 /// The frames `refs` name in frame `parent` (`frame` to evaluate in), as
@@ -740,11 +757,12 @@ mod tests {
 
     /// A page with two frames of another origin: "pay" (with a nested
     /// frame "inner") and "ad". Frames are named; each evaluation and
-    /// child lookup is recorded, and the ref floor of each outline. Each
-    /// outline gives refs up to its floor plus 7.
+    /// child lookup is recorded, and the ref floor and the options limit
+    /// of each outline. Each outline gives refs up to its floor plus 7.
     struct FakeReader {
         calls: std::sync::Mutex<Vec<String>>,
         floors: std::sync::Mutex<Vec<u64>>,
+        options: std::sync::Mutex<Vec<usize>>,
     }
 
     fn outcome(text: &str, foreign: &[&str]) -> Value {
@@ -755,6 +773,12 @@ mod tests {
     fn floor_in(expression: &str) -> Option<u64> {
         let (_, rest) = expression.split_once("const refFloor = ")?;
         rest.split(';').next()?.parse().ok()
+    }
+
+    /// The most options an outline snippet lists of a `<select>`.
+    fn options_in(expression: &str) -> Option<usize> {
+        let (_, rest) = expression.split_once("outline(root, ")?;
+        rest.split(");").next()?.rsplit(", ").next()?.parse().ok()
     }
 
     impl FrameReader for FakeReader {
@@ -776,6 +800,7 @@ mod tests {
             }
             let floor = floor_in(expression).unwrap_or_default();
             self.floors.lock().unwrap().push(floor);
+            self.options.lock().unwrap().extend(options_in(expression));
             let mut outcome = match frame {
                 "pay" => outcome(
                     "- textbox \"Card\" [ref=e1]\n- iframe [ref=e2]\n  - text: (another origin: not readable)",
@@ -820,14 +845,16 @@ mod tests {
         }
     }
 
-    fn bounds(depth: Option<u32>, budget: usize) -> Bounds {
-        Bounds { depth, budget }
+    fn bounds(depth: Option<u32>, chars: usize) -> Bounds {
+        let limits = SNAPSHOT_LIMITS;
+        Bounds { depth, limits }.cut(depth, chars)
     }
 
     fn reader() -> FakeReader {
         FakeReader {
             calls: std::sync::Mutex::default(),
             floors: std::sync::Mutex::default(),
+            options: std::sync::Mutex::default(),
         }
     }
 
@@ -907,6 +934,30 @@ mod tests {
             .await;
         assert_eq!(small["truncated"], true);
         assert!(small["text"].as_str().unwrap().len() <= PAGE.len() + 10);
+    }
+
+    /// #412: a search reads a frame's options as it reads the page's,
+    /// however few characters are left for the frame.
+    #[tokio::test]
+    async fn a_search_keeps_its_options_in_a_late_frame() {
+        // Given a page that leaves a frame less room than a snapshot has
+        let (reader, tables) = (reader(), FrameTables::default());
+        let limits = FIND_LIMITS;
+        let search = Bounds {
+            limits,
+            depth: None,
+        }
+        .cut(None, PAGE.len() + 40_000);
+        // When the frames are read, for a search and for a snapshot
+        for (bounds, options) in [(search, 10_000), (bounds(None, 50_000), 25)] {
+            reader.options.lock().unwrap().clear();
+            of(&reader, &tables)
+                .with_frames((0, None), outcome(PAGE, &["e2", "e4"]), bounds)
+                .await;
+            // Then each lists as many options as the page's own
+            let asked = reader.options.lock().unwrap().clone();
+            assert_eq!(asked, [options; 3]);
+        }
     }
 
     /// ISSUE-27: one call acts in one document: selectors of one frame

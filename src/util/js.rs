@@ -197,17 +197,42 @@ const FRAME_ORIGIN: &str = "const frames = [frameMap(el), ...framesOver(el.owner
 /// to its parent, out of a shadow root to its host; `null` at the
 /// document. `deepestAt(root, x, y)`: the element a hit test of `root`
 /// finds at a point, through the open shadow roots of the hosts it names.
-pub(crate) const COMPOSED: &str = "const rootsIn = (scope, rootOf) => { const roots = []; \
+/// `tagOf(node)`: an HTML element's tag in upper case, also in a document
+/// served as XHTML, whose `tagName` is in lower case (#414).
+/// `rendered(el, contents)`: whether it has a box, or is `display:
+/// contents` (`contents`), which has none of its own. An element can be
+/// shown without its contents (#408: their text has a box, so a `Range`
+/// does not tell): `hidesContents(el)`, `content-visibility: hidden`
+/// (`hidden=\"until-found\"` too) where the browsers apply it, a box of
+/// `BOXES` or a frame; `shownChildren(node, children)`, `children` less
+/// what `node` hides, by that or as a closed `<details>`, all but its
+/// summary; `inHiddenContents(node)`, whether an ancestor hides it so.
+pub(crate) const COMPOSED: &str = "const tagOf = node => node.namespaceURI === 'http://www.w3.org/1999/xhtml' ? node.localName.toUpperCase() : node.tagName; \
+    const styleOf = (el, pseudo) => (el.ownerDocument.defaultView || window).getComputedStyle(el, pseudo); \
+    const rootsIn = (scope, rootOf) => { const roots = []; \
         const walk = node => { for (const e of node.querySelectorAll('*')) { const root = rootOf(e); if (root) { roots.push(root); walk(root); } } }; \
         walk(scope); return roots; }; \
     const openRoots = scope => rootsIn(scope, e => e.shadowRoot); \
     const flatChildren = (node, rootOf) => { const root = rootOf(node); if (root) return Array.from(root.childNodes); \
-        const assigned = node.tagName === 'SLOT' ? node.assignedNodes({ flatten: true }) : []; \
+        const assigned = tagOf(node) === 'SLOT' ? node.assignedNodes({ flatten: true }) : []; \
         return assigned.length ? assigned : Array.from(node.childNodes); }; \
     const flatParent = node => node.assignedSlot || node.parentElement || (node.parentNode && node.parentNode.host) || null; \
     const deepestAt = (root, x, y) => { let el = root.elementFromPoint(x, y); \
         while (el && el.shadowRoot) { const inner = el.shadowRoot.elementFromPoint(x, y); if (!inner || inner === el) break; el = inner; } \
-        return el; };";
+        return el; }; \
+    const rendered = (el, contents) => contents || (el.checkVisibility ? el.checkVisibility() : el.getClientRects().length > 0); \
+    const BOXES = ['block', 'inline-block', 'flow-root', 'list-item', 'flex', 'inline-flex', 'grid', 'inline-grid']; \
+    const hidesContents = el => { if (el.nodeType !== 1) return false; const style = styleOf(el); \
+        return style.contentVisibility === 'hidden' && (BOXES.includes(style.display) || ['IFRAME', 'FRAME'].includes(tagOf(el))); }; \
+    const shownChildren = (node, children) => { \
+        if (tagOf(node) !== 'DETAILS' || node.open) return hidesContents(node) ? [] : children; \
+        const content = styleOf(node, '::details-content').contentVisibility; \
+        if (content && content !== 'hidden') return children; \
+        const summary = node.querySelector(':scope > summary'); return children.filter(child => child === summary); }; \
+    const inHiddenContents = node => { \
+        if (node.nodeType === 1 && node.checkVisibility && node.checkVisibility()) return false; \
+        for (let n = node, up = flatParent(n); up; n = up, up = flatParent(n)) if (!shownChildren(up, [n]).length) return true; \
+        return false; };";
 
 /// The frame of another origin under the viewport point `(x, y)`, reached
 /// through the same-origin frames and open shadow roots over it: `[its
@@ -371,7 +396,7 @@ const CLICK_POINT: &str = "el.scrollIntoView({ behavior: 'instant', block: 'cent
     const middle = [mid(left, right), mid(top, bottom)]; \
     const name = node => { \
         const kind = typeof node.className === 'string' && node.className.trim() ? '.' + node.className.trim().split(/\\s+/)[0] : ''; \
-        return node.tagName.toLowerCase() + (node.id ? '#' + node.id : '') + kind; \
+        const id = node.getAttribute('id'); return node.localName + (id ? '#' + id : '') + kind; \
     }; \
     const covered = hit => { \
         if (!hit.contains(el)) return { status: 'covered', by: name(hit) }; \
@@ -1017,6 +1042,9 @@ pub struct WaitConditions<'a> {
 /// shadow root, its rendered elements' and its own rendered text nodes'
 /// (#311: a text node of the root was never seen, and a hidden element's
 /// text was, `innerText` giving all the text of an element not rendered);
+/// not the text of a hidden `<body>` or iframe, nor of a root whose host
+/// is in, or has, hidden contents (`COMPOSED`); a document without a
+/// body (an SVG image in an iframe) is read as a root is;
 /// the selector is matched in the top document, as the input tools do.
 pub fn wait_check(wanted: &WaitConditions) -> String {
     let literal = |value: Option<&str>| value.map_or_else(|| "null".to_string(), string_literal);
@@ -1033,19 +1061,23 @@ pub fn wait_check(wanted: &WaitConditions) -> String {
 const WAIT_CHECK: &str = "const texts = []; \
     const read = (doc, depth) => { \
         const roots = openRoots(doc); \
-        if (doc.body) texts.push(doc.body.innerText); \
+        const top = doc.body || doc.documentElement; \
+        if (doc.body && rendered(top, styleOf(top).display === 'contents')) texts.push(top.innerText); \
         const shown = text => { const range = doc.createRange(); range.selectNodeContents(text); return range.getClientRects().length > 0; }; \
-        const collect = node => { for (const child of node.childNodes) { \
-            if (child.nodeType === 3) { if (shown(child)) texts.push(child.textContent); continue; } \
-            if (child.nodeType !== 1 || ['STYLE', 'SCRIPT', 'TEMPLATE'].includes(child.tagName)) continue; \
-            if (child.getClientRects().length > 0) texts.push(child.innerText); \
-            else if (doc.defaultView.getComputedStyle(child).display === 'contents') collect(child); \
+        const collect = (node, seen) => { for (const child of node.childNodes) { \
+            if (child.nodeType === 3) { if (shown(child) && seen()) texts.push(child.textContent); continue; } \
+            if (child.nodeType !== 1 || ['STYLE', 'SCRIPT', 'TEMPLATE'].includes(tagOf(child))) continue; \
+            if (child.getClientRects().length > 0) texts.push('innerText' in child ? child.innerText : child.textContent); \
+            else if (doc.defaultView.getComputedStyle(child).display === 'contents') collect(child, seen); \
         } }; \
-        for (const root of roots) collect(root); \
+        for (const root of roots) { let away = null; \
+            collect(root, () => { if (away === null) away = hidesContents(root.host) || inHiddenContents(root.host); return !away; }); } \
+        if (!doc.body && top) collect(top, () => true); \
         if (depth >= 3) return; \
         for (const frame of [doc, ...roots].flatMap(n => Array.from(n.querySelectorAll('iframe, frame')))) { \
             let inner = null; try { inner = frame.contentDocument; } catch (e) {} \
-            if (inner && inner.documentElement) read(inner, depth + 1); \
+            const seen = !frame.checkVisibility || frame.checkVisibility({ visibilityProperty: true }) && !hidesContents(frame); \
+            if (seen && inner && inner.documentElement) read(inner, depth + 1); \
         } \
     }; \
     if (text !== null || gone !== null) read(document, 0); \
@@ -1195,7 +1227,12 @@ mod tests {
                 "bcmSlice(html, position - 5, position + query.length + 5)",
             ),
             (
-                crate::util::outline::snapshot(None, None, 100, 0),
+                crate::util::outline::snapshot(
+                    None,
+                    None,
+                    crate::util::outline::SNAPSHOT_LIMITS,
+                    0,
+                ),
                 "bcmSlice(text, 0, max - 1)",
             ),
             (
@@ -1244,6 +1281,25 @@ mod tests {
         ] {
             // Then it is one JSON string literal that parses back to the original
             assert_eq!(embedded_selector(&expression), selector, "{expression}");
+        }
+    }
+
+    /// #408: an element is told from its contents, which it can hide by
+    /// `content-visibility` where the browsers apply it, or as a closed
+    /// `<details>` (but its summary); #414: an HTML element's tag is in
+    /// upper case also in an XHTML document.
+    #[test]
+    fn hidden_contents_and_tags_are_told_in_one_place() {
+        for needle in [
+            "node.namespaceURI === 'http://www.w3.org/1999/xhtml' ? node.localName.toUpperCase() : node.tagName;",
+            "style.contentVisibility === 'hidden' && (BOXES.includes(style.display)",
+            "const BOXES = ['block', 'inline-block', 'flow-root', 'list-item', 'flex', 'inline-flex', 'grid', 'inline-grid'];",
+            "styleOf(node, '::details-content').contentVisibility",
+            "node.querySelector(':scope > summary')",
+            "if (!shownChildren(up, [n]).length) return true;",
+            "tagOf(node) === 'SLOT'",
+        ] {
+            assert!(COMPOSED.contains(needle), "{needle}");
         }
     }
 
@@ -1484,17 +1540,27 @@ mod tests {
             url: None,
         });
         assert!(
-            check.contains("if (child.nodeType === 3) { if (shown(child)) texts.push(child.textContent); continue; }"),
+            check.contains("if (child.nodeType === 3) { if (shown(child) && seen()) texts.push(child.textContent); continue; }"),
             "{check}"
         );
         assert!(
-            check.contains("if (child.getClientRects().length > 0) texts.push(child.innerText);"),
+            check.contains("if (child.getClientRects().length > 0) texts.push('innerText' in child ? child.innerText : child.textContent);"),
             "{check}"
         );
         assert!(
-            check.contains("for (const root of roots) collect(root);"),
+            check.contains("for (const root of roots) { let away = null;"),
             "{check}"
         );
+        // #408: nothing of what is hidden with its contents, nor of a
+        // hidden body or iframe; #415: a document without a body is read
+        for needle in [
+            "hidesContents(root.host) || inHiddenContents(root.host)",
+            "if (doc.body && rendered(top, styleOf(top).display === 'contents')) texts.push(top.innerText);",
+            "frame.checkVisibility({ visibilityProperty: true }) && !hidesContents(frame)",
+            "if (!doc.body && top) collect(top, () => true);",
+        ] {
+            assert!(check.contains(needle), "{needle}");
+        }
     }
 
     /// ISSUE-2: wait_for's values reach JavaScript as JSON literals (`null`

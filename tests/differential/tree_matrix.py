@@ -12,7 +12,9 @@ root (#291), a text node of a shadow root (#311), the nodes of a shadow
 root and a nested frame left out of the metrics (#325), a frame of another
 origin counted 2 on Chrome (#328), an `<object>` or `<embed>` document not
 counted (#333), a visible button in a `visibility: hidden` parent left out
-of the snapshot (#335). Here one button, one text and one image without
+of the snapshot (#335), a page served as XHTML without roles or refs, as
+its tags are in lower case (#414), a frame showing an SVG image, whose
+document has no body, taken for one of another origin (#415). Here one button, one text and one image without
 `alt` are put in each place of the tree, and every tool must find them
 there, and `get_performance_metrics` must count exactly one frame more for
 a frame added there, an `<object>` or an `<embed>` document, and two for a
@@ -62,6 +64,16 @@ NESTED = ("<div id=h></div><script>const outer = document.getElementById('h').at
           " outer.innerHTML = '<span id=k></span>'; outer.getElementById('k').attachShadow({mode: 'open'}).innerHTML = %s"
           "</script>" % json.dumps(MARK))
 
+# The same in XML: a page served as XHTML, and an SVG image holding it.
+XMARK = ("MARK-text<button id='m' onclick=\"top.document.title = 'clicks:' + (top.clicks = (top.clicks || 0) + 1)\">"
+         "MARK-btn</button><img id='im' src='%s' width='20' height='20'/>" % PIXEL)
+XML = {
+    "xhtml": ("application/xhtml+xml", "<!DOCTYPE html><html xmlns='http://www.w3.org/1999/xhtml' lang='en'><head>"
+              "<title>tree</title><link rel='icon' href='data:,'/></head><body>%s</body></html>" % XMARK),
+    "svg": ("image/svg+xml", "<svg xmlns='http://www.w3.org/2000/svg' width='300' height='100'><foreignObject width='300' "
+            "height='100'><div xmlns='http://www.w3.org/1999/xhtml'>%s</div></foreignObject></svg>" % XMARK),
+}
+
 # Each place: the page's body, and the selector that reaches the button.
 PLACES = {
     "document": (MARK, "#m"),
@@ -74,6 +86,9 @@ PLACES = {
     "nested-iframe": (frame(frame(MARK, "g")), "#f >>> #g >>> #m"),
     "visible-in-invisible": ("<div style='visibility:hidden'>hidden-text<div style='visibility:visible'>%s</div></div>"
                              % MARK, "#m"),
+    "xhtml": ("", "#m"),
+    "xhtml-iframe": ("<iframe id=f src=/xhtml width=400 height=200></iframe>", "#f >>> #m"),
+    "svg-iframe": ("<iframe id=f src=/svg width=400 height=200></iframe>", "#f >>> #m"),
 }
 
 # The cells a tool states it does not cover (README, feature matrix), on
@@ -82,6 +97,8 @@ GAPS = {
     ("iframe", "audit_page"): "audit_page does not audit the content of iframes",
     ("iframe-shadow-root", "audit_page"): "audit_page does not audit the content of iframes",
     ("nested-iframe", "audit_page"): "audit_page does not audit the content of iframes",
+    ("xhtml-iframe", "audit_page"): "audit_page does not audit the content of iframes",
+    ("svg-iframe", "audit_page"): "audit_page does not audit the content of iframes",
 }
 EMBED_IN_SHADOW = "Chrome gives an <embed> in a shadow root no window the page can reach"
 BROWSER_GAPS = {
@@ -99,10 +116,12 @@ def serve():
 
         def do_GET(self):
             body = LEAF if self.path == "/leaf" else PLACES.get(self.path.strip("/"), ("", ""))[0]
-            page = ("<!doctype html><html lang=en><head><title>tree</title><link rel=icon href=data:,></head>"
-                    "<body>%s</body></html>" % body).encode()
+            kind, page = XML.get(self.path.strip("/")) or (
+                "text/html", "<!doctype html><html lang=en><head><title>tree</title><link rel=icon href=data:,></head>"
+                             "<body>%s</body></html>" % body)
+            page = page.encode()
             self.send_response(200)
-            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Type", kind)
             self.send_header("Content-Length", str(len(page)))
             self.end_headers()
             self.wfile.write(page)
@@ -190,8 +209,8 @@ def audit_page(server, selector):
 # shadow root.
 GROW = ("(() => { let scope = document, el = null; for (const part of %s.split(' >>> ')) "
         "{ el = scope.querySelector(part); scope = el && (el.shadowRoot || el.contentDocument); } "
-        "const doc = el.ownerDocument; for (let i = 0; i < 50; i++) el.parentNode.append(doc.createElement('span')); "
-        "el.parentNode.append(doc.createElement('iframe')); return 1; })()")
+        "const doc = el.ownerDocument; for (let i = 0; i < 50; i++) el.parentNode.append(doc.createElementNS('http://www.w3.org/1999/xhtml', 'span')); "
+        "el.parentNode.append(doc.createElementNS('http://www.w3.org/1999/xhtml', 'iframe')); return 1; })()")
 
 
 # A page of another origin (OTHER, set by main) holding a frame of its own.
@@ -202,7 +221,7 @@ OTHER = {"origin": None}
 # place, and waits for both to load.
 GROW_OTHER = ("(() => { let scope = document, el = null; for (const part of %s.split(' >>> ')) "
               "{ el = scope.querySelector(part); scope = el && (el.shadowRoot || el.contentDocument); } "
-              "const frame = el.ownerDocument.createElement('iframe'); frame.src = %s; "
+              "const frame = el.ownerDocument.createElementNS('http://www.w3.org/1999/xhtml', 'iframe'); frame.src = %s; "
               "return new Promise(loaded => { frame.onload = () => loaded(1); el.parentNode.append(frame); }); })()")
 
 
@@ -241,7 +260,7 @@ def other_origin_frames(server, selector):
 # button of a place, and waits for it to load.
 GROW_EMBEDDED = ("(() => { let scope = document, el = null; for (const part of %s.split(' >>> ')) "
                  "{ el = scope.querySelector(part); scope = el && (el.shadowRoot || el.contentDocument); } "
-                 "const node = el.ownerDocument.createElement(%s); node.type = 'text/html'; "
+                 "const node = el.ownerDocument.createElementNS('http://www.w3.org/1999/xhtml', %s); node.type = 'text/html'; "
                  "if (node.localName === 'object') node.data = '/inner'; else node.src = '/inner'; "
                  "return new Promise(loaded => { node.onload = () => loaded(1); setTimeout(() => loaded(0), 3000); "
                  "el.parentNode.append(node); }); })()")

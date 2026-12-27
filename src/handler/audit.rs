@@ -120,7 +120,7 @@ const AUDIT: &str = r#"const audit = (wanted, maxElements) => {
     };
     collect(doc);
     if (elements.length >= MAX) notes.push('the page has over ' + MAX + ' elements: only the first ' + MAX + ' were checked');
-    if (elements.some(el => el.tagName === 'IFRAME' || el.tagName === 'FRAME')) notes.push('the content of iframes is not audited');
+    if (elements.some(el => tagOf(el) === 'IFRAME' || tagOf(el) === 'FRAME')) notes.push('the content of iframes is not audited');
     const matches = (el, selector) => { try { return el.matches(selector); } catch (e) { return false; } };
     const roleAttr = el => (el.getAttribute('role') || '').trim().split(/\s+/)[0];
     const shown = el => el.checkVisibility ? el.checkVisibility({ visibilityProperty: true }) : el.getClientRects().length > 0;
@@ -135,9 +135,9 @@ const AUDIT: &str = r#"const audit = (wanted, maxElements) => {
     const isRole = (el, roles) => roles.includes(roleAttr(el));
     if (wanted.includes('accessibility')) {
         const svgTitle = el => el.tagName.toLowerCase() === 'svg' && el.querySelector('title') ? clean(el.querySelector('title').textContent) : '';
-        const images = elements.filter(el => (el.tagName === 'IMG' || matches(el, 'input[type=image]') || roleAttr(el) === 'img')
+        const images = elements.filter(el => (tagOf(el) === 'IMG' || matches(el, 'input[type=image]') || roleAttr(el) === 'img')
             && !isRole(el, ['presentation', 'none']) && exposed(el));
-        const imageNamed = el => (el.tagName === 'IMG' && el.hasAttribute('alt')) || !!(nameOf(el, 'img') || clean(el.getAttribute('title')) || svgTitle(el));
+        const imageNamed = el => (tagOf(el) === 'IMG' && el.hasAttribute('alt')) || !!(nameOf(el, 'img') || clean(el.getAttribute('title')) || svgTitle(el));
         add('accessibility', 'image-alt', 'Images without alternative text: add alt (alt="" marks a decorative image)',
             images.filter(el => !imageNamed(el)).map(el => ({ el })), images.length);
         const FIELD = 'input:not([type=hidden]):not([type=button]):not([type=submit]):not([type=reset]):not([type=image]), select, textarea, [role=textbox], [role=searchbox], [role=combobox]';
@@ -154,23 +154,24 @@ const AUDIT: &str = r#"const audit = (wanted, maxElements) => {
         let validLang = false; try { validLang = !!lang && !!lang.trim() && Intl.getCanonicalLocales(lang.trim()).length > 0; } catch (e) {}
         add('accessibility', 'html-lang', 'The page does not declare a valid language: add <html lang="...">',
             validLang ? [] : [{ el: html, detail: lang === null ? 'no lang attribute' : 'lang ' + JSON.stringify(lang) + ' is not a language tag' }], 1);
-        const headings = elements.filter(el => (/^H[1-6]$/.test(el.tagName) && !roleAttr(el) || roleAttr(el) === 'heading') && exposed(el));
+        const headings = elements.filter(el => (/^H[1-6]$/.test(tagOf(el)) && !roleAttr(el) || roleAttr(el) === 'heading') && exposed(el));
         const skipped = []; let previous = 0;
         for (const h of headings) {
-            const level = Number(h.getAttribute('aria-level')) || (/^H[1-6]$/.test(h.tagName) ? headingLevel(h) : 2);
+            const level = Number(h.getAttribute('aria-level')) || (/^H[1-6]$/.test(tagOf(h)) ? headingLevel(h) : 2);
             if (previous && level > previous + 1) skipped.push({ el: h, detail: 'level ' + level + ' after level ' + previous });
             previous = level;
         }
         add('accessibility', 'heading-order', 'Headings skip levels: go down one level at a time', skipped, headings.length);
         const byRoot = new Map();
-        for (const el of elements) if (el.id) {
+        const idOf = el => el.getAttribute('id');
+        for (const el of elements) if (idOf(el)) {
             const root = el.getRootNode(); if (!byRoot.has(root)) byRoot.set(root, new Map());
-            const ids = byRoot.get(root); ids.set(el.id, (ids.get(el.id) || []).concat(el));
+            const ids = byRoot.get(root); ids.set(idOf(el), (ids.get(idOf(el)) || []).concat(el));
         }
         const duplicated = [];
         for (const ids of byRoot.values()) for (const [id, all] of ids) if (all.length > 1) duplicated.push({ el: all[1], detail: 'id ' + JSON.stringify(id) + ' is used ' + all.length + ' times' });
         add('accessibility', 'duplicate-id', 'Ids used more than once: labels and aria references may point at the wrong element',
-            duplicated, elements.filter(el => el.id).length);
+            duplicated, elements.filter(idOf).length);
         const REFERENCES = ['aria-labelledby', 'aria-describedby'];
         const referring = elements.filter(el => REFERENCES.some(a => el.hasAttribute(a)));
         const broken = [];
@@ -187,12 +188,12 @@ const AUDIT: &str = r#"const audit = (wanted, maxElements) => {
         const targets = elements.filter(el => matches(el, TARGET) && !matches(el, ':disabled') && exposed(el))
             .map(el => ({ el, rect: el.getBoundingClientRect() })).filter(t => t.rect.width > 0 && t.rect.height > 0).slice(0, 2000);
         const inSentence = el => {
-            if (el.tagName !== 'A' || getComputedStyle(el).display !== 'inline') return false;
+            if (tagOf(el) !== 'A' || getComputedStyle(el).display !== 'inline') return false;
             let block = el.parentElement;
             while (block && getComputedStyle(block).display.startsWith('inline')) block = block.parentElement;
             return !!block && clean(block.textContent).length > clean(el.textContent).length;
         };
-        const labelled = el => el.tagName === 'INPUT' && ['checkbox', 'radio'].includes(el.type) && labelsOf(el).length > 0;
+        const labelled = el => tagOf(el) === 'INPUT' && ['checkbox', 'radio'].includes(el.type) && labelsOf(el).length > 0;
         const small = t => t.rect.width < 24 || t.rect.height < 24;
         const center = r => [r.left + r.width / 2, r.top + r.height / 2];
         const distance = ([x, y], r) => Math.hypot(Math.max(r.left - x, 0, x - r.right), Math.max(r.top - y, 0, y - r.bottom));
@@ -233,10 +234,11 @@ const AUDIT: &str = r#"const audit = (wanted, maxElements) => {
         // ancestor or not (#244: a layer that is its sibling). Hit testing
         // says so for a point in the viewport, and leaves out what takes no
         // pointer events: else the ancestors.
+        const ownTexts = el => shownChildren(el, Array.from(el.childNodes)).filter(n => n.nodeType === 3 && n.data.trim());
         const under = el => {
             const chain = ancestorsOf(el), root = doc.documentElement;
             if (chain.some(node => getComputedStyle(node).pointerEvents === 'none')) return chain;
-            const text = Array.from(el.childNodes).find(n => n.nodeType === 3 && n.data.trim());
+            const text = ownTexts(el)[0];
             const range = doc.createRange(); range.selectNodeContents(text);
             const rect = Array.from(range.getClientRects()).find(r => r.width > 0 && r.height > 0);
             const stack = rect ? stackAt(rect.left + rect.width / 2, rect.top + rect.height / 2) : [], at = stack.indexOf(el);
@@ -261,7 +263,7 @@ const AUDIT: &str = r#"const audit = (wanted, maxElements) => {
         const luminance = c => { const [r, g, b] = c.slice(0, 3).map(v => { v /= 255; return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4); }); return 0.2126 * r + 0.7152 * g + 0.0722 * b; };
         const hex = c => '#' + c.slice(0, 3).map(v => Math.round(v).toString(16).padStart(2, '0')).join('');
         const NO_TEXT = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'TITLE', 'OPTION', 'HEAD']);
-        const texts = elements.filter(el => !NO_TEXT.has(el.tagName) && Array.from(el.childNodes).some(n => n.nodeType === 3 && n.data.trim())
+        const texts = elements.filter(el => !NO_TEXT.has(tagOf(el)) && ownTexts(el).length
             && !matches(el, ':disabled') && !within(el, '[aria-disabled="true"]') && exposed(el)).slice(0, 3000);
         let unknown = 0; const faint = [];
         for (const el of texts) {
@@ -292,7 +294,7 @@ const AUDIT: &str = r#"const audit = (wanted, maxElements) => {
         add('seo', 'link-text', 'Links with text that does not say where they go',
             anchors.filter(el => !el.hasAttribute('aria-label') && VAGUE.has(textOf(el).toLowerCase().replace(/[.!?:…»›>]+$/, '').trim()))
                 .map(el => ({ el, detail: JSON.stringify(textOf(el)) })), anchors.length);
-        const allAnchors = elements.filter(el => el.tagName === 'A');
+        const allAnchors = elements.filter(el => tagOf(el) === 'A');
         add('seo', 'crawlable-anchors', 'Links a crawler cannot follow: give them a real href',
             allAnchors.filter(el => /^\s*javascript:/i.test(el.getAttribute('href') || '') || (!el.hasAttribute('href') && (el.hasAttribute('onclick') || roleAttr(el) === 'link')))
                 .map(el => ({ el, detail: el.hasAttribute('href') ? 'javascript: href' : 'no href' })), allAnchors.length);
@@ -335,7 +337,7 @@ const AUDIT: &str = r#"const audit = (wanted, maxElements) => {
                 ? px('padding' + a) + px('padding' + b) + px('border' + a + 'Width') + px('border' + b + 'Width') : 0;
             return { width: px('width') - around('Left', 'Right'), height: px('height') - around('Top', 'Bottom') };
         };
-        const pictures = elements.filter(el => el.tagName === 'IMG' && el.complete && el.naturalWidth > 0 && el.naturalHeight > 0 && shown(el)
+        const pictures = elements.filter(el => tagOf(el) === 'IMG' && el.complete && el.naturalWidth > 0 && el.naturalHeight > 0 && shown(el)
             && !/\.svg(\?|#|$)|^data:image\/svg/i.test(el.currentSrc || el.src) && ['fill', ''].includes(getComputedStyle(el).objectFit))
             .map(el => ({ el, box: pictureBox(el) })).filter(p => p.box.width > 5 && p.box.height > 5);
         add('best_practices', 'image-aspect-ratio', 'Images shown with a distorted aspect ratio',
@@ -592,7 +594,7 @@ mod tests {
     #[test]
     fn heading_order_reads_the_browsers_levels() {
         assert!(
-            AUDIT.contains("Number(h.getAttribute('aria-level')) || (/^H[1-6]$/.test(h.tagName) ? headingLevel(h) : 2)"),
+            AUDIT.contains("Number(h.getAttribute('aria-level')) || (/^H[1-6]$/.test(tagOf(h)) ? headingLevel(h) : 2)"),
             "{AUDIT}"
         );
         assert!(
@@ -765,14 +767,30 @@ mod tests {
         );
         assert!(
             helpers.contains(
-                "(node.tagName === 'INPUT' && node.type === 'image')) return node.getAttribute('alt')"
+                "(tagOf(node) === 'INPUT' && node.type === 'image')) return node.getAttribute('alt')"
             ),
             "{helpers}"
         );
         assert!(
-            helpers.contains("const parts = flatChildren(node, host => host.shadowRoot)"),
+            helpers.contains("const children = flatChildren(node, host => host.shadowRoot)"),
             "{helpers}"
         );
+    }
+
+    /// #410: ids are read as attributes, as a form's field named `id` takes
+    /// the place of the form's property; #408: a text its element hides
+    /// (a closed `<details>`) has no contrast to check.
+    #[test]
+    fn ids_are_attributes_and_hidden_text_has_no_contrast() {
+        for needle in [
+            "const idOf = el => el.getAttribute('id');",
+            "elements.filter(idOf).length",
+            "shownChildren(el, Array.from(el.childNodes)).filter(n => n.nodeType === 3",
+            "&& ownTexts(el).length",
+        ] {
+            assert!(AUDIT.contains(needle), "{needle}");
+        }
+        assert!(!AUDIT.contains("el.id"), "{AUDIT}");
     }
 
     /// #326: a button whose aria-labelledby names a label hidden by
@@ -786,7 +804,7 @@ mod tests {
         let helpers = element_helpers(0);
         assert!(
             helpers.contains(
-                "const referencedText = el => clean(textAlternative(el, el, unrendered(el)));"
+                "const referencedText = el => inHiddenContents(el) ? '' : clean(textAlternative(el, el, unrendered(el)));"
             ),
             "{helpers}"
         );
@@ -796,7 +814,7 @@ mod tests {
         );
         assert!(
             helpers
-                .contains("(el.tagName === 'INPUT' && TEXT_INPUTS.has(el.type))) return el.value;"),
+                .contains("(tagOf(el) === 'INPUT' && TEXT_INPUTS.has(el.type))) return el.value;"),
             "{helpers}"
         );
     }

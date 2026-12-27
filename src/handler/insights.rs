@@ -30,8 +30,8 @@ const SNIPPET: &str = concat!(
     const url = text => !text ? null : text.length > 150 ? bcmSlice(text, 0, 149) + '…' : text;
     const describe = el => {
         if (!el || !el.tagName) return null;
-        let name = el.tagName.toLowerCase();
-        if (el.id) name += '#' + el.id;
+        let name = el.localName; const id = el.getAttribute('id');
+        if (id) name += '#' + id;
         else if (el.classList && el.classList.length) name += '.' + Array.from(el.classList).slice(0, 2).join('.');
         return name;
     };
@@ -50,7 +50,7 @@ const SNIPPET: &str = concat!(
         const entry = lcps[lcps.length - 1], start = ttfb || 0, lcpEl = entry.element;
         const res = entry.url ? resources.find(r => r.name === entry.url) : null;
         const loadStart = res ? (res.requestStart || res.startTime) : null, loadEnd = res ? res.responseEnd : null;
-        const discovery = lcpEl && lcpEl.tagName === 'IMG' ? {
+        const discovery = lcpEl && lcpEl.localName === 'img' ? {
             lazy_loaded: lcpEl.loading === 'lazy' || lcpEl.getAttribute('loading') === 'lazy',
             fetch_priority: lcpEl.fetchPriority || lcpEl.getAttribute('fetchpriority') || 'auto',
         } : null;

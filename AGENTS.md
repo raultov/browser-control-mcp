@@ -171,7 +171,11 @@ implementation uses its own protocol.
   goes through shadow roots, slots or the hit test uses its helpers
   (`rootsIn`, `openRoots`, `flatChildren`, `flatParent`, `deepestAt`),
   never a walk of its own: each tool had its own, and each its own bug
-  (#267, #286, #290, #291, #311). A tool that reads the tree, or a new
+  (#267, #286, #290, #291, #311). It compares tags through `tagOf` (#414)
+  and skips what a shown element hides of its contents through
+  `shownChildren` (#408; a box or a `Range` does not tell), and reads no
+  property of a form a field may be named as (#410,
+  `form_names_matrix.py`). A tool that reads the tree, or a new
   place in it, adds its column or row to
   `tests/differential/tree_matrix.py` in the same commit.
 - **Disabled is the browser's.** A snippet asks `matches(':disabled')`,

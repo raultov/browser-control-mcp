@@ -1,11 +1,15 @@
-"""Where wait_for sees a text, on one browser.
+"""Where wait_for sees a text, and snapshot lists it, on one browser.
 
 wait_for waits for a visible text of the page, read from the top
 document, its open shadow roots and its same-origin iframes. #311 found a
 text that is a node of its own in an open shadow root (not inside an
 element) never seen: the wait timed out on a text the page showed. Here
 each place a shown text can be must be seen at once, and a text the page
-hides must not be (`text` times out, `text_gone` holds).
+hides must not be (`text` times out, `text_gone` holds). snapshot must
+list it exactly then: #408 found the text an element hides while it is
+shown itself (right in a closed `<details>`, or in `content-visibility:
+hidden`) listed, as its box says nothing, and here wait_for saw it in a
+shadow root, and that of a hidden iframe or `<body>`.
 
 The text and the URL are the page's whatever the `selector`: with one in a
 frame of another origin (`f1e1`) the whole check ran in that frame, so the
@@ -56,6 +60,42 @@ CELLS = {
     "hidden-body": ("<p hidden>%s</p>" % WORD, False),
     "hidden-host-text-node": (SHADOW.replace("<div id=h>", "<div id=h hidden>") % WORD, False),
     "hidden-shadow-element": (SHADOW % ("<b hidden>%s</b>" % WORD), False),
+    # A document without a body, and what wraps a text without a box.
+    "svg-iframe": ("<iframe src='/word.svg'></iframe>", True),
+    "xhtml-iframe": ("<iframe src='/word.xhtml'></iframe>", True),
+    "contents-body": ("<script>document.body.style.display = 'contents'</script>%s" % WORD, True),
+    "contents-element": ("<span style='display:contents'>%s</span>" % WORD, True),
+    # Shown elements that hide their contents, and what is in them.
+    "open-details": ("<details open><summary>S</summary>%s</details>" % WORD, True),
+    "details-summary": ("<details><summary>%s</summary>x</details>" % WORD, True),
+    "details-text": ("<details><summary>S</summary>%s</details>" % WORD, False),
+    "details-element": ("<details><summary>S</summary><p>%s</p></details>" % WORD, False),
+    "details-contents": ("<details><summary>S</summary><span style='display:contents'>%s</span></details>" % WORD, False),
+    "details-second-summary": ("<details><summary>S</summary><summary>%s</summary></details>" % WORD, False),
+    "details-shown-by-css": ("<style>details::details-content{content-visibility:visible}</style>"
+                             "<details><summary>S</summary>%s</details>" % WORD, True),
+    "details-shadow-root": ("<details><summary>S</summary>" + SHADOW % WORD + "</details>", False),
+    "details-in-shadow-root": (SHADOW % ("<details><summary>S</summary>%s</details>" % WORD), False),
+    "details-iframe": ("<details><summary>S</summary><iframe srcdoc='%s'></iframe></details>" % WORD, False),
+    "content-hidden-text": ("<div style='content-visibility:hidden'>%s</div>" % WORD, False),
+    "content-hidden-inline": ("<span style='content-visibility:hidden'>%s</span>" % WORD, True),
+    "content-hidden-flex": ("<div style='display:flex;content-visibility:hidden'>%s</div>" % WORD, False),
+    "content-hidden-host": (SHADOW.replace("<div id=h>", "<div id=h style=content-visibility:hidden>") % WORD, False),
+    "content-hidden-iframe": ("<iframe style='content-visibility:hidden' srcdoc='%s'></iframe>" % WORD, False),
+    "content-auto-text": ("<div style='content-visibility:auto'>%s</div>" % WORD, True),
+    "until-found-text": ("<div hidden=until-found>%s</div>" % WORD, False),
+    "hidden-iframe": ("<div hidden><iframe srcdoc='%s'></iframe></div>" % WORD, False),
+    "invisible-iframe": ("<iframe style='visibility:hidden' srcdoc='%s'></iframe>" % WORD, False),
+    "hidden-page": ("<script>document.body.hidden = true</script>%s" % WORD, False),
+    "invisible-page": ("<script>document.body.style.visibility = 'hidden'</script>%s" % WORD, False),
+    "hidden-page-in-iframe": ("<iframe srcdoc='<body hidden>%s'></iframe>" % WORD, False),
+}
+
+# Documents of their own, in XML.
+FILES = {
+    "/word.svg": ("image/svg+xml", "<svg xmlns='http://www.w3.org/2000/svg'><g><text y='40'>%s</text></g></svg>" % WORD),
+    "/word.xhtml": ("application/xhtml+xml",
+                    "<html xmlns='http://www.w3.org/1999/xhtml'><body><p>%s</p></body></html>" % WORD),
 }
 
 
@@ -87,10 +127,11 @@ def serve():
                 body = "<p>TOPMARK</p><iframe src='%s/frame-only'></iframe>" % frame
             if path == "/frame-only":
                 body = "<button id=b>Inner</button><p>FRAMEMARK</p>"
-            page = ("<!doctype html><html><head><link rel=icon href=data:,></head><body>%s</body></html>"
-                    % body).encode()
+            kind, page = FILES.get(path) or ("text/html", "<!doctype html><html><head><link rel=icon href=data:,></head>"
+                                             "<body>%s</body></html>" % body)
+            page = page.encode()
             self.send_response(200)
-            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Type", kind)
             self.send_header("Content-Length", str(len(page)))
             self.end_headers()
             self.wfile.write(page)
@@ -105,8 +146,10 @@ def run_cell(server, base, cell):
     server.call("navigate", {"url": "%s/%s" % (base, cell)})
     seen = server.call("wait_for", {"text": WORD, "timeout_ms": 1000})
     gone = server.call("wait_for", {"text_gone": WORD, "timeout_ms": 1000})
-    ok = seen.is_error != shown and gone.is_error == shown
-    return ok, "text: %s; text_gone: %s" % (seen.short(100), gone.short(100))
+    listed = WORD in server.call("snapshot", {}).text
+    ok = seen.is_error != shown and gone.is_error == shown and listed == shown
+    return ok, "text: %s; text_gone: %s; snapshot %s it" % (
+        seen.short(100), gone.short(100), "lists" if listed else "does not list")
 
 
 def run_framed(server, url, cell):

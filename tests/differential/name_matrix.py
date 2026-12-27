@@ -21,6 +21,7 @@ Not compared, as the browsers name them differently (Chrome 158, Firefox
 a visible part of a `visibility: hidden` part (Chrome leaves it out), the
 CSS generated text of a `visibility: hidden` label (Firefox keeps it), a
 default submit button (`Submit`, `Submit Query`), a `<select multiple>`,
+the summary of a closed `<details>` in a name (Firefox leaves it out),
 and the title of an empty part of a button (`<button><i title=Open>`:
 Chrome no name, Firefox `Open`), which follows Firefox's.
 
@@ -75,6 +76,17 @@ CELLS = {
     "generated-text": ("<style>#l::before{content:'Open'}</style><span id=l></span>", "l", "", "Open"),
     "generated-around": ("<style>#l::before{content:'Op'}#l::after{content:'now'}</style><span id=l>en </span>",
                          "l", "", "Open now"),
+    # What the label, or what holds it, hides while shown itself (#408).
+    "hiding-its-contents": ("<div id=l style='content-visibility:hidden'>Open</div>", "l", "", ""),
+    "in-hidden-contents": ("<div style='content-visibility:hidden'><span id=l>Open</span></div>", "l", "", ""),
+    "contents-in-hidden-contents": ("<div style='content-visibility:hidden'><span id=l style='display:contents'>Open"
+                                    "</span></div>", "l", "", ""),
+    "until-found": ("<div id=l hidden=until-found>Open</div>", "l", "", ""),
+    "in-until-found": ("<div hidden=until-found><span id=l>Open</span></div>", "l", "", ""),
+    "part-hiding-its-contents": ("<div id=l>Open<div style='content-visibility:hidden'> secret</div></div>", "l", "", "Open"),
+    "hidden-with-such-a-part": ("<div id=l hidden>Open<div style='content-visibility:hidden'> secret</div></div>",
+                                "l", "", "Open secret"),
+    "in-closed-details": ("<details><summary>S</summary><span id=l>Open</span></details>", "l", "", ""),
     "aria-label": ("<span id=l aria-label=Open>x</span>", "l", "", "Open"),
     "part-aria-label": ("<span id=l><i aria-label=Open></i></span>", "l", "", "Open"),
     "title": ("<span id=l title=Open></span>", "l", "", "Open"),
@@ -124,6 +136,14 @@ CELLS = {
     "content-invisible-part": ("<button id=b>Open<span style='visibility:hidden'> secret</span></button>",
                                None, "", "Open"),
     "content-aria-hidden-part": ("<button id=b>Open<span aria-hidden=true> secret</span></button>", None, "", "Open"),
+    "content-hiding-its-own": ("<div id=b role=button style='content-visibility:hidden'>Open</div>", None, "", ""),
+    "content-hiding-part": ("<button id=b>Open<span style='display:inline-block;content-visibility:hidden'> secret</span>"
+                            "</button>", None, "", "Open"),
+    "content-hiding-named-part": ("<button id=b>Open<span style='display:inline-block;content-visibility:hidden'>"
+                                  "<i aria-label=secret></i></span></button>", None, "", "Open"),
+    "content-inline-until-found": ("<button id=b>Open<span hidden=until-found> now</span></button>", None, "", "Open now"),
+    "content-hiding-generated": ("<style>#b::before{content:'Open'}</style><button id=b style='content-visibility:hidden'>x"
+                                 "</button>", None, "", ""),
     "content-blocks": ("<button id=b><div>Open</div><div>now</div></button>", None, "", "Open now"),
     "content-line-break": ("<button id=b>Open<br>now</button>", None, "", "Open now"),
     "content-field": ("<div id=b role=button>Size <input value=10></div>", None, "", "Size 10"),
@@ -143,6 +163,10 @@ CELLS = {
     "label-image": ("<label for=b><img alt=Email></label><input id=b>", None, "", "Email"),
     "label-hidden-part": ("<label for=b>Email<span style='display:none'> secret</span></label><input id=b>",
                           None, "", "Email"),
+    "label-in-hidden-contents": ("<div style='content-visibility:hidden'><label for=b>Email</label></div><input id=b>",
+                                 None, "", ""),
+    "label-in-closed-details": ("<details><summary>S</summary><label for=b>Email</label></details><input id=b>",
+                                None, "", ""),
     "label-empty": ("<label for=b></label><input id=b>", None, "", ""),
 }
 
