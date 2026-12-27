@@ -10,6 +10,12 @@ from a copy of its code: entries describe the differences from that release.
 
 ## [Unreleased]
 
+## [1.20.1] - 2026-12-27
+
+Fixes only: input that missed its element inside iframes, what `snapshot`
+and the tools that read the page list, and what a tab keeps emulating in its
+frames. `snapshot` no longer takes 10 s on a deeply nested page on Chrome.
+
 ### Fixed
 
 - `click_element`, `hover`, `drag` and an element's `capture_screenshot` act on
