@@ -72,6 +72,7 @@ CELLS = {
     "details-element": ("<details><summary>S</summary><p>%s</p></details>" % WORD, False),
     "details-contents": ("<details><summary>S</summary><span style='display:contents'>%s</span></details>" % WORD, False),
     "details-second-summary": ("<details><summary>S</summary><summary>%s</summary></details>" % WORD, False),
+    "details-hiding-its-summary": ("<details style='content-visibility:hidden'><summary>%s</summary>x</details>" % WORD, False),
     "details-shown-by-css": ("<style>details::details-content{content-visibility:visible}</style>"
                              "<details><summary>S</summary>%s</details>" % WORD, True),
     "details-shadow-root": ("<details><summary>S</summary>" + SHADOW % WORD + "</details>", False),

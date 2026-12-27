@@ -225,7 +225,8 @@ pub(crate) const COMPOSED: &str = "const tagOf = node => node.namespaceURI === '
     const hidesContents = el => { if (el.nodeType !== 1) return false; const style = styleOf(el); \
         return style.contentVisibility === 'hidden' && (BOXES.includes(style.display) || ['IFRAME', 'FRAME'].includes(tagOf(el))); }; \
     const shownChildren = (node, children) => { \
-        if (tagOf(node) !== 'DETAILS' || node.open) return hidesContents(node) ? [] : children; \
+        if (hidesContents(node)) return []; \
+        if (tagOf(node) !== 'DETAILS' || node.open) return children; \
         const content = styleOf(node, '::details-content').contentVisibility; \
         if (content && content !== 'hidden') return children; \
         const summary = node.querySelector(':scope > summary'); return children.filter(child => child === summary); }; \
