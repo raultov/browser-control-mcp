@@ -11,7 +11,11 @@
 //! `navigate` explains; a proxy's 407 is `enable_proxy_auth`'s to answer.
 //!
 //! Chrome asks one session alone, and this one before a tab's: whoever
-//! answers logins itself has it stand aside first ([`Aside`]).
+//! answers logins itself has it stand aside first ([`Aside`]). Its `Fetch`
+//! stays enabled meanwhile, for requests nobody makes ([`Pausing`]): once
+//! disabled, Chrome asks it no more for the documents open then, whatever
+//! is enabled after, and their logins were held again until they were
+//! loaded anew (#409).
 
 use crate::handler::cdp_domains::event_pump::{Answering, ListenerHandles, error_kind};
 use crate::handler::chrome_instance::tab_registry::TabRegistry;
@@ -25,6 +29,20 @@ use tokio_stream::StreamExt;
 
 /// How long [`UnseenLogins`] waits for Chrome to start or stop pausing.
 const SWITCH_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// A URL no request has, for a `Fetch` that pauses none.
+const NO_URL: &str = "browser-control-mcp:no-request";
+
+/// Which requests Chrome pauses for [`UnseenLogins`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Pausing {
+    /// Every one, and it asks for their logins.
+    Every,
+    /// None, `Fetch` still enabled.
+    NoneYet,
+    /// None, `Fetch` disabled, which lets go on those it held.
+    Off,
+}
 
 /// Closes the logins nobody sees, until dropped.
 #[derive(Debug)]
@@ -94,7 +112,12 @@ async fn run(
     loop {
         let wanted = *asides.borrow_and_update() == 0;
         if wanted != *closing.borrow() {
-            pause(&client, wanted).await;
+            let pausing = if wanted {
+                Pausing::Every
+            } else {
+                Pausing::NoneYet
+            };
+            pause(&client, pausing).await;
             closing.send_replace(wanted);
         }
         tokio::select! {
@@ -108,7 +131,9 @@ async fn run(
 }
 
 /// Queues the answer to a `Fetch` event; when events were lost, has Chrome
-/// let go the requests it holds, some of which nobody would answer.
+/// let go the requests it holds, some of which nobody would answer (the
+/// documents open then lose their logins until they load again: see the
+/// module).
 async fn on_event(
     client: &BrowserClient,
     tabs: &RwLock<TabRegistry>,
@@ -126,26 +151,32 @@ async fn on_event(
         }
         Err(CdpError::Lagged { skipped }) => {
             tracing::warn!(skipped, "unseen logins fell behind; paused requests let go");
-            pause(client, false).await;
-            pause(client, true).await;
+            pause(client, Pausing::Off).await;
+            pause(client, Pausing::Every).await;
         }
         Err(e) => tracing::warn!(error = error_kind(&e), "unseen logins: event error"),
     }
 }
 
-/// Has Chrome pause every request of its pages, for the logins they ask
-/// for, or stop, which lets go on those it holds.
-async fn pause(client: &BrowserClient, on: bool) {
+/// Has Chrome pause the requests of its pages as `pausing` says.
+async fn pause(client: &BrowserClient, pausing: Pausing) {
     let client = client.client();
-    let sent = match on {
-        true => {
-            let every = json!({"patterns": [{"urlPattern": "*", "requestStage": "Request"}], "handleAuthRequests": true});
-            client.send_raw_command("Fetch.enable", every).await
-        }
-        false => client.send_raw_command("Fetch.disable", NoParams).await,
+    let enable = |url: &str, logins: bool| {
+        let patterns = json!([{"urlPattern": url, "requestStage": "Request"}]);
+        let params = json!({"patterns": patterns, "handleAuthRequests": logins});
+        client.send_raw_command("Fetch.enable", params)
+    };
+    let sent = match pausing {
+        Pausing::Every => enable("*", true).await,
+        Pausing::NoneYet => enable(NO_URL, false).await,
+        Pausing::Off => client.send_raw_command("Fetch.disable", NoParams).await,
     };
     if let Err(e) = sent {
-        tracing::warn!(error = error_kind(&e), on, "unseen logins: Chrome refused");
+        tracing::warn!(
+            error = error_kind(&e),
+            ?pausing,
+            "unseen logins: Chrome refused"
+        );
     }
 }
 
@@ -211,15 +242,25 @@ mod tests {
         handler
     }
 
-    /// The browser-level `Fetch` commands `mock` got, in order.
+    /// What the browser-level `Fetch` commands `mock` got had Chrome pause,
+    /// in order: the URLs, and whether it asks for the logins, or `off`.
     fn switches(mock: &MockDevTools) -> Vec<String> {
         let commands = mock.commands().into_iter();
         commands
             .filter(|c| c.session_id.is_none())
-            .filter(|c| matches!(c.method.as_str(), "Fetch.enable" | "Fetch.disable"))
-            .map(|c| c.method)
+            .filter_map(|c| match c.method.as_str() {
+                "Fetch.enable" => Some(format!(
+                    "{} {}",
+                    c.params["patterns"][0]["urlPattern"], c.params["handleAuthRequests"]
+                )),
+                "Fetch.disable" => Some("off".to_string()),
+                _ => None,
+            })
             .collect()
     }
+
+    const EVERY: &str = r#""*" true"#;
+    const NONE_YET: &str = r#""browser-control-mcp:no-request" false"#;
 
     /// Waits until `done`, at most 5 s.
     async fn eventually(done: impl Fn() -> bool) {
@@ -247,7 +288,7 @@ mod tests {
             let entry = tabs.tabs.values().next().unwrap();
             entry.tab.target_id().to_string()
         };
-        assert_eq!(switches(mock), ["Fetch.enable"]);
+        assert_eq!(switches(mock), [EVERY]);
         // When requests pause, and ask for logins
         let asks = |id: &str, kind: &str, frame: &str, source: &str| {
             json!({"requestId": id, "resourceType": kind,
@@ -299,6 +340,8 @@ mod tests {
 
     /// #393: Chrome asks one session alone: the agent's own `Fetch` that
     /// handles logins has the server's stand aside, until it is disabled.
+    /// #409: the server's stays enabled for no request meanwhile: once
+    /// disabled, the open documents' logins would not come back to it.
     #[tokio::test]
     async fn the_agents_own_fetch_gets_the_logins() {
         // Given a headless Chrome whose unseen logins are closed
@@ -313,12 +356,12 @@ mod tests {
         // When the agent pauses requests without their logins
         send("Fetch.enable", "{}").await;
         // Then they are still closed
-        assert_eq!(switches(mock), ["Fetch.enable"]);
+        assert_eq!(switches(mock), [EVERY]);
         // When it asks for the logins, then stops
         send("Fetch.enable", r#"{"handleAuthRequests": true}"#).await;
-        assert_eq!(switches(mock), ["Fetch.enable", "Fetch.disable"]);
+        assert_eq!(switches(mock), [EVERY, NONE_YET]);
         send("Fetch.disable", "{}").await;
         // Then they are closed again
-        eventually(|| switches(mock) == ["Fetch.enable", "Fetch.disable", "Fetch.enable"]).await;
+        eventually(|| switches(mock) == [EVERY, NONE_YET, EVERY]).await;
     }
 }

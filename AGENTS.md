@@ -135,7 +135,10 @@ implementation uses its own protocol.
   and left the requests of the events it lost held for ever. On Chrome
   `Fetch` also runs in sessions of its own over a second browser
   connection (`mock_route::fetch_session`), whose events are only its own;
-  a session whose handler stops gets `Fetch` disabled first.
+  a session whose handler stops gets `Fetch` disabled first. The one that
+  closes the logins nobody sees (`fetch::unseen_logins`) stands aside
+  enabled for no request instead: Chrome asks a session it disabled no more
+  for the documents open then (#409).
 - **A clear removes what it returned.** Whatever the filters, the next
   `get_network_logs` lists what the one before a `clear` listed, less
   what the `clear` returned (#337: a socket's close returned with

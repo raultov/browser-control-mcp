@@ -44,6 +44,9 @@ from a copy of its code: entries describe the differences from that release.
 - `snapshot` no longer marks an iframe that shows an SVG image of the page's
   own origin as a frame of another origin, and `wait_for` reads its text
   (#415).
+- A headless Chrome closes the logins nobody sees again once the agent's own
+  `Fetch.enable` with `handleAuthRequests` ends, in the pages already open
+  too: their requests answered 401 stayed pending until a reload (#409).
 
 ## [1.20.0] - 2026-12-26
 

@@ -409,14 +409,40 @@ def agent_logs_in_on_chrome(server, site):
     cdp("Fetch.disable")
 
 
-def agent_leaves(server, site):
-    """Once the agent's `Fetch` ends, nobody sees the logins again."""
-    if server.browser == "chrome":
-        for method, params in (("Fetch.enable", {"handleAuthRequests": True}), ("Fetch.disable", {})):
-            server.call("send_cdp_command", {"method": method, "params": params})
+def agent_leaves(how):
+    """Once the agent's `Fetch` ends (disabled, or `how`: its tab closed),
+    nobody sees the logins again, in the pages open meanwhile either, its
+    tab's, another's and a frame's (#409), and in one loaded after it."""
+    def check(server, site):
+        server.call("evaluate_js", {"expression": FRAMED % site.url("/basic.html")})
+        other = re.search(r"tab-\d+", server.call("open_tab", {"url": site.url("/basic.html")}).text).group(0)
+        if server.browser == "chrome":
+            reply = server.call("send_cdp_command", {"method": "Fetch.enable", "params": {"handleAuthRequests": True}})
+            if reply.is_error:
+                raise RuntimeError(reply.short(160))
+        if how == "closed":
+            server.call("close_tab", {"tab_id": other})
+        elif server.browser == "chrome":
+            server.call("send_cdp_command", {"method": "Fetch.disable"})
         time.sleep(0.5)
+        in_frame = "document.querySelector('iframe').contentWindow.fetch('%s').then(got => got.status)"
+        if how != "closed":
+            FETCH_ENDS(server, site)
+            server.call("switch_tab", {"tab_id": next(tab for tab in tabs_of(server) if tab != other)})
+        FETCH_ENDS(server, site)
+        ends(in_frame, 401)(server, site)
         server.call("navigate", {"url": site.url("/basic.html")})
-    FETCH_ENDS(server, site)
+        FETCH_ENDS(server, site)
+    return check
+
+
+# Adds a frame of the page's site to the page, and waits for it.
+FRAMED = ("new Promise(loaded => { const f = document.createElement('iframe'); f.onload = () => loaded(1);"
+          " f.src = '%s'; document.body.append(f); })")
+
+
+def tabs_of(server):
+    return re.findall(r"\btab-\d+\b", server.call("list_tabs", {}).text)
 
 
 def proxied_page_asks(server, site):
@@ -432,7 +458,8 @@ FETCH_ENDS = ends("fetch('%s').then(got => got.status)", 401)
 PROMPT = {"after-" + way: lambda server, site, way=way: after_prompt(server, site, way) for way in ASKING}
 PROMPT.update({"fetch-ends": FETCH_ENDS, "image-ends": ends(ELEMENT % "img", "error"),
                "script-ends": ends(ELEMENT % "script", "error"), "frame-ends": ends(ELEMENT % "iframe", "load"),
-               "url-credentials": url_logs_in, "agent-intercept": agent_logs_in, "agent-leaves": agent_leaves,
+               "url-credentials": url_logs_in, "agent-intercept": agent_logs_in, "agent-leaves": agent_leaves("disabled"),
+               "agent-tab-closes": agent_leaves("closed"),
                "proxied-page": proxied_page_asks})
 
 
