@@ -15,6 +15,15 @@
 //! before its domains are enabled. A frame is
 //! released on every path, errors included: one left waiting would never
 //! run.
+//!
+//! What a session emulates, Chrome keeps for its frame's whole renderer
+//! process (the locale, the time zone, the media) or tab (the position),
+//! and takes back as the session ends, whoever else set it. The server's
+//! session of a frame would outlive it for seconds (a page kept in the
+//! back-forward cache): the frame of the next page was refused its own
+//! time zone meanwhile, and lost it then (#411). So it ends as soon as the
+//! frame goes ([`OwnSession`]), and the tab and the frames left are sent
+//! what the tab emulates again ([`emulate_again`]).
 
 use crate::handler::cdp_domains::cdp_target::CdpTarget;
 use crate::handler::cdp_domains::debugger;
@@ -27,9 +36,9 @@ use crate::handler::{DebuggerState, NetworkState};
 use cdp_browser_lite::{BrowserClient, NoParams, Tab, WsResponse};
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use tokio::sync::Mutex;
+use std::sync::{Arc, PoisonError};
+use tokio::sync::{Mutex, Notify};
 use tokio_stream::StreamExt;
 
 /// Most frames of another origin watched per tab (ad pages rotate dozens);
@@ -80,6 +89,8 @@ pub(crate) struct FrameSinks {
     /// The tab's init script, which its frames of another origin run too
     /// (#382: Chrome runs it in the target it was added to).
     init_script: Arc<Mutex<InitScript>>,
+    /// Told as a frame's session ends, with what it emulated.
+    frame_gone: Arc<Notify>,
     watched: Arc<AtomicUsize>,
     /// The targets of the watched frames the session lives in, outermost
     /// first (none for the tab): the frames its sockets go with (#167).
@@ -106,6 +117,7 @@ impl FrameSinks {
             routes,
             emulation: Arc::default(),
             init_script: Arc::default(),
+            frame_gone: Arc::default(),
             watched: Arc::default(),
             frames: Vec::new(),
             parent: None,
@@ -153,19 +165,48 @@ impl FrameSinks {
     }
 }
 
-/// Watches the frames of another origin of `session` (a tab, or a watched
-/// frame for the frames nested in it), feeding `sinks`. The events are
-/// subscribed before the auto-attach is asked for: it announces the frames
-/// already there at once.
+/// Watches the frames of another origin of the tab `session`, feeding
+/// `sinks`, and emulates again what one takes with it.
 pub(crate) fn start_frame_watcher(session: &Tab, sinks: FrameSinks) -> tokio::task::JoinHandle<()> {
+    let again = emulate_again(session.clone(), sinks.clone());
+    let watching = watch_targets(session, sinks);
+    tokio::spawn(async move {
+        tokio::join!(watching, again);
+    })
+}
+
+/// Watches the targets of `session` (a tab, or a watched frame or worker
+/// for those nested in it), feeding `sinks`. The events are subscribed
+/// before the auto-attach is asked for: it announces the frames already
+/// there at once.
+fn watch_targets(session: &Tab, sinks: FrameSinks) -> impl Future<Output = ()> + Send + 'static {
     let events = session.on_domain("Target");
     let session = session.clone();
-    tokio::spawn(async move {
+    async move {
         let _ = session
             .send_raw_command("Target.setAutoAttach", auto_attach())
             .await;
         watch(session, events, sinks).await;
-    })
+    }
+}
+
+/// Each time a frame goes, sends the tab `session` and its frames left what
+/// the tab emulates again, which that frame's session took with it (see the
+/// module). Without waiting for the replies: a page may be blocked, and
+/// `emulate` waits meanwhile, so that what it changes is sent after.
+async fn emulate_again(session: Tab, sinks: FrameSinks) {
+    loop {
+        sinks.frame_gone.notified().await;
+        let emulation = sinks.emulation.lock().await;
+        let mut commands = emulation.frame_commands();
+        commands.retain(|(method, _)| method.starts_with("Emulation."));
+        let frames = sinks.debugger.lock().await.debugged_frames();
+        for tab in frames.iter().map(|frame| &frame.tab).chain([&session]) {
+            for (method, params) in &commands {
+                let _ = tab.send_raw_command_no_reply(method, params);
+            }
+        }
+    }
 }
 
 /// Handles `session`'s target events: each attached target is set up in a
@@ -196,6 +237,7 @@ async fn watch(session: Tab, mut events: cdp_browser_lite::EventFilter, sinks: F
                     let mut network = sinks.network.lock().await;
                     network.close_ws_connections_in(target_id, FRAME_GONE);
                 }
+                sinks.frame_gone.notify_one();
             }
             _ => {}
         }
@@ -208,11 +250,41 @@ struct Attached {
     _setup: ListenerHandles,
     kind: Watch,
     target_id: String,
+    own: Arc<OwnSession>,
+}
+
+/// The session the server attached to a frame, once it did: it ends with
+/// the frame, or with what watches it (those of the frames nested in it).
+#[derive(Default)]
+struct OwnSession(std::sync::Mutex<Option<Tab>>);
+
+impl OwnSession {
+    fn session(&self) -> std::sync::MutexGuard<'_, Option<Tab>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Detaches it, without waiting for the reply: what is sent to another
+    /// session after this reaches Chrome after it.
+    fn end(&self) {
+        if let Some(frame) = self.session().take() {
+            let ended = json!({"sessionId": frame.session_id()});
+            let client = frame.client();
+            let _ = client.send_raw_command_no_reply("Target.detachFromTarget", ended);
+        }
+    }
+}
+
+impl Drop for OwnSession {
+    fn drop(&mut self) {
+        self.end();
+    }
 }
 
 impl Attached {
-    /// Gives back its place and, for a worker, its console to the tab.
+    /// Ends the server's session on it, gives back its place and, for a
+    /// worker, its console to the tab.
     async fn detach(self, sinks: &FrameSinks) {
+        self.own.end();
         if self.kind == Watch::Released {
             return;
         }
@@ -255,20 +327,28 @@ async fn attach(session: &Tab, attached: Value, sinks: &FrameSinks) -> Attached 
         parent.store(true, Ordering::Relaxed);
     }
     let mut setup = ListenerHandles::default();
-    let task = frame_setup(session.clone(), attached, kind, sinks.clone());
+    let own = Arc::new(OwnSession::default());
+    let watched = (kind, own.clone());
+    let task = frame_setup(session.clone(), attached, watched, sinks.clone());
     setup.push(tokio::spawn(task));
     Attached {
         _setup: setup,
         kind,
         target_id,
+        own,
     }
 }
 
 /// Sets up the frame `attached` (a `Target.attachedToTarget` of `session`)
 /// describes as `kind` says, releases it, then keeps its listeners until
 /// aborted. Other targets (other kinds, past [`MAX_WATCHED`]) are only
-/// released.
-async fn frame_setup(session: Tab, attached: Value, kind: Watch, sinks: FrameSinks) {
+/// released. A frame's session is kept in `own`.
+async fn frame_setup(
+    session: Tab,
+    attached: Value,
+    (kind, own): (Watch, Arc<OwnSession>),
+    sinks: FrameSinks,
+) {
     let auto = attached["sessionId"]
         .as_str()
         .unwrap_or_default()
@@ -277,7 +357,7 @@ async fn frame_setup(session: Tab, attached: Value, kind: Watch, sinks: FrameSin
     let mut released = false;
     if let Some(target_id) = attached["targetInfo"]["targetId"].as_str() {
         listeners = match kind {
-            Watch::Frame => watch_frame(&session, target_id, sinks).await,
+            Watch::Frame => watch_frame(&session, target_id, sinks, &own).await,
             Watch::Worker => watch_worker(&session, target_id, sinks).await,
             Watch::ServiceWorker => {
                 released = true;
@@ -297,12 +377,19 @@ async fn frame_setup(session: Tab, attached: Value, kind: Watch, sinks: FrameSin
 /// Attaches a session of its own to frame `target_id`, enables its
 /// domains and starts its listeners (console, network, debugger, nested
 /// frames); its debugger is ready (pauses, breakpoints) before it runs.
-async fn watch_frame(session: &Tab, target_id: &str, sinks: FrameSinks) -> ListenerHandles {
+/// The session is kept in `own`.
+async fn watch_frame(
+    session: &Tab,
+    target_id: &str,
+    sinks: FrameSinks,
+    own: &OwnSession,
+) -> ListenerHandles {
     let mut listeners = ListenerHandles::default();
     let browser = BrowserClient::from_client(session.client().clone());
     let Ok(frame) = browser.attach(target_id).await else {
         return listeners;
     };
+    *own.session() = Some(frame.clone());
     let target = CdpTarget::tab(frame.clone());
     let sinks = sinks.within(target_id);
     // Subscribed before the domains are enabled: nothing is missed.
@@ -343,7 +430,7 @@ async fn watch_frame(session: &Tab, target_id: &str, sinks: FrameSinks) -> Liste
     init_script(&sinks.init_script, target_id, &target).await;
     let routes = crate::handler::cdp_domains::fetch::mock_route::watch_frame;
     routes(&sinks.routes, target_id, target).await;
-    listeners.push(start_frame_watcher(&frame, sinks));
+    listeners.push(tokio::spawn(watch_targets(&frame, sinks)));
     listeners
 }
 
@@ -378,7 +465,10 @@ async fn watch_worker(session: &Tab, target_id: &str, sinks: FrameSinks) -> List
     // The workers it starts: the tab's `Log` copies their messages under
     // its own id, dropped as its own (#207), so they report in their own
     // sessions (one past `MAX_WATCHED` is not heard).
-    listeners.push(start_frame_watcher(&worker, sinks.of_worker(parent)));
+    listeners.push(tokio::spawn(watch_targets(
+        &worker,
+        sinks.of_worker(parent),
+    )));
     listeners
 }
 
@@ -1090,6 +1180,85 @@ mod tests {
         attach(&watched, "AUTO-F", "iframe");
         eventually(|| !mock.commands_named(release).is_empty()).await;
         assert!(mock.commands_named(add).is_empty());
+    }
+
+    /// A watched tab that emulates a time zone, with a frame `F-1`, the
+    /// frame `F-2` nested in it, and a frame `F-3`, and what the mock got
+    /// for them forgotten: the sessions the server attached to the first
+    /// and the last.
+    async fn zoned_tab() -> (Watched, [String; 2]) {
+        let watched = watched_tab().await;
+        let (mock, sinks) = (watched.mock, &watched.sinks);
+        let args = serde_json::from_value(json!({"timezone": "Asia/Tokyo"}));
+        let emulated = sinks.emulation.lock().await.merged(&args.unwrap());
+        *sinks.emulation.lock().await = emulated;
+        let tab = watched.tab.session_id().to_string();
+        let mut own: Vec<String> = Vec::new();
+        for (number, id) in ["F-1", "F-2", "F-3"].into_iter().enumerate() {
+            let outer = (id == "F-2").then(|| own[0].as_str());
+            let info = json!({"targetId": id, "type": "iframe", "url": "http://b/"});
+            let attached = json!({"sessionId": format!("AUTO-{id}"), "targetInfo": info});
+            mock.emit(
+                "Target.attachedToTarget",
+                attached,
+                Some(outer.unwrap_or(&tab)),
+            );
+            let watching = || session_of(mock, "Target.setAutoAttach").len() == number + 2;
+            eventually(watching).await;
+            let zoned = session_of(mock, "Emulation.setTimezoneOverride");
+            assert_eq!(zoned.len(), number + 1, "each frame gets it");
+            own.push(zoned[number].clone().unwrap());
+        }
+        mock.clear_commands();
+        let last = own.remove(2);
+        (watched, [own.remove(0), last])
+    }
+
+    /// Has the frame `id` of the watched tab go.
+    fn detach(watched: &Watched, id: &str) {
+        let gone = json!({"sessionId": format!("AUTO-{id}"), "targetId": id});
+        let tab = Some(watched.tab.session_id());
+        watched.mock.emit("Target.detachedFromTarget", gone, tab);
+    }
+
+    /// #411: the server's session on a frame that goes ends at once, before
+    /// anything is sent to another, and so do those of the frames in it;
+    /// then the tab and the frames left are sent what the tab emulates
+    /// again, which that session took with it.
+    #[tokio::test]
+    async fn what_a_gone_frame_emulated_is_emulated_again() {
+        // Given a tab with a time zone and frames
+        let (watched, [first, last]) = zoned_tab().await;
+        let mock = watched.mock;
+        let tab = Some(watched.tab.session_id().to_string());
+        // When one that holds another goes
+        detach(&watched, "F-1");
+        let ended = || mock.commands_named("Target.detachFromTarget");
+        let zones = || session_of(mock, "Emulation.setTimezoneOverride");
+        eventually(|| ended().len() == 2 && zones().contains(&tab)).await;
+        // Then the session on it ends, then the one on the frame in it
+        assert_eq!(ended().len(), 2);
+        let sent = mock.commands().remove(0);
+        assert_eq!(sent.method, "Target.detachFromTarget");
+        assert_eq!(sent.params, json!({"sessionId": first}));
+        assert_eq!(sent.session_id, None);
+        // And the time zone goes to the frame left and to the tab
+        let zones = zones();
+        assert!(zones.contains(&Some(last)), "{zones:?}");
+        assert!(!zones.contains(&Some(first)), "{zones:?}");
+    }
+
+    /// #411: a tab that emulates nothing is sent nothing as a frame goes.
+    #[tokio::test]
+    async fn nothing_is_emulated_again_when_nothing_was() {
+        let (watched, _) = zoned_tab().await;
+        *watched.sinks.emulation.lock().await = Default::default();
+        detach(&watched, "F-3");
+        let commands = || watched.mock.commands();
+        eventually(|| !commands().is_empty()).await;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let methods: Vec<String> = commands().into_iter().map(|c| c.method).collect();
+        assert_eq!(methods, ["Target.detachFromTarget"]);
     }
 
     /// ISSUE-36: a detached frame leaves its tab's debugger.

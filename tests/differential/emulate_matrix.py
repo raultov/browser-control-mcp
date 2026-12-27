@@ -10,7 +10,13 @@ of another origin or a popup A's page opened on its site, and must hold:
 A's call leaves B as it was, B's own call works and leaves A's, and A's
 reset leaves B's. The third relation, `moves`, is the tab with itself: what
 it is given must hold after a reload, on a page of another site, and back
-and forward between them, until its reset (#366). Last, a download under
+and forward between them, until its reset (#366). The fourth, `frames`,
+is the tab with its frames of another origin, each of them and the page
+read at once and, for what Chrome keeps per renderer process, 2.5 s later:
+as the tab loads another page with the same frame (#411: the frame of the
+page before held the time zone and the locale for a while, and the new one
+lost them as it went), removes one of two, nests them, swaps the origins of
+the page and its frame, and goes back. Last, a download under
 each network profile must take about its latency and its size at the
 profile's rate (`rate:`). A cell a browser cannot keep is skipped, saying why
 (each in the README).
@@ -26,7 +32,9 @@ import json
 import os
 import re
 import sys
+import threading
 import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
@@ -81,6 +89,7 @@ PER_PROCESS = "Chrome keeps one %s per renderer process, which a page shares wit
 GAPS = {
     ("chrome", "locale", "popup"): PER_PROCESS % "locale",
     ("chrome", "timezone", "popup"): PER_PROCESS % "time zone",
+    ("firefox", "geolocation", "frames"): "Firefox 162 gives an emulated position to the tab's own origin alone",
 }
 
 
@@ -177,6 +186,90 @@ def moves(server, site, option):
     return failed
 
 
+# What a frame of another origin is given: all but the page's viewport.
+FRAMED = [option for option in OPTIONS if option not in ("viewport", "pixel-ratio")]
+# What Chrome keeps per renderer process, which another frame may hold.
+PROCESS_WIDE = ("locale", "timezone")
+
+# A page asks each of its frames for the value of an expression, and a
+# frame answers with its own and its frames'.
+ASK = """<script>
+const ask = (frame, code) => new Promise(done => {
+  const id = Math.random(), late = setTimeout(() => done(['no answer']), 8000);
+  addEventListener('message', function got(e) {
+    if (e.data.answers !== id) return;
+    clearTimeout(late); removeEventListener('message', got); done(e.data.values);
+  });
+  frame.contentWindow.postMessage({ asks: id, code }, '*');
+});
+const all = async code => [await (0, eval)(code), ...(await Promise.all(Array.from(document.querySelectorAll('iframe'), f => ask(f, code)))).flat()];
+addEventListener('message', async e => { if (e.data.asks) e.source.postMessage({ answers: e.data.asks, values: await all(e.data.code) }, '*'); });
+</script>"""
+
+
+def framed_pages():
+    """A server of pages whose path is the frames they hold, each on the
+    other of its two hosts: `/a/bc` is a page with a frame and in it two,
+    whatever the letters."""
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            here = self.headers["Host"].split(":")[0]
+            other = "http://%s:%d" % ("localhost" if here == "127.0.0.1" else "127.0.0.1", self.server.server_port)
+            held, _, inner = self.path.split("?")[0].strip("/").partition("/")
+            frames = "".join("<iframe allow=geolocation src='%s/%s?%s'></iframe>" % (other, inner, name) for name in held)
+            page = "{}" if self.path.startswith("/api/") else (
+                "<!doctype html><link rel=icon href=data:,><body>%s%s" % (ASK, frames))
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", str(len(page)))
+            self.end_headers()
+            self.wfile.write(page.encode())
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    return httpd
+
+
+def frames(server, pages, option):
+    """The `frames` cell: what the page and its frames of another origin
+    read after each change of them."""
+    args, _, expression, value, _ = OPTIONS[option]
+    url = lambda host, path: "http://%s:%d/%s" % (host, pages.server_port, path)
+    go = lambda **where: server.call("navigate", dict(where, tab_id="tab-1"))
+    run = lambda code: server.call("evaluate_js", {"tab_id": "tab-1", "expression": code})
+    go(url=url("127.0.0.1", "a"))
+    time.sleep(0.5)
+    emulate(server, "tab-1", args)
+    failed = []
+    try:
+        for name, move, count in (
+                ("at once", lambda: None, 2),
+                ("another page with the frame", lambda: go(url=url("127.0.0.1", "a?next")), 2),
+                ("a page with two", lambda: go(url=url("127.0.0.1", "ab")), 3),
+                ("one of them removed", lambda: run("document.querySelector('iframe').remove()"), 2),
+                ("one added", lambda: run("document.body.append(document.querySelector('iframe').cloneNode())"), 3),
+                ("a frame in the frame", lambda: go(url=url("127.0.0.1", "a/b")), 3),
+                ("the origins swapped", lambda: go(url=url("localhost", "a")), 2),
+                ("back", lambda: go(history="back"), 3),
+                ("reload", lambda: server.call("reload", {"tab_id": "tab-1"}), 3)):
+            moved = move()
+            if moved is not None and moved.is_error:
+                raise RuntimeError("%s: %s" % (name, moved.short(160)))
+            # At once first: what the frame of the page before holds for a
+            # while is lost once it goes.
+            for later in (0.5, 2.5) if option in PROCESS_WIDE and name != "at once" else (0.5,):
+                time.sleep(later)
+                got = read(server, "tab-1", "all(%s)" % json.dumps("(async () => (%s))()" % expression))
+                if got != [value] * count:
+                    failed.append("%s, %s s later: read %s, wanted %d times %r" % (name, later, json.dumps(got), count, value))
+    finally:
+        server.call("emulate", {"tab_id": "tab-1", "reset": True})
+    return failed
+
+
 def rate(server, site, profile):
     """The `rate` cell: how long a download takes under `profile`."""
     latency, speed, size = RATES[profile]
@@ -202,7 +295,7 @@ def main():
     command = [args.bin, "--browser", args.browser, "--tool-groups", "emulation"]
     command += [] if args.visible else ["--headless"]
     only_option, _, only_relation = (args.only or "").partition(":")
-    site = Site()
+    site, pages = Site(), framed_pages()
     server = Server(command, timeout=120)
     failures = count = 0
 
@@ -219,7 +312,7 @@ def main():
         for option in OPTIONS:
             if only_option and only_option != option:
                 continue
-            for relation in ("other-origin", "popup", "moves"):
+            for relation in ("other-origin", "popup", "moves") + (("frames",) if option in FRAMED else ()):
                 if only_relation and only_relation != relation:
                     continue
                 count += 1
@@ -229,6 +322,7 @@ def main():
                     print("SKIP %-27s %s" % (name, gap), flush=True)
                     continue
                 failures += report(name, lambda: moves(server, site, option) if relation == "moves"
+                                   else frames(server, pages, option) if relation == "frames"
                                    else cell(server, site, option, relation))
         for profile in RATES:
             if only_option and (only_option, only_relation or profile) != ("rate", profile):

@@ -65,7 +65,7 @@ server only when a sentence of the README is broken too (see the README's
 - each tab keeps its own: one tab's call and its reset leave another tab's emulation, a tab of another origin or a popup its page opened on its site (`emulate_matrix.py`: 10 options, two relations, on Chrome 158 and Firefox 162). On Firefox a reset leaves the geolocation permission of an origin another tab still emulates a position for (a popup of the page's site was refused its position once its opener was reset; found by the matrix)
 - Chrome holds one locale and one time zone per renderer process, and a page shares its process with the popups it opens on its site: the popup reads the opener's, its own is refused (the error names the tab that emulates one, instead of Chrome's `Timezone override is already in effect`), and only a reset of the tab that set them removes them, from both (#351; the popup's reset failed at the locale, Chrome refusing to remove what another tab holds, and sent nothing after it: it now goes on). A popup asked for the value the opener holds is told nothing, as Chrome refuses nothing then. `emulate_matrix.py` skips these two cells on Chrome
 - Chrome (#306) grants the geolocation permission to every origin of the browser, and a reset takes it back once no other tab of the instance emulates a position
-- the tab's frames of another origin are emulated too, as they attach and with each call (Chrome emulates each apart; there their `devicePixelRatio` stays the screen's)
+- the tab's frames of another origin are emulated too, as they attach and with each call (Chrome emulates each apart; there their `devicePixelRatio` stays the screen's). Chrome keeps a frame's time zone, locale and media for its whole renderer process, and its position for the tab, and takes them back when the session that set them ends: the server ends its session on a frame as the frame goes, and sends the tab and the frames left what the tab emulates again (#411: the session outlived the frame, kept with its page in the back-forward cache, so the next page's frame of that site was refused its own time zone and lost it 1 to 3 s later; removing one of two frames of a site took the other's media, and the tab's position). `emulate_matrix.py`: 9 changes of the frames under 8 options, on Chrome 158 and Firefox 162; 1.20.0 failed 5 options on Chrome. Firefox gives an emulated position to the tab's own origin alone (`emulation.setGeolocationOverride` takes no frame), so `getCurrentPosition` fails in a frame of another origin
 - a worker already running keeps the real user agent (Firefox: a worker of a page loaded before the call, a worker another worker started, and a worker's requests always send the real `User-Agent` header)
 - the tab's service worker, which serves every tab of its origin, is not emulated (Chrome still gives it the time zone and locale)
 - Firefox: a frame of another origin reads no position (`POSITION_UNAVAILABLE`)
@@ -619,7 +619,8 @@ second one, of another origin or a popup the first page opened, must
 leave the other tab as it was, work on the second, and outlive the
 first tab's reset (#306, #351; Chrome's locale and time zone of a popup
 are skipped: one per renderer process), and hold after a reload, on
-another site, and back and forward between them, and a download under each
+another site, and back and forward between them, and in the tab's frames of
+another origin as they come and go (8 options, #411), and a download under each
 network profile must take about its latency and its size at its rate
 (#366), and
 `role_matrix.py`: a `<header>` or `<footer>` in 22 places (the page, each

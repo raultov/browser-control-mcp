@@ -47,6 +47,11 @@ from a copy of its code: entries describe the differences from that release.
 - A headless Chrome closes the logins nobody sees again once the agent's own
   `Fetch.enable` with `handleAuthRequests` ends, in the pages already open
   too: their requests answered 401 stayed pending until a reload (#409).
+- On Chrome, a frame of another origin keeps the time zone and the locale the
+  tab emulates when the tab loads another page with a frame of the same site:
+  it lost them some seconds later (#411). Nor does removing such a frame take
+  the time zone, the locale or the emulated media from another one of its
+  site, or the position from the whole tab.
 
 ## [1.20.0] - 2026-12-26
 
