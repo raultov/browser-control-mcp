@@ -28,6 +28,12 @@ from a copy of its code: entries describe the differences from that release.
   with a clock of its own, `drag` on Firefox too (#418).
 - `navigate` with `history` onto a page whose scripts are off no longer takes
   10 s on Chrome to say, wrongly, that it had not finished loading.
+- The active tab stays in front on Chrome when an input action has its page show
+  a tab already open: a link or a form whose `target` names its window,
+  `window.open` with its name, or `focus()`. It was left hidden, its timers slowed
+  and its frames stopped. The reply names the tab shown (#417).
+- An input action whose page opens a tab and then a dialog names the tab too, and
+  the active one stays in front, on both browsers.
 - `click_element` and `hover` by selector in an `<iframe sandbox>` on Chrome no
   longer take 1 s more, and `emulate` with a position on a sandboxed page on
   Firefox no longer takes 3 s: it says at once that the page cannot read it.

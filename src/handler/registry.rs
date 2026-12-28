@@ -8,6 +8,7 @@ use super::cdp_domains;
 use super::chrome_instance;
 use super::debugging::{self, Paused};
 use super::downloads::{ACTION_WAIT, DownloadState};
+use super::front::Showing;
 use super::{NetworkState, settle};
 use crate::backend::{BrowserKind, Capability};
 #[cfg(test)]
@@ -532,23 +533,25 @@ async fn dispatch(
 /// Runs an input tool (`entry`), holding the instance's mouse and keyboard
 /// ([`input_turn`]) until its page settled: refused while the page is
 /// paused, on a page shown to itself when it is hidden (Chrome), and
-/// answering how the page reacted ([`settled`]) and, when asked, the
-/// outline lines that changed (#312).
+/// answering how the page reacted ([`settled`]), which open tab it showed in
+/// place of the active one ([`Showing`]) and, when asked, the outline lines
+/// that changed (#312).
 async fn act(
     entry: &ToolEntry,
     browser: BrowserKind,
     params: CallToolRequestParams,
     handler: &McpHandler,
 ) -> Result<CallToolResult, CallToolError> {
-    let _turn = input_turn(handler, browser, &target_args(&params)).await;
+    let ids = target_args(&params);
+    let _turn = input_turn(handler, browser, &ids).await;
     if let Some(paused) = paused_target(handler, browser, &params).await {
         return Err(CallToolError::from_message(debugging::paused_input(
             &params.name,
             &paused,
         )));
     }
-    let shown = shown_while_input(handler, browser, &target_args(&params)).await;
-    let before = network_before(handler, browser, target_args(&params)).await;
+    let showing = Showing::before(handler, browser, &ids).await;
+    let before = network_before(handler, browser, ids).await;
     // The outline before the action, for a call that asks what changed:
     // read with the instance's input held, as the one after.
     let watch = super::changes::watch(handler, browser, &params).await;
@@ -561,18 +564,14 @@ async fn act(
         (Ok(result), Some(before)) => Ok(settled(handler, before, result).await),
         (ran, _) => ran,
     };
-    let outcome = match (outcome, watch) {
-        (Ok(mut result), Some(watch)) => {
-            let changes = watch.changes(handler, browser).await;
-            append_notes(&mut result, None, std::iter::once(changes));
-            Ok(result)
-        }
-        (outcome, _) => outcome,
+    let changes = match (&outcome, watch) {
+        (Ok(_), Some(watch)) => Some(watch.changes(handler, browser).await),
+        _ => None,
     };
-    if let Some(shown) = shown {
-        shown.hide();
-    }
-    outcome.map_err(CallToolError::from_message)
+    let instead = showing.restored().await;
+    let mut result = outcome.map_err(CallToolError::from_message)?;
+    append_notes(&mut result, None, instead.into_iter().chain(changes));
+    Ok(result)
 }
 
 /// Runs `entry`'s implementation for `browser`. A call that failed because
@@ -680,22 +679,6 @@ async fn input_turn(
         }
     };
     Some(input.lock_owned().await)
-}
-
-/// On Chrome, the page of the tab `ids` address shown to itself, focused,
-/// for an input action when it is hidden or has not the focus (#298, see
-/// `cdp_domains::input::background`); Firefox delivers input to a hidden
-/// page as to a shown one.
-async fn shown_while_input(
-    handler: &McpHandler,
-    browser: BrowserKind,
-    ids: &TargetArgs,
-) -> Option<cdp_domains::input::background::Shown> {
-    if browser != BrowserKind::Chrome {
-        return None;
-    }
-    let target = super::resolve_target(handler, ids.instance_id.clone(), ids.tab_id.clone());
-    cdp_domains::input::background::shown_if_hidden(&target.await.ok()?).await
 }
 
 /// The `instance_id` / `tab_id` a call addresses.
@@ -1311,7 +1294,7 @@ async fn tab_notes(
 /// `result` tells it). The dialog is read again when none was seen: the
 /// one that keeps the page from answering reaches the tab's state on
 /// another task, and may have since the first read (a tab taken for
-/// closing was waited for, 2 s).
+/// closing was waited for, 2 s). The tabs it opened are noted all the same.
 async fn unwatched(
     handler: &McpHandler,
     before: &NetworkBefore,
@@ -1322,9 +1305,11 @@ async fn unwatched(
         Some(opened) => Some(opened),
         None => before.page.dialog_since().await,
     };
-    let note = closed_after(handler, before, opened.is_none()).await;
+    let (tabs, untracked) = tab_notes(handler, before).await;
+    let closed = closed_after(handler, before, opened.is_none()).await;
     let opened = opened.and_then(|dialog| untold(dialog, &result));
-    append_notes(&mut result, opened, note.into_iter());
+    let notes = [tabs, untracked, closed].into_iter().flatten();
+    append_notes(&mut result, opened, notes);
     result
 }
 
@@ -1783,6 +1768,50 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("The page reacted"), "{text}");
+    }
+
+    /// #417 (Chrome): a click whose handler opens a tab, then a dialog,
+    /// names both, and the active tab is back in front (the tab opened went
+    /// unnamed, and stayed there).
+    #[tokio::test]
+    async fn a_tab_opened_before_a_dialog_is_noted() {
+        use crate::handler::cdp_domains::tests::reply_text;
+        use crate::handler::chrome_instance::tab_lifecycle::tests::{activated, two_tabs};
+        use crate::handler::chrome_instance::tab_registry::NewTab;
+        // Given tab-1 and the active tab-2, whose button opens tab-3 and an alert
+        let (mock, handler, browser) = two_tabs().await;
+        let session = handler.session(None).await.unwrap();
+        mock.respond_with("Runtime.evaluate", |params| page_reacting(params, 0));
+        let dialog = session.dialog_state(Some("tab-2".into())).unwrap();
+        let tab = std::sync::Mutex::new(Some(browser.attach("T-page-3").await.unwrap()));
+        mock.respond_with("Input.dispatchMouseEvent", move |params| {
+            let tab = tab
+                .lock()
+                .unwrap()
+                .take_if(|_| params["type"] == "mouseReleased");
+            if let (Some(tab), Ok(mut dialog)) = (tab, dialog.try_lock()) {
+                let mut tabs = crate::util::sync::write(&session.tabs);
+                let info = NewTab::new(None, "http://a/new");
+                tabs.register_tab(tab, info, false).unwrap();
+                let alert = serde_json::json!({"type": "alert", "message": "done"});
+                dialog.open = Some(crate::handler::dialogs::OpenDialog::from_chrome(&alert));
+            }
+            serde_json::json!({"result": {}})
+        });
+        // When it is clicked
+        let args = serde_json::json!({"selector": "#b"});
+        let reply = call(&handler, params("click_element", args)).await.unwrap();
+        // Then the reply names the dialog and the tab, and tab-2 is in front
+        let text = reply_text(&reply);
+        assert!(
+            text.contains("JavaScript alert dialog (\"done\")"),
+            "{text}"
+        );
+        assert!(
+            text.ends_with("\nThe action opened tab tab-3 (http://a/new): call switch_tab with its tab_id to act in it."),
+            "{text}"
+        );
+        assert_eq!(activated(mock), ["T-page-2"]);
     }
 
     /// ISSUE-77 (Chrome): a click that downloads a file says where the

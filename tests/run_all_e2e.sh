@@ -102,6 +102,8 @@ status=$?
 # happened and fail saying what was not done (dialog_matrix.py),
 # each action that waits for the page must do its work within 4 s on one
 # whose scripts are off, or that has a clock of its own (waits_matrix.py),
+# a tab a page shows during an action, a new one or one already open, must be
+# named and leave the active tab in front (front_matrix.py),
 # get_network_logs clear must remove what it returns and nothing else,
 # whatever the filters (clear_matrix.py),
 # a mock_route narrowed to a kind of request must take that kind alone
@@ -187,6 +189,7 @@ checks=(
   "key_matrix.py:typing keys"
   "headers.py:header redaction"
   "secrets.py:secret masking"
+  "front_matrix.py:the tab in front"
 )
 timed=(
   "navigation_matrix.py:navigation status"

@@ -25,9 +25,14 @@
 use crate::handler::cdp_domains::cdp_target::CdpTarget;
 use serde_json::json;
 
-/// A page shown and focused while an input action runs on it, and
-/// whether a screencast draws it meanwhile (a hidden page).
-pub(crate) struct Shown(CdpTarget, bool);
+/// A page shown and focused while an input action runs on it.
+pub(crate) struct Shown {
+    target: CdpTarget,
+    /// Whether it was hidden, not only without the focus.
+    hidden: bool,
+    /// Whether a screencast draws it meanwhile.
+    drawn: bool,
+}
 
 /// The page's state for an input action: `hidden`, `unfocused` (shown,
 /// without the focus) or `focused`. Read without awaiting a promise, so a
@@ -64,10 +69,19 @@ pub(crate) async fn shown_if_hidden(target: &CdpTarget) -> Option<Shown> {
             .send_raw_command("Page.startScreencast", drawn())
             .await
             .is_ok();
-    Some(Shown(target.clone(), drawn))
+    Some(Shown {
+        target: target.clone(),
+        hidden,
+        drawn,
+    })
 }
 
 impl Shown {
+    /// Whether the browser did not show the page.
+    pub(crate) fn was_hidden(&self) -> bool {
+        self.hidden
+    }
+
     /// Hides the page again (or takes its focus back), without waiting for
     /// Chrome's answer: a dialog
     /// the action opened blocks the page, which answers the command only
@@ -75,12 +89,12 @@ impl Shown {
     /// command timeout). Chrome runs it then. Best effort: a tab the
     /// action closed has nothing to hide.
     pub(crate) fn hide(self) {
-        if self.1 {
-            self.0.queue_raw_command("Page.stopScreencast", json!({}));
+        let page = &self.target;
+        if self.drawn {
+            page.queue_raw_command("Page.stopScreencast", json!({}));
         }
         let hide = json!({"enabled": false});
-        self.0
-            .queue_raw_command("Emulation.setFocusEmulationEnabled", hide);
+        page.queue_raw_command("Emulation.setFocusEmulationEnabled", hide);
     }
 }
 
@@ -108,7 +122,11 @@ mod tests {
         });
         let handler = crate::handler::cdp_domains::tests::mock_handler(mock.http_port);
         let target = handler.session(None).await.unwrap().target(None).await;
-        let shown = Shown(target.unwrap(), false);
+        let shown = Shown {
+            target: target.unwrap(),
+            hidden: false,
+            drawn: false,
+        };
         // When it is hidden again
         let started = std::time::Instant::now();
         shown.hide();

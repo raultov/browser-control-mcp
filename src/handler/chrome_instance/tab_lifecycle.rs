@@ -330,7 +330,7 @@ async fn register(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::handler::chrome_instance::tab_registry::NewTab;
     use std::time::Duration;
@@ -482,11 +482,11 @@ mod tests {
         assert!(waited < Duration::from_millis(1000), "{waited:?}");
     }
 
-    type Mock = &'static cdp_browser_lite::test_support::mock_devtools::MockDevTools;
+    pub(crate) type Mock = &'static cdp_browser_lite::test_support::mock_devtools::MockDevTools;
 
     /// A mock Chrome instance with pages `T-page-1` (tab-1) and `T-page-2`
     /// (tab-2) registered, tab-2 active.
-    async fn two_tabs() -> (Mock, crate::handler::McpHandler, BrowserClient) {
+    pub(crate) async fn two_tabs() -> (Mock, crate::handler::McpHandler, BrowserClient) {
         use crate::handler::cdp_domains::tests::{mock_handler, spawn_recording_mock};
         let mock = spawn_recording_mock().await;
         let handler = mock_handler(mock.http_port);
@@ -509,7 +509,7 @@ mod tests {
     }
 
     /// The targets `Target.activateTarget` was sent for, in order.
-    fn activated(mock: Mock) -> Vec<String> {
+    pub(crate) fn activated(mock: Mock) -> Vec<String> {
         mock.commands_named("Target.activateTarget")
             .iter()
             .filter_map(|c| c.params["targetId"].as_str().map(str::to_string))

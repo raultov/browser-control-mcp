@@ -48,17 +48,21 @@ pub(crate) async fn hidden(target: &crate::handler::cdp_domains::cdp_target::Cdp
 /// How long a restored window has to show its page.
 const RESTORE_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
 
+/// The window of `target`'s tab: its `windowId` and its `bounds`.
+pub(crate) async fn window_of(
+    target: &crate::handler::cdp_domains::cdp_target::CdpTarget,
+) -> Option<serde_json::Value> {
+    let window = target.send_raw_command("Browser.getWindowForTarget", json!({}));
+    window.await.ok()?.result
+}
+
 /// The id of the window showing `target`'s tab when it is minimized.
 async fn minimized_window(
     target: &crate::handler::cdp_domains::cdp_target::CdpTarget,
 ) -> Option<u64> {
-    let reply = target
-        .send_raw_command("Browser.getWindowForTarget", json!({}))
-        .await
-        .ok()?
-        .result?;
-    let minimized = reply["bounds"]["windowState"] == "minimized";
-    reply["windowId"].as_u64().filter(|_| minimized)
+    let window = window_of(target).await?;
+    let minimized = window["bounds"]["windowState"] == "minimized";
+    window["windowId"].as_u64().filter(|_| minimized)
 }
 
 /// Sets the state (`normal`, `minimized`) of window `window`; best effort.

@@ -534,11 +534,13 @@ To debug JavaScript, add `--tool-groups debug` (see [Tool groups](#tool-groups))
   takes `instance_id` and `tab_id`; without them it targets the default
   instance and its active tab. The active tab is the one the browser shows:
   `open_tab` makes its new tab active, `close_tab` brings the next one to
-  the front, and after a page opens or closes a tab (a `target=_blank`
-  link, a popup, `window.close()`) the active tab is brought back to the
-  front. Once the last tab is closed, a tool says to open one, and
-  `open_tab` does. On Chrome a tab whose page crashed is refused at once,
-  naming `reload`. Background tabs are hidden to their pages (no
+  the front, and when a tab closes, or an input action has a page open one
+  or show another (a `target=_blank` link, a popup, a window it uses again
+  or focuses), the active tab is brought back to the front. One a page shows
+  at another time (from `evaluate_js`, a timer, or once a dialog is closed)
+  stays there until `switch_tab`. Once the last tab is closed, a tool says
+  to open one, and `open_tab` does. On Chrome a tab whose page crashed is
+  refused at once, naming `reload`. Background tabs are hidden to their pages (no
   `requestAnimationFrame`, throttled timers). An input action with the
   `tab_id` of a tab in the background acts there and leaves it in the
   background ([details](docs/BEHAVIOUR.md#tabs-in-the-background)). An

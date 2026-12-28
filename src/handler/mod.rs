@@ -10,6 +10,7 @@ pub(crate) mod dialogs;
 pub(crate) mod downloads;
 pub(crate) mod evaluation;
 pub(crate) mod frames;
+pub(crate) mod front;
 pub(crate) mod idle;
 pub(crate) mod init_script;
 pub(crate) mod insights;

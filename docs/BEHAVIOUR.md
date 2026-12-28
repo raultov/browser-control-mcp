@@ -421,7 +421,23 @@ slower (a timer, a long request). An action that opened tabs (a
 (https://…): call switch_tab with its tab_id to act in it.` An instance
 tracks at most 16 tabs: one opened beyond that has no tab_id, and the action
 says so (close tabs with `close_tab` to make room); the agent's tab stays in
-front. One during which
+front. One that has a page show a tab already open says so on Chrome: `The
+action showed tab tab-2 (https://…), already open: call switch_tab with its
+tab_id to act in it.` Chrome 158 brings such a tab to the front when a link or
+a form names its window (`target=help`), when `window.open` does, with or
+without a URL, and on `focus()`, and tells nobody: so the active tab's page is
+asked after each action whether it is still shown, when the instance has other
+tabs, and the active tab brought back when it is not (#417: it stayed hidden,
+its timers slowed and its frames stopped). On Firefox 162 the page loads there
+and the tab stays behind. Neither happens for an active tab that was not in
+front (`switch_tab` with `activate: false`). Not covered: a tab shown once the
+action answered (by a timer of the page, or by a handler that goes on when
+`handle_dialog` closes its dialog), a window used again by a handler that then
+opens a dialog (on Chrome the pages of the site answer nothing meanwhile), and
+what `evaluate_js` opens or focuses. `front_matrix.py`: 8 ways a page shows a
+tab, by a click, a key and an action in the background, and a tab opened
+before a dialog; 1.20.2 failed 17 of its 27 cells on Chrome, and 2 on Firefox
+(the dialog's, whose tab went unnamed). One during which
 a tab closed (a page calling `window.close()`) names it and the tab now
 active. So
 does one that downloaded a file (`The action downloaded data.csv (8 bytes) to …`),
@@ -678,6 +694,11 @@ back to a page still loading) must do on a page whose scripts are off, in
 such a frame and on a page with a clock of its own what it does on a plain
 one, within 4 s (47 cells on Chrome, 37 on Firefox; 1.20.2 failed 26 and 2,
 #418), and
+`front_matrix.py`: a link, a form, `window.open` and `focus()` that show
+another tab, a new one or one already open, by a click, by a key, in a tab in
+the background and before a dialog, must leave the active tab active and in
+front and be named in the reply (27 cells, #417; 1.20.2 failed 17 on Chrome
+and 2 on Firefox), and
 `body_matrix.py`: a POST made on a page, read by its id on the page,
 after a navigation on the same site, to another site and after two, must
 give its request body, and its response body or, on Chrome after a
