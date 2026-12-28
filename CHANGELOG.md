@@ -10,6 +10,13 @@ from a copy of its code: entries describe the differences from that release.
 
 ## [Unreleased]
 
+## [1.20.3] - 2026-12-28
+
+Fixes only: input on pages whose scripts are off, the active tab staying in
+front, dialogs that a call waited 10 s for or did not name, closed shadow roots
+in frames, and a crashed page that pauses again. `search_scripts` gives the URL
+that `set_breakpoint` takes.
+
 ### Fixed
 
 - `open_instance` without a `label` opens its instance when another one's label
