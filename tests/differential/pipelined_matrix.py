@@ -7,7 +7,8 @@ every call answered it did, and the input tools, which share the mouse and
 keyboard, must each act, in the order they came, and an evaluation must
 keep what it holds while others end: the issues of this family were found
 one at a time (#195, #226, #231, #237, #254, #275, #324; and state composed
-wrongly in #187, #190, #274, #342).
+wrongly in #187, #190, #274, #342). So must the instances the server keeps
+(#419).
 Each case sends a batch at once, then checks that every call answered,
 that calls setting different things all hold, and, for calls setting the
 same thing, that one of them holds (README, `emulate`: calls sent at once
@@ -251,6 +252,29 @@ def close_same_tab(server, browser, site):
     return True, ""
 
 
+def instances(server, browser, site):
+    """open_instance calls without a label each open an instance, under ids
+    no other one has, also beside one labelled as the next id (#419). That
+    one is refused when a call without a label took the id first."""
+    opened = lambda replies: [json.loads(r.text)["instance_id"] for r in replies if not r.is_error]
+    ids = opened([server.call("open_instance", {"browser": browser})])
+    try:
+        label = "%s-%d" % (browser, int(ids[0].rsplit("-", 1)[1]) + 1)
+        labelled, *others = at_once(server, [
+            ("open_instance", {"browser": browser, "label": label}),
+            ("open_instance", {"browser": browser}), ("open_instance", {"browser": browser})])
+        ids += opened([labelled] + others)
+        if failed(others):
+            return False, "; ".join(failed(others))
+        if labelled.is_error and ("'%s' already exists" % label not in labelled.text or label not in ids):
+            return False, "the label: " + labelled.short(160)
+        listed = [i["id"] for i in json.loads(server.call("list_instances").text)]
+        return sorted(ids) == sorted(i for i in listed if i != "default"), "opened %s, listed %s" % (ids, listed)
+    finally:
+        for instance in ids:
+            server.call("close_instance", {"instance_id": instance})
+
+
 def debugger_on_new_tabs(server, browser, site):
     """What a debugger tool sets on a tab as soon as open_tab answered
     holds, whatever the server still does with the tab (found with #382:
@@ -350,6 +374,7 @@ CASES = {
     "tabs-isolated": tabs_isolated,
     "background-close-active": background_close_active,
     "close-same-tab": close_same_tab,
+    "instances": instances,
     "debugger-on-new-tabs": debugger_on_new_tabs,
     "cookies": cookies,
     "input-actions": input_actions,

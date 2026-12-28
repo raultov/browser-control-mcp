@@ -89,6 +89,28 @@ mod tests {
         assert!(err_str.contains("already exists") || err_str.contains("already in use"));
     }
 
+    /// #419: an instance opened without a label gets an id no open instance
+    /// has: it took the next number whatever the labels, and failed naming
+    /// an id the call never gave.
+    #[tokio::test]
+    async fn given_the_next_id_is_a_label_when_opening_without_one_then_it_is_skipped() {
+        // Given an instance labelled as the next generated id
+        let handler = McpHandler::new_test();
+        let open = async |arguments: serde_json::Value| {
+            let call = json!({"name": "open_instance", "arguments": arguments});
+            let params: CallToolRequestParams = serde_json::from_value(call).unwrap();
+            let reply = OpenInstanceTool::handle(params, &handler).await.unwrap();
+            let text = crate::handler::cdp_domains::tests::reply_text(&reply);
+            let reply: serde_json::Value = serde_json::from_str(&text).unwrap();
+            reply["instance_id"].as_str().unwrap().to_string()
+        };
+        assert_eq!(open(json!({"label": "chrome-2"})).await, "chrome-2");
+        // When others are opened without a label
+        let generated = [open(json!({})).await, open(json!({})).await];
+        // Then each gets the next number that is free
+        assert_eq!(generated, ["chrome-3", "chrome-4"]);
+    }
+
     /// #125: with --downloads-dir, a label whose folder name would pass the
     /// 255 bytes file systems take is refused before launching (the folder
     /// could not be created, and Chrome saved downloads in ~/Downloads).

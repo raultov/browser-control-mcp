@@ -1,6 +1,6 @@
 use crate::handler::{BrowserSession, BrowserVersion};
 use crate::util::sync::{read, write};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::RwLock;
@@ -46,6 +46,35 @@ struct RegistryState {
     sessions: HashMap<InstanceId, Arc<BrowserSession>>,
     firefox: HashMap<InstanceId, Arc<crate::backend::bidi::session::FirefoxSession>>,
     descriptors: HashMap<InstanceId, InstanceDescriptor>,
+    /// The ids of the instances being launched, each held by its
+    /// [`Planned`].
+    launching: HashSet<InstanceId>,
+}
+
+impl RegistryState {
+    /// Whether an instance has `id`: the default one (known before its
+    /// first use launches it), one open, or one being launched.
+    fn is_taken(&self, id: &str) -> bool {
+        self.descriptors.contains_key(id)
+            || self.sessions.contains_key(id)
+            || self.firefox.contains_key(id)
+            || self.launching.contains(id)
+    }
+}
+
+/// An instance about to be launched ([`Registry::plan`]): its id is its
+/// own from before its browser starts, until this is dropped (it is
+/// registered by then, or was not launched). Of two calls sent at once,
+/// each saw the id free, and one failed once its browser had started.
+pub(crate) struct Planned<'a> {
+    registry: &'a Registry,
+    pub(crate) desc: InstanceDescriptor,
+}
+
+impl Drop for Planned<'_> {
+    fn drop(&mut self) {
+        write(&self.registry.state).launching.remove(&self.desc.id);
+    }
 }
 
 pub(crate) struct Registry {
@@ -120,10 +149,54 @@ impl Registry {
         Ok(())
     }
 
-    /// Whether an instance like `desc` may be added: under the cap, with a
-    /// new id and an unused label. Callers check before launching anything.
-    pub(crate) fn can_add(&self, desc: &InstanceDescriptor) -> Result<(), String> {
-        self.check_can_add(&read(&self.state), desc)
+    /// The instance `open_instance` launches next, holding its id: its
+    /// `label`, else the next `<browser>-N` (D27) no instance has (#419:
+    /// the label of another one may be it). Refused, before anything is
+    /// launched, past the cap or when the label is taken.
+    pub(crate) fn plan(
+        &self,
+        label: Option<&str>,
+        browser: crate::backend::BrowserKind,
+    ) -> Result<Planned<'_>, String> {
+        let mut state = write(&self.state);
+        let id = match label {
+            Some(label) => label.to_string(),
+            None => self.generate_id(&state, browser),
+        };
+        if state.launching.contains(&id) {
+            return Err(id_taken(&id));
+        }
+        let desc = InstanceDescriptor {
+            id: id.clone(),
+            browser,
+            label: label.map(str::to_string),
+            is_default: false,
+            ..InstanceDescriptor::default_instance(0, Vec::new())
+        };
+        self.check_can_add(&state, &desc)?;
+        state.launching.insert(id);
+        Ok(Planned {
+            registry: self,
+            desc,
+        })
+    }
+
+    /// A fresh `<browser>-N` id. Each number is given once: the id of an
+    /// instance that was closed is not another one's later.
+    fn generate_id(
+        &self,
+        state: &RegistryState,
+        browser: crate::backend::BrowserKind,
+    ) -> InstanceId {
+        loop {
+            let number = self
+                .counter
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let id = format!("{}-{number}", browser.name());
+            if !state.is_taken(&id) {
+                return id;
+            }
+        }
     }
 
     fn check_can_add(
@@ -149,7 +222,7 @@ impl Registry {
         let reserved = !desc.is_default && state.descriptors.contains_key(&desc.id);
         if reserved || state.sessions.contains_key(&desc.id) || state.firefox.contains_key(&desc.id)
         {
-            return Err(format!("Instance id '{}' already exists", desc.id));
+            return Err(id_taken(&desc.id));
         }
         if let Some(ref label) = desc.label
             && let Some(existing) = state
@@ -218,14 +291,6 @@ impl Registry {
             .collect()
     }
 
-    /// A fresh `<browser>-N` id (D27).
-    pub fn generate_id(&self, browser: crate::backend::BrowserKind) -> InstanceId {
-        let num = self
-            .counter
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        format!("{}-{}", browser.name(), num)
-    }
-
     /// Every registered session with its id.
     pub(crate) fn sessions(&self) -> Vec<(InstanceId, Arc<BrowserSession>)> {
         read(&self.state)
@@ -239,6 +304,11 @@ impl Registry {
     pub fn browser_of(&self, id: &str) -> Option<crate::backend::BrowserKind> {
         read(&self.state).descriptors.get(id).map(|d| d.browser)
     }
+}
+
+/// Why an instance cannot have `id`.
+fn id_taken(id: &str) -> String {
+    format!("Instance id '{id}' already exists")
 }
 
 #[cfg(test)]
@@ -267,10 +337,10 @@ mod tests {
         // Given a registry
         let registry = Registry::new(8);
         // When ids are generated and a Firefox instance is registered
-        let chrome = registry.generate_id(crate::backend::BrowserKind::Chrome);
-        let firefox = registry.generate_id(crate::backend::BrowserKind::Firefox);
-        let mut desc = descriptor(&firefox);
-        desc.browser = crate::backend::BrowserKind::Firefox;
+        let planned = |browser| registry.plan(None, browser).unwrap().desc.clone();
+        let chrome = planned(crate::backend::BrowserKind::Chrome).id;
+        let desc = planned(crate::backend::BrowserKind::Firefox);
+        let firefox = desc.id.clone();
         let session = Arc::new(crate::backend::bidi::session::FirefoxSession::new(
             Default::default(),
         ));
@@ -298,9 +368,46 @@ mod tests {
         let session = McpHandler::new_test().default_session.clone();
         registry.add_session(descriptor("a"), session).unwrap();
         // When another instance is planned
-        let planned = registry.can_add(&descriptor("b"));
+        let planned = registry.plan(Some("b"), crate::backend::BrowserKind::Chrome);
         // Then it is refused before anything is launched
         assert!(planned.is_err_and(|e| e.contains("limit")));
+    }
+
+    /// #419: the id generated for an instance without a label is one no
+    /// instance has, whichever its browser: neither an open one's label nor
+    /// one being launched, whose browser may take a second to start (of two
+    /// calls sent at once, one failed after launching its own).
+    #[test]
+    fn a_generated_id_is_no_other_instances() {
+        use crate::backend::BrowserKind::{Chrome, Firefox};
+        // Given one open labelled `chrome-2`, one being launched as `chrome-3`
+        let registry = Registry::new(8);
+        let session = McpHandler::new_test().default_session.clone();
+        registry
+            .add_session(descriptor("chrome-2"), session)
+            .unwrap();
+        let launching = registry.plan(Some("chrome-3"), Firefox).unwrap();
+        // When others are planned without a label
+        let first = registry.plan(None, Chrome).unwrap();
+        let second = registry.plan(None, Firefox).unwrap();
+        // Then each gets the next free number
+        assert_eq!(
+            (&*first.desc.id, first.desc.label.clone()),
+            ("chrome-4", None)
+        );
+        assert_eq!(second.desc.id, "firefox-5");
+        assert_eq!(second.desc.browser, Firefox);
+        // And a label being launched, or a generated id, is refused at once
+        for taken in ["chrome-3", "chrome-4"] {
+            let refused = registry.plan(Some(taken), Chrome);
+            assert!(
+                refused.is_err_and(|e| e.contains("already exists")),
+                "{taken}"
+            );
+        }
+        // But one whose browser did not start leaves its label free
+        drop(launching);
+        assert!(registry.plan(Some("chrome-3"), Chrome).is_ok());
     }
 
     /// #134: the default instance always exists, so its slot is held before
@@ -321,7 +428,8 @@ mod tests {
         // And the default instance still registers on its first use
         let default = InstanceDescriptor::default_instance(0, vec![]);
         assert!(registry.add_session(default, session.clone()).is_ok());
-        assert!(registry.can_add(&descriptor("c")).is_err());
+        let chrome = crate::backend::BrowserKind::Chrome;
+        assert!(registry.plan(Some("c"), chrome).is_err());
     }
 
     /// REV-04: no other instance can take the id of the default instance

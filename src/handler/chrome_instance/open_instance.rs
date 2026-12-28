@@ -69,21 +69,14 @@ impl OpenInstanceTool {
                 "Cannot open multiple instances in --user-profile mode due to Chrome's profile lock",
             ));
         }
-        let instance_id = match &args.label {
-            Some(label) => label.clone(),
-            None => handler
-                .registry
-                .generate_id(crate::backend::BrowserKind::Chrome),
-        };
         // Checked before launching: a rejected instance must not leave a
-        // browser running that nothing tracks.
-        let mut planned = InstanceDescriptor::default_instance(0, Vec::new());
-        (planned.id, planned.label, planned.is_default) =
-            (instance_id.clone(), args.label.clone(), false);
-        handler
+        // browser running that nothing tracks. It holds its id until it is
+        // registered.
+        let planned = handler
             .registry
-            .can_add(&planned)
+            .plan(args.label.as_deref(), crate::backend::BrowserKind::Chrome)
             .map_err(CallToolError::from_message)?;
+        let instance_id = planned.desc.id.clone();
         handler.check_downloads_folder(&instance_id)?;
         let child_params = args.launch_params(handler);
         let seed_report = super::cookie_seed::prepare_seed_report(

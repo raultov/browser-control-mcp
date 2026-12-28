@@ -10,6 +10,14 @@ from a copy of its code: entries describe the differences from that release.
 
 ## [Unreleased]
 
+### Fixed
+
+- `open_instance` without a `label` opens its instance when another one's label
+  is the next generated id, such as `chrome-2`: it failed naming an id the call
+  never gave. It takes the next free one (#419).
+- Of `open_instance` calls sent at once for one id, all but one are refused
+  before their browser starts, not after.
+
 ## [1.20.2] - 2026-12-27
 
 Messages nested deep in JSON are read: console calls on Firefox, and what the

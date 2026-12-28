@@ -37,7 +37,6 @@ use crate::handler::cdp_domains::runtime::evaluate_js::EvaluateJsTool;
 use crate::handler::cdp_domains::runtime::find_in_snapshot::FindInSnapshotTool;
 use crate::handler::cdp_domains::runtime::inspect_dom::InspectDomTool;
 use crate::handler::cdp_domains::runtime::snapshot::SnapshotTool;
-use crate::handler::chrome_instance::registry::InstanceDescriptor;
 use crate::handler::chrome_instance::tab_registry::NewTab;
 use crate::handler::chrome_instance::{
     close_instance, list_tabs, open_instance, open_tab, switch_tab,
@@ -1655,10 +1654,14 @@ pub(crate) async fn open_instance(
 ) -> ToolResult {
     let args: open_instance::OpenInstanceTool = parse_args(params)?;
     let args = args.with_checked_proxy()?;
-    let id = match &args.label {
-        Some(label) => label.clone(),
-        None => handler.registry.generate_id(BrowserKind::Firefox),
-    };
+    // Holds its id until it is registered.
+    let planned = handler
+        .registry
+        .plan(args.label.as_deref(), BrowserKind::Firefox)
+        .map_err(CallToolError::from_message)?;
+    let mut desc = planned.desc.clone();
+    let id = desc.id.clone();
+    handler.check_downloads_folder(&id)?;
     let mut spec = handler.firefox_spec.clone();
     spec.browser.headless = args.headless_for(handler);
     spec.browser.user_profile = false;
@@ -1668,14 +1671,6 @@ pub(crate) async fn open_instance(
     if let Some(proxy) = &args.proxy {
         spec.proxy = Some(proxy.clone());
     }
-    let mut desc = InstanceDescriptor::default_instance(0, Vec::new());
-    (desc.id, desc.label, desc.is_default, desc.browser) =
-        (id.clone(), args.label.clone(), false, BrowserKind::Firefox);
-    handler
-        .registry
-        .can_add(&desc)
-        .map_err(CallToolError::from_message)?;
-    handler.check_downloads_folder(&id)?;
     let session = Arc::new(FirefoxSession::new(spec));
     session.browser().await?;
     let (host, port, profile_dir) = session.address().await.unwrap_or_default();
