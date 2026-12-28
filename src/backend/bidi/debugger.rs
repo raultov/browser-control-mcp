@@ -1273,7 +1273,7 @@ pub(crate) async fn evaluate_on_call_frame(
 const FIREFOX_SCOPE: &str = "'scope' is not available on Firefox: its debugger evaluates in the frame's innermost scope only (Chrome 156 or later can evaluate in an enclosing one); omit it, or pass 0";
 
 /// `search_scripts`: same query language and output as on Chrome; scripts
-/// are identified by their source actor, with their URL as `scriptHash`.
+/// are identified by their source actor, with their URL as `scriptHash` too.
 /// An inline script is read within its span of its document, which
 /// Firefox gives as its source (#222).
 pub(crate) async fn search_scripts(
@@ -1307,6 +1307,7 @@ pub(crate) async fn search_scripts(
                         &ScriptText {
                             id: &source.actor,
                             hash: &url,
+                            url: &url,
                             source: text,
                             start,
                         },

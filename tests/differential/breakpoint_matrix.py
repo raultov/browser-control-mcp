@@ -10,9 +10,16 @@ Chrome binds nothing before the script's column (#381). Here each such
 line must take the breakpoint, on that line, and pause in its code, also
 after a reload; and a line without code must fail and leave nothing set.
 
+The script is found as the README's "Debugging JavaScript" says: the match
+of `search_scripts` must name its URL and its line, and those two are what
+sets the breakpoint (#421: Chrome's match had no URL), a script named by a
+`sourceURL` included. Chrome lists a script without one, with `url: null`,
+which its id sets (`eval-without-url`); on Firefox it is left out.
+
 `before-load` sets it before the page loads: on Chrome it then pauses in
 the script that loads; Firefox, whose debugger takes none without a column
-before that, must say so. `by-id` and `by-hash` are Chrome's.
+before that, must say so. `by-id`, `by-hash` and `eval-without-url` are
+Chrome's.
 
 Usage (from the repository root):
     python3 -I tests/differential/breakpoint_matrix.py [--browser chrome|firefox]
@@ -37,6 +44,8 @@ from mcp_client import Server  # noqa: E402
 HEAD = "<!doctype html><title>p</title>\n"
 RUN = "function run() { return 'here'; }"
 OTHER = "function other() { return 1; }"
+# A script an `eval` runs, `%s` its last line: `function run()` is in it alone.
+EVAL = "<script>\n(0, eval)(['// first line', 'function ru' + 'n() { return 1; }', '%s'].join('\\n'))\n</script>"
 
 # Each way: the page's HTML, the 0-based line asked for, and the function
 # that must pause there (None: the line has no code, and the call fails).
@@ -56,13 +65,18 @@ WAYS = {
     "external-empty-line": ("/app.js", 2, None),
     "same-origin-frame": ("frame", 1, "run"),
     "foreign-frame": ("foreign", 1, "run"),
+    "eval-named": (HEAD + EVAL % "//# sourceURL=named.js", 1, "run"),
+    "eval-named-with-a-scheme": (HEAD + EVAL % "//# sourceURL=webpack://app/named.js", 1, "run"),
+    "eval-without-url": (HEAD + EVAL % "", 1, "run"),
     "by-id": (HEAD + "<script>" + RUN + "</script>", 1, "run"),
     "by-hash": (HEAD + "<script>" + RUN + "</script>", 1, "run"),
     "before-load": (HEAD + "<script>" + RUN + "</script>", 1, "run"),
     "before-load-second-script":
         (HEAD + "<script>" + OTHER + "</script>\n<p>x</p><script>" + RUN + "</script>", 2, "run"),
 }
-CHROME_ONLY = ("by-id", "by-hash")
+CHROME_ONLY = ("eval-without-url", "by-id", "by-hash")
+# An id is of one document.
+BY_ID = ("eval-without-url", "by-id")
 APP = OTHER + "\n" + RUN + "\n\n// the end\n"
 
 
@@ -100,9 +114,15 @@ def body_of(reply):
     return json.JSONDecoder().raw_decode(text[start:])[0]
 
 
-def script_of(way, base):
+def script_of(way, base, browser):
     """The URL of the script the way's breakpoint is in."""
     page = WAYS[way][0]
+    if way == "eval-without-url":
+        return None
+    if way == "eval-named-with-a-scheme":
+        return "webpack://app/named.js"
+    if way == "eval-named":  # Firefox gives it from the page
+        return "named.js" if browser == "chrome" else base + "/named.js"
     if page == "/app.js":
         return base + "/app.js"
     if page == "frame":
@@ -133,22 +153,27 @@ def paused_in(server, way, function):
     return None
 
 
-def named(server, way, url):
-    """The arguments that name the way's script."""
-    if way not in CHROME_ONLY:
-        return {"url": url}
-    found = body_of(server.call("search_scripts", {"query": "here"}))[0]
-    return {"script_id": found["scriptId"]} if way == "by-id" else {"script_hash": found["scriptHash"]}
+def named(found, way):
+    """The arguments that name the script of a match, as the way asks."""
+    if way in BY_ID:
+        return {"script_id": found["scriptId"]}
+    return {"script_hash": found["scriptHash"]} if way == "by-hash" else {"url": found["url"]}
 
 
 def checked(server, browser, base, way):
     """Whether the way's cell holds, and why not."""
     _, line, function = WAYS[way]
-    page, url = base + "/" + way, script_of(way, base)
+    page, url = base + "/" + way, script_of(way, base, browser)
     early = way.startswith("before-load")
     server.call("navigate", {"url": "about:blank" if early else page})
     server.call("wait_for", {"selector": "html"})
-    reply = server.call("set_breakpoint", {**named(server, way, url), "line_number": line})
+    script = {"url": url}
+    if function and not early:
+        found = body_of(server.call("search_scripts", {"query": "function %s()" % function}))
+        if len(found) != 1 or (found[0].get("url", "no url"), found[0]["lineNumber"]) != (url, line):
+            return False, "search_scripts found %s, wanted %s at line %d" % (found, url, line)
+        script = named(found[0], way)
+    reply = server.call("set_breakpoint", {**script, "line_number": line})
     if early and browser == "firefox":
         ok = reply.is_error and "column_number" in reply.text
         return ok, reply.short(160)
@@ -168,7 +193,7 @@ def checked(server, browser, base, way):
             met = paused_in(server, way, function)
             if met != (function, line):
                 return False, "paused at %s%s, wanted %s at line %d" % (met, when, function, line)
-            if way != "by-id":  # an id is of one document
+            if way not in BY_ID:
                 server.call("reload")
     finally:
         server.call("remove_breakpoint", {"breakpoint_id": placed["breakpoint_id"]})

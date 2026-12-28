@@ -7,7 +7,7 @@ use serde_json::json;
 
 #[macros::mcp_tool(
     name = "search_scripts",
-    description = "Searches the tab's loaded scripts for a text and returns each match's script id, hash, 0-based line and column and a preview, to find where to set a breakpoint. Scripts of frames of another origin are searched too (on Chrome their ids name the frame: '2.17' is frame 2's script 17).",
+    description = "Searches the tab's loaded scripts for a text and returns each match's script url, id, hash, 0-based line and column and a preview, to find where to set a breakpoint. Scripts of frames of another origin are searched too (on Chrome their ids name the frame: '2.17' is frame 2's script 17).",
     read_only_hint = true
 )]
 #[derive(Debug, ::serde::Deserialize, ::serde::Serialize, macros::JsonSchema)]
@@ -80,11 +80,14 @@ pub(crate) const INLINE_SCRIPTS: &str = "({ url: location.href, texts: Array.fro
 /// What a match in an inline script the debugger no longer holds says.
 const RELEASED_NOTE: &str = "an inline script of the page that the debugger no longer holds (it already ran and the browser released it, as after coming back to the page from the back-forward cache): reload the page to set a breakpoint in it; the line counts from the script's first line";
 
-/// One script's id, content hash and source text.
+/// One script's id, content hash, URL and source text.
 #[derive(Clone, Copy)]
 pub(crate) struct ScriptText<'a> {
     pub(crate) id: &'a str,
     pub(crate) hash: &'a str,
+    /// What `set_breakpoint` takes as `url`; empty for a script without one
+    /// (Chrome's of an `eval`).
+    pub(crate) url: &'a str,
     pub(crate) source: &'a str,
     /// Where the source starts in its resource (line, column): an inline
     /// script's source is its body only, while breakpoints by URL count
@@ -124,6 +127,21 @@ fn line_preview(source: &str, at: Place, query: &str) -> String {
         preview.push('…');
     }
     preview
+}
+
+/// Longest script URL a match gives whole, to set a breakpoint with; a
+/// longer one, as a `data:` script's, is its source over again.
+const URL_MAX_CHARS: usize = 2000;
+/// What a match gives of a longer one, to tell the script.
+const CUT_URL_CHARS: usize = 200;
+
+/// `url` as a match gives it: whole, or its start and a note of the cut. It
+/// is in every match, so 50 in a `data:` script of 200 KB made a reply of
+/// 13 MB (#421).
+fn listed_url(url: &str) -> String {
+    let whole = url.chars().nth(URL_MAX_CHARS).is_none();
+    let most = if whole { URL_MAX_CHARS } else { CUT_URL_CHARS };
+    crate::util::text::capped(url, most)
 }
 
 /// Most matches `search_scripts` lists (more only when more scripts than
@@ -194,9 +212,13 @@ impl SearchReport {
         let ScriptText {
             id,
             hash,
+            url,
             source,
             start: (start_line, start_column),
         } = *script;
+        // Firefox's hash is the URL too.
+        let (listed_hash, url) = (listed_url(hash), listed_url(url));
+        let url = (!url.is_empty()).then_some(url);
         let rows = match query {
             "@source" => {
                 vec![json!({"id": id, "source": source.chars().take(1000).collect::<String>()})]
@@ -219,7 +241,8 @@ impl SearchReport {
                     (!repeated).then(|| {
                         json!({
                             "scriptId": id,
-                            "scriptHash": hash,
+                            "scriptHash": listed_hash,
+                            "url": url,
                             "lineNumber": line,
                             "columnNumber": column,
                             "linePreview": line_preview(source, at, query)
@@ -250,6 +273,7 @@ impl SearchReport {
         let text = ScriptText {
             id,
             hash: &script.hash,
+            url: &script.url,
             source,
             start: (offset(script.start_line), offset(script.start_column)),
         };
@@ -268,7 +292,7 @@ impl SearchReport {
         page: &serde_json::Value,
         held: impl Fn(&str) -> bool,
     ) {
-        let url = page["url"].as_str().unwrap_or_default();
+        let url = listed_url(page["url"].as_str().unwrap_or_default());
         let texts = page["texts"].as_array().into_iter().flatten();
         for text in texts.filter_map(serde_json::Value::as_str) {
             if held(text) {
@@ -336,6 +360,7 @@ mod tests {
             let script = ScriptText {
                 id: &format!("s{n}"),
                 hash: "h",
+                url: "",
                 source,
                 start: (0, 0),
             };
@@ -371,6 +396,40 @@ mod tests {
             ]
         );
         assert!(!report.text("needle").contains("[Note]"));
+    }
+
+    /// #421: each match names its script's URL, as `set_breakpoint` takes it
+    /// (Chrome's gave only its id and hash), `null` for a script without one;
+    /// a `data:` script's, its source over again, is cut in each match.
+    #[test]
+    fn a_match_names_its_scripts_url() {
+        // Given a script of each: with a URL, without, and with a long one
+        let long = |length: usize| format!("data:,{}", "x".repeat(length - 6));
+        let (whole, cut) = (long(URL_MAX_CHARS), long(URL_MAX_CHARS + 1));
+        let listed = |hash: &str, url: &str| {
+            let mut report = SearchReport::default();
+            let script = ScriptText {
+                id: "1",
+                hash,
+                url,
+                source: "needle",
+                start: (0, 0),
+            };
+            report.add_source("needle", &script);
+            let row = row(&report, 0);
+            (row["scriptHash"].clone(), row["url"].clone())
+        };
+        // Then the first is named by its URL, and the second by none
+        let app = "http://a/app.js?v=1";
+        assert_eq!(listed("h", app), (json!("h"), json!(app)));
+        assert_eq!(listed("h", ""), (json!("h"), json!(null)));
+        // And a long one is whole up to the limit, then cut, saying so, in
+        // Firefox's hash too
+        assert_eq!(listed("h", &whole), (json!("h"), json!(whole)));
+        let (hash, url) = listed(&cut, &cut);
+        let start = &cut[..CUT_URL_CHARS];
+        let note = format!("{start}… [cut: the first 200 of 2001 characters]");
+        assert_eq!((hash, url), (json!(note), json!(note)));
     }
 
     /// #368: the matches are capped, and the reply says so: a script full
@@ -425,6 +484,7 @@ mod tests {
         let script = ScriptText {
             id: "5",
             hash: "h",
+            url: "",
             source: "let a = 1;",
             start: (0, 0),
         };
@@ -562,6 +622,8 @@ mod tests {
         let rows = found.as_array().unwrap();
         assert_eq!(rows.len(), 2, "{found}");
         assert_eq!(rows[0]["scriptId"], "7");
+        // With the URL set_breakpoint takes (#421)
+        assert_eq!(rows[0]["url"], "http://a/");
         let released = &rows[1];
         assert_eq!(released["scriptId"], serde_json::Value::Null);
         assert_eq!(
@@ -711,6 +773,7 @@ mod tests {
         let script = ScriptText {
             id: "1",
             hash: "h",
+            url: "",
             source: &source,
             start: (0, 0),
         };
@@ -741,6 +804,7 @@ mod tests {
         let script = ScriptText {
             id: "1",
             hash: "h",
+            url: "",
             source: "var s = 1;\rfunction needleCR() {\r  return 22;\r}\r",
             start: (0, 0),
         };
@@ -777,6 +841,7 @@ mod tests {
         let script = ScriptText {
             id: "45",
             hash: "h",
+            url: "",
             source,
             start: (14, 8),
         };

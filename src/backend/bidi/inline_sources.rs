@@ -163,10 +163,11 @@ mod tests {
             let mut report = SearchReport::once_per_place();
             for actor in &actors {
                 let (source, start) = script_text(document, spans.get(actor));
-                let hash = "http://127.0.0.1:8000/inline.html";
+                let url = "http://127.0.0.1:8000/inline.html";
                 let script = ScriptText {
                     id: actor,
-                    hash,
+                    hash: url,
+                    url,
                     source,
                     start,
                 };
@@ -182,6 +183,7 @@ mod tests {
         assert!(html.is_empty(), "{html:?}");
         assert_eq!(found.len(), 1, "{found:?}");
         assert_eq!(found[0]["scriptId"], actors[2]);
+        assert_eq!(found[0]["url"], "http://127.0.0.1:8000/inline.html");
         assert_eq!(
             (&found[0]["lineNumber"], &found[0]["columnNumber"]),
             (&5.into(), &35.into())

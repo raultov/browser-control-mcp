@@ -347,7 +347,7 @@ Values that cannot be handed over: An invalid `Date` has no JSON form (`"descrip
 - Firefox: set before its script loads, a breakpoint pauses at that exact column or never, and its breakpoint list refuses one without a column (`Breakpoints expect to have column number`, Firefox 162): `column_number: 0` on an indented line never paused, where Chrome pauses at the first breakable column from there (#371). The reply says so, and setting it again once the script is loaded finds the column
 - Chrome pauses no worker
 - a line without code in a loaded script fails on both browsers; Chrome's debugger binds such a breakpoint to the next line with code (to the previous one past its script's last), so the server takes it out and names that line (#372), and one set before its script loads pauses there
-- the line an inline script starts on, after its `<script>` tag: Chrome reads a missing column as 0 and binds nothing before a script's own column (`"locations": []`, Chrome 158 and 159), so the server sets it at that column, in the first script that starts on the line when no script that ends there has code on it (#381). One set before the page loads goes there as the script is parsed: code of its own that runs at once may have run by then. `breakpoint_matrix.py`: 18 cells on Chrome (11 failed on 1.17.0), 16 on Firefox
+- the line an inline script starts on, after its `<script>` tag: Chrome reads a missing column as 0 and binds nothing before a script's own column (`"locations": []`, Chrome 158 and 159), so the server sets it at that column, in the first script that starts on the line when no script that ends there has code on it (#381). One set before the page loads goes there as the script is parsed: code of its own that runs at once may have run by then. `breakpoint_matrix.py` had then 18 cells on Chrome (11 failed on 1.17.0) and 16 on Firefox
 
 ## evaluate_on_call_frame
 
@@ -377,6 +377,9 @@ Values that cannot be handed over: An invalid `Date` has no JSON form (`"descrip
 ## search_scripts
 
 - `debug` group
+- each match gives its script's `url`, which `set_breakpoint` takes with its `lineNumber` (#421: Chrome's match gave its `scriptId` and `scriptHash` only, while the README's steps ask for the URL; on Firefox `scriptHash` is the URL too)
+- a script without a URL (what an `eval` or `new Function` runs, or an inline script that another inserted) has `url: null` on Chrome, where its `scriptId` sets the breakpoint. On Firefox, whose breakpoints go by URL only, it is left out, but for the text of an inserted inline script, found in the page as one the debugger no longer holds (its note to reload does not help there). One with a `sourceURL` has that one, which Firefox resolves from the page (`named.js` is `http://…/named.js` there)
+- a `url` over 2 000 characters is cut to its first 200, saying so, in each match: 50 matches in a `data:` script of 200 KB made a reply of 13 MB on Firefox 162. The end of its path (`app.js`) still names the script for `set_breakpoint`, and on Chrome its `scriptId`
 - a long line's preview is 100 characters on each side of the match
 - every match is a row, two on one line too (#368: only the first of each script was, and nothing said so)
 - past 50 rows each script keeps its first ones, as many as leave room for the others' (one script full of a text does not hide where another has it), and a note says how many; more scripts than 50 with a match keep one each
@@ -747,8 +750,10 @@ at all when it prints nothing, and
 pause there, also after a reload, however a script is on it (an inline
 script on a line of its own, on the line of its tag, after an element,
 after or before another script, a module, a file, a same- or cross-origin
-iframe's, by id or by hash, or loaded later), and fail, leaving nothing
-set, on a line without code, and
+iframe's, what an `eval` runs, by id or by hash, or loaded later), given the
+`url` and the line that `search_scripts` finds it by, and fail, leaving
+nothing set, on a line without code (21 cells on Chrome, 18 on Firefox;
+1.20.2, whose matches had no `url`, failed 15 and 12, #421), and
 `pause_matrix.py`: a page paused in a browser the server did not start must
 go on once `close_instance`, `stop_browser`, the server's exit or a kill
 leaves it (#389; 1.18.0 failed the first two on Chrome), and when its page

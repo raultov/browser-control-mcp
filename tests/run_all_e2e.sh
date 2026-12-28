@@ -74,9 +74,9 @@ status=$?
 # crashed page loaded again pause as before
 # (pause_matrix.py), what a service worker logs must be listed in
 # each tab it serves and in no other (service_worker_matrix.py), a
-# breakpoint must bind on the line asked for,
-# however a script is on it, and pause there, or fail when the line has no
-# code (breakpoint_matrix.py),
+# breakpoint must bind on the line asked for, by the url and line
+# search_scripts gives, however a script is on it, and pause there, or fail
+# when the line has no code (breakpoint_matrix.py),
 # every console method, with and without arguments, must be listed with
 # Chrome's text or not at all (console_matrix.py),
 # calls sent at once against a tab's state must each hold, and input

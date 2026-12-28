@@ -254,7 +254,7 @@ see the note.
 | `call_stack` | ✓ | ✓ | `debug` group; the paused stack, innermost first (at most 50 frames): `index`, `function_name`, `url`, 0-based `line_number` and `column_number`, `reason` (`breakpoint`, `step`, `exception`...) and the `exception` thrown; Chrome also lists each paused frame's `scopes` (`index`, `type`: `local`, `closure`, `block`, `script`, `global`...; `name`) and `async_callers` (`setTimeout`, promises; recorded only while the tab is debugged); Firefox gives no scopes and no async callers |
 | `pause_on_exceptions` | ✓ | partial | `debug` group; `state`: `none`, `uncaught` or `all`, per tab. Chrome's `uncaught` also pauses on an unhandled promise rejection; Firefox pauses only where a value is thrown, not on a promise rejected without a throw, and its reply says so ([details](docs/BEHAVIOUR.md#pause_on_exceptions)) |
 | `evaluate_on_call_frame` | ✓ | ✓ | `debug` group; a value is returned as `evaluate_js` returns one (an object's JSON form, or its description), but a promise, which is not awaited; `frame_index` (from `call_stack`) evaluates in a caller's frame; past the stack it fails naming its size; on Chrome 156 or later `scope` evaluates in an enclosing scope of the frame (as `call_stack` numbers them) to read a variable an inner one hides, and past the chain it fails naming its scopes (an older Chrome, or one whose version could not be read, refuses it); Firefox refuses `scope` (its debugger evaluates in the innermost scope only) |
-| `search_scripts` | ✓ | ✓ | `debug` group; searches the tab's scripts (inline scripts and modules included, frames of another origin too; Firefox: its workers' scripts too) and answers each match with 100 characters on each side, at most 50 shared among the scripts, or one each when more scripts than that have one (a note says when more were left out); the server's own evaluations are left out; an inline script the debugger no longer holds is found in the page, with `scriptId: null` and a note to reload before setting a breakpoint in it ([details](docs/BEHAVIOUR.md#search_scripts)) |
+| `search_scripts` | ✓ | ✓ | `debug` group; searches the tab's scripts (inline scripts and modules included, frames of another origin too; Firefox: its workers' scripts too) and answers each match with its script's `url` (`null` when it has none, cut past 2 000 characters) and 100 characters on each side, at most 50 shared among the scripts, or one each when more scripts than that have one (a note says when more were left out); the server's own evaluations are left out; an inline script the debugger no longer holds is found in the page, with `scriptId: null` and a note to reload before setting a breakpoint in it ([details](docs/BEHAVIOUR.md#search_scripts)) |
 | `pause_on_load` | ✓ | ✗ | `debug` group; TODO on Firefox, see [Limitations and TODO](#limitations-and-todo) |
 | `enable_proxy_auth` | ✓ | partial | needs `--proxy-server`; a request the proxy rejects twice is cancelled; enabled again without `tab_id` once another tab is active, it moves to that tab and stops pausing the first one's requests; on Chrome an isolated tab needs a call with its own `tab_id`; untested on Firefox against a real proxy |
 | `send_cdp_command` | ✓ | ✗ | `raw` group; raw Chrome DevTools Protocol; `params` is the JSON object's text (the object itself is taken too, as clients that do not check the schema send it); refuses `Network`/`Page`/`Runtime`/`Log`/`Debugger.disable` and `Browser.close`; `Fetch.enable` comes with a note |
@@ -744,8 +744,11 @@ always listed, so a page that paused itself can go on). Chrome and
 Firefox take the same calls:
 
 1. `navigate` to the page (or `open_tab`).
-2. `search_scripts` with a needle to find the script URL and line.
-3. `set_breakpoint` with `url` and `line_number` (0-based).
+2. `search_scripts` with a needle to find the script's `url` and
+   `lineNumber`.
+3. `set_breakpoint` with that `url` and `line_number` (0-based). On Chrome a
+   script without a URL, such as one an `eval` runs, has `url: null`: give
+   its `scriptId` as `script_id`.
 4. Trigger the code (`click_element`, `evaluate_js` with a `setTimeout`, a
    reload...). The page pauses. A `click_element` whose handler hits the
    breakpoint answers at once, as a success: the click happened, and the

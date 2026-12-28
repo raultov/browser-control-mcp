@@ -37,6 +37,11 @@ from a copy of its code: entries describe the differences from that release.
 - `snapshot` and `find_in_snapshot` on Chrome list what a closed shadow root
   holds in an iframe and in a frame of another origin, as they do in the page,
   with refs to act on: it was left out without a word (#422).
+- Each match of `search_scripts` gives its script's `url`, which `set_breakpoint`
+  takes, as the README's debugging steps say: on Chrome it had the script's id and
+  hash only, and on Firefox the URL was called `scriptHash`, which stays (#421).
+- `search_scripts` on Firefox cuts a URL over 2 000 characters: 50 matches in a
+  `data:` script of 200 KB made a reply of 13 MB.
 - `click_element` and `hover` by selector in an `<iframe sandbox>` on Chrome no
   longer take 1 s more, and `emulate` with a position on a sandboxed page on
   Firefox no longer takes 3 s: it says at once that the page cannot read it.
