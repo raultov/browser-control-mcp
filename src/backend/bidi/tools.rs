@@ -567,7 +567,9 @@ pub(crate) async fn emulate(params: CallToolRequestParams, handler: &McpHandler)
     let next = emulated.merged(&args);
     *emulated = next.clone();
     drop(emulated);
-    let mut seen = page::run_snippet(&tab.tab, &args.measure()).await?;
+    let measure = args.measure();
+    let measuring = page::run_snippet(&tab.tab, &measure);
+    let mut seen = page::ticking(&tab.tab, measuring).await?;
     next.annotate_on_firefox(&args, &mut seen);
     Ok(args.reply(&seen))
 }
@@ -1034,7 +1036,8 @@ impl OnTab<'_> {
         let documents = args.documents_check();
         let checking = page::run_snippet(self.tab, &documents);
         args.check_documents(&unless_paused(self.session, self.id, "drag", checking).await?)?;
-        let settling = page::run_snippet(self.tab, crate::util::js::ANIMATIONS_DONE);
+        let animated = crate::util::js::animations_done();
+        let settling = page::ticking(self.tab, page::run_snippet(self.tab, &animated));
         unless_paused(self.session, self.id, "drag", settling).await?;
         let start = self.point(&args.from, "dragged").await?;
         let start = start.point(&args.from, "dragged")?;
@@ -1077,7 +1080,8 @@ impl OnTab<'_> {
             return Ok((None, Some(DragBlocked::Stopped(start, blocked))));
         }
         let replay = crate::util::js::html5_drag(rest, DRAG_STEP_PAUSE.as_millis());
-        let answer = match page::run_snippet_unless_blocked(self.tab, &replay).await? {
+        let replaying = page::run_snippet_unless_blocked(self.tab, &replay);
+        let answer = match page::ticking(self.tab, replaying).await? {
             Ok(answer) => answer,
             Err(blocked) => {
                 page::release_later(self.tab);

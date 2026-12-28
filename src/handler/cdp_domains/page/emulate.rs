@@ -1,5 +1,6 @@
 use crate::handler::McpHandler;
 use crate::handler::cdp_domains::cdp_target::CdpTarget;
+use crate::handler::page_wait;
 use rust_mcp_sdk::{
     macros,
     schema::{CallToolError, CallToolRequestParams, CallToolResult},
@@ -536,19 +537,25 @@ const EMULATED: &str = "({ width: innerWidth, height: innerHeight, device_pixel_
 /// next `resize` event or two animation frames, at most 500 ms (a tab in
 /// the background runs no frames).
 fn after_resize(measure: &str) -> String {
-    format!(
-        "(async () => {{ await new Promise(done => {{ addEventListener('resize', done, {{ once: true }}); \
-         requestAnimationFrame(() => requestAnimationFrame(done)); setTimeout(done, 500); }}); \
-         return await ({measure}); }})()"
-    )
+    let landed = "await until(500, done => { addEventListener('resize', done, { once: true }); \
+         requestAnimationFrame(() => requestAnimationFrame(done)); })";
+    crate::util::js::waiting(landed, &format!("await ({measure})"))
 }
 
 /// The position the page reads (`{latitude, longitude, accuracy}`, or
-/// `{error}`), at most 3 s.
-const GEOLOCATED: &str = "Promise.race([new Promise(resolve => navigator.geolocation.getCurrentPosition( \
-    p => resolve({ latitude: p.coords.latitude, longitude: p.coords.longitude, accuracy: p.coords.accuracy }), \
-    e => resolve({ error: e.message }), { maximumAge: 0, timeout: 2000 })), \
-    new Promise(resolve => setTimeout(() => resolve({ error: 'no position within 3 s' }), 3000))])";
+/// `{error}`), at most 3 s: none where its scripts are off.
+fn geolocated() -> String {
+    let scripts_off = crate::util::js::SCRIPTS_OFF;
+    crate::util::js::waiting(
+        &format!(
+            "if ({scripts_off}) return {{ error: \"not read: the page's scripts are off (it is set)\" }}; \
+             const position = await until(3000, done => navigator.geolocation.getCurrentPosition( \
+                 p => done({{ latitude: p.coords.latitude, longitude: p.coords.longitude, accuracy: p.coords.accuracy }}), \
+                 e => done({{ error: e.message }}), {{ maximumAge: 0, timeout: 2000 }}))"
+        ),
+        "position || { error: 'no position within 3 s' }",
+    )
+}
 
 /// The names of the `options` given.
 fn given(options: &[(bool, &'static str)]) -> Vec<&'static str> {
@@ -786,7 +793,8 @@ impl EmulateTool {
     pub(crate) fn measure(&self) -> String {
         match self.geolocation {
             Some(_) => format!(
-                "(async () => Object.assign({EMULATED}, {{ geolocation: await {GEOLOCATED} }}))()"
+                "(async () => Object.assign({EMULATED}, {{ geolocation: await {} }}))()",
+                geolocated()
             ),
             None => EMULATED.to_string(),
         }
@@ -1101,27 +1109,31 @@ impl EmulateTool {
             }
         })
         .await?;
-        // The position the page reads comes in a promise, awaited; Chrome
-        // runs no microtask while the page is paused in the debugger, so it
-        // is left out then (ISSUE-64).
-        let paused = target.is_paused().await;
-        let resized = args.sets_viewport() || args.resets();
-        let (expression, awaited) = match (paused, resized) {
-            (true, _) => (EMULATED.to_string(), false),
-            // Chrome answers the override before the renderer resized: the
-            // page is measured once it did (ISSUE-74).
-            (false, true) => (after_resize(&args.measure()), true),
-            (false, false) => (args.measure(), args.geolocation.is_some()),
-        };
-        let read =
-            json!({"expression": expression, "awaitPromise": awaited, "returnByValue": true});
-        let reply = crate::handler::send_or(&target, "Runtime.evaluate", read, "CDP Error").await?;
-        let mut seen = crate::handler::snippet_outcome(reply.result.unwrap_or_default())?;
+        let mut seen = args.seen(&target).await?;
         merged.annotate(&args, &mut seen);
-        if paused && args.geolocation.is_some() {
-            seen["geolocation"] = json!(PAUSED_POSITION);
-        }
         Ok(args.reply(&seen))
+    }
+
+    /// What the Chrome page `target` sees after the call. The position it
+    /// reads comes in a promise, awaited; Chrome runs no microtask while the
+    /// page is paused in the debugger, so it is left out then (ISSUE-64).
+    async fn seen(&self, target: &CdpTarget) -> Result<Value, CallToolError> {
+        if target.is_paused().await {
+            let mut seen = crate::handler::snippet_value(target, EMULATED).await?;
+            if self.geolocation.is_some() {
+                seen["geolocation"] = json!(PAUSED_POSITION);
+            }
+            return Ok(seen);
+        }
+        // Chrome answers the override before the renderer resized: the page
+        // is measured once it did (ISSUE-74).
+        let resized = self.sets_viewport() || self.resets();
+        let measure = match (resized, self.geolocation.is_some()) {
+            (true, _) => after_resize(&self.measure()),
+            (false, true) => self.measure(),
+            (false, false) => return crate::handler::snippet_value(target, EMULATED).await,
+        };
+        page_wait::value(target, &measure).await
     }
 }
 

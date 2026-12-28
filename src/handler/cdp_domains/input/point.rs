@@ -61,18 +61,17 @@ pub(crate) const VIEWPORT_SIZE: &str = "({ width: innerWidth, height: innerHeigh
 /// was drawn: over a frame of another origin that had just loaded, about
 /// 1 click in 10 reached the top document instead (measured on Chrome 158,
 /// `frame_point_matrix.py`'s `right-after-load`).
-pub(crate) const DRAWN_VIEWPORT_SIZE: &str = "new Promise(resolve => { \
-    const size = () => resolve({ width: innerWidth, height: innerHeight }); \
-    const late = setTimeout(size, 100); \
-    requestAnimationFrame(() => requestAnimationFrame(() => { clearTimeout(late); size(); })); })";
+pub(crate) fn once_drawn() -> String {
+    let drawn =
+        "await until(100, done => requestAnimationFrame(() => requestAnimationFrame(done)))";
+    crate::util::js::waiting(drawn, VIEWPORT_SIZE)
+}
 
-/// [`DRAWN_VIEWPORT_SIZE`] of the Chrome page `target`.
+/// The viewport's size on the Chrome page `target`, [`once_drawn`].
 pub(crate) async fn drawn_viewport_size(
     target: &crate::handler::cdp_domains::cdp_target::CdpTarget,
-) -> Result<Value, rust_mcp_sdk::schema::CallToolError> {
-    let params = serde_json::json!({"expression": DRAWN_VIEWPORT_SIZE, "awaitPromise": true, "returnByValue": true});
-    let reply = crate::handler::send_or(target, "Runtime.evaluate", params, "CDP Error").await?;
-    crate::handler::snippet_outcome(reply.result.unwrap_or_default())
+) -> Result<Value, CallToolError> {
+    crate::handler::page_wait::value(target, &once_drawn()).await
 }
 
 /// `point` when it lies in the viewport [`VIEWPORT_SIZE`] answered `size`

@@ -173,8 +173,8 @@ impl DragTool {
         args.check_frames()?;
         let apart = crate::handler::snippet_value(&target, &args.documents_check()).await?;
         args.check_documents(&apart)?;
-        let settled = json!({"expression": crate::util::js::ANIMATIONS_DONE, "awaitPromise": true, "returnByValue": true});
-        crate::handler::send_or(&target, "Runtime.evaluate", settled, "CDP Error").await?;
+        let animated = crate::util::js::animations_done();
+        crate::handler::page_wait::value(&target, &animated).await?;
         let reached = super::click_element::checked_point(&target, &args.from, "dragged").await?;
         let start = reached.point(&args.from, "dragged")?;
         let expression = crate::util::js::drop_point(&args.to);

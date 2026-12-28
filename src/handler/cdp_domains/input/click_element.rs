@@ -130,7 +130,7 @@ impl ClickElementTool {
 
 /// Clicks the viewport point `point` on Chrome (#284): once it is checked
 /// to be in the viewport (read once the page drew, see
-/// [`super::point::DRAWN_VIEWPORT_SIZE`]), the mouse moves there, then
+/// [`super::point::once_drawn`]), the mouse moves there, then
 /// presses and releases with the modifiers held, as for an element.
 async fn click_at(
     target: &CdpTarget,
@@ -627,10 +627,8 @@ mod tests {
         // loaded lost about 1 click in 10 on Chrome 158)
         let read = mock.commands_named("Runtime.evaluate");
         assert_eq!(read.len(), 1);
-        assert_eq!(
-            read[0].params["expression"],
-            super::super::point::DRAWN_VIEWPORT_SIZE
-        );
+        let drawn = super::super::point::once_drawn();
+        assert_eq!(read[0].params["expression"], drawn);
         assert_eq!(read[0].params["awaitPromise"], true);
         // And a point outside the viewport, or a mix, sends no input
         for args in [

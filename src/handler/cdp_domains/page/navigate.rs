@@ -590,10 +590,11 @@ fn is_commit(event: &cdp_browser_lite::CdpResult<cdp_browser_lite::WsResponse>) 
 
 /// Whether the tab's document finished loading before `deadline`.
 async fn document_loaded(target: &CdpTarget, deadline: tokio::time::Instant) -> bool {
-    let params =
-        json!({"expression": crate::util::js::LOADED, "awaitPromise": true, "returnByValue": true});
-    let wait = target.send_raw_command("Runtime.evaluate", params);
-    matches!(tokio::time::timeout_at(deadline, wait).await, Ok(Ok(_)))
+    let read = async || {
+        let loaded = crate::handler::snippet_value(target, crate::util::js::LOADED);
+        loaded.await.ok()
+    };
+    crate::handler::page_wait::holds_before(deadline, read).await
 }
 
 /// Fails on the `errorText` of a `Page.navigate` reply, saying so for a

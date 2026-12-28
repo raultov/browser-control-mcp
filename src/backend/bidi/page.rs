@@ -12,6 +12,7 @@ use crate::handler::cdp_domains::page::wait_for::CheckError;
 use crate::handler::evaluation::{self, Evaluation, Reading};
 use crate::handler::interruption::{Blockable, Interruption};
 use crate::handler::navigation::{LOAD_TIMEOUT, NOT_LOADED_NOTE, NavigationOutcome, load_before};
+use crate::handler::page_wait;
 use bidi_browser_lite::bidi_lite::error::codes;
 use bidi_browser_lite::{BidiError, ReadinessState, Tab};
 use serde_json::{Value, json};
@@ -242,14 +243,15 @@ pub(crate) async fn traverse(
     if let Some(failed) = document_failed(&mut requests).await {
         return Err(failed);
     }
-    let loaded = tokio::time::timeout_at(deadline, evaluate(tab, crate::util::js::LOADED)).await;
+    let read = async || evaluate(tab, crate::util::js::LOADED).await.ok();
+    let loaded = page_wait::holds_before(deadline, read).await;
     // Its id names the document's request, whose status the reply gives (#253).
     let browser = match navigation_seen(&mut events).await {
         Some(navigation) => json!({"navigation": navigation}),
         None => json!({}),
     };
     let mut outcome = settled(tab, browser, "").await;
-    if !matches!(loaded, Ok(Ok(_))) {
+    if !loaded {
         outcome.notes.push(NOT_LOADED_NOTE.to_string());
     }
     Ok(outcome)
@@ -1122,6 +1124,15 @@ fn is_no_such_frame(error: &BidiError) -> bool {
 /// `true`/`false`/value of a snippet built by `util::js`.
 pub(crate) async fn run_snippet(tab: &Tab, expression: &str) -> Result<Value, BackendError> {
     evaluate(tab, expression).await
+}
+
+/// What `running`, a snippet that waits for the page of `tab`, gives
+/// ([`page_wait::ticking`]).
+pub(crate) async fn ticking<T>(tab: &Tab, running: impl Future<Output = T>) -> T {
+    let run = async |tick| {
+        let _ = run_snippet(tab, tick).await;
+    };
+    page_wait::ticking(running, run).await
 }
 
 /// The viewport point `(x, y)` as BiDi wants it (whole CSS pixels: the

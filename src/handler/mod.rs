@@ -18,6 +18,7 @@ pub(crate) mod isolation;
 pub(crate) mod issues;
 pub(crate) mod lighthouse;
 pub(crate) mod navigation;
+pub(crate) mod page_wait;
 mod registry;
 pub(crate) mod routes;
 mod schema_compat;

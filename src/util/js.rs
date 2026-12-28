@@ -262,12 +262,52 @@ pub fn frame_at((x, y): (f64, f64)) -> String {
 }
 
 /// Arms the window it runs in to note the next `pointermove` it gets
-/// ([`POINTER_SEEN`]): whether mouse input sent to the page reaches it.
-pub const POINTER_ARM: &str = "(() => { const key = Symbol.for('browser-control-mcp.pointer'); window[key] = false; \
+/// ([`pointer_seen`]): whether mouse input sent to the page reaches it.
+pub(crate) const POINTER_ARM: &str = "(() => { const key = Symbol.for('browser-control-mcp.pointer'); window[key] = false; \
     addEventListener('pointermove', () => { window[key] = true; }, { capture: true, once: true }); return true; })()";
 
-/// Whether the window armed by [`POINTER_ARM`] got a `pointermove` since.
-pub const POINTER_SEEN: &str = "window[Symbol.for('browser-control-mcp.pointer')] === true";
+/// Whether the window armed by [`POINTER_ARM`] got a `pointermove` since. A
+/// page whose scripts are off runs no listener ([`SCRIPTS_OFF`]): the mouse
+/// was there once its root is hovered, a style the browser sets.
+pub(crate) fn pointer_seen() -> String {
+    format!(
+        "window[Symbol.for('browser-control-mcp.pointer')] === true || {SCRIPTS_OFF} && document.documentElement.matches(':hover')"
+    )
+}
+
+/// Whether the scripts of the page are off: by a CSP `sandbox`, an
+/// `<iframe sandbox>`, the browser's setting for the site or
+/// `Emulation.setScriptExecutionDisabled`. Chrome then runs no callback
+/// (a timer, a frame, a listener), a snippet's included, though it runs
+/// the snippet (measured on Chrome 158); Firefox 162 runs a snippet's.
+pub(crate) const SCRIPTS_OFF: &str =
+    "((window.matchMedia && matchMedia('(scripting: none)')) || {}).matches === true";
+
+/// Declares how a snippet waits for the page: `until(ms, how)`, a promise of
+/// what `how` gives the function it is passed (`until(500, done =>
+/// addEventListener('resize', done))`), or of nothing after `ms`. The page
+/// keeps that time with its own timers, and some have none that run: one
+/// whose scripts are off ([`SCRIPTS_OFF`], #418), and one that put a clock of
+/// its own in their place, as a test's fake one. So the server keeps it too:
+/// it runs such a snippet with `page_wait::ticking`, which has the page
+/// evaluate [`TICK`] every 100 ms, and the tick after `ms` ends the wait,
+/// with `null`.
+pub(crate) const UNTIL: &str = "const waits = window[Symbol.for('browser-control-mcp.waits')] ||= new Set(); \
+    const until = (ms, how) => new Promise(resolve => { \
+        const wait = { ticks: Math.ceil(ms / 100) + 1, done: value => { waits.delete(wait); resolve(value); } }; \
+        waits.add(wait); \
+        try { setTimeout(() => wait.done(), ms); how(wait.done); } catch (e) { wait.done(); } \
+    });";
+
+/// A tick of the server's clock, for what the snippets of the page wait for
+/// ([`UNTIL`]).
+pub(crate) const TICK: &str = "(() => { for (const wait of window[Symbol.for('browser-control-mcp.waits')] || []) if (--wait.ticks < 1) wait.done(null); return true; })()";
+
+/// A snippet that waits for the page: `wait` (with `until`, [`UNTIL`]),
+/// then gives `value`.
+pub(crate) fn waiting(wait: &str, value: &str) -> String {
+    format!("(async () => {{ {UNTIL} {wait}; return {value}; }})()")
+}
 
 /// Marks the window it runs in as frame `number` of its tab, so frame
 /// selectors of that number resolve there (see `resolve`).
@@ -521,11 +561,14 @@ const DROP_POINT: &str = "let win = el.ownerDocument.defaultView; const frames =
 /// finished (at most 1 s; endless ones, such as spinners, do not count),
 /// with how many there were. A drag pressed while a sortable list still
 /// animates its last reordering (CSS transitions, which change no DOM)
-/// starts no drag.
-pub const ANIMATIONS_DONE: &str = "(async () => { \
-    const running = document.getAnimations().filter(a => a.playState === 'running' && a.effect && Number.isFinite(a.effect.getComputedTiming().endTime)); \
-    if (running.length) await Promise.race([Promise.allSettled(running.map(a => a.finished)), new Promise(resolve => setTimeout(resolve, 1000))]); \
-    return running.length; })()";
+/// starts no drag. It waits for the page ([`UNTIL`]).
+pub(crate) fn animations_done() -> String {
+    waiting(
+        "const running = document.getAnimations().filter(a => a.playState === 'running' && a.effect && Number.isFinite(a.effect.getComputedTiming().endTime)); \
+         if (running.length) await until(1000, done => Promise.allSettled(running.map(a => a.finished)).then(done))",
+        "running.length",
+    )
+}
 
 /// Arms the document of `from` for a drag on Firefox: its next `dragstart`
 /// is cancelled before the page sees it and its element remembered.
@@ -534,7 +577,7 @@ pub const ANIMATIONS_DONE: &str = "(async () => { \
 /// replays it by script. Libraries such as SortableJS make an element
 /// draggable only when it is pressed, so this cannot be decided before the
 /// press. An iframe's window gets its own events, not the page's (#400).
-pub fn drag_arm(from: &str) -> String {
+pub(crate) fn drag_arm(from: &str) -> String {
     format!(
         "(() => {{ {RESOLVE} const el = resolve({}), win = el ? el.ownerDocument.defaultView : window; \
          const key = Symbol.for('browser-control-mcp.drag'), state = {{ source: null }}; \
@@ -551,7 +594,8 @@ pub fn drag_arm(from: &str) -> String {
 /// one the drop point): `dragstart` on the element, `dragenter`/`dragleave`
 /// and `dragover` on the element under each point (a pause before each, as
 /// sortable lists animate; on a hidden page, whose timers wait 1 s, a task
-/// instead: a drag on a tab in the background took 10 s, #298), then
+/// instead: a drag on a tab in the background took 10 s, #298; so on a page
+/// whose timers never run, once the first pause showed it, [`UNTIL`]), then
 /// `drop` where the last `dragover` was
 /// cancelled (else `dragleave`) and `dragend`, sharing one `DataTransfer`.
 /// All of it happens in the document of the element, a same-origin iframe's
@@ -560,17 +604,17 @@ pub fn drag_arm(from: &str) -> String {
 /// mouse goes on), `{status: 'refused'}` when the page cancelled its
 /// `dragstart`, which starts none either (#401), else
 /// `{status: 'simulated', dropped}`.
-pub fn html5_drag(path: &[(f64, f64)], pause_ms: u128) -> String {
+pub(crate) fn html5_drag(path: &[(f64, f64)], pause_ms: u128) -> String {
     let points: Vec<[f64; 2]> = path.iter().map(|&(x, y)| [x, y]).collect();
     let path = serde_json::to_string(&points).unwrap_or_else(|_| "[]".to_string());
     format!(
-        "(async () => {{ {COMPOSED} {FRAME_POINTS} const key = Symbol.for('browser-control-mcp.drag'), state = window[key] || {{}}; \
+        "(async () => {{ {UNTIL} {COMPOSED} {FRAME_POINTS} const key = Symbol.for('browser-control-mcp.drag'), state = window[key] || {{}}; \
          if (state.disarm) state.disarm(); delete window[key]; \
          const source = state.source, points = {path}; \
          if (!source || !points.length) return {{ status: 'pointer' }}; \
          const doc = source.ownerDocument, win = doc.defaultView, frames = framesOver(win), path = points.map(point => intoFrames(frames, point)); \
-         const data = new win.DataTransfer(), wait = () => new Promise(resolve => {{ if (!document.hidden) return setTimeout(resolve, {pause_ms}); \
-             const channel = new MessageChannel(); channel.port1.onmessage = () => resolve(); channel.port2.postMessage(0); }}); \
+         const data = new win.DataTransfer(), task = () => new Promise(resolve => {{ const channel = new MessageChannel(); channel.port1.onmessage = () => resolve(); channel.port2.postMessage(0); }}); \
+         let timers = true; const wait = async () => {{ if (document.hidden || !timers) await task(); else timers = await until({pause_ms}, () => {{}}) !== null; }}; \
          const fire = (node, type, [x, y]) => node.dispatchEvent(new win.DragEvent(type, {{ bubbles: true, cancelable: true, composed: true, dataTransfer: data, clientX: x, clientY: y }})); \
          if (!fire(source, 'dragstart', path[0])) return {{ status: 'refused' }}; \
          let over = null, dropped = false; \
@@ -587,11 +631,12 @@ pub fn html5_drag(path: &[(f64, f64)], pause_ms: u128) -> String {
     )
 }
 
-/// Resolves once the document has finished loading (`readyState`
-/// `complete`): after a move in the history the new document is committed
-/// but may still load, and one restored from the back-forward cache fires
-/// no `load` (it is already complete).
-pub const LOADED: &str = "document.readyState === 'complete' || new Promise(resolve => addEventListener('load', () => resolve(true), { once: true }))";
+/// Whether the document has finished loading: after a move in the history
+/// the new document is committed but may still load, and one restored from
+/// the back-forward cache fires no `load` (it is already complete). The
+/// server asks again until it has (`page_wait::holds_before`): a listener
+/// for `load` never ran on a page whose scripts are off ([`SCRIPTS_OFF`]).
+pub(crate) const LOADED: &str = "document.readyState === 'complete'";
 
 /// The HTTP status of the document's own request, from its navigation
 /// timing entry (`responseStatus`), or `null`: a history move within the
@@ -1621,7 +1666,12 @@ mod tests {
             html5.contains("dropped = !fire(node, 'dragover', point)"),
             "{html5}"
         );
-        assert!(html5.contains("setTimeout(resolve, 40)"), "{html5}");
+        assert!(
+            html5.contains(
+                "if (document.hidden || !timers) await task(); else timers = await until(40, () => {}) !== null;"
+            ),
+            "{html5}"
+        );
         // #400: in the document of the element dragged, its frame's too,
         // and through its open shadow roots
         assert!(

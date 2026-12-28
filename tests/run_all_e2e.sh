@@ -100,6 +100,8 @@ status=$?
 # each input action whose handler opens a dialog, in front and in the
 # background, must answer within 2 s naming it, succeed when its effect
 # happened and fail saying what was not done (dialog_matrix.py),
+# each action that waits for the page must do its work within 4 s on one
+# whose scripts are off, or that has a clock of its own (waits_matrix.py),
 # get_network_logs clear must remove what it returns and nothing else,
 # whatever the filters (clear_matrix.py),
 # a mock_route narrowed to a kind of request must take that kind alone
@@ -190,6 +192,7 @@ timed=(
   "navigation_matrix.py:navigation status"
   "background_matrix.py:input on a background tab"
   "dialog_matrix.py:input opening a dialog"
+  "waits_matrix.py:pages that settle no wait"
 )
 visible=()
 jobs="${E2E_JOBS:-4}"

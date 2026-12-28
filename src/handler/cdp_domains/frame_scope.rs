@@ -423,7 +423,7 @@ impl FrameRoute {
             let _ = tab
                 .send_raw_command("Input.dispatchMouseEvent", moved)
                 .await;
-            let seen = self.scope.value(crate::util::js::POINTER_SEEN).await;
+            let seen = self.scope.value(&crate::util::js::pointer_seen()).await;
             if seen.is_ok_and(|seen| seen == true) {
                 break;
             }
@@ -746,7 +746,7 @@ mod tests {
             let expression = params["expression"].as_str().unwrap_or_default();
             let value = if params.get("returnByValue").is_none() {
                 json!({"type": "object", "objectId": "IFRAME"})
-            } else if expression == crate::util::js::POINTER_SEEN {
+            } else if expression == crate::util::js::pointer_seen() {
                 let probes = seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 json!({"type": "boolean", "value": probes >= 1})
             } else {

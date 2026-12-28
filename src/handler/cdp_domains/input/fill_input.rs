@@ -2,6 +2,7 @@ use super::keys::{Key, Modifier, Shortcut};
 use crate::handler::McpHandler;
 use crate::handler::cdp_domains::cdp_target::CdpTarget;
 use crate::handler::interruption::{Blockable, Interruption};
+use crate::handler::page_wait;
 use crate::util::js::FillMode;
 use rust_mcp_sdk::{
     macros,
@@ -442,8 +443,13 @@ impl FillInputTool {
     }
 }
 
-/// Lets the page run the tasks its focus handlers queued (a timer of 0).
-const YIELD: &str = "new Promise(done => setTimeout(done))";
+/// Lets the page run the tasks its focus handlers queued (a timer of 0): a
+/// page whose scripts are off has none.
+fn yielding() -> String {
+    let scripts_off = crate::util::js::SCRIPTS_OFF;
+    let wait = format!("if (!({scripts_off})) await until(200, done => setTimeout(done))");
+    crate::util::js::waiting(&wait, "true")
+}
 
 /// A Chrome tab's fill steps.
 impl FillOps for CdpTarget {
@@ -462,8 +468,9 @@ impl FillOps for CdpTarget {
             .as_ref()
             .is_ok_and(|value| value["status"] == "ready");
         if typing {
-            let params = json!({"expression": YIELD, "awaitPromise": true});
+            let params = json!({"expression": yielding(), "awaitPromise": true});
             let yielded = crate::handler::send_unless_blocked(self, "Runtime.evaluate", params);
+            let yielded = page_wait::ticking(yielded, |tick| page_wait::run(self, tick));
             if let Err(blocked) = yielded.await? {
                 return Ok(Err(blocked));
             }
@@ -635,7 +642,7 @@ mod tests {
             .commands()
             .iter()
             .filter_map(|c| match c.method.as_str() {
-                "Runtime.evaluate" if c.params["expression"] == YIELD => {
+                "Runtime.evaluate" if c.params["expression"] == *yielding() => {
                     Some(format!("yield awaited {}", c.params["awaitPromise"]))
                 }
                 "Input.dispatchKeyEvent" => Some("key".to_string()),

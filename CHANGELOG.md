@@ -21,6 +21,16 @@ from a copy of its code: entries describe the differences from that release.
   as before: its breakpoints, `pause_on_exceptions` and the page's `debugger;`
   did nothing until its next document (#420).
 - `navigate` loads a page over a crashed one on Chrome at once: it took 10 s.
+- `fill_input`, `fill_form`, `drag`, `emulate`, and `click_element` and `hover`
+  with `x` and `y`, work on Chrome on a page whose scripts are off, such as one
+  sent with a CSP `sandbox`, or in an `<iframe sandbox>`: they failed after 10 s
+  with nothing done. So do the input tools on a page that replaced its timers
+  with a clock of its own, `drag` on Firefox too (#418).
+- `navigate` with `history` onto a page whose scripts are off no longer takes
+  10 s on Chrome to say, wrongly, that it had not finished loading.
+- `click_element` and `hover` by selector in an `<iframe sandbox>` on Chrome no
+  longer take 1 s more, and `emulate` with a position on a sandboxed page on
+  Firefox no longer takes 3 s: it says at once that the page cannot read it.
 
 ## [1.20.2] - 2026-12-27
 

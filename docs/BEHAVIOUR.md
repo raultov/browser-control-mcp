@@ -671,6 +671,13 @@ and each dialog of a chain (an alert, a confirm and a prompt, or three
 alerts of one text, one opened as the last closes) must be named by the
 `handle_dialog` that closes it, with a call between them and without (6
 rounds each; 1.14.0 failed all 6 chains on Firefox, #363), and
+`waits_matrix.py`: each action that waits for the page (`fill_input`,
+`fill_form`, `click_element` and `hover` by selector and by point, a `drag`
+while an animation runs, `emulate` with a size and with a position, a move
+back to a page still loading) must do on a page whose scripts are off, in
+such a frame and on a page with a clock of its own what it does on a plain
+one, within 4 s (47 cells on Chrome, 37 on Firefox; 1.20.2 failed 26 and 2,
+#418), and
 `body_matrix.py`: a POST made on a page, read by its id on the page,
 after a navigation on the same site, to another site and after two, must
 give its request body, and its response body or, on Chrome after a
@@ -887,6 +894,24 @@ while it loads. `navigate` waited 10 s for the crashed page to have its
 requests recorded, which it was already: it takes 0.07 s now
 (`pause_matrix.py`). Not covered: a `Page.reload` sent with `send_cdp_command`,
 which goes from the tab's own session.
+
+A page whose scripts are off (a CSP `sandbox` or an `<iframe sandbox>` without
+`allow-scripts`, a site whose JavaScript the browser blocks,
+`Emulation.setScriptExecutionDisabled`) answers, and Chrome runs there what the
+server evaluates, but none of its callbacks: no timer, no frame, no listener
+(measured on Chrome 158; Firefox 162 runs them). So what a tool waited for in the
+page never came, and the call failed after 10 s with nothing done: what a text
+field's focus queued (`fill_input`, `fill_form`), two drawn frames before a point
+is used (`click_element`, `hover`), a resize or the position read (`emulate`), the
+animations before a `drag`, the `load` after a move back. A page with a clock of
+its own in place of its timers, as a test's fake one, held the input tools the
+same way, and a `drag` on Firefox too. The server counts the time as well now, in
+ticks of 100 ms: a wait the page does not end is over at the tick after the time
+it is given (#418). `emulate` sets a position there and says that the page reads
+none, and a click or a hover in such a frame no longer waits 1 s for a listener
+to see the mouse: the frame's `:hover` tells it. `waits_matrix.py`: 10 actions on
+5 kinds of page; 1.20.2 failed 26 of its 47 cells on Chrome and 2 of 37 on
+Firefox.
 
 A call that fails because the browser did not answer a command in time
 (`Command <method> timed out after 10s`, on either protocol) adds what
