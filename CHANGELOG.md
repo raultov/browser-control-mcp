@@ -42,6 +42,9 @@ from a copy of its code: entries describe the differences from that release.
   hash only, and on Firefox the URL was called `scriptHash`, which stays (#421).
 - `search_scripts` on Firefox cuts a URL over 2 000 characters: 50 matches in a
   `data:` script of 200 KB made a reply of 13 MB.
+- `handle_dialog` on Firefox names the next dialog of a handler that works
+  for a while before opening it: about 1 reply in 14 read as if the page were
+  free. Found by the end-to-end tests of this release.
 - `click_element` and `hover` by selector in an `<iframe sandbox>` on Chrome no
   longer take 1 s more, and `emulate` with a position on a sandboxed page on
   Firefox no longer takes 3 s: it says at once that the page cannot read it.

@@ -126,7 +126,7 @@ pub(crate) async fn handle_dialog(
         true => Some(left(&session, on, events, before.as_deref()).await?),
         false => None,
     };
-    let next = next_dialog(&tab).await;
+    let next = next_dialog(&session, &id, &tab).await;
     let named = (dialog.as_ref(), next.as_ref());
     Ok(match left {
         Some((reached, wait)) => {
@@ -152,13 +152,22 @@ async fn left(
     Ok((reached, wait))
 }
 
-/// The dialog `tab` opened as the one before it closed, if any
-/// (`dialogs::opened_next`).
+/// The dialog `tab` (its MCP `id`) opened as the one before it closed, if
+/// any (`dialogs::opened_next`). A handler paused in the debugger goes no
+/// further: it is not waited for.
 async fn next_dialog(
+    session: &FirefoxSession,
+    id: &str,
     tab: &super::session::FirefoxTab,
 ) -> Option<crate::handler::dialogs::OpenDialog> {
     let page = crate::handler::settle::Page::Firefox(tab.tab.clone());
-    crate::handler::dialogs::opened_next(&tab.dialog, page.answers()).await
+    let free = async {
+        tokio::select! {
+            () = page.answers() => {}
+            () = super::debugger::until_paused(session, id) => {}
+        }
+    };
+    crate::handler::dialogs::opened_next(&tab.dialog, free).await
 }
 
 /// Why Firefox refused `browsingContext.handleUserPrompt`.
@@ -3670,6 +3679,12 @@ mod tests {
             .params;
         assert_eq!(sent, &json!({"context": "ctx-0", "accept": false}));
         assert!(tab.dialog.lock().await.open.is_none());
+        // Having asked for a promise of the page's, which settles once its
+        // handler ended: a script Firefox runs before that
+        let asked = mock.bidi().commands_named("script.evaluate");
+        let asked = &asked.last().unwrap().params;
+        assert_eq!(asked["expression"], "(async () => { await null; })()");
+        assert_eq!(asked["awaitPromise"], true);
         ts::stop(&handler).await;
     }
 

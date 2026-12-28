@@ -607,6 +607,13 @@ pub(crate) async fn paused(session: &FirefoxSession, tab_id: Option<&str>) -> Op
     Some(Paused(pause_location(&entry.debugger, &pause).await))
 }
 
+/// Waits until tab `id` is paused in the debugger.
+pub(crate) async fn until_paused(session: &FirefoxSession, id: &str) {
+    while paused(session, Some(id)).await.is_none() {
+        tokio::time::sleep(PAUSE_POLL).await;
+    }
+}
+
 /// Waits up to `limit` for a pause other than `before`.
 async fn next_pause(
     entry: &TabDebugger,
@@ -2647,7 +2654,8 @@ mod tests {
     }
 
     /// ISSUE-17: the tab's current pause is known with its location, so
-    /// input tools can refuse to run while the page is paused.
+    /// input tools can refuse to run while the page is paused; a wait for one
+    /// ends with it, whenever it came.
     #[tokio::test]
     async fn current_pause_is_known() {
         // Given a tab with a breakpoint, running
@@ -2657,9 +2665,12 @@ mod tests {
         set_breakpoint(breakpoint(0, None), &handler).await.unwrap();
         let session = handler.firefox(None).await.unwrap();
         assert_eq!(paused(&session, None).await, None);
+        let running = tokio::time::timeout(PAUSE_POLL * 3, until_paused(&session, "tab-1")).await;
+        assert!(running.is_err());
         // When the page pauses
         rdp.pause("breakpoint", None);
         wait_paused(&session, "tab-1").await;
+        until_paused(&session, "tab-1").await;
         // Then the pause is known, with where it stopped
         let Some(Paused(Some(at))) = paused(&session, Some("tab-1")).await else {
             panic!("no pause location");

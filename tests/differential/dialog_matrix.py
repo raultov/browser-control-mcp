@@ -151,6 +151,10 @@ CHAINS = {
                     [("alert", "one"), ("confirm", "two"), ("prompt", "three")], None),
 }
 CHAIN_ROUNDS = 6
+# 1.20.2 left the second dialog of this one unnamed in 5 of 72 rounds on
+# Firefox, which answered the server's script as it opened that dialog and
+# announced it later than the server waited.
+BUSY_ROUNDS = 20
 
 # Each read of FRAMING while it is busy, before its dialog: the tool and its
 # arguments ({frame}: the frame's ref).
@@ -243,7 +247,7 @@ def run_chain(server, base, cell, between):
     closed or the one open next."""
     path, clicked, answers, wanted, holds = CHAINS[cell]
     wrong = []
-    for turn in range(CHAIN_ROUNDS):
+    for turn in range(BUSY_ROUNDS if cell == "chain-busy" else CHAIN_ROUNDS):
         tab = tab_of(server.call("open_tab", {"url": base + path}))
         try:
             time.sleep(0.3 if holds is None else 0)

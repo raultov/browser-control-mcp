@@ -126,10 +126,15 @@ impl Page {
         }
     }
 
-    /// Waits until the page runs a script, or refuses to: it is not in one
-    /// of its own.
+    /// Waits until the page is in no handler of its own, or refuses to run a
+    /// script. Chrome runs none meanwhile. Firefox 162 runs one as a handler
+    /// opens its next dialog, 10 to 70 ms before it announces the dialog, but
+    /// a promise of the page's settles only once the handler ended.
     pub(crate) async fn answers(&self) {
-        let _ = self.value("0").await;
+        let _ = match self {
+            Self::Chrome(_) => self.value("0").await,
+            Self::Firefox(_) => self.value("(async () => { await null; })()").await,
+        };
     }
 
     /// Starts counting the DOM's changes ([`WATCH`]); whether it answered.

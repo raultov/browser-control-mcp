@@ -196,12 +196,10 @@ impl Asked {
 }
 
 /// How long `handle_dialog` looks for the page's next dialog, before it
-/// asks the page whether it is free and again after the answer. Firefox 162
-/// runs a script while a dialog closes and while the next one opens, so its
-/// answer comes before the handler goes on, or 10 ms before the dialog is
-/// announced (one opened at once is, 16 to 20 ms after the last closed); and
-/// a frame of another origin has a process of its own, which the page's
-/// answer says nothing of.
+/// asks the page whether it is free (`settle::Page::answers`) and again
+/// after the answer: Firefox 162 announces one opened at once 16 to 20 ms
+/// after the last closed, and a frame of another origin has a process of its
+/// own, which the page's answer says nothing of.
 const NEXT_WAIT: std::time::Duration = std::time::Duration::from_millis(50);
 
 /// The most `handle_dialog` waits for the handler the dialog held to end,
@@ -211,8 +209,7 @@ const HANDLER_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
 /// The dialog open once the one `handle_dialog` closed is forgotten in
 /// `state` ([`Asked::forget`]): the next one of a handler that opens
 /// several (#370: the reply read as if the page were free). `free` is done
-/// when the page answers a script, which it does not while its handler
-/// runs.
+/// once that handler ended (`settle::Page::answers`), or goes no further.
 pub(crate) async fn opened_next(
     state: &Mutex<DialogState>,
     free: impl Future<Output = ()>,

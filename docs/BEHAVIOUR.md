@@ -253,7 +253,7 @@ Values that cannot be handed over: An invalid `Date` has no JSON form (`"descrip
 - the problems the browser diagnosed that the console hides or words vaguely, one line each, oldest first: `[code] title: summary @ url [xN]` (a cookie blocked or warned and why, a CORS or Content-Security-Policy block, mixed content, a deprecated feature...)
 - `code` filters, `include_details` gives the browser's details, `clear` removes what was returned, and a `get_console_logs` `clear` leaves them, as do more console messages than `get_console_logs` keeps (measured on both browsers with a Content-Security-Policy block, and 1100 messages after it). Chrome: its DevTools Issues panel (`Audits` domain, every issue code, in the tab and its frames of another origin), cleared when the tab moves to another site
 - the common codes and form problems have a title, `N` counts distinct reports (Chrome sends some twice with the same details: counted once), and the elements an issue of the tab is about follow its line as `selector [ref=eN]` (at most 10; in `include_details`, `elements` with ref, selector and opening tag; an element of a same-origin iframe is located from the page, as `snapshot` gives it: `iframe >>> label` and a ref of the page's numbering; one in a frame of another origin has neither, and its opening tag names it). Firefox: no Issues panel
-- its security console messages read as `CookieIssue`, `ContentSecurityPolicyIssue`, `MixedContentIssue`, `CorsIssue` or `SecurityIssue`, and its deprecation warnings as `DeprecationIssue` (they need the debugger port)
+- its security console messages read as `CookieIssue`, `ContentSecurityPolicyIssue`, `MixedContentIssue`, `CorsIssue` or `SecurityIssue`, and its deprecation warnings as `DeprecationIssue` (they need the debugger port). They come over the debugger's connection, not with the page's load: on a loaded machine, 2 of 160 calls sent at once after `open_tab` came 13 and 17 ms too early to list one (Firefox 162)
 
 ## get_network_logs
 
@@ -692,7 +692,8 @@ drag's timer fires after the drag answered, and that cell is skipped);
 and each dialog of a chain (an alert, a confirm and a prompt, or three
 alerts of one text, one opened as the last closes) must be named by the
 `handle_dialog` that closes it, with a call between them and without (6
-rounds each; 1.14.0 failed all 6 chains on Firefox, #363), and
+rounds each, 20 when the handler works between two; 1.14.0 failed all 6
+chains on Firefox, #363), and
 `waits_matrix.py`: each action that waits for the page (`fill_input`,
 `fill_form`, `click_element` and `hover` by selector and by point, a `drag`
 while an animation runs, `emulate` with a size and with a position, a move
@@ -876,13 +877,17 @@ forgotten as the last closed, when its event was read before the answer to
 `handle_dialog`, and the next call closed it saying `"dialog": null`; a call
 sent at once was told that no dialog was open.
 The reply also names the one open now, as `next_dialog` (#370: it read as if
-the page were free). It is looked for until the page answers a script, at
-most 1 s, and 50 ms more: the answer of a page whose handler is still
-running can come up to 10 ms before the dialog it opens is announced, so
-closing a page's last dialog takes about 100 ms. `dialog_matrix.py` has a
-handler that works for 300 ms between two dialogs, and one in a frame of
-another origin. Not promised: a dialog opened later than that, which the
-next call names.
+the page were free). It is looked for until the handler ended, at most 1 s,
+and 50 ms more, so closing a page's last dialog takes about 100 ms. That it
+ended is asked of the page: Chrome runs no script meanwhile, but Firefox 162
+runs one as the handler opens its next dialog, 10 to 70 ms before it
+announces the dialog, and 1.20.2 took that for an answer: with a handler that
+works for 300 ms between two dialogs, 5 of 72 replies did not name the second.
+A promise of the page's settles only once the handler ended there, so one is
+awaited instead (240 replies, all naming it, half of them on a loaded
+machine), unless the handler stops in the debugger. `dialog_matrix.py` has
+that handler, and one in a frame of another origin. Not promised: a dialog
+opened later than that, which the next call names.
 
 A dialog that opens while a tool reads the page ends the read at once on
 Chrome, naming it, as it ends any command the page must answer. The reads
