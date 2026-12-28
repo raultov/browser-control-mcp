@@ -287,13 +287,34 @@ impl CdpTarget {
         work: impl Future<Output = T>,
         events: EventStream,
     ) -> Result<T, Interruption> {
-        // The outcome is not held across the naming's await: a tool's error
-        // (a possible `T`) is not `Send`.
-        let location = match unless_interrupted(work, events, call).await {
-            Err(Interruption::Paused(Some(location))) => location,
-            other => return other,
+        // The outcome is not held across the await below: a tool's error (a
+        // possible `T`) is not `Send`.
+        let stopped = match unless_interrupted(work, events, call).await {
+            Ok(outcome) => return Ok(outcome),
+            Err(stopped) => stopped,
         };
-        Err(Interruption::Paused(Some(self.named(location).await)))
+        Err(self.kept(stopped).await)
+    }
+
+    /// `stopped` once the tab has it: a pause with its script's URL, and a
+    /// dialog in the tab's state, which refuses the next command. The task
+    /// that keeps that state reads the same event, and a tool that goes on
+    /// after a command a dialog stopped (`capture_screenshot`, whose first one
+    /// only tells whether the page is shown) sent its next one before it did
+    /// 1 time in 4, to wait 10 s for the command timeout.
+    async fn kept(&self, stopped: Interruption) -> Interruption {
+        match stopped {
+            Interruption::Paused(Some(location)) => {
+                Interruption::Paused(Some(self.named(location).await))
+            }
+            Interruption::Dialog(opened) => {
+                if let Some(state) = &self.dialog {
+                    crate::handler::dialogs::Asked::read(state).await;
+                }
+                Interruption::Dialog(opened)
+            }
+            other => other,
+        }
     }
 
     /// `location` with its script's URL from the tab's parsed scripts.
@@ -902,6 +923,40 @@ mod tests {
             error.starts_with("A JavaScript confirm dialog is open"),
             "{error}"
         );
+    }
+
+    /// A command a dialog stopped ends once the tab's state has the dialog,
+    /// so the one a tool sends next is refused at once, unsent: sent before
+    /// that, `capture_screenshot`'s waited 10 s for its timeout.
+    #[tokio::test]
+    async fn the_command_after_one_a_dialog_stopped_is_refused() {
+        use crate::handler::cdp_domains::tests::{mock_handler, spawn_recording_mock};
+        // Given a page that opens a dialog, and a state that has it 50 ms
+        // after its event
+        let mock = spawn_recording_mock().await;
+        let handler = mock_handler(mock.http_port);
+        let session = handler.session(None).await.unwrap();
+        let state = Arc::new(Mutex::new(DialogState::default()));
+        let target = session.target(None).await.unwrap();
+        let target = target.guarding(state.clone());
+        tokio::spawn(async move {
+            let opening = json!({"type": "alert", "message": "late"});
+            let opened = Some(OpenDialog::from_chrome(&opening));
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            mock.emit("Page.javascriptDialogOpening", opening, None);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            state.lock().await.announced(opened);
+        });
+        // When a tool goes on after the command the dialog stopped
+        let blocked = std::future::pending::<()>();
+        let stopped = target.race_interruptions("a look", blocked).await;
+        assert!(matches!(stopped, Err(Interruption::Dialog(_))));
+        mock.clear_commands();
+        let next = target.send_raw_command("Page.captureScreenshot", json!({}));
+        let next = next.await.unwrap_err().to_string();
+        // Then its next one names the dialog, and was not sent
+        assert!(next.contains("alert dialog is open on this tab"), "{next}");
+        assert!(mock.commands_named("Page.captureScreenshot").is_empty());
     }
 
     /// AUD-EV-05: a dialog still interrupts a command, quoting it.

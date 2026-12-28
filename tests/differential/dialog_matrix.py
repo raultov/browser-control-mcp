@@ -171,6 +171,9 @@ READS = {
     "read-scroll-frame": ("scroll", {"selector": "{frame} >>> #bc"}),
     "read-wait-frame": ("wait_for", {"selector": "{frame} >>> #bc"}),
 }
+# The rounds of a read whose first command the dialog stops, and which goes
+# on: 1.20.2 waited 10 s for its next one in 1 of 4 on Chrome.
+READ_ROUNDS = {"read-screenshot": 8}
 
 LIMIT_MS = 2000
 
@@ -340,10 +343,13 @@ def main():
             if args.only and args.only != cell:
                 continue
             count += 1
-            try:
-                ok, detail = run_read(server, base, args.browser, cell)
-            except Exception as error:  # a cell that cannot run is a failure
-                ok, detail = False, str(error)[:220]
+            ok, detail, rounds = True, "", READ_ROUNDS.get(cell, 1)
+            while ok and rounds:
+                rounds -= 1
+                try:
+                    ok, detail = run_read(server, base, args.browser, cell)
+                except Exception as error:  # a cell that cannot run is a failure
+                    ok, detail = False, str(error)[:220]
             failures += not ok
             print("%s %-30s %s" % ("PASS" if ok else "FAIL", cell, "" if ok else detail), flush=True)
     finally:

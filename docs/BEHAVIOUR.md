@@ -896,7 +896,11 @@ tool given a selector in a frame of another origin) sent theirs to the tab
 itself, and waited 10 to 30 s for a page busy before its dialog, the last
 then saying that the frame was not known (Chrome 158). `dialog_matrix.py`
 has eleven reads of such a page. Firefox answers the read while the dialog is
-open.
+open. A tool that goes on after a command the dialog stopped has its next one
+refused at once too: `capture_screenshot`, whose first command only tells
+whether the page is shown, sent the capture before the server had noted the
+dialog, and waited 10 s for it in 15 of 60 captures (1.20.2 on Chrome 158; none
+of 260 now).
 
 Accepting a `beforeunload` completes a move whose call already ended, with
 the dialog as its error. With `--local` the accept checks where the tab

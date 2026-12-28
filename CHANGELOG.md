@@ -45,6 +45,8 @@ from a copy of its code: entries describe the differences from that release.
 - `handle_dialog` on Firefox names the next dialog of a handler that works
   for a while before opening it: about 1 reply in 14 read as if the page were
   free. Found by the end-to-end tests of this release.
+- `capture_screenshot` on Chrome fails at once when the page opens a dialog
+  meanwhile, naming it, as the other tools do: 1 in 4 took 10 s.
 - `click_element` and `hover` by selector in an `<iframe sandbox>` on Chrome no
   longer take 1 s more, and `emulate` with a position on a sandboxed page on
   Firefox no longer takes 3 s: it says at once that the page cannot read it.
