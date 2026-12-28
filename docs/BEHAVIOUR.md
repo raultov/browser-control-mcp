@@ -725,6 +725,9 @@ reloads (once, or twice at once), moves or removes a paused frame of another
 origin, or moves a paused popup, nothing may stay paused, clicks must reach
 the page, and the new document must load, run and pause at its breakpoints
 (22 cells, #388; 1.18.0 failed 5 of these on Chrome and 15 on Firefox), and
+on Chrome a page that crashed and is loaded again by `reload` (once, twice,
+stopping as it loads), `navigate` or a move back must pause as before, within
+5 s (5 cells, #420; 1.20.2 failed 4), and
 `service_worker_matrix.py`: what a service worker logs must be listed once
 and in order in each tab it serves (two or three, in the background, a
 popup, whichever has it log, of two scopes, after a new worker took its
@@ -871,6 +874,19 @@ page reached once it lasts 2 s. `leave_matrix.py`: 23 cells with `--local`
 on Chrome 158 and Firefox 162 (five ways to end remote, on a page that
 opens dialogs at once, late or in a burst, or pauses; a server that takes
 6 s; and two that end local).
+
+A page that crashed (Chrome) answers nothing until `reload` or `navigate`
+loads the tab again, and Chrome keeps the commands it is sent for the next
+one. `Page.reload` is one of them, and has the session that sent it skip every
+debugger pause until the document after: a tab reloaded from its own session
+no longer paused at its breakpoints, on exceptions or at a `debugger;`, and
+sending those settings again did not help (measured on Chrome 158, #420). A
+second reload did, and `navigate` never lost them. So a crashed page is
+reloaded from a session of its own, detached then, and pauses as before, also
+while it loads. `navigate` waited 10 s for the crashed page to have its
+requests recorded, which it was already: it takes 0.07 s now
+(`pause_matrix.py`). Not covered: a `Page.reload` sent with `send_cdp_command`,
+which goes from the tab's own session.
 
 A call that fails because the browser did not answer a command in time
 (`Command <method> timed out after 10s`, on either protocol) adds what

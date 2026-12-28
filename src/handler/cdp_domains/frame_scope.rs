@@ -10,9 +10,9 @@
 //! unchanged, with their checks in the frame and their input where a user's
 //! would go.
 
-use crate::handler::cdp_domains::cdp_target::CdpTarget;
+use crate::handler::cdp_domains::cdp_target::{Attached, CdpTarget};
 use crate::handler::frames::{FrameReader, FrameTables, Route};
-use cdp_browser_lite::{BrowserClient, CdpError, CdpResult, EventFilter, Tab, WsResponse};
+use cdp_browser_lite::{CdpError, CdpResult, EventFilter, Tab, WsResponse};
 use rust_mcp_sdk::schema::CallToolError;
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -28,21 +28,6 @@ pub(crate) struct FrameScope {
     /// The frame target attached for this scope (or its parent's), detached
     /// once the last clone is dropped.
     _attached: Option<Arc<Attached>>,
-}
-
-/// A frame target attached for a call: detached when dropped, so calls do
-/// not pile up sessions in the browser.
-struct Attached(Tab);
-
-impl Drop for Attached {
-    fn drop(&mut self) {
-        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            let tab = self.0.clone();
-            runtime.spawn(async move {
-                let _ = tab.detach().await;
-            });
-        }
-    }
 }
 
 impl FrameScope {
@@ -318,12 +303,13 @@ impl FrameReader for ChromeFrames {
             };
             return Ok((frame, frame_id));
         }
-        let browser = BrowserClient::from_client(self.page.session.client().clone());
-        let tab = browser.attach(&frame_id).await.map_err(failure)?;
+        let attached = Attached::to(&frame_id, &self.page.session)
+            .await
+            .map_err(failure)?;
         let frame = FrameScope {
-            session: tab.clone(),
+            session: attached.session().clone(),
             document: None,
-            _attached: Some(Arc::new(Attached(tab))),
+            _attached: Some(Arc::new(attached)),
         };
         Ok((frame, frame_id))
     }

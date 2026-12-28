@@ -345,12 +345,16 @@ async fn load_blank(target: &CdpTarget) -> Option<bool> {
 /// fresh tab is registered, and so navigated, while its domains are still
 /// being enabled (#133: the first page's requests went unseen). Chrome
 /// answers a session's commands in order: once this (idempotent)
-/// `Network.enable` replies, the page's requests are recorded.
+/// `Network.enable` replies, the page's requests are recorded. A page that
+/// crashed has it from before, and answers nothing until the next one
+/// loads: waiting for it took the command timeout.
 async fn send_navigation(
     target: &CdpTarget,
     url: &str,
 ) -> cdp_browser_lite::CdpResult<cdp_browser_lite::WsResponse> {
-    let _ = target.send_raw_command("Network.enable", json!({})).await;
+    if !target.is_crashed().await {
+        let _ = target.send_raw_command("Network.enable", json!({})).await;
+    }
     target
         .send_raw_command("Page.navigate", json!({"url": url}))
         .await
@@ -1348,6 +1352,33 @@ pub(crate) mod tests {
             .rev()
             .find(|c| &c.session_id == session);
         assert_eq!(before.map(|c| c.method.as_str()), Some("Network.enable"));
+    }
+
+    /// A page that crashed is asked nothing before the navigation: it has
+    /// its Network domain from before, and answers only once the next page
+    /// loads (navigate, which the crash's error names, took 10 s).
+    #[tokio::test]
+    async fn a_crashed_page_is_not_asked_before_the_navigation() {
+        // Given a tab whose page crashed
+        let mock = spawn_recording_mock().await;
+        mock.respond_with(
+            "Page.navigate",
+            |_| json!({"frameId": "F1", "loaderId": "L1"}),
+        );
+        committed_url(mock, "http://127.0.0.1:8/");
+        fire_events_after(mock, "Page.navigate", vec![committed("L1"), load_event()]);
+        let handler = mock_handler(mock.http_port);
+        let session = handler.session(None).await.unwrap();
+        session.target(None).await.unwrap();
+        session.dialog_state(None).unwrap().lock().await.crashed = true;
+        mock.clear_commands();
+        // When navigate runs
+        let args = json!({"url": "http://127.0.0.1:8/"});
+        let reply = NavigateTool::handle(call("navigate", args), &handler).await;
+        // Then it is not told to record its requests first, as a live one is
+        assert!(reply_text(&reply.unwrap()).starts_with("Navigated to http://127.0.0.1:8/."));
+        assert_eq!(mock.commands_named("Page.navigate").len(), 1);
+        assert!(mock.commands_named("Network.enable").is_empty());
     }
 
     /// NAV-05 (#105): with --local, a navigation that a redirect takes to an

@@ -3,7 +3,7 @@ use crate::handler::cdp_domains::debugger::with_script_url;
 use crate::handler::debugging::{PauseLocation, Paused};
 use crate::handler::dialogs::{DialogState, OpenDialog, unless_blocked};
 use crate::handler::interruption::Interruption;
-use cdp_browser_lite::{CdpClient, CdpResult, EventFilter, Tab, WsResponse};
+use cdp_browser_lite::{BrowserClient, CdpClient, CdpResult, EventFilter, Tab, WsResponse};
 use rust_mcp_sdk::schema::CallToolError;
 use serde::Serialize;
 use std::future::Future;
@@ -132,6 +132,15 @@ impl CdpTarget {
         match &self.connection {
             Connection::Tab(t) => Some(t),
             Connection::Client(_) => None,
+        }
+    }
+
+    /// Whether the tab's page crashed and none was loaded since: its
+    /// renderer answers nothing until then.
+    pub(crate) async fn is_crashed(&self) -> bool {
+        match &self.dialog {
+            Some(dialog) => dialog.lock().await.crashed,
+            None => false,
         }
     }
 
@@ -325,6 +334,34 @@ impl CdpTarget {
         match &self.connection {
             Connection::Client(c) => c.on_domain(domain),
             Connection::Tab(t) => t.on_domain(domain),
+        }
+    }
+}
+
+/// A session of a target attached for a call: detached when dropped, so
+/// calls do not pile up sessions in the browser.
+pub(crate) struct Attached(Tab);
+
+impl Attached {
+    /// Attaches one to `target_id`, over the connection of `tab`.
+    pub(crate) async fn to(target_id: &str, tab: &Tab) -> CdpResult<Self> {
+        let browser = BrowserClient::from_client(tab.client().clone());
+        browser.attach(target_id).await.map(Self)
+    }
+
+    /// The session.
+    pub(crate) fn session(&self) -> &Tab {
+        &self.0
+    }
+}
+
+impl Drop for Attached {
+    fn drop(&mut self) {
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let tab = self.0.clone();
+            runtime.spawn(async move {
+                let _ = tab.detach().await;
+            });
         }
     }
 }

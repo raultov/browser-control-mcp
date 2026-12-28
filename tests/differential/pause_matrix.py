@@ -18,6 +18,10 @@ pause, refusing every input; Chrome left the new document blank.
 `worker/...`: a dedicated worker the page ends while paused (Firefox, whose
 breakpoints reach workers) stays so until resume, and then nothing is.
 
+`crash/...`: a page crashes and a tool its error names loads it again: what
+paused it before must pause it (#420: nothing did after a reload), within 5 s
+(navigate took 10). Chrome; no command crashes a page of Firefox.
+
 Usage (from the repository root):
     python3 -I tests/differential/pause_matrix.py [--browser chrome|firefox]
         [--bin target/debug/browser-control-mcp] [--only cell] [--visible]
@@ -79,7 +83,16 @@ WORKER = """function hit() {
 onmessage = () => { hit(); postMessage('ran') };
 postMessage('loaded');
 """
-PAGES = {"/ticking": TICKING, "/frame": FRAME, "/page": PAGE, "/outer": OUTER, "/worker.js": WORKER}
+# Line 2 is hit()'s, line 4 runs as the page loads.
+CRASHING = """<!doctype html><title>crashing</title><link rel=icon href=data:,>
+<script>function hit() {
+  return 1;
+}
+window.ran = 1;
+</script>
+"""
+PAGES = {"/ticking": TICKING, "/frame": FRAME, "/page": PAGE, "/outer": OUTER, "/worker.js": WORKER,
+         "/crashing": CRASHING}
 ticks = []
 
 
@@ -277,6 +290,66 @@ def worker_ended(cell):
     cell.says("ran", 1)
 
 
+# ---- crash: the page's process dies, and a tool loads it again ----
+
+STOPS = {"an exception": "throw new Error('uncaught')", "a breakpoint": "hit()", "debugger;": "debugger"}
+
+
+def crashed(*tools):
+    """Each of `tools` (its name and arguments) loads the page that crashed."""
+    def run(cell):
+        if cell.options.browser == "firefox":
+            return
+        ready(cell)
+        for tool, args in tools:
+            crash(cell)
+            reply = timed(lambda: cell.on.call(tool, tab_id=cell.tab, **args(cell)))
+            expect("the status of the page loaded", body(reply)["status"], 200)
+            for what, code in STOPS.items():
+                cell.on.js(cell.tab, "setTimeout(() => { %s }, 0); 1" % code)
+                until("paused by " + what, cell.is_paused, True)
+                cell.on.call("resume", tab_id=cell.tab)
+                until("paused still", cell.is_paused, False)
+    return run
+
+
+def crashed_stopping(cell):
+    """A breakpoint on what runs as the page loads stops the reload too."""
+    if cell.options.browser == "firefox":
+        return
+    ready(cell)
+    cell.on.call("set_breakpoint", url=cell.site + "/crashing", line_number=4, tab_id=cell.tab)
+    crash(cell)
+    said = timed(lambda: cell.on.refused("reload", tab_id=cell.tab))
+    expect("the reload says where it stopped", "/crashing line 4" in said, True)
+    cell.on.call("resume", tab_id=cell.tab)
+    until("what ran", lambda: cell.on.js(cell.tab, "window.ran"), 1)
+
+
+def ready(cell):
+    """A page with another before it in its history, and what pauses each."""
+    cell.tab = cell.open("/crashing?before")
+    cell.goto(cell.tab, "/crashing")
+    cell.on.call("pause_on_exceptions", state="uncaught", tab_id=cell.tab)
+    for page in ("/crashing", "/crashing?before"):
+        cell.on.call("set_breakpoint", url=cell.site + page, line_number=2, tab_id=cell.tab)
+
+
+def crash(cell):
+    cell.on.refused("send_cdp_command", method="Page.crash", tab_id=cell.tab)
+    refused = lambda: cell.on.server.call("evaluate_js", {"expression": "1", "tab_id": cell.tab}).text
+    until("the page crashed", lambda: "page crashed" in refused(), True)
+
+
+def timed(load):
+    before = time.time()
+    said = load()
+    expect("it took less than 5 s", time.time() - before < 5, True)
+    return said
+
+
+RELOAD = ("reload", lambda cell: {})
+NAVIGATE = ("navigate", lambda cell: {"url": cell.site + "/crashing"})
 AGAIN = ("loaded?again", 1)
 TWICE = "f.src = f.src; setTimeout(() => { f.src = '%%(frame)s?again' }, %d)"
 MOVING = {
@@ -298,6 +371,11 @@ MOVING = {
     "popup/other-origin": popup_moved("%(third)s/frame", ("loaded", 2)),
     "popup/page-origin": popup_moved("/frame", ("loaded", 2)),
     "worker/ended": worker_ended,
+    "crash/reload": crashed(RELOAD),
+    "crash/reload-twice": crashed(RELOAD, RELOAD),
+    "crash/navigate": crashed(NAVIGATE),
+    "crash/back": crashed(("navigate", lambda cell: {"history": "back"})),
+    "crash/reload-stops": crashed_stopping,
 }
 
 

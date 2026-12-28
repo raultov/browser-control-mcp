@@ -17,6 +17,10 @@ from a copy of its code: entries describe the differences from that release.
   never gave. It takes the next free one (#419).
 - Of `open_instance` calls sent at once for one id, all but one are refused
   before their browser starts, not after.
+- A tab whose page crashed on Chrome and was loaded again with `reload` pauses
+  as before: its breakpoints, `pause_on_exceptions` and the page's `debugger;`
+  did nothing until its next document (#420).
+- `navigate` loads a page over a crashed one on Chrome at once: it took 10 s.
 
 ## [1.20.2] - 2026-12-27
 

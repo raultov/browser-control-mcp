@@ -70,7 +70,8 @@ status=$?
 # (eval_navigation_matrix.py), a debugger step that leaves the outermost
 # frame must leave nothing armed, and one with somewhere to stop must stop
 # there (step_matrix.py), a page paused when the server leaves its browser
-# must go on, and a pause end with the frame its page reloads or removes
+# must go on, a pause end with the frame its page reloads or removes, and a
+# crashed page loaded again pause as before
 # (pause_matrix.py), what a service worker logs must be listed in
 # each tab it serves and in no other (service_worker_matrix.py), a
 # breakpoint must bind on the line asked for,
