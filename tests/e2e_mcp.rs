@@ -2698,10 +2698,21 @@ mod e2e {
         ),
     ];
 
+    /// A moment for the browser to report the script [`CSP288`] blocks:
+    /// Firefox does over its debugger's connection, some ms after the page
+    /// loaded on a busy machine.
+    const BLOCK_REPORTED: PointCall = (
+        "#288 a moment passes",
+        "evaluate_js",
+        r#"{"expression": "new Promise(r => setTimeout(() => r('waited'), 300))"}"#,
+        "waited",
+    );
+
     /// #288: an issue get_issues listed stays after a console `clear`,
     /// until get_issues' own; #292: and after the page logs more messages
     /// than the console keeps.
-    const CONSOLE_CLEAR_CALLS: [PointCall; 7] = [
+    const CONSOLE_CLEAR_CALLS: [PointCall; 8] = [
+        BLOCK_REPORTED,
         (
             "#288 the blocked script is an issue",
             "get_issues",
@@ -2753,7 +2764,8 @@ mod e2e {
     /// #300: an issues `clear` brings back nothing a console `clear`
     /// removed: on Firefox the copies of the debugger's feed, which the
     /// first log call on the tab starts, come after both clears.
-    const BOTH_CLEARS_CALLS: [PointCall; 5] = [
+    const BOTH_CLEARS_CALLS: [PointCall; 6] = [
+        BLOCK_REPORTED,
         (
             "#300 the blocked script is an issue",
             "get_issues",
