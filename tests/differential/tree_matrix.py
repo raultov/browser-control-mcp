@@ -16,7 +16,9 @@ of the snapshot (#335), a page served as XHTML without roles or refs, as
 its tags are in lower case (#414), a frame showing an SVG image, whose
 document has no body, taken for one of another origin (#415), a page nested
 over 60 levels deep, whose outline took 10 s on Chrome and had no closed
-shadow root. Here one button, one text and one image without
+shadow root, a closed shadow root in an iframe or in a frame of another origin,
+left out of the outline without a word (#422). Here one button, one text and
+one image without
 `alt` are put in each place of the tree, and every tool must find them
 there, and `get_performance_metrics` must count exactly one frame more for
 a frame added there, an `<object>` or an `<embed>` document, and two for a
@@ -54,7 +56,8 @@ SHADOW = "<div id=h></div><script>document.getElementById('h').attachShadow({mod
 
 
 def shadow(content, mode="open"):
-    return (SHADOW % json.dumps(content)).replace("'open'", "'%s'" % mode)
+    # `</script>` in the text would end the script holding it.
+    return (SHADOW % json.dumps(content).replace("</", "<\\/")).replace("'open'", "'%s'" % mode)
 
 
 def deep(content, levels=100):
@@ -84,6 +87,19 @@ CLOSED_IN = "<div id=h></div><script>const outer = document.getElementById('h').
             "outer.innerHTML = '<p>x</p><div><b>x</b><span id=k></span></div>'; " \
             "outer.getElementById('k').attachShadow({mode: 'closed'}).innerHTML = " + json.dumps(MARK) + "</script>"
 
+# What a frame of another origin holds: its button tells the top document.
+FAR = MARK.replace("top.document.title = 'clicks:' + (top.clicks = (top.clicks || 0) + 1)", "top.postMessage('click', '*')")
+TOLD = "<script>onmessage = () => { document.title = 'clicks:' + (window.clicks = (window.clicks || 0) + 1) }</script>"
+
+
+def far(origin, path):
+    """A frame of the origin main names `origin`."""
+    return "<iframe id=f src=%s/%s width=400 height=250></iframe>" % (origin, path)
+
+
+# Pages the frames of the places show.
+FRAMED = {"far": shadow(FAR, "closed"), "farther": "<iframe src=/far width=380 height=200></iframe>"}
+
 # Each place: the page's body, and the selector that reaches the button.
 PLACES = {
     "document": (MARK, "#m"),
@@ -104,6 +120,17 @@ PLACES = {
     "closed-in-open": (CLOSED_IN % "open", None),
     "closed-deep": (deep(shadow(MARK, "closed")), None),
     "closed-very-deep": (deep(shadow(MARK, "closed"), 300), None),
+    # And in frames (#422): in an iframe, in one inside another, in one that
+    # another closed root holds, in a frame of another site (a process of its
+    # own on Chrome) and of another port (the page's process), and in an
+    # iframe inside each.
+    "closed-in-iframe": (frame(shadow(MARK, "closed")), None),
+    "closed-in-nested-iframe": (frame(frame(shadow(MARK, "closed"), "g")), None),
+    "closed-in-iframe-in-closed": (shadow(frame(shadow(MARK, "closed")), "closed"), None),
+    "closed-in-other-site": (far("OTHER-SITE", "far"), None),
+    "closed-in-other-port": (far("OTHER-PORT", "far"), None),
+    "closed-under-other-site": (far("OTHER-SITE", "farther"), None),
+    "closed-under-other-port": (far("OTHER-PORT", "farther"), None),
     "xhtml": ("", "#m"),
     "xhtml-iframe": ("<iframe id=f src=/xhtml width=400 height=200></iframe>", "#f >>> #m"),
     "svg-iframe": ("<iframe id=f src=/svg width=400 height=200></iframe>", "#f >>> #m"),
@@ -136,10 +163,13 @@ def serve():
             pass
 
         def do_GET(self):
-            body = LEAF if self.path == "/leaf" else PLACES.get(self.path.strip("/"), ("", ""))[0]
-            kind, page = XML.get(self.path.strip("/")) or (
-                "text/html", "<!doctype html><html lang=en><head><title>tree</title><link rel=icon href=data:,></head>"
-                             "<body>%s</body></html>" % body)
+            path = self.path.strip("/")
+            body = LEAF if path == "leaf" else FRAMED.get(path) or PLACES.get(path, ("", ""))[0]
+            for name, origin in OTHER.items():
+                body = body.replace(name, origin or "")
+            kind, page = XML.get(path) or (
+                "text/html", "<!doctype html><html lang=en><head><title>tree</title><link rel=icon href=data:,>%s</head>"
+                             "<body>%s</body></html>" % ("" if path in FRAMED else TOLD, body))
             page = page.encode()
             self.send_response(200)
             self.send_header("Content-Type", kind)
@@ -244,7 +274,7 @@ GROW = ("(() => { let scope = document, el = null; for (const part of %s.split('
 
 # A page of another origin (OTHER, set by main) holding a frame of its own.
 LEAF = "<p>leaf</p><iframe src=/inner></iframe>"
-OTHER = {"origin": None}
+OTHER = {"OTHER-SITE": None, "OTHER-PORT": None}
 
 # Adds a frame of another origin, which holds one, next to the button of a
 # place, and waits for both to load.
@@ -276,7 +306,7 @@ def other_origin_frames(server, selector):
     place = next(body for body, reaching in PLACES.values() if reaching == selector)
     server.call("reload", {})  # without the frames the cells before added
     before = metrics(server, collect=False)["Frames"]
-    leaf = json.dumps(OTHER["origin"] + "/leaf")
+    leaf = json.dumps(OTHER["OTHER-SITE"] + "/leaf")
     reply = server.call("evaluate_js", {"expression": GROW_OTHER % (json.dumps(selector), leaf)})
     if reply.is_error:
         return False, reply.short(120)
@@ -336,9 +366,10 @@ def main():
 
     command = [args.bin, "--browser", args.browser, "--tool-groups", "perf"] + ([] if args.visible else ["--headless"])
     only_place, _, only_tool = (args.only or "").partition(":")
-    httpd = serve()
+    httpd, other = serve(), serve()
     base = "http://127.0.0.1:%d" % httpd.server_port
-    OTHER["origin"] = "http://localhost:%d" % httpd.server_port
+    OTHER["OTHER-SITE"] = "http://localhost:%d" % httpd.server_port
+    OTHER["OTHER-PORT"] = "http://127.0.0.1:%d" % other.server_port
     server = Server(command, timeout=120)
     failures = count = 0
     try:
@@ -366,6 +397,7 @@ def main():
     finally:
         server.close()
         httpd.shutdown()
+        other.shutdown()
     print("Tree matrix (%s): %d cells, %d failure(s)" % (args.browser, count, failures))
     return 1 if failures else 0
 

@@ -612,7 +612,7 @@ impl<R: FrameReader> TabFrames<'_, R> {
             crate::util::js::frame_mark(number),
             crate::util::outline::snapshot(None, bounds.depth, bounds.limits, refs.floor())
         );
-        let child = self.reader.evaluate(Some(&frame), &expression).await.ok()?;
+        let child = self.reader.outline(Some(&frame), &expression).await.ok()?;
         refs.saw(&child);
         Some((number, frame, child))
     }

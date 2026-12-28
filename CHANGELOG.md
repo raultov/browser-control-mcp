@@ -34,6 +34,9 @@ from a copy of its code: entries describe the differences from that release.
   and its frames stopped. The reply names the tab shown (#417).
 - An input action whose page opens a tab and then a dialog names the tab too, and
   the active one stays in front, on both browsers.
+- `snapshot` and `find_in_snapshot` on Chrome list what a closed shadow root
+  holds in an iframe and in a frame of another origin, as they do in the page,
+  with refs to act on: it was left out without a word (#422).
 - `click_element` and `hover` by selector in an `<iframe sandbox>` on Chrome no
   longer take 1 s more, and `emulate` with a position on a sandboxed page on
   Firefox no longer takes 3 s: it says at once that the page cannot read it.

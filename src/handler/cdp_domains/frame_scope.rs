@@ -22,12 +22,20 @@ use std::sync::Arc;
 pub(crate) struct FrameScope {
     /// The session: the tab's, or the frame's own target (out of process).
     session: Tab,
-    /// The frame's document, when the frame shares its session with its
-    /// parent (in process).
-    document: Option<String>,
+    /// The frame, when it shares its session with its parent.
+    in_process: Option<InProcess>,
     /// The frame target attached for this scope (or its parent's), detached
     /// once the last clone is dropped.
     _attached: Option<Arc<Attached>>,
+}
+
+/// A frame of another origin in the process of the page that holds it.
+#[derive(Clone)]
+struct InProcess {
+    /// The frame's id.
+    id: String,
+    /// A handle on its document.
+    document: String,
 }
 
 impl FrameScope {
@@ -35,7 +43,7 @@ impl FrameScope {
     pub(crate) fn page(tab: Tab) -> Self {
         Self {
             session: tab,
-            document: None,
+            in_process: None,
             _attached: None,
         }
     }
@@ -44,7 +52,7 @@ impl FrameScope {
     /// object when it has one (`expression`, `returnByValue` and
     /// `awaitPromise` are kept; the answer has the same shape).
     async fn evaluate(&self, params: Value) -> CdpResult<WsResponse> {
-        let Some(document) = &self.document else {
+        let Some(InProcess { document, .. }) = &self.in_process else {
             return self
                 .session
                 .send_raw_command("Runtime.evaluate", params)
@@ -76,17 +84,32 @@ impl FrameScope {
         let reply = self.evaluate(params).await.map_err(failure)?;
         crate::handler::snippet_outcome(reply.result.unwrap_or_default())
     }
+
+    /// The id of the context the frame's snippets run in: the middle of any
+    /// handle they give (`<isolate>.<context>.<object>`), here one on its
+    /// document, in `group`.
+    async fn context(&self, group: &str) -> Option<u64> {
+        let handle = match &self.in_process {
+            Some(frame) => frame.document.clone(),
+            None => {
+                let document = json!({"expression": "document", "objectGroup": group});
+                let reply = self.evaluate(document).await.ok()?.result?;
+                reply["result"]["objectId"].as_str()?.to_string()
+            }
+        };
+        handle.split('.').nth(1)?.parse().ok()
+    }
 }
 
 /// What the object group of the closed shadow roots handed to one outline
 /// is named after: each outline has its own, released after it (#275).
 const CLOSED_ROOTS: &str = "browser-control-closed-roots";
 
-/// Most elements a page may have for its closed shadow roots to be looked
-/// for: Chrome describes the whole document to find them. It bounds the
+/// Most elements a document may have for its closed shadow roots to be
+/// looked for: Chrome describes the whole of it to find them. It bounds the
 /// roots too, each with its host: all of them are outlined (a cap of 200
 /// left the rest out, #242; 10 000 take about a second).
-const CLOSED_ROOT_SCAN_MAX: u32 = 20_000;
+const CLOSED_ROOT_SCAN_MAX: usize = 20_000;
 
 /// The elements an author may attach a shadow root to, besides the custom
 /// ones (whose names have a `-`).
@@ -111,39 +134,22 @@ const HOSTS: [&str; 18] = [
     "span",
 ];
 
-/// Handles (in `group`) on nodes of `page`'s document, not its iframes',
-/// that give its closed shadow roots (each its own, by `getRootNode()`):
-/// its script cannot reach them, Chrome can ([`in_closed_roots`]). Empty
-/// when there are none, the page is too large ([`CLOSED_ROOT_SCAN_MAX`]), or
-/// anything fails.
-///
-/// Chrome's snapshot of the document is flat. Its description
-/// (`DOM.describeNode`) nests two levels of JSON per level of the page: from
-/// some 60 on it was deeper than the protocol client parses, which dropped
-/// it, so each outline waited 10 s for it and had no closed root.
-async fn closed_roots(page: &FrameScope, group: &str) -> Vec<String> {
-    let small = format!("document.getElementsByTagName('*').length <= {CLOSED_ROOT_SCAN_MAX}");
-    if page.value(&small).await.ok() != Some(Value::Bool(true)) {
-        return Vec::new();
+/// Handles (in `group`) on `nodes` (backend node ids) for the script of
+/// `scope`, in their order, but those that are gone, and those of a document
+/// of another origin, which Chrome gives it none on. Asked for at once: a page
+/// all in one closed root has thousands.
+async fn handles_on(scope: &FrameScope, nodes: Vec<u64>, group: &str) -> Vec<String> {
+    let mut resolve = json!({"objectGroup": group});
+    if let Some(context) = scope.context(group).await {
+        resolve["executionContextId"] = json!(context);
     }
-    let flat = json!({"computedStyles": []});
-    let Ok(captured) = page.send("DOMSnapshot.captureSnapshot", flat).await else {
-        return Vec::new();
-    };
-    let nodes = in_closed_roots(&captured.result.unwrap_or_default());
-    handles_on(page, nodes, group).await
-}
-
-/// Handles (in `group`) on `nodes` (backend node ids) of `page`, in their
-/// order, but those that are gone. Asked for at once: a page all in one
-/// closed root has thousands.
-async fn handles_on(page: &FrameScope, nodes: Vec<u64>, group: &str) -> Vec<String> {
     let mut asked = tokio::task::JoinSet::new();
     for (at, node) in nodes.into_iter().enumerate() {
-        let page = page.clone();
-        let resolve = json!({"backendNodeId": node, "objectGroup": group});
+        let scope = scope.clone();
+        let mut resolve = resolve.clone();
+        resolve["backendNodeId"] = json!(node);
         asked.spawn(async move {
-            let reply = page.send("DOM.resolveNode", resolve).await.ok()?;
+            let reply = scope.send("DOM.resolveNode", resolve).await.ok()?;
             let handle = reply.result?["object"]["objectId"].as_str()?.to_string();
             Some((at, handle))
         });
@@ -155,25 +161,87 @@ async fn handles_on(page: &FrameScope, nodes: Vec<u64>, group: &str) -> Vec<Stri
     handles.into_values().collect()
 }
 
-/// The backend node ids of nodes in the closed shadow roots of `captured`'s
-/// document (a `DOMSnapshot.captureSnapshot`, its first document), at least
-/// one of each that is not empty, in document order. The snapshot is the
-/// page as shown: a host's children are its shadow root's, each marked with
-/// that root's mode, and the root itself is not listed. So a node marked
-/// closed under one that is not is the root's; under one that is too, it is
-/// of the same root, or of a root of its parent when that may host one
-/// ([`HOSTS`]): one child of each such parent is taken.
-fn in_closed_roots(captured: &Value) -> Vec<u64> {
-    let nodes = &captured["documents"][0]["nodes"];
-    let index = |value: &Value| value.as_u64().and_then(|n| usize::try_from(n).ok());
-    let string = |value: &Value| captured["strings"][index(value)?].as_str();
-    let name = |at: usize| string(&nodes["nodeName"][at]).unwrap_or_default();
-    let list = |value: &Value| value.as_array().cloned().unwrap_or_default();
-    let marks = &nodes["shadowRootType"];
-    let marked = list(&marks["index"]).into_iter().zip(list(&marks["value"]));
-    let closed: std::collections::BTreeSet<usize> = marked
-        .filter(|(_, mode)| string(mode) == Some("closed"))
-        .filter_map(|(at, _)| index(&at))
+/// A document of a `DOMSnapshot.captureSnapshot`: the page's or a frame's,
+/// of its process.
+struct Captured {
+    /// The id of the frame that shows it.
+    frame: String,
+    /// The documents its own frames show, by their place in the snapshot,
+    /// each after the one holding it.
+    holds: Vec<usize>,
+    /// Backend ids of nodes in its closed shadow roots ([`in_closed_roots`]).
+    closed: Vec<u64>,
+}
+
+impl Captured {
+    /// The documents of `snapshot`.
+    fn all(snapshot: &Value) -> Vec<Self> {
+        let strings = &snapshot["strings"];
+        let documents = snapshot["documents"].as_array().into_iter().flatten();
+        let captured = documents.map(|document| Self {
+            frame: string(strings, &document["frameId"])
+                .unwrap_or_default()
+                .to_string(),
+            holds: rare(&document["nodes"]["contentDocumentIndex"])
+                .filter_map(|(_, held)| index(held))
+                .collect(),
+            closed: in_closed_roots(&document["nodes"], strings),
+        });
+        captured.collect()
+    }
+
+    /// The nodes in the closed shadow roots of the document of `frame` (the
+    /// first one's without it) and of those in its frames.
+    fn within(documents: &[Self], frame: Option<&str>) -> Vec<u64> {
+        let of_frame = |document: &Self| frame.is_none_or(|id| document.frame == id);
+        let mut inside: std::collections::HashSet<usize> =
+            documents.iter().position(of_frame).into_iter().collect();
+        let mut nodes = Vec::new();
+        for (at, document) in documents.iter().enumerate() {
+            if inside.contains(&at) {
+                inside.extend(&document.holds);
+                nodes.extend(&document.closed);
+            }
+        }
+        nodes
+    }
+}
+
+/// `value` as an index.
+fn index(value: &Value) -> Option<usize> {
+    value.as_u64().and_then(|n| usize::try_from(n).ok())
+}
+
+/// The string `at` names in `strings`, a snapshot's table of them.
+fn string<'a>(strings: &'a Value, at: &Value) -> Option<&'a str> {
+    strings[index(at)?].as_str()
+}
+
+/// What the snapshot says of some nodes only (`{index, value}`): each node
+/// with its value.
+fn rare(said: &Value) -> impl Iterator<Item = (&Value, &Value)> {
+    let list = |key: &str| said[key].as_array().into_iter().flatten();
+    list("index").zip(list("value"))
+}
+
+/// The backend node ids of nodes in the closed shadow roots of a captured
+/// document (its `nodes`, with the snapshot's `strings`), at least one of
+/// each that is not empty, in document order; none of one with too many
+/// elements ([`CLOSED_ROOT_SCAN_MAX`]). The snapshot is the page as shown: a
+/// host's children are its shadow root's, each marked with that root's mode,
+/// and the root itself is not listed. So a node marked closed under one that
+/// is not is the root's; under one that is too, it is of the same root, or of
+/// a root of its parent when that may host one ([`HOSTS`]): one child of each
+/// such parent is taken.
+fn in_closed_roots(nodes: &Value, strings: &Value) -> Vec<u64> {
+    let kinds = nodes["nodeType"].as_array().into_iter().flatten();
+    if kinds.filter(|kind| **kind == json!(1)).count() > CLOSED_ROOT_SCAN_MAX {
+        return Vec::new();
+    }
+    let name = |at: usize| string(strings, &nodes["nodeName"][at]).unwrap_or_default();
+    let closed: std::collections::BTreeSet<usize> = rare(&nodes["shadowRootType"])
+        .filter(|(_, mode)| string(strings, mode) == Some("closed"))
+        .filter_map(|(at, _)| index(at))
         .collect();
     let may_host = |at: usize| {
         let name = name(at).to_ascii_lowercase();
@@ -206,7 +274,57 @@ fn iframe_gone() -> CallToolError {
 
 /// How Chrome reaches the frames of a tab's page.
 pub(crate) struct ChromeFrames {
-    pub(crate) page: FrameScope,
+    page: FrameScope,
+    /// The documents captured for the outlines, by session: the frames of a
+    /// process share a snapshot, and an outline is made of all of them.
+    captured: tokio::sync::Mutex<std::collections::HashMap<String, Documents>>,
+}
+
+/// The documents of one process.
+type Documents = Arc<Vec<Captured>>;
+
+impl ChromeFrames {
+    /// The frames of the page of `tab`.
+    pub(crate) fn of(tab: Tab) -> Self {
+        Self {
+            page: FrameScope::page(tab),
+            captured: tokio::sync::Mutex::default(),
+        }
+    }
+
+    /// Nodes (their backend ids) that give the closed shadow roots of the
+    /// document of `scope` and of those in its frames (each its own, by
+    /// `getRootNode()`): its script cannot reach them, Chrome can. Empty when
+    /// there are none, the document is too large ([`CLOSED_ROOT_SCAN_MAX`]),
+    /// or anything fails.
+    ///
+    /// Chrome's snapshot of the document is flat. Its description
+    /// (`DOM.describeNode`) nests two levels of JSON per level of the page:
+    /// from some 60 on it was deeper than the protocol client parses, which
+    /// dropped it, so each outline waited 10 s for it and had no closed root.
+    async fn closed_roots(&self, scope: &FrameScope) -> Vec<u64> {
+        let small = format!("document.getElementsByTagName('*').length <= {CLOSED_ROOT_SCAN_MAX}");
+        if scope.value(&small).await.ok() != Some(Value::Bool(true)) {
+            return Vec::new();
+        }
+        let documents = self.documents(scope).await.unwrap_or_default();
+        let frame = scope.in_process.as_ref().map(|frame| frame.id.as_str());
+        Captured::within(&documents, frame)
+    }
+
+    /// The documents of the process of `scope`, captured once.
+    async fn documents(&self, scope: &FrameScope) -> Option<Documents> {
+        let session = scope.session.session_id().to_string();
+        let mut captured = self.captured.lock().await;
+        if let Some(documents) = captured.get(&session) {
+            return Some(documents.clone());
+        }
+        let flat = json!({"computedStyles": []});
+        let snapshot = scope.send("DOMSnapshot.captureSnapshot", flat).await;
+        let documents = Arc::new(Captured::all(&snapshot.ok()?.result?));
+        captured.insert(session, documents.clone());
+        Some(documents)
+    }
 }
 
 impl FrameReader for ChromeFrames {
@@ -220,22 +338,24 @@ impl FrameReader for ChromeFrames {
         frame.unwrap_or(&self.page).value(expression).await
     }
 
-    /// The page's outline walks its closed shadow roots too (#42): Chrome
-    /// finds them, and they are handed to the outline as arguments of the
-    /// call, so the page's own scripts never get them. Frames are outlined
-    /// as they are.
+    /// The outline walks the closed shadow roots too (#42), those of the
+    /// frames it walks included (#422: only the page's own were found):
+    /// Chrome finds them, and they are handed to the outline as arguments of
+    /// the call, so the page's own scripts never get them.
     async fn outline(
         &self,
         frame: Option<&FrameScope>,
         expression: &str,
     ) -> Result<Value, CallToolError> {
-        if frame.is_some() {
-            return self.evaluate(frame, expression).await;
+        let scope = frame.unwrap_or(&self.page);
+        let nodes = self.closed_roots(scope).await;
+        if nodes.is_empty() {
+            return scope.value(expression).await;
         }
         let group = super::object_group::unique(CLOSED_ROOTS);
-        let roots = closed_roots(&self.page, &group).await;
+        let roots = handles_on(scope, nodes, &group).await;
         let outcome = match roots.first() {
-            None => self.page.value(expression).await,
+            None => scope.value(expression).await,
             Some(first) => {
                 let call = json!({
                     "objectId": first,
@@ -245,7 +365,7 @@ impl FrameReader for ChromeFrames {
                     "arguments": roots.iter().map(|id| json!({"objectId": id})).collect::<Vec<_>>(),
                     "returnByValue": true,
                 });
-                match self.page.send("Runtime.callFunctionOn", call).await {
+                match scope.send("Runtime.callFunctionOn", call).await {
                     Ok(reply) => crate::handler::snippet_outcome(reply.result.unwrap_or_default()),
                     Err(error) => Err(failure(error)),
                 }
@@ -254,7 +374,7 @@ impl FrameReader for ChromeFrames {
         // As text across the release: the tool error type is not `Send`.
         let outcome = outcome.map_err(|e| e.to_string());
         let release = json!({"objectGroup": group});
-        let _ = self.page.send("Runtime.releaseObjectGroup", release).await;
+        let _ = scope.send("Runtime.releaseObjectGroup", release).await;
         outcome.map_err(CallToolError::from_message)
     }
 
@@ -298,7 +418,10 @@ impl FrameReader for ChromeFrames {
                 .and_then(|id| id.as_str().map(str::to_string))
                 .ok_or_else(iframe_gone)?;
             let frame = FrameScope {
-                document: Some(document),
+                in_process: Some(InProcess {
+                    id: frame_id.clone(),
+                    document,
+                }),
                 ..scope.clone()
             };
             return Ok((frame, frame_id));
@@ -308,7 +431,7 @@ impl FrameReader for ChromeFrames {
             .map_err(failure)?;
         let frame = FrameScope {
             session: attached.session().clone(),
-            document: None,
+            in_process: None,
             _attached: Some(Arc::new(attached)),
         };
         Ok((frame, frame_id))
@@ -510,9 +633,7 @@ fn in_the_frame(name: &str) -> bool {
 /// the frame tables (`None` for the browser connection, which has no tab).
 pub(crate) fn frames_of(target: &CdpTarget) -> Option<(ChromeFrames, String)> {
     let tab = target.page_tab()?;
-    let frames = ChromeFrames {
-        page: FrameScope::page(tab.clone()),
-    };
+    let frames = ChromeFrames::of(tab.clone());
     Some((frames, tab.target_id().to_string()))
 }
 
@@ -527,9 +648,7 @@ pub(crate) async fn enter_frame(
             "Frames are reached through a tab: open one first.",
         ));
     };
-    let frames = ChromeFrames {
-        page: FrameScope::page(tab.clone()),
-    };
+    let frames = ChromeFrames::of(tab.clone());
     let tab_frames = crate::handler::frames::TabFrames {
         reader: &frames,
         tables,
@@ -544,6 +663,7 @@ pub(crate) async fn enter_frame(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::handler::frames::FrameReader;
 
     /// ISSUE-64 (Chrome): the snippets read through the frames (outline,
     /// search, frame marks) are synchronous and are not awaited: Chrome
@@ -551,7 +671,6 @@ mod tests {
     /// awaited evaluation waited for the 10 s timeout.
     #[tokio::test]
     async fn frame_snippets_are_not_awaited() {
-        use crate::handler::frames::FrameReader;
         // Given a page whose snippet answers
         let mock = crate::handler::cdp_domains::tests::spawn_recording_mock().await;
         mock.respond_with(
@@ -563,9 +682,7 @@ mod tests {
             cdp_browser_lite::BrowserClient::connect(&address, std::time::Duration::from_secs(2))
                 .await
                 .unwrap();
-        let reader = ChromeFrames {
-            page: FrameScope::page(browser.attach("T-tab-1").await.unwrap()),
-        };
+        let reader = ChromeFrames::of(browser.attach("T-tab-1").await.unwrap());
         // When a snippet is read in the page
         let value = reader.evaluate(None, "SNIPPET").await.unwrap();
         // Then it was evaluated by value, without awaiting a promise
@@ -579,78 +696,108 @@ mod tests {
         assert_ne!(snippet.params["awaitPromise"], true);
     }
 
-    /// A `DOMSnapshot.captureSnapshot` reply whose document has the nodes
-    /// `nodes`, each (its parent's index, its name, the mode of the shadow
-    /// root it is in or ""), with backend ids from 100 on; its second
-    /// document, an iframe's, has a closed root of its own.
-    fn captured(nodes: &[(i64, &str, &str)]) -> Value {
+    /// A node of a captured document: its parent's place, its name, and the
+    /// mode of the shadow root it is in (or "").
+    type Node = (i64, &'static str, &'static str);
+
+    /// A captured document: its frame's id, the documents its frames show
+    /// (the nodes from the second on hold them) and its nodes.
+    type Document<'a> = (&'a str, &'a [usize], &'a [Node]);
+
+    /// A `DOMSnapshot.captureSnapshot` reply of `documents`, whose nodes have
+    /// the backend ids from 100, 200... on.
+    fn captured(documents: &[Document<'_>]) -> Value {
         let mut strings: Vec<String> = vec!["closed".into(), "open".into()];
-        let (mut parents, mut names, mut marked, mut modes) = (vec![], vec![], vec![], vec![]);
-        for (at, (parent, name, mode)) in nodes.iter().enumerate() {
-            parents.push(*parent);
-            names.push(strings.len());
-            strings.push((*name).to_string());
-            if !mode.is_empty() {
-                marked.push(at);
-                modes.push(usize::from(*mode == "open"));
+        let mut said = Vec::new();
+        for (number, (frame, holds, nodes)) in documents.iter().enumerate() {
+            let (mut parents, mut names, mut marked, mut modes) = (vec![], vec![], vec![], vec![]);
+            for (at, (parent, name, mode)) in nodes.iter().enumerate() {
+                parents.push(*parent);
+                names.push(strings.len());
+                strings.push((*name).to_string());
+                if !mode.is_empty() {
+                    marked.push(at);
+                    modes.push(usize::from(*mode == "open"));
+                }
             }
+            let first = 100 * (number + 1);
+            let ids: Vec<usize> = (first..first + nodes.len()).collect();
+            let owners: Vec<usize> = (1..=holds.len()).collect();
+            said.push(json!({"frameId": strings.len(), "nodes": {
+                "parentIndex": parents, "nodeName": names, "backendNodeId": ids,
+                "contentDocumentIndex": {"index": owners, "value": holds},
+                "shadowRootType": {"index": marked, "value": modes}}}));
+            strings.push((*frame).to_string());
         }
-        let ids: Vec<usize> = (100..100 + nodes.len()).collect();
-        let page = json!({"parentIndex": parents, "nodeName": names, "backendNodeId": ids,
-            "shadowRootType": {"index": marked, "value": modes}});
-        let framed = json!({"parentIndex": [-1, 0], "nodeName": [0, 0], "backendNodeId": [900, 901],
-            "shadowRootType": {"index": [1], "value": [0]}});
-        json!({"documents": [{"nodes": page}, {"nodes": framed}], "strings": strings})
+        json!({"documents": said, "strings": strings})
     }
 
-    /// The outline of a page Chrome captures as `page`, and what the mock
-    /// got: every node resolves to a handle named after its id.
-    async fn outlined(
+    /// The reader of a page Chrome captures as `page`, and its mock: a node
+    /// resolves, in the context 7 of the page or the 8 of an in-process
+    /// frame, to a handle named after its id and that context; one of the
+    /// `foreign` nodes to `null`.
+    async fn reading(
         page: Value,
+        foreign: &'static [u64],
     ) -> (
-        Value,
+        ChromeFrames,
         &'static cdp_browser_lite::test_support::mock_devtools::MockDevTools,
     ) {
-        use crate::handler::frames::FrameReader;
         let mock = crate::handler::cdp_domains::tests::spawn_recording_mock().await;
-        let small = json!({"type": "boolean", "value": true});
-        mock.respond_with(
-            "Runtime.evaluate",
-            move |_| json!({"result": {"result": small.clone()}}),
-        );
+        mock.respond_with("Runtime.evaluate", |params| {
+            let object = match params["expression"] == "document" {
+                true => json!({"type": "object", "objectId": "1.7.1"}),
+                false => json!({"type": "boolean", "value": true}),
+            };
+            json!({"result": {"result": object}})
+        });
         mock.respond_with("DOMSnapshot.captureSnapshot", move |_| page.clone());
-        mock.respond_with(
-            "DOM.resolveNode",
-            |params| json!({"object": {"objectId": format!("N{}", params["backendNodeId"])}}),
-        );
-        let outline = json!({"type": "object", "value": {"status": "ok", "text": "- x"}});
-        mock.respond_with(
-            "Runtime.callFunctionOn",
-            move |_| json!({"result": {"result": outline.clone()}}),
-        );
+        mock.respond_with("DOM.resolveNode", |params| {
+            let node = params["backendNodeId"].as_u64().unwrap();
+            if foreign.contains(&node) {
+                return json!({"object": {"type": "object", "subtype": "null", "value": null}});
+            }
+            json!({"object": {"objectId": format!("N{node} in {}", params["executionContextId"])}})
+        });
+        mock.respond_with("Runtime.callFunctionOn", |params| {
+            let small = params["functionDeclaration"]
+                .to_string()
+                .contains("length <=");
+            let outline = json!({"type": "object", "value": {"status": "ok", "text": "- x"}});
+            let small = small.then(|| json!({"type": "boolean", "value": true}));
+            json!({"result": {"result": small.unwrap_or(outline)}})
+        });
         let address = format!("127.0.0.1:{}", mock.http_port);
         let browser =
             cdp_browser_lite::BrowserClient::connect(&address, std::time::Duration::from_secs(2))
                 .await
                 .unwrap();
-        let reader = ChromeFrames {
-            page: FrameScope::page(browser.attach("T-tab-1").await.unwrap()),
-        };
-        let value = reader.outline(None, "OUTLINE_EXPRESSION").await.unwrap();
-        (value, mock)
+        let reader = ChromeFrames::of(browser.attach("T-tab-1").await.unwrap());
+        (reader, mock)
+    }
+
+    /// The call that ran the last outline, with the closed roots handed to it.
+    fn handed(
+        mock: &cdp_browser_lite::test_support::mock_devtools::MockDevTools,
+    ) -> (Value, Vec<String>) {
+        let call = mock.commands_named("Runtime.callFunctionOn");
+        let call = call.last().unwrap().params.clone();
+        let arguments = call["arguments"].as_array().unwrap().iter();
+        let handles = arguments.map(|a| a["objectId"].as_str().unwrap().to_string());
+        let handles = handles.collect();
+        (call, handles)
     }
 
     /// ISSUE-42: the page's outline gets the closed shadow roots Chrome
-    /// captures (the page's own: not an iframe's), by a node of each handed
-    /// to it as arguments, never left in the page; the handles are
-    /// released. The document is captured flat: described, it nested deeper
-    /// than the client parses on a page 60 levels deep, and each outline
-    /// waited 10 s.
+    /// captures, by a node of each handed to it as arguments, never left in
+    /// the page; the handles are released. The document is captured flat:
+    /// described, it nested deeper than the client parses on a page 60
+    /// levels deep, and each outline waited 10 s.
     #[tokio::test]
     async fn closed_shadow_roots_reach_the_outline() {
         // Given a page with a closed root under x-w, holding a paragraph
         // and a host of a closed root, and an open root with another
-        let page = captured(&[
+        let nodes = [
             (-1, "#document", ""),
             (0, "BODY", ""),
             (1, "X-W", ""),
@@ -662,16 +809,16 @@ mod tests {
             (7, "#text", "closed"),
             (1, "X-O", ""),
             (9, "I", "open"),
-        ]);
+        ];
+        let (reader, mock) = reading(captured(&[("PAGE", &[], &nodes)]), &[]).await;
         // When it is outlined
-        let (value, mock) = outlined(page).await;
+        let value = reader.outline(None, "OUTLINE_EXPRESSION").await.unwrap();
         // Then the outline ran with a node of each closed root: the first
         // of x-w's, and of what may be a host in it
         assert_eq!(value["status"], "ok");
-        let call = &mock.commands_named("Runtime.callFunctionOn")[0].params;
-        assert_eq!(call["objectId"], "N104");
-        let handed = json!([{"objectId": "N104"}, {"objectId": "N108"}]);
-        assert_eq!(call["arguments"], handed);
+        let (call, roots) = handed(mock);
+        assert_eq!(roots, ["N104 in 7", "N108 in 7"]);
+        assert_eq!(call["objectId"], "N104 in 7");
         // ISSUE-64: not awaited, so a page paused in the debugger answers
         assert!(call.get("awaitPromise").is_none(), "{call}");
         let declaration = call["functionDeclaration"].as_str().unwrap();
@@ -687,23 +834,81 @@ mod tests {
         assert!(mock.commands_named("DOM.describeNode").is_empty());
     }
 
+    /// #422: the closed shadow roots of the page's iframes reach its outline
+    /// too, resolved in its own context (a handle of another one is refused
+    /// as an argument), and those of a frame of another origin in the page's
+    /// process the outline of that frame, not the page's. The process is
+    /// captured once.
+    #[tokio::test]
+    async fn closed_shadow_roots_of_frames_reach_the_outline_that_walks_them() {
+        // Given a page holding an iframe and a frame of another origin,
+        // which holds one of its own, each with a closed root
+        let nodes = [(-1, "#document", ""), (0, "DIV", ""), (1, "B", "closed")];
+        let documents: [Document<'_>; 4] = [
+            ("PAGE", &[1, 2], &nodes),
+            ("SAME", &[], &nodes),
+            ("OTHER", &[3], &nodes),
+            ("INNER", &[], &nodes),
+        ];
+        let (reader, mock) = reading(captured(&documents), &[302, 402]).await;
+        // When the page is outlined, then the frame of another origin
+        reader.outline(None, "PAGE_OUTLINE").await.unwrap();
+        let (page, in_page) = handed(mock);
+        let other = FrameScope {
+            in_process: Some(InProcess {
+                id: "OTHER".into(),
+                document: "1.8.3".into(),
+            }),
+            ..reader.page.clone()
+        };
+        mock.respond_with("DOM.resolveNode", |params| {
+            json!({"object": {"objectId": format!("N{} in {}", params["backendNodeId"], params["executionContextId"])}})
+        });
+        reader.outline(Some(&other), "FRAME_OUTLINE").await.unwrap();
+        let (frame, in_frame) = handed(mock);
+        // Then each got the roots of the documents it walks
+        assert!(
+            page["functionDeclaration"]
+                .to_string()
+                .contains("PAGE_OUTLINE")
+        );
+        assert_eq!(in_page, ["N102 in 7", "N202 in 7"]);
+        assert!(
+            frame["functionDeclaration"]
+                .to_string()
+                .contains("FRAME_OUTLINE")
+        );
+        assert_eq!(in_frame, ["N302 in 8", "N402 in 8"]);
+        // And Chrome captured them once
+        assert_eq!(mock.commands_named("DOMSnapshot.captureSnapshot").len(), 1);
+    }
+
     /// #242: every closed shadow root of a page within the element scan
     /// (20 000 elements) reaches the outline: a cap of 200 left out the
-    /// elements of the 201st and later, saying nothing.
+    /// elements of the 201st and later, saying nothing. A document over it,
+    /// an iframe's too, gives none (#422).
     #[tokio::test]
     async fn every_closed_shadow_root_reaches_the_outline() {
         // Given a page with 250 closed roots
-        let mut nodes = vec![(-1, "#document", "")];
+        let mut nodes: Vec<Node> = vec![(-1, "#document", "")];
         for host in 0..250 {
             nodes.extend([(0, "SPAN", ""), (host * 2 + 1, "B", "closed")]);
         }
+        let page = captured(&[("PAGE", &[], &nodes)]);
         // When the page is outlined
-        let (_, mock) = outlined(captured(&nodes)).await;
+        let (reader, mock) = reading(page.clone(), &[]).await;
+        reader.outline(None, "OUTLINE").await.unwrap();
         // Then all 250 are handed to it
-        let call = &mock.commands_named("Runtime.callFunctionOn")[0].params;
-        let handed = call["arguments"].as_array().unwrap();
-        assert_eq!(handed.len(), 250);
-        assert_eq!(handed[249], json!({"objectId": "N600"}));
+        let (_, roots) = handed(mock);
+        assert_eq!(roots.len(), 250);
+        assert_eq!(roots[249], "N600 in 7");
+        // And none of a document with too many elements
+        let strings = &page["strings"];
+        let mut large = page["documents"][0]["nodes"].clone();
+        large["nodeType"] = json!(vec![1; CLOSED_ROOT_SCAN_MAX]);
+        assert_eq!(in_closed_roots(&large, strings).len(), 250);
+        large["nodeType"] = json!(vec![1; CLOSED_ROOT_SCAN_MAX + 1]);
+        assert!(in_closed_roots(&large, strings).is_empty());
     }
 
     /// A Chrome page whose iframe `e2` (at (100, 200)) shows the in-process

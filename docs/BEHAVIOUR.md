@@ -109,7 +109,8 @@ server only when a sentence of the README is broken too (see the README's
 
 ## snapshot
 
-- outline of the page: role, name, states, value and a ref (`e12`) per element, through open shadow roots and same-origin iframes, and on Chrome closed shadow roots too (pages up to 20 000 elements; their elements are reached by ref, not by `>>>`)
+- outline of the page: role, name, states, value and a ref (`e12`) per element, through open shadow roots and same-origin iframes, and on Chrome closed shadow roots too, in the page, in an iframe and in a frame of another origin (documents up to 20 000 elements; their elements are reached by ref, not by `>>>`)
+- until 1.20.2 only the page's own closed shadow roots were found, and what one held in a frame was left out without a word (#422). A node of each is handed to the outline that walks its document, as an argument resolved in that outline's own context: Chrome refuses a handle of another one, and gives none on a document of another origin, whose own outline gets it. The documents of a process are captured once for the page and its frames. Measured on Chrome 158, a page with 20 frames of another site is outlined in 76 ms instead of 57, and one with 20 of another port, in its own process, in the same time as before
 - Chrome's closed shadow roots are found in `DOMSnapshot.captureSnapshot`, which is flat, whatever the depth of the page. `DOM.describeNode`, used before, nests two levels of JSON per level of the page: from some 60 levels on its reply was deeper than the 128 the protocol client parsed then, so it was dropped, each outline took 10 s and had no closed root, and at 200 Chrome itself refused it (measured on Chrome 158: 80 levels, 10 004 ms before and under 10 ms now; `tree_matrix.py` has a page 100 levels deep and closed roots 100 and 300 deep). The agent's own `send_cdp_command` gets a tree nested up to 320 levels of JSON (before `cdp-lite` 0.3.5 `DOM.getDocument` with `depth: -1` took 10 s and failed on a page 80 levels deep), and Chrome 158 refuses one over some 300 (`CBOR: stack limit exceeded`), a page some 150 levels deep: ask for `DOMSnapshot.captureSnapshot` there. An event that deep crashes the tab, in Chrome itself (`DOM.requestChildNodes` with `depth: -1`), and the reply says so (#416)
 - frames of another origin are read too (at most 20, 5 deep), their iframe marked `[frame=f2]` and their refs prefixed (`f2e5`), and `selector: "f2"` outlines one
 - tables without headers (`th`, `thead`, `caption`) are layout and leave only their content, and a cell is named by its text only when it holds nothing else
@@ -599,7 +600,9 @@ a click by selector and by ref, `get_css_styles`, `audit_page`,
 two more for a frame of another origin holding one, and one more for an
 `<object>` and for an `<embed>` document), and Chrome's outline must list
 them, within 3 s, in a closed shadow root (alone, in another, in an open one,
-100 and 300 levels deep; 1.20.0 failed 6 of these 15); the cells of
+100 and 300 levels deep; 1.20.0 failed 6 of these 15; in an iframe, a nested
+one, one that a closed root holds, a frame of another site and of another port,
+and an iframe in each: 1.20.2 failed these 21, #422); the cells of
 `audit_page` in an iframe are skipped, as it states it does not
 audit them, and on Chrome those of an `<embed>` in a shadow root.
 1.6.0 failed three on each browser (`wait_for` on a text node
