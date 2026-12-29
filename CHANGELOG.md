@@ -36,6 +36,16 @@ from a copy of its code: entries describe the differences from that release.
 - `navigate` with `history` on Chrome no longer fails with "Not attached to an
   active page" when the page goes on to another at that moment, and `reload` no
   longer takes 0.5 s more then.
+- `navigate`, `reload` and `open_tab` on Firefox wait for a page that gives itself
+  another URL as it loads (`history.pushState`, `location.hash`, as the router of
+  many applications does): they answered 0.3 s after that change, however long the
+  page took to load.
+- `navigate` with `history` on Firefox waits for a page whose server takes more than
+  1 s to answer, or that adds a history entry as it loads: it failed with "History
+  was not updated for index" with the tab on its way there, and with `--local`
+  nothing checked where it ended.
+- `navigate` with `history` on Firefox fails at once, naming the dialog, when the
+  page opens one as it loads: it took 30 s.
 - `navigate` on Firefox no longer fails as a download of the URL when it is the
   page that starts one from its `load` handler. It gives the status of a URL that
   only changes the `#fragment`, and of a page kept in the back-forward cache: it

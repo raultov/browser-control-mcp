@@ -19,7 +19,9 @@ about:blank, and handle_dialog ended it there without a check (#360). Here
 each way that can end remote is held by the dialog, on a page that loads
 at once, late, or that opens dialogs or pauses as it loads: the accept must
 fail naming `--local` and the address, the tab end on about:blank and stay
-there; one that ends local must succeed. (The remote pages are the
+there; one that ends local must succeed. So must a history move no dialog
+holds, to a page whose server redirects late (Firefox gave up on it after 1 s,
+and the tab went there unchecked). (The remote pages are the
 browser's own answers, `mock_route`: nothing leaves the machine.)
 
 Usage (from the repository root):
@@ -91,6 +93,7 @@ REMOTE_URLS = {name: "%s/%s" % (REMOTE, name) for name in REMOTE_PAGES}
 # Each way to leave under --local: the calls before the page is armed, the
 # page left, the call that leaves it, and whether it ends remote. The local
 # server redirects /hop/<page>, and /once/<page> from its second request on.
+# The ways of UNHELD leave a page that is not armed.
 LOCAL_CELLS = {
     "navigate-redirected": ([], "/leaving.html", ("navigate", {"url": "{base}/hop/{page}"}), True),
     "navigate-redirected-late": ([], "/leaving.html", ("navigate", {"url": "{base}/slow-hop/{page}"}), True),
@@ -100,9 +103,14 @@ LOCAL_CELLS = {
     "page-link-redirected": ([], "/leaving.html?{base}/hop/{page}", ("click_element", {"selector": "#go"}), True),
     "navigate-local": ([], "/leaving.html", ("navigate", {"url": "{base}/second.html"}), False),
     "navigate-local-late": ([], "/leaving.html", ("navigate", {"url": "{base}/slow.html"}), False),
+    "history-back-redirected-late": ([("navigate", {"url": "{base}/slow-once/{page}"})], "/leaving.html",
+                                     ("navigate", {"history": "back"}), True),
 }
+UNHELD = {"history-back-redirected-late"}
 # Longer than handle_dialog waits without --local.
 SLOW_S = 6
+# With `no-store`, keeps a page out of the caches: a move back asks for it again.
+SOCKET = "<script>window.socket = new WebSocket('ws://' + location.host + '/none')</script>"
 
 
 def serve():
@@ -118,20 +126,23 @@ def serve():
         def do_GET(self):
             path = self.path.split("?")[0]
             _, way, page = (path.split("/") + ["", ""])[:3]
-            if way.startswith("slow"):
-                time.sleep(SLOW_S)
             asked = seen.setdefault(path, 0)
             seen[path] += 1
-            if way in ("hop", "slow-hop") or way == "once" and asked:
+            once = way in ("once", "slow-once")
+            if way.startswith("slow") and (asked or not once):
+                time.sleep(SLOW_S)
+            if way in ("hop", "slow-hop") or once and asked:
                 self.send_response(302)
                 self.send_header("Location", REMOTE_URLS.get(page, REMOTE))
                 self.send_header("Content-Length", "0")
                 self.end_headers()
                 return
-            body = LEAVING if way == "once" else PAGES.get(path.replace("/slow.html", "/second.html"))
+            body = LEAVING + SOCKET if once else PAGES.get(path.replace("/slow.html", "/second.html"))
             data = (body or "").encode()
             self.send_response(200 if body else 404)
             self.send_header("Content-Type", "text/html; charset=utf-8")
+            if once:
+                self.send_header("Cache-Control", "no-store")
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             self.wfile.write(data)
@@ -203,11 +214,13 @@ def run_local(server, base, cell, page):
                 pass
             server.call("resume", {"tab_id": tab})
         server.call("navigate", {"tab_id": tab, "url": base + filled(start)})
-        call(server, "click_element", {"selector": "#arm"}, tab)
-        left = server.call(tool, dict(filled(args), tab_id=tab), timeout=60)
-        if "beforeunload" not in left.text:
-            raise RuntimeError("%s did not stop at the dialog: %s" % (tool, left.short(160)))
-        accepted = server.call("handle_dialog", {"tab_id": tab, "accept": True}, timeout=60)
+        if cell not in UNHELD:
+            call(server, "click_element", {"selector": "#arm"}, tab)
+        accepted = server.call(tool, dict(filled(args), tab_id=tab), timeout=60)
+        if cell not in UNHELD:
+            if "beforeunload" not in accepted.text:
+                raise RuntimeError("%s did not stop at the dialog: %s" % (tool, accepted.short(160)))
+            accepted = server.call("handle_dialog", {"tab_id": tab, "accept": True}, timeout=60)
         time.sleep(0.5)
         listed = body_of(server.call("list_tabs", {}))["tabs"]
         where = next(t["url"] for t in listed if t["tab_id"] == tab)
@@ -217,7 +230,7 @@ def run_local(server, base, cell, page):
                   and "sent back to about:blank" in accepted.text and where == "about:blank" and "about:blank" in href)
         else:
             ok = not accepted.is_error and where in accepted.text and where.startswith(base)
-        return "" if ok else "handle_dialog: %s; at %s; location %s" % (accepted.short(900)[-330:], where, href)
+        return "" if ok else "%s; at %s; location %s" % (accepted.short(900)[-330:], where, href)
     finally:
         server.call("close_tab", {"tab_id": tab})
 

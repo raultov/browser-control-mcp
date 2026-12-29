@@ -696,7 +696,11 @@ pub(crate) fn html5_drag(path: &[(f64, f64)], pause_ms: u128) -> String {
 /// the back-forward cache fires no `load` (it is already complete). The
 /// server asks again until it has (`page_wait::holds_before`): a listener
 /// for `load` never ran on a page whose scripts are off ([`SCRIPTS_OFF`]).
-pub(crate) const LOADED: &str = of_document!("native(document, 'readyState') === 'complete'");
+/// Firefox's page for a load that failed (`about:neterror`) stays
+/// `interactive`: it has nothing more to load.
+pub(crate) const LOADED: &str = of_document!(
+    "native(document, 'readyState') === 'complete' || /^about:\\w+error\\?/.test(native(document, 'documentURI'))"
+);
 
 /// `[URL, status]` of the document: the HTTP status of its own request,
 /// from its navigation timing entry (`responseStatus`), or `null`. A history

@@ -52,7 +52,10 @@ server only when a sentence of the README is broken too (see the README's
 - Chrome asks for a login only a session that pauses the request, so `Fetch` is on for the whole of such a browser, on a connection of its own, and each request goes on at once: 300 requests one after another took about 0.45 ms more each, 400 images at once the same (Chrome 158). Chrome asks one session alone: the server's stands aside while `enable_proxy_auth` answers, and while the agent's own `Fetch.enable` with `handleAuthRequests` (`send_cdp_command`) is on. While the first runs (until 30 s pass without a request it pauses), a page's own request that gets a 401 is held as before
 - a page that pauses at a breakpoint or opens a dialog while loading fails at once naming it (see `resume`, `handle_dialog`)
 - a page may go on to another by script, and the reply is of one of the two: its URL, its status and its ids (#425: `reload` and a `history` move too gave one's URL with the other's status). When it goes on before its `load` (an inline script, a timer, a form it submits), `navigate` and `reload` on Chrome wait for the other to load and name it; Firefox 162 answers as soon as the first goes on, and names the first, as does a `history` move on Chrome. When it goes on from its `load` or `pageshow` handler, or by a `<meta http-equiv="refresh">`, it has loaded, and is the one named on both: the tab may show the other by the next call. `wait_for` something of the last page to be on it. Firefox asks for the page a `load` handler goes to under the navigation of the first, so a navigation id does not tell a document: the server takes the request for the URL each document commits at. Chrome 158 refuses a `history` move and a `reload` for some milliseconds as the other page commits ("Not attached to an active page"): they are sent again every 10 ms, for at most 1 s
-- one that stops loading without its `load` (`window.stop()`, or a script that goes to a download, a 204 or a `mailto:`) is answered as it stops: on Chrome that took 30 s. `navigation_matrix.py` `onward/`: 42 cells for both, Chrome 158 and Firefox 162
+- one that stops loading without its `load` (`window.stop()`, or a script that goes to a download, a 204 or a `mailto:`) is answered as it stops: on Chrome that took 30 s. `navigation_matrix.py` `onward/`: 72 cells for both, Chrome 158 and Firefox 162
+- one that gives itself another URL as it loads (`history.pushState`, `replaceState`, a fragment) is answered once it has loaded. Firefox 162 answers its own `browsingContext.navigate` at that change (after 17 ms, of a page that loads in 620 ms): the server asks the page then, until it has loaded
+- Firefox 162 looks 1 s for the tab to be at the entry of a `history` move, and then answers that the history was not updated, though the tab goes on to it: its server had not answered yet, or the page has added an entry by then (`pushState`: such a move takes 1 s). When the tab asked for a document since the call, the server waits for it, for as long as `navigate` waits for a page: to be shown, to fail, or to be saved as a download. An entry that is now a download, or answers a 204, is answered after 30 s on Chrome 158, with the note that it did not load
+- a call sent right after such a page's reply, onto a page that does not load, fails at once too (`navigation_matrix.py` `hurry/`): Firefox's page for a load that failed (`about:neterror`) never fires `load` nor leaves `readyState` `interactive`, so no reply waits for it. After a `reload` that failed, though, a `history` move between two entries of one document (`pushState`) stays on that page in Firefox 162, at the entry's URL, and is answered after 30 s with the note that it did not load
 - a move within the page (a URL that changes only the `#fragment`) and one back to a page kept in the back-forward cache load nothing: the status is the one the page itself tells (`performance`'s navigation entry) on Firefox, where both gave none after 0.5 s
 - `init_script` (also `reload`'s) runs once in each new document of the tab before the document's own scripts (Chrome `Page.addScriptToEvaluateOnNewDocument`, Firefox `script.addPreloadScript`): after a reload, a redirect, a link, a move to another site, and on a page whose CSP or Trusted Types would refuse it. What it declares at its top level is there for the page and for `evaluate_js`. It stays until another takes its place, `""` removes it or the tab closes (a crash of the page does not remove it), and each `navigate` and `reload` notes it meanwhile. A load that fails (a refused connection) has set it all the same: the next one runs it. A page restored from the back-forward cache is no new document: it keeps what it had
 - it runs in the tab's frames too: of the page's origin, of another one, nested, sandboxed with `allow-scripts`, `srcdoc`, `blob:`, `data:`, an `<object>` (on Chrome in the first 50 frames of another origin, as mocked routes). A page the tab opens (a popup) is a tab of its own, without it. Firefox 162 keeps for a frame of the page's origin the window of the blank page it starts with, and runs the script there: the frame's scripts find what it declared, but its `location` was still `about:blank` as it ran. A frame whose URL at another origin redirects back to the page's own gets none on Firefox
@@ -737,7 +740,10 @@ error page of a navigation that
 failed, a page holding an `<object>`) must answer the
 status the server gave it, with the note from 400 up, a page that goes on
 to another by script, or stops loading, must give the status of the page
-the reply names, within 5 s (42 cells, #425), a move or a reload
+the reply names, within 5 s, one that gives itself another URL as it loads,
+or whose server takes 1.5 s, only once it has loaded, one that opens a dialog
+fail naming it (72 cells, #425), and a call right after the first's reply, onto
+a page that does not load, fail at once, a move or a reload
 onto a navigation that fails again must fail as it, and each way of
 reaching a page that asks for HTTP authentication (a URL, a reload, a
 move back or forward, `open_tab`, `lighthouse_report`) must fail naming it,
@@ -936,10 +942,10 @@ still on the page being left, though Chrome's history already gives the
 entry it goes to (a move back to a remote entry was refused by that,
 leaving the dialog open), and Firefox shows about:blank for a moment as a
 move to another site changes the tab's process: about:blank counts as the
-page reached once it lasts 2 s. `leave_matrix.py`: 23 cells with `--local`
+page reached once it lasts 2 s. `leave_matrix.py`: 24 cells with `--local`
 on Chrome 158 and Firefox 162 (five ways to end remote, on a page that
 opens dialogs at once, late or in a burst, or pauses; a server that takes
-6 s; and two that end local).
+6 s, also for a `history` move no dialog holds; and two that end local).
 
 A page that crashed (Chrome) answers nothing until `reload` or `navigate`
 loads the tab again, and Chrome keeps the commands it is sent for the next

@@ -1967,39 +1967,51 @@ mod tests {
         ts::stop(&handler).await;
     }
 
-    /// What `tool` (`navigate` with `args`, or `reload`) answers on a Firefox
-    /// that loads by `command` a page at `/first` answered `status`, whose
-    /// `load` handler asks for another, answered `next`, under the page's
-    /// own navigation.
-    async fn page_that_goes_on(
-        (tool, command, args): (&str, &str, &Value),
-        (status, next): (i64, i64),
-    ) -> Value {
-        let first = "http://127.0.0.1:8/first";
-        let mock = MockFirefox::start(false).await.unwrap();
-        mock.bidi()
-            .respond_with(command, move |_| json!({"navigation": "n1", "url": first}));
+    /// The page [`loading`] loads.
+    const LOADED_PAGE: &str = "http://127.0.0.1:8/first";
+
+    /// Each way to load a page: the tool, the command it sends and its
+    /// arguments.
+    fn ways_to_load() -> [(&'static str, &'static str, Value); 3] {
+        let (url, back) = (json!({"url": LOADED_PAGE}), json!({"history": "back"}));
+        [
+            ("navigate", "browsingContext.navigate", url),
+            ("navigate", "browsingContext.traverseHistory", back),
+            ("reload", "browsingContext.reload", json!({})),
+        ]
+    }
+
+    /// What one of [`ways_to_load`] answers for [`LOADED_PAGE`] on `mock`,
+    /// which tells `told` as it answers the command.
+    async fn loading(
+        mock: &MockFirefox,
+        by: (&str, &'static str, Value),
+        told: Vec<(&str, Value)>,
+    ) -> ToolResult {
+        let answer = || json!({"navigation": "n1", "url": LOADED_PAGE});
+        mock.bidi().respond_with(by.1, move |_| answer());
+        told_loading(mock, by, told).await
+    }
+
+    /// [`loading`], the command answered as `mock` does.
+    async fn told_loading(
+        mock: &MockFirefox,
+        (tool, command, args): (&str, &'static str, Value),
+        told: Vec<(&str, Value)>,
+    ) -> ToolResult {
         mock.bidi().respond_with(
             "browsingContext.getTree",
-            move |_| json!({"contexts": [{"context": "ctx-0", "url": first, "children": null}]}),
+            |_| json!({"contexts": [{"context": "ctx-0", "url": LOADED_PAGE, "children": null}]}),
         );
-        page_with_point(&mock, json!(true));
-        let handler = ts::started(&mock).await;
-        let mut told = ts::document_of("n1", ("r1", first), status);
-        told.extend(ts::document_of(
-            "n1",
-            ("r2", "http://127.0.0.1:8/second"),
-            next,
-        ));
-        told.pop();
-        let told = ts::tell_during(&mock, command, told);
-        let call = call(tool, args.clone());
+        let handler = ts::started(mock).await;
+        let told = ts::tell_during(mock, command, told);
+        let call = call(tool, args);
         let (reply, ()) = match tool {
             "reload" => tokio::join!(reload(call, &handler), told),
             _ => tokio::join!(navigate(call, &handler), told),
         };
         ts::stop(&handler).await;
-        ts::json_of(&reply.unwrap())
+        reply
     }
 
     /// #425 (Firefox): a page whose `load` handler goes on to another is
@@ -2008,23 +2020,154 @@ mod tests {
     /// of the first and the status of the second.
     #[tokio::test]
     async fn a_page_that_goes_on_to_another_keeps_its_own_status() {
-        let (url, back) = (
-            json!({"url": "http://127.0.0.1:8/first"}),
-            json!({"history": "back"}),
-        );
-        for by in [
-            ("navigate", "browsingContext.navigate", &url),
-            ("navigate", "browsingContext.traverseHistory", &back),
-            ("reload", "browsingContext.reload", &json!({})),
-        ] {
+        for by in ways_to_load() {
             for (status, next) in [(200, 404), (404, 200)] {
-                // Given a page that goes on to another, When it is loaded
-                let body = page_that_goes_on(by, (status, next)).await;
+                // Given a page that goes on to another
+                let mock = MockFirefox::start(false).await.unwrap();
+                page_with_point(&mock, json!(true));
+                let mut told = ts::document_of("n1", ("r1", LOADED_PAGE), status);
+                let other = ("r2", "http://127.0.0.1:8/second");
+                told.extend(ts::document_of("n1", other, next));
+                told.pop();
+                // When it is loaded
+                let body = ts::json_of(&loading(&mock, by.clone(), told).await.unwrap());
                 // Then the status is the one of the page the reply names
                 assert_eq!(body["url"], "http://127.0.0.1:8/first", "{by:?}: {body}");
                 assert_eq!(body["status"], status, "{by:?}: {body}");
                 assert_eq!(body.get("notes").is_some(), status >= 400, "{body}");
             }
+        }
+    }
+
+    /// The events of [`LOADED_PAGE`], shown with a 200, then of what `more`
+    /// tells of the tab.
+    fn shown_then(more: &[(&'static str, Value)]) -> Vec<(&'static str, Value)> {
+        let mut told = ts::document_of("n1", ("r1", LOADED_PAGE), 200);
+        told.extend_from_slice(more);
+        told
+    }
+
+    /// What the tab tells of a page that gives itself the URL `/moved`.
+    fn moves_itself() -> (&'static str, Value) {
+        let moved = json!({"context": "ctx-0", "url": "http://127.0.0.1:8/moved", "timestamp": 1});
+        ("browsingContext.historyUpdated", moved)
+    }
+
+    /// #425 (Firefox): a page that gives itself another URL as it loads
+    /// (`pushState`) is answered once it has loaded: Firefox answers its
+    /// navigation at that change, before the page has its images. One that
+    /// does not is answered as Firefox does, and asked nothing.
+    #[tokio::test]
+    async fn a_page_that_moves_as_it_loads_is_waited_for() {
+        let [url, back, reload] = ways_to_load();
+        for (by, more, asked) in [
+            (&url, vec![moves_itself()], 3),
+            (&reload, vec![moves_itself()], 3),
+            (&back, vec![moves_itself()], 3),
+            (&url, vec![], 0),
+            (&reload, vec![], 0),
+            (&back, vec![], 3),
+        ] {
+            // Given a page that says it has loaded the third time it is asked
+            let mock = MockFirefox::start(false).await.unwrap();
+            let times = std::sync::atomic::AtomicUsize::new(0);
+            mock.bidi().respond_with("script.evaluate", move |_| {
+                let before = times.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                evaluate_success(ts::remote(&json!(before >= 2)))
+            });
+            // When it is loaded
+            let reply = loading(&mock, by.clone(), shown_then(&more)).await;
+            // Then it is answered then, at the URL it gave itself
+            let body = ts::json_of(&reply.unwrap());
+            let evaluated = mock.bidi().count("script.evaluate");
+            assert_eq!(evaluated, asked, "{by:?}, {more:?}: {body}");
+            let moved = body["url"] == "http://127.0.0.1:8/moved";
+            assert_eq!((moved, &body["status"]), (!more.is_empty(), &json!(200)));
+            assert!(body.get("notes").is_none(), "{body}");
+        }
+    }
+
+    /// Tells `events` 100 ms after `mock` gets `command`.
+    async fn tell_later(mock: &MockFirefox, command: &str, events: Vec<(&str, Value)>) {
+        ts::tell_during(mock, command, vec![]).await;
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        for (event, params) in events {
+            mock.bidi().emit(event, params);
+        }
+    }
+
+    /// Firefox: a history move is over once the tab is at a page or its load
+    /// failed, though Firefox answers after 1 s that the history was not
+    /// updated: its server had not answered by then, or the page has added an
+    /// entry of its own as it loads (`pushState`). When the tab asked for no
+    /// page it failed, as Firefox says.
+    #[tokio::test]
+    async fn a_move_firefox_gives_up_on_ends_with_its_page() {
+        let [_, back, _] = ways_to_load();
+        let page = ts::document_of("n1", ("r1", LOADED_PAGE), 200);
+        let mut reset = page[0].1.clone();
+        reset["errorText"] = json!("NS_ERROR_NET_RESET");
+        let saved = json!({"context": "ctx-0", "navigation": "n1", "url": LOADED_PAGE});
+        for (told, later, expected) in [
+            (
+                shown_then(&[moves_itself()]),
+                vec![],
+                "Went back to http://127.0.0.1:8/moved.",
+            ),
+            (
+                page[..1].to_vec(),
+                page[1..].to_vec(),
+                "Went back to http://127.0.0.1:8/first.",
+            ),
+            (
+                page[..1].to_vec(),
+                vec![("network.fetchError", reset)],
+                "Navigation failed: NS_ERROR_NET_RESET",
+            ),
+            (
+                page[..1].to_vec(),
+                vec![("browsingContext.downloadWillBegin", saved)],
+                "Navigation failed: the URL is a download",
+            ),
+            (vec![], vec![], "History was not updated"),
+        ] {
+            // Given a Firefox that answers a move so, before the page is there
+            let mock = MockFirefox::start(false).await.unwrap();
+            mock.bidi().respond_with(back.1, |_| {
+                json!({"type": "error", "error": "timeout", "message": "History was not updated for index \"1\" after 1000 ms"})
+            });
+            page_with_point(&mock, json!(true));
+            // When the tab moves back
+            let moving = told_loading(&mock, back.clone(), told);
+            let (reply, ()) = tokio::join!(moving, tell_later(&mock, back.1, later));
+            // Then the reply is of the page it got to, or why it did not
+            let said = reply.as_ref().map_or_else(ToString::to_string, ts::text);
+            assert!(said.contains(expected), "{said}");
+        }
+    }
+
+    /// Firefox: a dialog a page opens as it loads fails what loaded it at
+    /// once, naming it: a history move waited 30 s for the page, and a load
+    /// answered at the page's `pushState` said that it had loaded.
+    #[tokio::test]
+    async fn a_dialog_as_a_page_loads_fails_every_way_to_it() {
+        let dialog =
+            json!({"context": "ctx-0", "type": "alert", "message": "hello", "handler": "ignore"});
+        let dialog = ("browsingContext.userPromptOpened", dialog);
+        for by in ways_to_load() {
+            // Given a page that moves itself, then opens a dialog as it loads
+            let mock = MockFirefox::start(false).await.unwrap();
+            page_with_point(&mock, json!(false));
+            let told = shown_then(&[moves_itself(), dialog.clone()]);
+            // When it is loaded
+            let command = by.1;
+            let reply = tokio::time::timeout(ts::WAIT, loading(&mock, by, told)).await;
+            // Then it fails at once, naming the dialog
+            let error = reply.unwrap().unwrap_err().to_string();
+            assert!(
+                error.contains("\"hello\"") && error.contains(command),
+                "{error}"
+            );
         }
     }
 
