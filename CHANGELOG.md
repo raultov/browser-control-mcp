@@ -10,6 +10,13 @@ from a copy of its code: entries describe the differences from that release.
 
 ## [Unreleased]
 
+### Added
+
+- `docs/TESTER-BRIEF.md`, linked from the README ("Reporting issues"): what is
+  a bug of this server and what is not, what to check before filing an issue,
+  and its format. It is what the automated tester works from, for anyone who
+  wants to help by reporting.
+
 ## [1.21.0] - 2026-12-29
 
 Fixes only, most of them in what `navigate`, `reload` and `history` moves answer:

@@ -997,7 +997,9 @@ outside it, it is not.
 
 Please report problems in the
 [issues](https://github.com/raultov/browser-control-mcp/issues), with the
-version and a reproduction. Severity:
+version and a reproduction. To test the server and report what you find, the
+[testing brief](docs/TESTER-BRIEF.md) says what is a bug and what is not, what
+to check before filing, and the format of an issue. Severity:
 
 - **High**: a security boundary fails (`--local`, the file path
   restrictions, the tool-group and cookie-import gates, a secret written to

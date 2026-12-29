@@ -67,7 +67,9 @@ implementation uses its own protocol.
    commit is conditioned on it (`make check && git add <files> && git commit`).
    User-visible change → `CHANGELOG.md` `[Unreleased]` in the same commit;
    a change of a tool's contract → `README.md`, a case observed →
-   `docs/BEHAVIOUR.md`, in the same commit (rule 14). Commits:
+   `docs/BEHAVIOUR.md`, in the same commit (rule 14); a change of the
+   README's scope or of what it says is a bug → `docs/TESTER-BRIEF.md` too.
+   Commits:
    `phaseN(FN.x): <summary>`, one per task.
 9. If a spec is wrong about a protocol, an API or a path: fix the spec first,
    then the test, then the code, and log the deviation in the roadmap.
