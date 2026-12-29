@@ -10,6 +10,18 @@ from a copy of its code: entries describe the differences from that release.
 
 ## [Unreleased]
 
+## [1.21.0] - 2026-12-29
+
+Fixes only, most of them in what `navigate`, `reload` and `history` moves answer:
+the URL and the HTTP status of one page, the one the tab ends on, also when a
+script goes on to another page as the first one loads. A page with an element
+named like a property of `document` is read as any other, and a right-to-left page
+is captured as any other.
+
+One of them changes what a caller gets: Firefox named the page that such a script
+left, and now waits for the one it goes on to, as Chrome does. `history` moves do so
+on both browsers.
+
 ### Fixed
 
 - The tools read a page with an `<img>`, `<form>`, `<iframe>`, `<embed>` or
