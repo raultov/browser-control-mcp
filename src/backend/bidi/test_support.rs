@@ -114,6 +114,12 @@ pub(crate) fn document_of(
     ]
 }
 
+/// What Firefox tells as the page at `url` loads.
+pub(crate) fn load_of(url: &str) -> (&'static str, Value) {
+    let params = json!({"context": "ctx-0", "navigation": "n1", "url": url, "timestamp": 1});
+    ("browsingContext.load", params)
+}
+
 /// Tells `events` once `mock` gets `command`, before the tool that sent it
 /// goes on: it reads the reply after them.
 pub(crate) async fn tell_during(mock: &MockFirefox, command: &str, events: Vec<(&str, Value)>) {

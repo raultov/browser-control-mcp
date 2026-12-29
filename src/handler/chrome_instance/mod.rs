@@ -142,6 +142,7 @@ struct MockBrowser {
     unseen: bool,
 }
 
+#[derive(Default)]
 pub struct MockChromeManager {
     port: u16,
     features: Vec<ChromeFeature>,
@@ -163,15 +164,7 @@ impl MockChromeManager {
     pub fn new(port: u16) -> Self {
         Self {
             port,
-            features: Vec::new(),
-            proxy: None,
-            running: false,
-            crashed: false,
-            browser: MockBrowser::default(),
-            seed_report: None,
-            browser_addr: None,
-            stop_delay: std::time::Duration::ZERO,
-            profile: None,
+            ..Self::default()
         }
     }
 

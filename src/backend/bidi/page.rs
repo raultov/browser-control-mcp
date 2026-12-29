@@ -12,9 +12,7 @@ use crate::handler::cdp_domains::page::navigate::HistoryStep;
 use crate::handler::cdp_domains::page::wait_for::CheckError;
 use crate::handler::evaluation::{self, Evaluation, Reading};
 use crate::handler::interruption::{Blockable, Interruption};
-use crate::handler::navigation::{
-    LOAD_TIMEOUT, NOT_LOADED_NOTE, NavigationOutcome, RESPONSE_WAIT, load_before,
-};
+use crate::handler::navigation::{LOAD_TIMEOUT, NOT_LOADED_NOTE, NavigationOutcome, RESPONSE_WAIT};
 use crate::handler::page_wait;
 use bidi_browser_lite::bidi_lite::error::codes;
 use bidi_browser_lite::{BidiError, ReadinessState, Tab};
@@ -186,19 +184,17 @@ async fn load(tab: &Tab, url: &str) -> Result<NavigationOutcome, BackendError> {
     let deadline = Instant::now() + LOAD_TIMEOUT;
     // Subscribed first: the document commits before Firefox answers.
     let mut documents = Documents::of(tab);
-    let wait = tab.navigate(url, ReadinessState::Complete);
-    let wait = documents.during(outlasting_timeout(tab, deadline, wait));
-    let Some(reply) = wait.await else {
-        return Ok(not_loaded(tab, documents, url).await);
-    };
-    let reply = reply.map_err(|e| navigation_error(NAVIGATE, url, &e))?;
-    let browser = reply.result.unwrap_or_else(|| json!({}));
-    settled(tab, documents, deadline, (url, Some(browser))).await
+    let reply = documents.during(tab.navigate(url, ReadinessState::Complete));
+    let reply = reply.await;
+    let answer = documents.answer(tab, reply).await;
+    let answer = answer.map_err(|e| navigation_error(NAVIGATE, url, &e))?;
+    settled(tab, documents, deadline, (url, answer)).await
 }
 
-/// The outcome of a navigation on the page `tab` shows, once it has loaded:
-/// Firefox answers a load (`answer`) after it, but for a page that changes
-/// its own URL first, and a history move (no `answer`) as its entry commits,
+/// The outcome of a navigation on the page the tab ends on, once it has
+/// loaded ([`Documents::finished`]). Firefox answers a load (`answer`) after
+/// it, but for a page that gives itself another URL first, stops loading or
+/// goes on to another; and a history move (no `answer`) as its entry commits,
 /// also of a page the back-forward cache restores, which fires no `load`.
 /// One that did not load by `deadline` is answered with a note.
 async fn settled(
@@ -209,12 +205,12 @@ async fn settled(
 ) -> Result<NavigationOutcome, BackendError> {
     let answered = answer.is_some();
     let mut now = documents.at(tab).await;
-    if !answered || documents.moved_as_it_loads() {
-        let read = async || evaluate(tab, crate::util::js::LOADED).await.ok();
-        if !documents
-            .loads(page_wait::holds_before(deadline, read))
-            .await
-        {
+    if !answered || documents.still_loads() {
+        let page_says = async || {
+            let ask = evaluate_params(tab, crate::util::js::LOADED, "none");
+            whether_loaded(tab.send_raw_command("script.evaluate", ask).await)
+        };
+        if !documents.finished(deadline, page_says).await {
             return Ok(not_loaded(tab, documents, requested).await);
         }
         now = documents.at(tab).await;
@@ -222,40 +218,25 @@ async fn settled(
     if let Some(failed) = documents.failure(answered) {
         return Err(failed);
     }
-    let now = now.unwrap_or_else(|| requested.to_string());
-    Ok(documents.outcome(now, answer.unwrap_or_else(|| json!({}))))
+    let browser = answer.unwrap_or_else(|| json!({}));
+    Ok(documents.outcome((now, requested), browser))
 }
 
-/// Runs a navigation command waiting for `load`. When it outlasts the BiDi
-/// command timeout the navigation goes on: `None` once `load` did not come
-/// before `deadline`, else the command's reply (an empty success when `load`
-/// came late).
-async fn outlasting_timeout(
-    tab: &Tab,
-    deadline: Instant,
-    command: impl std::future::Future<Output = Result<bidi_browser_lite::WsResponse, BidiError>>,
-) -> Option<Result<bidi_browser_lite::WsResponse, BidiError>> {
-    // Subscribed first: `load` may come right after the timeout.
-    let mut events = tab.on_module("browsingContext");
-    match command.await {
-        Err(BidiError::Timeout { .. }) => {
-            let is_load = |event: &bidi_browser_lite::BidiResult<bidi_browser_lite::WsResponse>| {
-                event
-                    .as_ref()
-                    .is_ok_and(|e| e.method.as_deref() == Some("browsingContext.load"))
-            };
-            let loaded = load_before(&mut events, deadline, is_load).await;
-            loaded.then(|| Ok(bidi_browser_lite::WsResponse::default()))
-        }
-        other => Some(other),
+/// What a page says of having loaded, in `reply` to
+/// [`crate::util::js::LOADED`]: nothing when it is gone. One a script keeps
+/// busy for longer than a command may take has not yet.
+fn whether_loaded(reply: Result<bidi_browser_lite::WsResponse, BidiError>) -> Option<Value> {
+    match reply {
+        Ok(reply) => outcome(&reply.result.unwrap_or_default()).ok(),
+        Err(BidiError::Timeout { .. }) => Some(json!(false)),
+        Err(_) => None,
     }
 }
 
 /// The outcome of a navigation that did not fire `load` in time.
 async fn not_loaded(tab: &Tab, mut documents: Documents, requested: &str) -> NavigationOutcome {
     let now = documents.at(tab).await;
-    let now = now.unwrap_or_else(|| requested.to_string());
-    let outcome = documents.outcome(now, json!({}));
+    let outcome = documents.outcome((now, requested), json!({}));
     outcome.noting(Some(NOT_LOADED_NOTE.to_string()))
 }
 
@@ -281,12 +262,7 @@ pub(crate) async fn traverse(
             // has not answered by then, and a page that adds an entry as it
             // loads (`pushState`) has left it.
             Err(BidiError::ProtocolError { error, .. })
-                if error == "timeout" && documents.moves(tab).await =>
-            {
-                if !documents.arrives(deadline).await {
-                    return Ok(not_loaded(tab, documents, "").await);
-                }
-            }
+                if error == "timeout" && documents.moves(tab).await => {}
             Err(other) => return Err(protocol_error(method, &other)),
         }
         settled(tab, documents, deadline, ("", None)).await
@@ -318,29 +294,24 @@ const ABORTED_RETRY: std::time::Duration = std::time::Duration::from_millis(50);
 /// after `load` (as MDN does); retry that once, briefly.
 pub(crate) async fn reload(tab: &Tab) -> Result<NavigationOutcome, BackendError> {
     let method = "browsingContext.reload";
-    let aborted = |error: &BackendError| matches!(error, BackendError::Navigation { reason, .. } if reason.contains("NS_BINDING_ABORTED"));
+    let aborted = |error: &BidiError| error.to_string().contains("NS_BINDING_ABORTED");
     let loading = async {
         let deadline = Instant::now() + LOAD_TIMEOUT;
         // Subscribed first: the document commits before Firefox answers.
         let mut documents = Documents::of(tab);
-        let once = || async {
-            let reload = tab.reload(ReadinessState::Complete);
-            match outlasting_timeout(tab, deadline, reload).await {
-                Some(Err(e)) => Err(with_tab_url(tab, navigation_error(method, "", &e)).await),
-                reply => Ok(reply.and_then(Result::ok)),
-            }
-        };
-        let mut reloaded = documents.during(once()).await;
-        if reloaded.as_ref().is_err_and(aborted) {
+        let once = || tab.reload(ReadinessState::Complete);
+        let mut reply = documents.during(once()).await;
+        if reply.as_ref().is_err_and(aborted) {
             tokio::time::sleep(ABORTED_RETRY).await;
-            reloaded = documents.during(once()).await;
+            reply = documents.during(once()).await;
         }
-        let Some(reply) = reloaded? else {
-            return Ok(not_loaded(tab, documents, "").await);
+        let answer = match documents.answer(tab, reply).await {
+            Ok(answer) => answer,
+            Err(e) => return Err(with_tab_url(tab, navigation_error(method, "", &e)).await),
         };
-        let browser = reply.result.unwrap_or_else(|| json!({}));
-        let requested = browser["url"].as_str().unwrap_or_default().to_string();
-        settled(tab, documents, deadline, (&requested, Some(browser))).await
+        let url = answer.as_ref().and_then(|answer| answer["url"].as_str());
+        let requested = url.unwrap_or_default().to_string();
+        settled(tab, documents, deadline, (&requested, answer)).await
     };
     unless_prompt(tab, method, Box::pin(loading)).await?
 }
@@ -1915,6 +1886,31 @@ mod tests {
         assert!(error.contains("close_tab"), "{error}");
         let other = evaluation_error(&BidiError::Disconnected).to_string();
         assert!(other.contains("connection to Firefox dropped"), "{other}");
+    }
+
+    /// Firefox: a page a script keeps busy as it loads, for longer than a
+    /// command may take, has not loaded yet: the reply said so after 10 s, as
+    /// if 30 s had passed. One that is gone says nothing.
+    #[test]
+    fn a_busy_page_has_not_loaded_yet() {
+        let says = |loaded: bool| bidi_browser_lite::WsResponse {
+            result: Some(
+                json!({"type": "success", "result": {"type": "boolean", "value": loaded}}),
+            ),
+            ..Default::default()
+        };
+        let busy = BidiError::Timeout {
+            method: "script.evaluate".into(),
+            timeout: Duration::from_secs(10),
+        };
+        for (reply, loaded) in [
+            (Ok(says(true)), Some(json!(true))),
+            (Ok(says(false)), Some(json!(false))),
+            (Err(busy), Some(json!(false))),
+            (Err(BidiError::Disconnected), None),
+        ] {
+            assert_eq!(whether_loaded(reply), loaded);
+        }
     }
 
     /// #360 (Firefox): about:blank, which the tab shows for a moment as a

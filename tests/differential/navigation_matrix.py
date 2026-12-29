@@ -28,15 +28,20 @@ asks for a login, and at times failed `open_tab` after 10 s), and the request
 end; what has the credentials (the URL, an intercept of the agent's) logs in.
 `onward/...`: a page that goes on to another by script (#425), however it does
 and whatever loaded it: the status is the one the site sent for the URL the
-reply names, the page's or the other's, never one's with the other's. On
-Chrome `navigate` and `reload` wait for the other one, and name it, when the
-page goes on before its `load`. One that stops loading without its `load`
-(`window.stop()`, or a script that goes to a 204) is answered as it stops, one
-that gives itself another URL as it loads (`pushState`, a fragment) once it has
-loaded, one whose server answers late once it did, and one that opens a dialog
-at once, naming it.
+reply names, the page's or the other's, never one's with the other's. When the
+page goes on before its `load` the other one is waited for, and named, also
+when that one goes on too, its server answers late or it is the one before,
+which the back-forward cache may have kept; when it fails to load, so
+does the call (but for a `history` move on Chrome, which names the first). One
+that stops loading without its `load` (`window.stop()`, or a script that goes to
+a 204, to a link no application takes or to a URL the browser refuses) is
+answered as it stops, one that gives itself another URL as it loads (`pushState`,
+a fragment) once it has loaded, one whose server answers late once it did, and
+one that opens a dialog at once, naming it.
 `hurry/...`: a call sent right after the reply about such a page, onto one that
 fails to load, fails too, and at once.
+`local/...`: with `--local`, a page that goes on before its `load` to one that is
+not local fails naming it, and the tab is sent back to about:blank.
 Whatever the way, `list_tabs` gives the URL the page is at (#375: Firefox
 announces no event for a move back from a `#fragment` to the page without
 one, and the list kept the URL the tab had left).
@@ -236,6 +241,11 @@ BEFORE_LOAD = {
     "inline": "<script>go()</script>",
     "timer": "<script>setTimeout(go)</script><img src='/slow?ms=300'>",
     "form": "<form action='OTHER'></form><script>if (told()) document.forms[0].submit()</script>",
+    # By way of a page that goes on too, and to one that answers late (LATE_MS).
+    "chain": "<script>go()</script>",
+    "slow": "<script>go()</script>",
+    # Back to the page before, which the back-forward caches keep when it is a 200.
+    "backwards": "<script>if (told()) history.back()</script><img src='/slow?ms=300'>",
 }
 AT_LOAD = {
     "load": "<script>addEventListener('load', go)</script>",
@@ -244,6 +254,8 @@ AT_LOAD = {
 STAYS = {
     "stop": "<script>if (told()) window.stop()</script>",
     "nocontent": "<script>if (told()) location.replace('/status/204')</script>",
+    "application": "<script>if (told()) location.replace('no-application-takes:this')</script>",
+    "data": "<script>if (told()) location.replace('data:text/html,there')</script>",
     # It does neither, but its server answers late (LATE_MS).
     "late": "",
 }
@@ -260,7 +272,10 @@ DIALOGS = {
     "dialog": "<script>if (told()) alert('hello')</script>",
     "moved-dialog": "<script>if (told()) { history.pushState({}, '', '/moved'); alert('hello') }</script>",
 }
-GOES = {**BEFORE_LOAD, **AT_LOAD, **STAYS, **MOVES, **DIALOGS}
+# How it goes on to a page that fails to load.
+FAILS = {"refused": "<script>go()</script>"}
+GOES = {**BEFORE_LOAD, **AT_LOAD, **STAYS, **MOVES, **DIALOGS, **FAILS}
+KEPT = "/kept.html"
 # Its WebSocket (refused) keeps it out of the back-forward caches: a move back
 # runs its scripts again.
 ONWARD_PAGE = ("<title>first</title><script>window.socket = new WebSocket('ws://' + location.host + '/no-socket');"
@@ -269,20 +284,31 @@ ONWARD_PAGE = ("<title>first</title><script>window.socket = new WebSocket('ws://
 # Each cell: how the page goes on, what loads it, and the status the site
 # answers it and the other with.
 ONWARD = {"%s-%s-%d-to-%d" % (how, by, *sent): (how, by, sent) for how in GOES
-          for by in ("navigate", "reload", "back") for sent in ((200, 404), (404, 200)) if how not in DIALOGS or sent[0] == 200}
+          for by in ("navigate", "reload", "back") for sent in ((200, 404), (404, 200))
+          if how not in {**DIALOGS, **FAILS} or sent[0] == 200}
+# Firefox tells nothing of a link of an application once it answered the move:
+# such a page is answered after 30 s. On Chrome a move to a page that goes on
+# answers with either, and a page that goes back to a kept one after 30 s.
+UNTOLD = {"firefox": ("application-back-200-to-404", "application-back-404-to-200"),
+          "chrome": ("refused-back-200-to-404", *("backwards-%s-404-to-200" % by for by in ("navigate", "reload", "back")))}
 # The most the reply may take, in ms: a page that goes on or stops fires no
 # `load`, and waiting for it takes 30 s.
 ONWARD_LIMIT = 5000
 
 
-def goes_on(server, site, cell):
-    """Runs `cell` of ONWARD in a new tab, and checks the last reply."""
-    how, by, (status, other_status) = ONWARD[cell]
-    other = "/status/%d" % other_status
-    html = (ONWARD_PAGE + GOES[how]).replace("OTHER", other)
-    page = "/page?" + urllib.parse.urlencode({"status": status, "html": html, "ms": LATE_MS if how == "late" else 0})
-    sent = {page: status, other: other_status, "/moved": status, page + "#moved": status}
-    server.call("open_tab", {"url": site.url("/basic.html")})
+def page_at(**page):
+    return "/page?" + urllib.parse.urlencode(page)
+
+
+def onward_html(how, other):
+    """A page that goes on to `other` as `how` says."""
+    first = other if how != "chain" else page_at(html="<script>location.replace('%s')</script>" % other)
+    return (ONWARD_PAGE + GOES[how]).replace("OTHER", first)
+
+
+def told_to_go_on(server, site, page, by):
+    """The reply to `by` in the active tab, which loads `page`, told by then
+    to go on as it does."""
     tell = lambda on: server.call("evaluate_js", {"expression": "localStorage.onward = '%s'" % on})
     tell("")
     if by != "navigate":
@@ -290,23 +316,40 @@ def goes_on(server, site, cell):
         tell("yes")
     if by == "back":
         server.call("navigate", {"url": site.url("/second.html")})
-        reply = server.call("navigate", {"history": "back"}, timeout=60)
-    elif by == "reload":
-        reply = server.call("reload", {}, timeout=60)
-    else:
-        tell("yes")
-        reply = server.call("navigate", {"url": site.url(page)}, timeout=60)
+        return server.call("navigate", {"history": "back"}, timeout=60)
+    if by == "reload":
+        return server.call("reload", {}, timeout=60)
+    tell("yes")
+    return server.call("navigate", {"url": site.url(page)}, timeout=60)
+
+
+def goes_on(server, site, cell):
+    """Runs `cell` of ONWARD in a new tab, and checks the last reply."""
+    how, by, (status, other_status) = ONWARD[cell]
+    other = page_at(status=other_status, ms=LATE_MS) if how == "slow" else "/status/%d" % other_status
+    if how == "backwards" and other_status == 200:
+        other = KEPT
+    refused = refused_url()
+    html = onward_html(how, refused if how in FAILS else other)
+    page = page_at(status=status, html=html, ms=LATE_MS if how == "late" else 0)
+    sent = {page: status, other: other_status, "/moved": status, page + "#moved": status}
+    server.call("open_tab", {"url": site.url(other if how == "backwards" else "/basic.html")})
+    reply = told_to_go_on(server, site, page, by)
     state = server.call("evaluate_js", {"expression": "document.readyState"})
     server.call("handle_dialog", {"accept": True})
     server.call("close_tab", {})
     if how in DIALOGS:
         ok = reply.is_error and 'dialog ("hello")' in reply.text and reply.ms <= ONWARD_LIMIT
         return ok, "%d ms: %s" % (reply.ms, reply.short(160))
+    waits = server.browser == "firefox" or by != "back"
+    if how in FAILS and waits:
+        ok = reply.is_error and "(%s)" % refused in reply.text and reply.ms <= ONWARD_LIMIT
+        return ok, "%d ms: %s" % (reply.ms, reply.short(160))
     if reply.is_error or reply.ms > ONWARD_LIMIT:
         return False, "%d ms: %s" % (reply.ms, reply.short(160))
     body = body_of(reply)
     named = body["url"].replace(site.url(""), "").rstrip("?")
-    waits = server.browser == "chrome" and how in BEFORE_LOAD and by != "back"
+    waits = waits and how in BEFORE_LOAD
     moved = page + "#moved" if how == "fragment" else "/moved"
     if named not in ((other,) if waits else (page,) if how in STAYS else (moved,) if how in MOVES else (page, other)):
         return False, "it names %s" % named[:80]
@@ -315,6 +358,28 @@ def goes_on(server, site, cell):
     notes = "the server answered HTTP %d" % sent[named] in (body.get("notes") or [])
     ok = body.get("status") == sent[named] and notes == (sent[named] >= 400)
     return ok, "status %s, notes %s for %s; the site sent %d" % (body.get("status"), body.get("notes"), named[:40], sent[named])
+
+
+# ---- local: with --local, a page that goes on to one that is not local ----
+
+# Over https: Firefox asks a person before a page of 127.0.0.1 sends a form to
+# an http site that is not local, and the page waits for the answer.
+REMOTE = "https://remote.test"
+# Each cell: how the page goes on, and what loads it. On Chrome a move to such
+# a page answers with it, and the tab goes on.
+LOCAL = {"%s-%s" % (how, by): (how, by) for how in ("inline", "timer", "form", "chain") for by in ("navigate", "reload", "back")}
+
+
+def stays_local(server, site, cell):
+    """Runs `cell` of LOCAL in a new tab of a server with --local."""
+    how, by = LOCAL[cell]
+    server.call("open_tab", {"url": site.url("/basic.html")})
+    server.call("mock_route", {"url_pattern": REMOTE + "/*", "body": "<!doctype html>there", "content_type": "text/html"})
+    reply = told_to_go_on(server, site, page_at(html=onward_html(how, REMOTE + "/there")), by)
+    href = body_of(server.call("evaluate_js", {"expression": "location.href"})).get("value")
+    server.call("close_tab", {})
+    ok = reply.is_error and "--local" in reply.text and REMOTE in reply.text and href == "about:blank"
+    return ok, "at %s: %s" % (href, reply.short(160))
 
 
 # ---- hurry: a call right after the reply about a page that goes on ----
@@ -624,10 +689,9 @@ def main():
     server = Server(command, timeout=120)
     server.browser = args.browser
     failures = count = 0
-    cells = {way: lambda cell=cell: checked(*run(server, site, cell[0]), cell[1], args.browser) for way, cell in WAYS.items()}
-    cells.update({"onward/" + cell: lambda cell=cell: goes_on(server, site, cell) for cell in ONWARD})
-    cells.update({"hurry/" + by: lambda by=by: hurries(server, site, by) for by in HURRY})
-    try:
+
+    def run_cells(cells):
+        nonlocal failures, count
         for way, cell in cells.items():
             if args.only and args.only not in (way, way.split("/")[0]):
                 continue
@@ -638,6 +702,19 @@ def main():
                 ok, detail = False, str(error)[:220]
             failures += not ok
             print("%s %-22s %s" % ("PASS" if ok else "FAIL", way, "" if ok else detail), flush=True)
+
+    cells = {way: lambda cell=cell: checked(*run(server, site, cell[0]), cell[1], args.browser) for way, cell in WAYS.items()}
+    cells.update({"onward/" + cell: lambda cell=cell: goes_on(server, site, cell)
+                  for cell in ONWARD if cell not in UNTOLD[args.browser]})
+    cells.update({"hurry/" + by: lambda by=by: hurries(server, site, by) for by in HURRY})
+    try:
+        run_cells(cells)
+    finally:
+        server.close()
+    server = Server(command + ["--local", "--tool-groups", "network"], timeout=120)
+    try:
+        run_cells({"local/" + cell: lambda cell=cell: stays_local(server, site, cell)
+                   for cell in LOCAL if args.browser == "firefox" or not cell.endswith("-back")})
     finally:
         server.close()
     proxy = ThreadingHTTPServer(("127.0.0.1", 0), Proxy)
@@ -647,16 +724,7 @@ def main():
     alone = {"proxy/" + way: lambda way=way: behind_proxy(command, port, way) for way in PROXY}
     if not args.visible:
         alone.update({"prompt/" + way: lambda way=way: without_a_person(args, site, port, way) for way in PROMPT})
-    for way, cell in alone.items():
-        if args.only and args.only != way:
-            continue
-        count += 1
-        try:
-            ok, detail = cell()
-        except Exception as error:  # a cell that cannot run is a failure
-            ok, detail = False, str(error)[:220]
-        failures += not ok
-        print("%s %-22s %s" % ("PASS" if ok else "FAIL", way, "" if ok else detail), flush=True)
+    run_cells(alone)
     site.stop()
     print("Navigation matrix (%s): %d cells, %d failure(s)" % (args.browser, count, failures))
     return 1 if failures else 0

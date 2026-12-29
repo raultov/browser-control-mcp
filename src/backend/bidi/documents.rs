@@ -5,13 +5,17 @@
 //! status of a reply, looked up by that navigation, was the other page's,
 //! told with the URL of the first (#425). The tab's events tell each
 //! document it commits, with its URL, after the request it comes from: all
-//! a reply says of a page is read from them, so it is of one document.
+//! a reply says of a page is read from them, so it is of one document. They
+//! tell too that a page goes on to another as it loads, which fires no
+//! `load`: Firefox answers the command there, and the other is waited for
+//! ([`Documents::finished`]), as on Chrome.
 
 use super::page::url_now;
 use super::pump::is_document;
 use crate::backend::error::BackendError;
 use crate::handler::navigation::NavigationOutcome;
-use bidi_browser_lite::{EventFilter, Tab, WsResponse};
+use crate::handler::page_wait::holds_before;
+use bidi_browser_lite::{BidiError, BidiResult, EventFilter, Tab, WsResponse};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::time::Duration;
@@ -22,6 +26,17 @@ use tokio_stream::StreamExt;
 /// ask for others for as long as it loads.
 const MAX_ASKED: usize = 32;
 
+/// How long the tab may tell nothing of the page it goes on to, once no
+/// server is to answer for it, before it is taken to stay where it is:
+/// Firefox 162 refuses some without a word (a `data:` URL). The others were
+/// there 154 ms after the last word at most, measured with five processes
+/// busy for each core.
+const NEXT_WAIT: Duration = Duration::from_secs(1);
+
+/// How a document fails that was given up: a 204, or one the page stopped or
+/// went on to another instead of.
+const ABORTED: &str = "NS_BINDING_ABORTED";
+
 /// The documents a tab commits from [`Documents::of`] on, which goes before
 /// the command that loads one: Firefox answers it after the commit.
 pub(super) struct Documents {
@@ -29,12 +44,26 @@ pub(super) struct Documents {
     /// The requests of documents, the latest last.
     asked: VecDeque<Asked>,
     shown: Option<Document>,
-    /// The last navigation started: it commits nothing when it shows a page
-    /// Firefox kept (its back-forward cache).
+    /// How many documents were shown.
+    commits: usize,
+    /// Whether the page shown started a navigation that asked for nothing
+    /// yet: one to `about:blank` or a `blob:` never does.
+    leaves: bool,
+    /// When the tab last told something of a page to come.
+    told: Instant,
+    /// The navigation started since a page was shown: it commits nothing when
+    /// it shows one Firefox kept (its back-forward cache).
     started: Option<String>,
-    /// The last failure of a document told, and whether the document was
-    /// asked for since the call.
-    failed: Option<(bool, BackendError)>,
+    /// The last failure of a document told.
+    failed: Option<Failure>,
+}
+
+/// A failure of a document.
+struct Failure {
+    reason: String,
+    url: String,
+    /// Whether the document was asked for since the call.
+    ours: bool,
 }
 
 /// A request of a document.
@@ -42,6 +71,19 @@ struct Asked {
     navigation: String,
     request: String,
     url: String,
+    state: State,
+}
+
+/// What became of the request of a document.
+#[derive(Clone, Copy, PartialEq)]
+enum State {
+    /// Its server is to answer.
+    Sent,
+    /// Its document is to be shown: it was answered, or failed, and Firefox
+    /// shows its page for that.
+    Answered,
+    /// Its document was shown, or none will be.
+    Over,
 }
 
 /// A document of a tab.
@@ -51,8 +93,7 @@ struct Document {
     request: Option<String>,
     /// Its URL, as the page last changed it.
     url: String,
-    /// Whether the page changed it, and whether it has loaded.
-    moved: bool,
+    /// Whether the tab told its `load`.
     loaded: bool,
 }
 
@@ -67,6 +108,9 @@ impl Documents {
             events,
             asked: VecDeque::new(),
             shown: None,
+            commits: 0,
+            leaves: false,
+            told: Instant::now(),
             started: None,
             failed: None,
         }
@@ -78,29 +122,83 @@ impl Documents {
         self.until(command, |_| None).await
     }
 
-    /// Whether the page shown loads: the tab tells its `load`, or `holds`
-    /// says so (a page Firefox kept, or one that stopped loading, fires
-    /// none), which ends too when the page did not load in time.
-    pub(super) async fn loads(&mut self, holds: impl Future<Output = bool>) -> bool {
-        let told = |told: &Self| {
-            let loaded = told.shown.as_ref().is_some_and(|d| d.loaded);
-            loaded.then_some(true)
-        };
-        self.until(holds, told).await
+    /// What Firefox answered the command that loads a page of `tab`, in its
+    /// `reply`: nothing once it outlasts the command timeout, as the
+    /// navigation goes on. One failed by a link of an application
+    /// ([`to_an_application`]) is answered, with nothing, when the page that
+    /// went there [`Self::stays`].
+    pub(super) async fn answer(
+        &mut self,
+        tab: &Tab,
+        reply: BidiResult<WsResponse>,
+    ) -> BidiResult<Option<Value>> {
+        match reply {
+            Ok(reply) => Ok(Some(reply.result.unwrap_or_else(|| json!({})))),
+            Err(BidiError::Timeout { .. }) => Ok(None),
+            Err(failure) => {
+                let stays = to_an_application(&failure) && {
+                    self.at(tab).await;
+                    self.stays()
+                };
+                stays.then(|| Some(json!({}))).ok_or(failure)
+            }
+        }
     }
 
-    /// Whether the page the call asked for is there before `deadline`: the
-    /// tab shows it, or its load failed, or Firefox saves it.
-    pub(super) async fn arrives(&mut self, deadline: Instant) -> bool {
-        let late = async {
-            tokio::time::sleep_until(deadline).await;
-            false
-        };
-        let told = |told: &Self| {
-            let failed = matches!(told.failed, Some((true, _)));
-            (failed || told.shown.is_some()).then_some(true)
-        };
-        self.until(late, told).await
+    /// Whether the tab stays on a page of the call, whose navigation failed
+    /// as it went to a link of an application: Firefox loads no more of it,
+    /// so it is over, and the call ends there, as on Chrome.
+    fn stays(&mut self) -> bool {
+        let goes_on = self.goes_on();
+        let page = self.shown.as_mut();
+        let page = page.filter(|page| !goes_on && !is_error_page(&page.url));
+        page.map(|page| page.loaded = true).is_some()
+    }
+
+    /// Waits, until `deadline`, for the page the tab ends on to load; `false`
+    /// when it did not. The tab tells its `load`, or `page_says` so, asked
+    /// again until it does: a page Firefox kept fires none, nor does one that
+    /// stopped loading. One that goes on to another first fires none either,
+    /// and says that it is complete: the other is waited for. The tab tells
+    /// that it goes on before the page answers (measured on Firefox 162, over
+    /// 1,400 loads).
+    pub(super) async fn finished<F: Future<Output = Option<Value>>>(
+        &mut self,
+        deadline: Instant,
+        page_says: impl Fn() -> F,
+    ) -> bool {
+        loop {
+            let commits = self.commits;
+            let says = async { Some(holds_before(deadline, &page_says).await) };
+            // Unless the tab tells first.
+            let told = |told: &Self| (told.loaded() || told.goes_on()).then_some(None);
+            let says = self.until(says, told).await;
+            self.read().await;
+            if self.loaded() || Instant::now() >= deadline {
+                return self.loaded();
+            }
+            match says {
+                Some(says) if commits == self.commits && !self.goes_on() => return says,
+                _ => self.next_page(deadline).await,
+            }
+        }
+    }
+
+    /// Waits for the page the tab goes on to: until it shows it, gives it up
+    /// or tells nothing more of it ([`NEXT_WAIT`]), or until `deadline`. Not
+    /// once the one shown has loaded: it is where the call ends.
+    async fn next_page(&mut self, deadline: Instant) {
+        while self.goes_on() && !self.loaded() {
+            let until = match self.awaits(State::Sent) {
+                true => deadline,
+                false => deadline.min(self.told + NEXT_WAIT),
+            };
+            match tokio::time::timeout_at(until, self.events.next()).await {
+                Ok(Some(Ok(event))) => self.note(&event),
+                Ok(Some(Err(_))) => {}
+                Ok(None) | Err(_) => self.end_all(),
+            }
+        }
     }
 
     /// [`Self::during`], ended before by what `ends` makes of what the tab
@@ -150,18 +248,29 @@ impl Documents {
         let text = |key: &str| params.get(key).and_then(Value::as_str).map(str::to_string);
         match method {
             "network.beforeRequestSent" => self.asks(params),
+            "network.responseStarted" | "network.responseCompleted" => {
+                self.becomes(request_in(params), State::Answered);
+            }
             "network.fetchError" => self.fails(params),
             "browsingContext.downloadWillBegin" => self.saves(params),
-            "browsingContext.navigationStarted" => self.started = text("navigation"),
+            "browsingContext.navigationStarted" => {
+                self.started = text("navigation");
+                // Without a page shown it is the call's own: one Firefox
+                // kept commits nothing.
+                self.leaves = self.shown.is_some();
+                self.told = Instant::now();
+            }
             "browsingContext.navigationCommitted" => {
                 let (navigation, url) = (text("navigation"), text("url").unwrap_or_default());
                 self.shown = Some(Document {
                     request: self.request_of(navigation.as_deref(), &url),
                     navigation,
                     url,
-                    moved: false,
                     loaded: false,
                 });
+                self.commits += 1;
+                self.started = None;
+                self.end_all();
             }
             "browsingContext.load" => {
                 if let Some(shown) = self.shown.as_mut() {
@@ -170,7 +279,7 @@ impl Documents {
             }
             "browsingContext.historyUpdated" | "browsingContext.fragmentNavigated" => {
                 if let (Some(shown), Some(url)) = (self.shown.as_mut(), text("url")) {
-                    (shown.url, shown.moved) = (url, true);
+                    shown.url = url;
                 }
             }
             _ => {}
@@ -194,45 +303,112 @@ impl Documents {
             navigation: navigation.to_string(),
             request: request.to_string(),
             url: text("/request/url").unwrap_or_default().to_string(),
+            state: State::Sent,
         });
+        self.leaves = false;
+        self.told = Instant::now();
     }
 
-    /// Notes the failure `params` tell when it is a document's.
+    /// Notes what became of `request`, when it is a document's to come.
+    fn becomes(&mut self, request: Option<&str>, state: State) {
+        for asked in &mut self.asked {
+            if Some(&*asked.request) == request && asked.state != State::Over {
+                (asked.state, self.told) = (state, Instant::now());
+            }
+        }
+    }
+
+    /// Notes that the tab goes on to none of the documents asked for: it
+    /// shows one, or stays where it is.
+    fn end_all(&mut self) {
+        self.leaves = false;
+        for asked in &mut self.asked {
+            asked.state = State::Over;
+        }
+    }
+
+    /// Whether a document to come is in `state`.
+    fn awaits(&self, state: State) -> bool {
+        self.asked.iter().any(|asked| asked.state == state)
+    }
+
+    /// Whether the tab goes on to a page it does not show yet.
+    fn goes_on(&self) -> bool {
+        self.leaves || self.awaits(State::Sent) || self.awaits(State::Answered)
+    }
+
+    /// Whether the page shown has loaded.
+    fn loaded(&self) -> bool {
+        self.shown.as_ref().is_some_and(|shown| shown.loaded)
+    }
+
+    /// Whether the tab shows a page of the call whose `load` it did not tell:
+    /// Firefox answered as the page went on to another, gave itself another
+    /// URL (`pushState`, a fragment) or stopped loading.
+    pub(super) fn still_loads(&self) -> bool {
+        self.shown.is_some() && !self.loaded()
+    }
+
+    /// Notes the failure `params` tell when it is a document's: Firefox shows
+    /// its page for it, but for one [`ABORTED`].
     fn fails(&mut self, params: &Value) {
         let text = |at: &str| params.pointer(at).and_then(Value::as_str);
         if text("/navigation").is_none() {
             return;
         }
-        let request = text("/request/request");
-        let ours = self.asked.iter().any(|a| Some(&*a.request) == request);
-        let failure = BackendError::Navigation {
-            reason: text("/errorText").unwrap_or("network error").to_string(),
+        let reason = text("/errorText").unwrap_or("network error");
+        let request = request_in(params);
+        self.becomes(
+            request,
+            match reason {
+                ABORTED => State::Over,
+                _ => State::Answered,
+            },
+        );
+        self.failed = Some(Failure {
+            reason: reason.to_string(),
             url: text("/request/url").unwrap_or_default().to_string(),
-        };
-        self.failed = Some((ours, failure));
+            ours: self.asked.iter().any(|a| Some(&*a.request) == request),
+        });
     }
 
     /// Notes the document `params` tell that Firefox saves: it shows none.
     fn saves(&mut self, params: &Value) {
         let text = |key: &str| params.get(key).and_then(Value::as_str);
         let navigation = text("navigation");
-        let ours = self
-            .asked
-            .iter()
-            .any(|a| Some(&*a.navigation) == navigation);
-        let saved = BackendError::Navigation {
+        let mut asked = self.asked.iter();
+        self.failed = Some(Failure {
             reason: crate::handler::navigation::DOWNLOAD.to_string(),
             url: text("url").unwrap_or_default().to_string(),
-        };
-        self.failed = Some((ours, saved));
+            ours: asked.any(|a| Some(&*a.navigation) == navigation),
+        });
+        self.end_all();
     }
 
     /// The URL `tab` is at, if Firefox tells it: asked for before the rest is
     /// read, so that all the tab told before Firefox answered the command is.
+    /// Asked once more when the page the tab told of is at another: it may
+    /// have given itself one meanwhile.
     pub(super) async fn at(&mut self, tab: &Tab) -> Option<String> {
-        let now = self.during(url_now(tab)).await;
-        self.read().await;
+        let mut now = None;
+        for _ in 0..2 {
+            now = self.during(url_now(tab)).await;
+            self.read().await;
+            if !self.left_for(now.as_deref()) {
+                break;
+            }
+        }
         now
+    }
+
+    /// Whether the tab, `now` at that URL, shows another page than the one it
+    /// told of: one Firefox kept, which it tells nothing of when a script of
+    /// the page goes back to it. Not about:blank, which a tab shows for a
+    /// moment as it goes on to another site (#360).
+    fn left_for(&self, now: Option<&str>) -> bool {
+        let now = now.filter(|now| *now != "about:blank");
+        let shown = self.shown.as_ref();
+        now.is_some_and(|now| shown.is_some_and(|shown| shown.url != now))
     }
 
     /// Whether the call moves `tab` to another page: the tab shows one since,
@@ -242,27 +418,27 @@ impl Documents {
         self.shown.is_some() || !self.asked.is_empty()
     }
 
-    /// Whether the page shown changed its own URL (`pushState`, a fragment)
-    /// and has not loaded yet: Firefox then answered the navigation at that
-    /// change (measured on Firefox 162: after 17 ms of the 620 it loads in).
-    pub(super) fn moved_as_it_loads(&self) -> bool {
-        self.shown.as_ref().is_some_and(|d| d.moved && !d.loaded)
-    }
-
-    /// The failure of the page the tab ended on, when the tab told one:
-    /// Firefox tells it (`network.fetchError`), then commits its error page,
-    /// which never fires `load`. One told of another page the tab went on to
-    /// is none while a page is shown. With no page shown, it is of a history
-    /// move (`answered`: Firefox said that the navigation succeeded) whose
+    /// The failure of the page the tab ended on, if it is one: Firefox tells
+    /// it (`network.fetchError`), then commits its page for it, which never
+    /// fires `load`. It tells nothing of some (a port it blocks): its page
+    /// names them. A failure told of another page the tab went on to is none
+    /// while a page is shown. With no page shown, it is of a history move
+    /// (`answered`: Firefox said that the navigation succeeded) whose
     /// document was asked for since: one asked for before is of a page that
     /// was going on to another, which the move cut short.
     pub(super) fn failure(&mut self, answered: bool) -> Option<BackendError> {
-        let (ours, failure) = self.failed.take()?;
-        let its = match &self.shown {
-            Some(shown) => is_error_page(&shown.url),
-            None => ours && !answered,
-        };
-        its.then_some(failure)
+        let told = self.failed.take();
+        let failure = match &self.shown {
+            Some(shown) if is_error_page(&shown.url) => told
+                .filter(|told| told.reason != ABORTED)
+                .or_else(|| named_by(&shown.url)),
+            Some(_) => None,
+            None => told.filter(|told| told.ours && !answered),
+        }?;
+        Some(BackendError::Navigation {
+            reason: failure.reason,
+            url: failure.url,
+        })
     }
 
     /// The request of the document `navigation` commits at `url`: the last
@@ -278,14 +454,23 @@ impl Documents {
     }
 
     /// The outcome on the document the tab shows: `browser` is the reply to
-    /// the command that loaded one, and `now` the URL the tab is at, for a
-    /// page that is the one it was, or moved within itself: it commits none.
-    pub(super) fn outcome(self, now: String, mut browser: Value) -> NavigationOutcome {
-        let shown = self.shown.unwrap_or(Document {
+    /// the command that loaded one, and `now` the URL the tab is at, else the
+    /// one `requested`, for a page that commits none: the one it was, also
+    /// moved within itself, or one Firefox kept ([`Self::left_for`]).
+    pub(super) fn outcome(
+        self,
+        (now, requested): (Option<String>, &str),
+        mut browser: Value,
+    ) -> NavigationOutcome {
+        let left = self.left_for(now.as_deref());
+        if left && let Some(ids) = browser.as_object_mut() {
+            // They are of the page left.
+            ids.remove("navigation");
+        }
+        let shown = self.shown.filter(|_| !left).unwrap_or(Document {
             navigation: self.started,
             request: None,
-            url: now,
-            moved: false,
+            url: now.unwrap_or_else(|| requested.to_string()),
             loaded: true,
         });
         // The ids are the document's too, for who looks its request up.
@@ -304,10 +489,39 @@ impl Documents {
     }
 }
 
+/// The id of the request `params` tell of.
+fn request_in(params: &Value) -> Option<&str> {
+    params.pointer("/request/request").and_then(Value::as_str)
+}
+
+/// Whether `failure` is how Firefox fails a navigation to a link of an
+/// application (`mailto:`), that of a page that goes to one as it loads too:
+/// no application takes it, or one does.
+fn to_an_application(failure: &BidiError) -> bool {
+    let said = failure.to_string();
+    let codes = ["NS_ERROR_UNKNOWN_PROTOCOL", "NS_ERROR_NO_CONTENT"];
+    codes.iter().any(|code| said.ends_with(code))
+}
+
 /// Whether `url` is one of Firefox's own pages for a load that failed
 /// (`about:neterror`, `about:certerror`).
 fn is_error_page(url: &str) -> bool {
     url.starts_with("about:") && url.contains("error?")
+}
+
+/// The failure Firefox's page for it, at `url`, names: its code (`e`) and the
+/// URL that failed (`u`).
+fn named_by(url: &str) -> Option<Failure> {
+    let url = url::Url::parse(url).ok()?;
+    let named = |key: &str| {
+        let mut pairs = url.query_pairs();
+        pairs.find_map(|(name, value)| (name == key).then(|| value.into_owned()))
+    };
+    Some(Failure {
+        reason: named("e")?,
+        url: named("u")?,
+        ours: true,
+    })
 }
 
 #[cfg(test)]
@@ -487,13 +701,13 @@ mod tests {
         assert_eq!(shown(told).await, document("r2", SECOND));
     }
 
-    /// The outcome on a tab at `http://a/now` which told `told`, for a
-    /// command answered with `browser`.
-    async fn outcome(told: Vec<Told>, browser: Value) -> NavigationOutcome {
+    /// The outcome on a tab at `now` which told `told`, for a command
+    /// answered with `browser`.
+    async fn outcome(told: Vec<Told>, now: &str, browser: Value) -> NavigationOutcome {
         let (mut documents, tell) = listening(64);
         tell(told);
         documents.read().await;
-        documents.outcome("http://a/now".to_string(), browser)
+        documents.outcome((Some(now.to_string()), "http://a/asked"), browser)
     }
 
     /// #253 (Firefox): a history move names the navigation of the document
@@ -525,9 +739,37 @@ mod tests {
             (vec![started("n4")], Some("n4"), now),
             (vec![event("historyUpdated", "n9", now)], None, now),
         ] {
-            let outcome = outcome(told, json!({})).await;
+            let outcome = outcome(told, url, json!({})).await;
             let named = outcome.browser.get("navigation").and_then(Value::as_str);
             assert_eq!((named, &*outcome.url), (navigation, url));
+        }
+    }
+
+    /// Firefox: a page whose script goes back, as it loads, to one Firefox
+    /// kept is left for that one, of which it tells nothing, or its
+    /// navigation alone: the reply is of the page the tab is at, with none
+    /// of the ids of the one left (#425: it named that one, with the tab on
+    /// the other). When Firefox does not say where it is, or says
+    /// about:blank, it is of the page told of.
+    #[tokio::test]
+    async fn a_page_left_for_one_firefox_kept_is_not_the_one_named() {
+        let kept = "http://a/kept";
+        let answer = json!({"navigation": "n1", "url": FIRST});
+        let starts = [first_shown(), vec![starts("n4", kept)]].concat();
+        for (told, navigation) in [(first_shown(), Value::Null), (starts, json!("n4"))] {
+            // Given a tab at a page it told nothing of, When it is named
+            let outcome = outcome(told, kept, answer.clone()).await;
+            // Then it is alone, without a request of its own
+            assert_eq!((&*outcome.url, outcome.document), (kept, None));
+            assert_eq!(outcome.browser["url"], kept);
+            assert_eq!(outcome.browser["navigation"], navigation);
+        }
+        for now in [None, Some("about:blank".to_string())] {
+            let (mut documents, tell) = listening(64);
+            tell(first_shown());
+            documents.read().await;
+            let unsaid = documents.outcome((now, "http://a/asked"), answer.clone());
+            assert_eq!((&*unsaid.url, &unsaid.browser), (FIRST, &answer));
         }
     }
 
@@ -573,29 +815,319 @@ mod tests {
         }
     }
 
-    /// #425 (Firefox): a page that changes its own URL as it loads has not
-    /// loaded when Firefox answers, until the tab tells its `load`, or the
-    /// page says that it has; one that changes none is answered loaded.
+    /// What the tab tells of a page it goes on to: its navigation starts,
+    /// its request is sent, answered or ends with `error`, it is shown, saved
+    /// or loaded.
+    fn starts(navigation: &str, url: &str) -> Told {
+        event("navigationStarted", navigation, url)
+    }
+
+    fn commits(navigation: &str, url: &str) -> Told {
+        event("navigationCommitted", navigation, url)
+    }
+
+    fn loads(url: &str) -> Told {
+        event("load", "n1", url)
+    }
+
+    fn answers(id: &str) -> Told {
+        let params =
+            json!({"context": "ctx-0", "navigation": "n1", "request": {"request": id, "url": ""}});
+        ("network.responseStarted".to_string(), params)
+    }
+
+    fn ends(id: &str, error: &str) -> Told {
+        let request = json!({"request": id, "url": SECOND});
+        let params =
+            json!({"context": "ctx-0", "navigation": "n1", "errorText": error, "request": request});
+        ("network.fetchError".to_string(), params)
+    }
+
+    /// The first page, asked for and shown, not loaded.
+    fn first_shown() -> Vec<Told> {
+        vec![
+            asks_document("n1", "r1", FIRST),
+            answers("r1"),
+            commits("n1", FIRST),
+        ]
+    }
+
+    /// Firefox: a failure it tells nothing of, as of a port it blocks, is
+    /// the one its page names: with its code and its URL, not those of a page
+    /// given up for that one.
     #[tokio::test]
-    async fn a_page_that_moves_as_it_loads_is_still_to_load() {
-        let told = |method: &str| event(method, "n1", FIRST);
-        for (then, still) in [
-            ("historyUpdated", true),
-            ("fragmentNavigated", true),
-            ("domContentLoaded", false),
-        ] {
-            // Given a page shown, that changes its URL or not
+    async fn a_failure_told_of_by_its_page_alone_is_named() {
+        let blocked = "about:neterror?e=deniedPortAccess&u=http%3A//127.0.0.1%3A9/%3Fq%3D1&c=UTF-8&d=This%20address";
+        let page = commits("n2", blocked);
+        let given_up = vec![asks_document("n2", "r2", SECOND), ends("r2", ABORTED)];
+        for before in [vec![], first_shown(), given_up] {
+            // Given a tab that ends on such a page
             let (mut documents, tell) = listening(64);
-            tell(vec![told("navigationCommitted"), told(then)]);
+            tell([before, vec![page.clone()]].concat());
             documents.read().await;
-            // Then it is still to load, and whether it does is what it says
-            assert_eq!(documents.moved_as_it_loads(), still, "{then}");
-            assert!(!documents.loads(async { false }).await);
-            assert!(documents.loads(async { true }).await);
-            // And once its `load` is told it has loaded, asked no more
-            tell(vec![told("load")]);
-            assert!(documents.loads(std::future::pending()).await);
-            assert!(!documents.moved_as_it_loads());
+            // When its failure is asked for, Then it is what the page says
+            let failure = documents.failure(true).unwrap().to_string();
+            let expected = "Navigation failed: deniedPortAccess (http://127.0.0.1:9/?q=1)";
+            assert_eq!(failure, expected);
+        }
+    }
+
+    /// Firefox: a page that goes to a link of an application as it loads
+    /// fails the command that loaded it, and is where the call ends all the
+    /// same. No other failure is of the page shown, nor is this one when the
+    /// tab shows none, its page for a failure, or is to show another.
+    #[tokio::test]
+    async fn a_page_that_goes_to_an_application_is_over() {
+        let goes_on = [first_shown(), vec![asks_document("n2", "r2", SECOND)]].concat();
+        let error_page = vec![commits(
+            "n1",
+            "about:neterror?e=unknownProtocolFound&u=foo%3Abar",
+        )];
+        for (told, stays) in [
+            (first_shown(), true),
+            (first_shown()[..2].to_vec(), false),
+            (goes_on, false),
+            (error_page, false),
+        ] {
+            // Given a tab that told `told`, When its navigation fails so
+            let (mut documents, tell) = listening(64);
+            tell(told);
+            documents.read().await;
+            // Then the page shown is over, if there is one
+            assert_eq!((documents.stays(), documents.loaded()), (stays, stays));
+        }
+        for (code, so) in [
+            ("NS_ERROR_UNKNOWN_PROTOCOL", true),
+            ("NS_ERROR_NO_CONTENT", true),
+            ("NS_ERROR_NET_RESET", false),
+        ] {
+            let failure = BidiError::ProtocolError {
+                error: "unknown error".to_string(),
+                message: format!("Error: {code}"),
+                stacktrace: None,
+            };
+            assert_eq!(to_an_application(&failure), so, "{code}");
+        }
+    }
+
+    /// What the page a tab shows answers, asked from each time (in ms) on.
+    type Says<'a> = &'a [(u64, Option<bool>)];
+
+    /// Whether the page a tab ends on loaded before 30 s passed, its URL, how
+    /// many times it was asked, and after how many ms: of a tab that told
+    /// `told`, whose page `says` whether it is complete, 1 ms after it is
+    /// asked, and that tells each of `later` that many ms on.
+    async fn finished(
+        told: Vec<Told>,
+        says: Says<'_>,
+        later: Vec<(u64, Told)>,
+    ) -> (bool, Option<String>, usize, u64) {
+        let (mut documents, tell) = listening(1024);
+        tell(told);
+        documents.read().await;
+        let start = Instant::now();
+        let ms = || u64::try_from(start.elapsed().as_millis()).unwrap();
+        let asked = std::cell::Cell::new(0);
+        let page_says = async || {
+            asked.set(asked.get() + 1);
+            let now = ms();
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            says.iter()
+                .rfind(|(from, _)| *from <= now)?
+                .1
+                .map(Value::Bool)
+        };
+        let telling = async {
+            for (at, told) in later {
+                tokio::time::sleep_until(start + Duration::from_millis(at)).await;
+                tell(vec![told]);
+            }
+            std::future::pending::<()>().await;
+        };
+        let deadline = start + Duration::from_secs(30);
+        // What the tab tells comes before what the page answers then.
+        let finished = tokio::select! {
+            biased;
+            () = telling => unreachable!(),
+            finished = documents.finished(deadline, page_says) => finished,
+        };
+        (finished, documents.shown.map(|d| d.url), asked.get(), ms())
+    }
+
+    /// Firefox: a page is over once its `load` is told, asked nothing, or
+    /// once it says so, asked again until it does: a page Firefox kept fires
+    /// none, nor does one that stopped loading (`window.stop()`). One that
+    /// gives itself another URL as it loads is still to load, though Firefox
+    /// answered at that change (#425). One that does not answer has not
+    /// loaded.
+    #[tokio::test(start_paused = true)]
+    async fn a_page_is_over_as_it_loads_or_says_so() {
+        let told = |more: &[Told]| [&first_shown()[..], more].concat();
+        let pushed = event("historyUpdated", "n9", SECOND);
+        let kept = vec![starts("n4", FIRST)];
+        let complete: Says = &[(0, Some(true))];
+        let loading: Says = &[(0, Some(false)), (40, Some(true))];
+        for (told, says, later, expected) in [
+            (
+                told(&[loads(FIRST)]),
+                complete,
+                vec![],
+                (true, Some(FIRST), 0, 0),
+            ),
+            (told(&[]), complete, vec![], (true, Some(FIRST), 1, 1)),
+            (
+                told(&[pushed]),
+                loading,
+                vec![],
+                (true, Some(SECOND), 3, 43),
+            ),
+            (
+                told(&[]),
+                loading,
+                vec![(30, loads(FIRST))],
+                (true, Some(FIRST), 2, 30),
+            ),
+            (kept, complete, vec![], (true, None, 1, 1)),
+            (told(&[]), &[(0, None)], vec![], (false, Some(FIRST), 1, 1)),
+        ] {
+            let (over, url, asked, ms) = expected;
+            let expected = (over, url.map(str::to_string), asked, ms);
+            assert_eq!(finished(told, says, later).await, expected);
+        }
+    }
+
+    /// Firefox: a page that goes on to another by script before its `load`
+    /// fires none, and says that it is complete: the other is waited for,
+    /// from its server's answer to its `load`, and so is the one that goes on
+    /// to. The tab tells that it goes on as its navigation starts, or, as the
+    /// page loads itself again, by a request alone. A page that goes on from
+    /// its `load` handler has loaded, and is the one.
+    #[tokio::test(start_paused = true)]
+    async fn the_page_gone_on_to_is_waited_for() {
+        const THIRD: &str = "http://a/third";
+        let (start, asks) = (starts("n2", SECOND), asks_document("n2", "r2", SECOND));
+        let on = vec![start.clone(), asks.clone()];
+        // The other is answered, shown 10 ms later, and loads half a second on
+        let second = |at| {
+            vec![
+                (at, answers("r2")),
+                (at + 10, commits("n2", SECOND)),
+                (at + 500, loads(SECOND)),
+            ]
+        };
+        // Told while the page is asked, before it answers
+        let as_asked = vec![(1, start), (1, asks.clone())];
+        let itself = vec![(20, commits("n1", FIRST)), (30, loads(FIRST))];
+        let blank = vec![
+            (20, commits("n2", "about:blank")),
+            (25, loads("about:blank")),
+        ];
+        let further = vec![
+            (10, commits("n2", SECOND)),
+            (10, starts("n3", THIRD)),
+            (20, commits("n3", THIRD)),
+            (30, loads(THIRD)),
+        ];
+        for (more, later, (url, ms)) in [
+            (on.clone(), second(9_000), (SECOND, 9_500)),
+            (vec![], [as_asked, second(300)].concat(), (SECOND, 800)),
+            (vec![asks_document("n1", "r2", FIRST)], itself, (FIRST, 30)),
+            (
+                vec![starts("n2", "about:blank")],
+                blank,
+                ("about:blank", 25),
+            ),
+            (on.clone(), further, (THIRD, 30)),
+            (vec![asks, loads(FIRST)], second(50), (FIRST, 0)),
+            (on, vec![(5, loads(FIRST))], (FIRST, 5)),
+        ] {
+            // Given a page that goes on, complete, and another that loads
+            let told = [first_shown(), more].concat();
+            let says: Says = &[(0, Some(true)), (10, Some(false))];
+            // When the page the tab ends on is waited for, Then it is the other
+            let (over, shown, _, took) = finished(told, says, later).await;
+            assert_eq!((over, shown.as_deref(), took), (true, Some(url), ms));
+        }
+    }
+
+    /// Firefox: a page that goes on to what shows no page is over as the tab
+    /// gives that up: a 204 or a `window.stop()` (its request is aborted), a
+    /// download, or, told nothing of, a URL Firefox refuses. One a script
+    /// goes to instead of another, whose request is aborted, is still to come,
+    /// whatever navigation Firefox names with it. A server that never answers
+    /// is waited for until the deadline.
+    #[tokio::test(start_paused = true)]
+    async fn a_page_that_goes_on_to_none_is_over() {
+        let aborted = |id| ends(id, "NS_BINDING_ABORTED");
+        let on = || vec![starts("n2", SECOND), asks_document("n2", "r2", SECOND)];
+        let saved = event("downloadWillBegin", "n2", SECOND);
+        let instead = vec![
+            starts("n2", SECOND),
+            starts("n3", SECOND),
+            asks_document("n3", "r3", SECOND),
+            asks_document("n3", "r2", "http://a/x"),
+        ];
+        let restarted = [on(), vec![starts("n3", SECOND), aborted("r2")]].concat();
+        // Told whole while the page is asked, before it answers
+        let at_once = [on(), vec![answers("r2"), aborted("r2")]].concat();
+        let at_once = at_once.into_iter().map(|told| (1, told)).collect();
+        let shown_at = |ms| vec![(ms, commits("n3", SECOND)), (ms, loads(SECOND))];
+        let silent = u64::try_from(NEXT_WAIT.as_millis()).unwrap();
+        for (more, later, expected) in [
+            (
+                on(),
+                vec![(70, answers("r2")), (70, aborted("r2"))],
+                (true, FIRST, 71),
+            ),
+            (vec![], at_once, (true, FIRST, 2)),
+            (on(), vec![(40, aborted("r2"))], (true, FIRST, 41)),
+            (
+                on(),
+                vec![(20, answers("r2")), (25, saved)],
+                (true, FIRST, 26),
+            ),
+            (on(), vec![(20, answers("r2"))], (true, FIRST, 21 + silent)),
+            (
+                instead,
+                [vec![(5, aborted("r2"))], shown_at(600)].concat(),
+                (true, SECOND, 600),
+            ),
+            (restarted, shown_at(700), (true, SECOND, 700)),
+            (on(), vec![], (false, FIRST, 30_000)),
+        ] {
+            // Given a page that goes on, complete, to none or to another
+            let told = [first_shown(), more].concat();
+            // When the page the tab ends on is waited for
+            let (over, shown, _, took) = finished(told, &[(0, Some(true))], later).await;
+            // Then it is the one it shows, once nothing is to come
+            assert_eq!(
+                (over, shown.as_deref(), took),
+                (expected.0, Some(expected.1), expected.2)
+            );
+        }
+    }
+
+    /// Firefox: what a page says counts for it alone: not for the one the tab
+    /// shows by the time it is read, nor for the one a history move asked
+    /// for, not shown yet, while the page before still answers.
+    #[tokio::test(start_paused = true)]
+    async fn a_page_speaks_for_itself() {
+        let says: Says = &[(0, Some(true)), (1, Some(false))];
+        let shown = |ms, url| vec![(ms, commits("n1", url)), (ms + 200, loads(url))];
+        // Given a page that says it is complete as another is shown, and a
+        // move whose page is asked for, answered, and shown later
+        let crossed = [vec![(1, starts("n2", SECOND))], shown(1, SECOND)].concat();
+        let asked = first_shown()[..2].to_vec();
+        for (told, later, expected) in [
+            (first_shown(), crossed, (SECOND, 201)),
+            (asked, shown(90, FIRST), (FIRST, 290)),
+        ] {
+            // When the page is waited for, Then it is the one shown, loaded
+            let (over, url, _, took) = finished(told, says, later).await;
+            assert_eq!(
+                (over, url.as_deref(), took),
+                (true, Some(expected.0), expected.1)
+            );
         }
     }
 
@@ -611,7 +1143,7 @@ mod tests {
             asks_document("n2", "r2", SECOND),
             event("navigationCommitted", "n2", SECOND),
         ];
-        let gone_on = outcome(told, answered.clone()).await;
+        let gone_on = outcome(told, SECOND, answered.clone()).await;
         assert_eq!(
             (&*gone_on.url, gone_on.document.as_deref()),
             (SECOND, Some("r2"))
@@ -619,7 +1151,8 @@ mod tests {
         assert_eq!(gone_on.browser, json!({"navigation": "n2", "url": SECOND}));
         // And a tab that moved within its page: the ids are the answer's
         let moved = vec![event("fragmentNavigated", "n1", "http://a/now")];
-        let moved = outcome(moved, json!({"navigation": "n1", "url": "http://a/now"})).await;
+        let answered = json!({"navigation": "n1", "url": "http://a/now"});
+        let moved = outcome(moved, "http://a/now", answered).await;
         assert_eq!((&*moved.url, moved.document), ("http://a/now", None));
         assert_eq!(moved.browser["navigation"], "n1");
     }

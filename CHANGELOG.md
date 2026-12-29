@@ -44,6 +44,16 @@ from a copy of its code: entries describe the differences from that release.
   another URL as it loads (`history.pushState`, `location.hash`, as the router of
   many applications does): they answered 0.3 s after that change, however long the
   page took to load.
+- `navigate`, `reload`, `open_tab` and `lighthouse_report` on Firefox wait for the
+  page that a script goes on to as the first one loads (`location.replace` in it, a
+  timer, a form it submits), as on Chrome: they answered with the first page while
+  the tab was leaving it. So do `history` moves on Firefox. With `--local` they now
+  check that page too: when it was not local the tab stayed on it, unsaid.
+- `navigate` and `reload` on Firefox answer with the page when its script goes to a
+  link of an application (`mailto:`) as it loads: they failed with
+  `NS_ERROR_UNKNOWN_PROTOCOL` though the tab was on the page.
+- `navigate` with `history` on Firefox fails naming the URL when it ends on a port
+  Firefox blocks: it answered with the address of Firefox's error page.
 - `navigate` with `history` on Firefox waits for a page whose server takes more than
   1 s to answer, or that adds a history entry as it loads: it failed with "History
   was not updated for index" with the tab on its way there, and with `--local`
