@@ -150,6 +150,7 @@ server only when a sentence of the README is broken too (see the README's
 - `full_page` at most 16 384 CSS pixels per side (a text note says when cut), so the image has up to that times the device pixel ratio (a page 9 050 px tall at an emulated ratio of 2 gives one image 18 100 px tall, measured on both browsers)
 - `selector` captures one element (CSS, `host >>> inner` or a snapshot ref), scrolled into view for the capture and the page's scroll put back after it, whole even when taller than the viewport, cut to the page when partly outside it (with a note)
 - a hidden or zero-size element is refused before anything scrolls, and one still outside the page once scrolled to is refused with the scroll put back
+- a page that opens at its right or its bottom edge (`dir=rtl`, `writing-mode: vertical-rl`) overflows at negative document coordinates, and gives the images of the same page laid out from left to right, an element's and `full_page`'s (#424; `capture_matrix.py`). Chrome counts a clip from the page's left edge, not from where it opens, and one `Page.getLayoutMetrics` reply tells how far that is (its layout viewport is counted from the edge, its visual one from where the page opens). Firefox's BiDi cuts a document's capture at `(0, 0)`: a box that starts before it is captured in Firefox's parent process, by the code BiDi's own capture runs, through the debugger port (measured on Firefox 162: 128 ms for a page of 3000 × 1500, 125 ms by BiDi). Without that port it is refused, saying so; the viewport is captured wherever the page is scrolled
 - on Chrome a minimized window is restored for the capture and minimized again, and a tab in the background of its window (hidden) is refused, naming `switch_tab`
 
 ## click_element
@@ -826,6 +827,14 @@ background the colour of the layer painted under it, wherever that layer
 is (an ancestor, a sibling, the shadow root the text is slotted into, a
 nested one, the host, the light tree or an outer shadow root under text
 in a shadow root, a translucent layer over another), and
+`capture_matrix.py`: a page laid out in each of 16 ways that open it at its
+right or its bottom edge (`dir=rtl` on `<html>` or `<body>`, in quirks mode,
+not scrollable, snapped, scrolled, at a device pixel ratio of 2, wider than a
+capture may be; the vertical writing modes), or seem to, must give the image,
+byte for byte, of the page laid out from left to right that looks the same,
+whole, and of six elements of it, one in a frame, as png, jpeg and webp, and
+an element's must leave the scroll as it was (144 cells, #424; 1.20.3 failed
+106 on each browser), and
 `frame_point_matrix.py`: `click_element` at a point over a frame of
 another origin must reach the frame's button at the point in the frame's
 viewport, wherever the frame is (with a border and padding, in a shadow

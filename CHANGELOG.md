@@ -17,6 +17,12 @@ from a copy of its code: entries describe the differences from that release.
   with `<img name=body>` `snapshot` answered an empty outline, with
   `querySelector` or `defaultView` the tools given a selector failed with a
   `TypeError`, and with `readyState` a move back took 30 s (#426).
+- `capture_screenshot` captures a right-to-left page (`dir=rtl`, also
+  `writing-mode: vertical-rl`) wider than its viewport as any other: an element to
+  the left of where the page opens was refused as outside it, one in view was
+  captured from another place on Chrome, and on Firefox `full_page` lacked what
+  overflows (#424). On Firefox that part needs the debugger port: without it the
+  capture fails saying so.
 - `navigate` and `reload` give the URL and the HTTP status of one page when a page
   goes on to another by script: with `location.replace('/missing')` in it the
   reply had the URL of one and the status of the other, so a 404 read as 200 or a

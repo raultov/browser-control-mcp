@@ -1232,13 +1232,13 @@ pub(crate) async fn capture_screenshot(
 ) -> ToolResult {
     let args: CaptureScreenshotTool = parse_args(params)?;
     args.check_frame()?;
-    let (_, _, tab) = target(handler, &ids(&args.instance_id, &args.tab_id)).await?;
+    let (session, _, tab) = target(handler, &ids(&args.instance_id, &args.tab_id)).await?;
     let format = capture_screenshot::image_format(args.format.as_deref())?;
     let full_page = args.full_page.unwrap_or(false);
     let (clip, note) = match (args.selector.as_deref(), full_page) {
         (Some(_), true) => return Err(capture_screenshot::selector_or_full_page()),
         (Some(selector), false) => {
-            let expression = crate::util::js::element_box(selector);
+            let expression = crate::util::js::element_box(selector, None);
             let measured = page::run_snippet(&tab.tab, &expression).await;
             let measured = measured.map_err(|e| e.to_string());
             let clip = measured.and_then(|m| {
@@ -1263,7 +1263,10 @@ pub(crate) async fn capture_screenshot(
         full_page: full_page || clip.is_some(),
         clip,
     };
-    let data = page::screenshot(&tab.tab, &request).await;
+    let data = match request.before_origin() {
+        true => super::parent::screenshot(&session, tab.tab.context_id(), &request).await,
+        false => page::screenshot(&tab.tab, &request).await,
+    };
     // The element's scroll is put back, whatever the capture did (ISSUE-89).
     if args.selector.is_some() {
         let _ = page::run_snippet(&tab.tab, crate::util::js::RESTORE_SCROLL).await;
@@ -1271,22 +1274,20 @@ pub(crate) async fn capture_screenshot(
     Ok(capture_screenshot::image_reply(data?, format, note))
 }
 
-/// The clip and note of a full-page capture on Firefox: none when the
-/// document fits [`capture_screenshot::FULL_PAGE_MAX`], else its top left.
+/// The clip and note of a full-page capture on Firefox: no clip when the
+/// document starts at its origin and fits
+/// [`capture_screenshot::FULL_PAGE_MAX`], else its top left.
 async fn full_page_clip(
     tab: &bidi_browser_lite::Tab,
 ) -> Result<(Option<capture_screenshot::Clip>, Option<String>), BackendError> {
-    let size = page::run_snippet(tab, crate::util::js::DOCUMENT_SIZE).await?;
-    let side = |key: &str| size[key].as_f64().unwrap_or_default();
-    let (width, height) = (side("width"), side("height"));
+    let page = page::run_snippet(tab, &crate::util::js::document_box()).await?;
+    let side = |key: &str| page[key].as_f64().unwrap_or_default();
+    let (x, y, width, height) = (side("x"), side("y"), side("width"), side("height"));
     let max = capture_screenshot::FULL_PAGE_MAX;
-    Ok(match capture_screenshot::full_page_note(width, height) {
-        Some(note) => (
-            Some((0.0, 0.0, width.min(max), height.min(max))),
-            Some(note),
-        ),
-        None => (None, None),
-    })
+    let note = capture_screenshot::full_page_note(width, height);
+    let whole = note.is_none() && x >= 0.0 && y >= 0.0;
+    let clip = (x, y, width.min(max), height.min(max));
+    Ok(((!whole).then_some(clip), note))
 }
 
 // ---- observation ----
@@ -4012,6 +4013,79 @@ mod tests {
             json!({"type": "box", "x": 10.0, "y": 2000.0, "width": 123.0, "height": 45.0})
         );
         ts::stop(&handler).await;
+    }
+
+    /// #424 (Firefox): what starts before the document's origin, on a page
+    /// of right-to-left text, is captured in the parent process, at its
+    /// place: BiDi cuts a document's capture at its origin, and gave a full
+    /// page without what overflows.
+    #[tokio::test]
+    async fn what_starts_before_the_origin_is_captured_in_the_parent_process() {
+        let page = json!({"x": -1080, "y": 0, "width": 3000, "height": 300});
+        let element = json!({"status": "ok", "x": -1080, "y": 0, "width": 100, "height": 300});
+        let whole = json!({"full_page": true});
+        let left = json!({"selector": "#left", "format": "jpeg", "quality": 40});
+        for (args, measured, format) in [
+            (whole, page, r#"["image/png",1.0]"#),
+            (left, element, r#"["image/jpeg",0.4]"#),
+        ] {
+            // Given a page that starts 1080 px to the left of its origin
+            let mock = ts::firefox_with_debugger().await;
+            let width = measured["width"].as_f64().unwrap();
+            page_with_point(&mock, measured);
+            let handler = ts::started(&mock).await;
+            let session = handler.firefox(None).await.unwrap();
+            ts::parent_answers(&mock, &session, &json!("iVBORw0KGgo=")).await;
+            // When it is captured
+            let shot = call("capture_screenshot", args);
+            let reply = capture_screenshot(shot, &handler).await.unwrap();
+            // Then the image is the one the parent process took of the box
+            let image = serde_json::to_value(&reply.content[0]).unwrap();
+            assert_eq!(image["data"], "iVBORw0KGgo=");
+            let rdp = mock.rdp().unwrap().requests();
+            let mut asked = rdp.iter().rev();
+            let taken = asked.find(|r| r.request_type == "evaluateJSAsync").unwrap();
+            let text = taken.params["text"].as_str().unwrap();
+            let clip = json!([-1080.0, 0.0, width, 300.0]).to_string();
+            assert!(text.contains(&clip) && text.contains(format), "{text}");
+            assert_eq!(taken.params["mapped"]["await"], true);
+            // And BiDi was not asked, nor is the process's target left there
+            let bidi = "browsingContext.captureScreenshot";
+            assert!(mock.bidi().commands_named(bidi).is_empty());
+            assert_eq!(rdp.last().unwrap().request_type, "detach");
+            ts::stop(&handler).await;
+        }
+    }
+
+    /// #424 (Firefox): without its debugger port, what starts before the
+    /// document's origin is not captured, which the error says, and an
+    /// element's scroll is put back.
+    #[tokio::test]
+    async fn what_starts_before_the_origin_needs_the_debugger() {
+        let page = json!({"x": -1080, "y": 0, "width": 3000, "height": 300});
+        let element = json!({"status": "ok", "x": -1080, "y": 0, "width": 100, "height": 300});
+        for (args, measured) in [
+            (json!({"full_page": true}), page),
+            (json!({"selector": "#left"}), element),
+        ] {
+            // Given such a page on a Firefox without the port
+            let mock = MockFirefox::start(false).await.unwrap();
+            page_with_point(&mock, measured);
+            let handler = ts::started(&mock).await;
+            // When it is captured, Then it fails naming the port
+            let shot = call("capture_screenshot", args.clone());
+            let error = capture_screenshot(shot, &handler).await.unwrap_err();
+            let error = error.to_string();
+            assert!(error.contains("--no-firefox-debugger"), "{error}");
+            let bidi = "browsingContext.captureScreenshot";
+            assert!(mock.bidi().commands_named(bidi).is_empty());
+            // And the page is where it was
+            let scripts = mock.bidi().commands_named("script.evaluate");
+            let restored = &scripts.last().unwrap().params["expression"];
+            let restores = *restored == crate::util::js::RESTORE_SCROLL;
+            assert_eq!(restores, args.get("selector").is_some());
+            ts::stop(&handler).await;
+        }
     }
 
     /// AUD-EV-12 (Firefox): an object result is held by reference and

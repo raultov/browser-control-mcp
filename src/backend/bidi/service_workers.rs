@@ -35,7 +35,6 @@ use std::sync::{Arc, Mutex as StdMutex, PoisonError, Weak};
 use std::time::Duration;
 use tokio::sync::Mutex;
 use tokio::sync::broadcast::{Receiver, error::RecvError};
-use tokio_stream::StreamExt;
 
 /// How many workers are remembered, of all tabs and of each one.
 const WORKERS: usize = 256;
@@ -369,19 +368,8 @@ async fn user_context_id(
     }
     let console = parent.as_deref()?;
     let text = USER_CONTEXT_ID.replace("CONTEXT", &json!(context).to_string());
-    // Subscribed before it is sent: the result comes after the reply.
-    let mut results = client.on_actor(console);
-    let evaluate = client.request(console, "evaluateJSAsync", json!({"text": text}));
-    let asked = evaluate.await.ok()?.body["resultID"].clone();
-    while let Some(packet) = results.next().await {
-        if let Ok(packet) = packet
-            && packet.r#type.as_deref() == Some("evaluationResult")
-            && packet.body["resultID"] == asked
-        {
-            return packet.body["result"].as_u64();
-        }
-    }
-    None
+    let evaluated = parent::evaluate(client, console, &text).await;
+    evaluated.ok()?.as_u64()
 }
 
 #[cfg(test)]

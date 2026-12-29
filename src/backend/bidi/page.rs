@@ -1315,6 +1315,15 @@ pub(crate) struct ShotRequest<'a> {
     pub(crate) clip: Option<crate::handler::cdp_domains::page::capture_screenshot::Clip>,
 }
 
+impl ShotRequest<'_> {
+    /// Whether the box starts before the document's origin, as one of a
+    /// page that opens at its right edge does (right-to-left text): BiDi
+    /// captures nothing there, its `document` starting at `(0, 0)` (#424).
+    pub(crate) fn before_origin(&self) -> bool {
+        self.clip.is_some_and(|(x, y, ..)| x < 0.0 || y < 0.0)
+    }
+}
+
 /// `browsingContext.captureScreenshot` params for a request (spike H7).
 pub(crate) fn screenshot_params(context: &str, req: &ShotRequest<'_>) -> Value {
     let mut format = json!({"type": format!("image/{}", req.format)});

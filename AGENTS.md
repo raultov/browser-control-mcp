@@ -245,6 +245,12 @@ implementation uses its own protocol.
   sample rule (#332: a shared rule named the wrong sheet). A way two
   sheets can hold the same rules adds its cell to
   `tests/differential/sheet_matrix.py` in the same commit.
+- **A page may start below 0.** A right-to-left page opens at 0 and
+  overflows at negative document coordinates (#424): what is bounded by the
+  page takes its box from `util::js::PAGE_BOX`, where the browser says it
+  starts, never `0` to `scrollWidth`. A way a page may open, or a new
+  capture, adds its cell to `tests/differential/capture_matrix.py` in the
+  same commit.
 - **A value's JSON form is the page's.** `evaluate_js` asks the page
   (`handler::evaluation::READ`) for an object's JSON form whatever its
   kind, and `evaluation::reading` is the one rule both browsers follow for

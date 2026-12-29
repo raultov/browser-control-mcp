@@ -287,17 +287,46 @@ pub(crate) fn element_clip(
     }
 }
 
+/// `clip`, in document coordinates, as Chrome counts one: from the edge of
+/// the page in the box `measured`, which is below 0 on a page that opens at
+/// its right or bottom edge (right-to-left text, #424).
+fn from_the_page_edge((x, y, width, height): Clip, measured: &serde_json::Value) -> Clip {
+    let edge = |side: &str| measured[side].as_f64().unwrap_or_default();
+    (x - edge("pageX"), y - edge("pageY"), width, height)
+}
+
+/// Where the page of `target` starts in document coordinates, below 0 on one
+/// that opens at its right or bottom edge, if Chrome tells it. In one reply
+/// (`Page.getLayoutMetrics`) its layout viewport is at a place counted from
+/// the page's left and upper edges, and its visual one at the page's scroll
+/// (measured on Chrome 158).
+async fn page_start(
+    target: &crate::handler::cdp_domains::cdp_target::CdpTarget,
+) -> Option<(f64, f64)> {
+    let metrics = target.send_raw_command("Page.getLayoutMetrics", json!({}));
+    let metrics = metrics.await.ok()?.result?;
+    let (seen, scrolled) = (&metrics["cssLayoutViewport"], &metrics["cssVisualViewport"]);
+    let start = |page: &str, offset: &str| {
+        let zoomed = scrolled[offset].as_f64().unwrap_or_default();
+        Some(scrolled[page].as_f64()? - zoomed - seen[page].as_f64()?)
+    };
+    Some((start("pageX", "offsetX")?, start("pageY", "offsetY")?))
+}
+
 /// Measures the element `selector` names and clips the capture
-/// `params` to it (document coordinates, beyond the viewport); its note.
+/// `params` to it (the page's box, beyond the viewport); its note.
 /// An element that cannot be captured fails, the scroll put back.
 async fn element_clip_params(
     target: &crate::handler::cdp_domains::cdp_target::CdpTarget,
     selector: &str,
     params: &mut serde_json::Value,
 ) -> Result<Option<String>, CallToolError> {
-    let expression = crate::util::js::element_box(selector);
+    let expression = crate::util::js::element_box(selector, page_start(target).await);
     let measured = crate::handler::snippet_value(target, &expression).await;
-    let clip = measured.and_then(|m| element_clip(&m, selector));
+    let clip = measured.and_then(|m| {
+        let (clip, note) = element_clip(&m, selector)?;
+        Ok((from_the_page_edge(clip, &m), note))
+    });
     // As text: the error type is not `Send` across the await.
     let ((x, y, width, height), note) = match clip.map_err(|e| e.to_string()) {
         Ok(clip) => clip,
@@ -643,6 +672,44 @@ mod tests {
             json!({"x": 10.0, "y": 2000.0, "width": 123.0, "height": 45.0, "scale": 1})
         );
         assert_eq!(sent["captureBeyondViewport"], true);
+    }
+
+    /// #424 (Chrome): a page of right-to-left text opens at 0 and overflows
+    /// at negative coordinates, and Chrome counts a clip from the page's left
+    /// edge: the element is captured at its place from there. An element in
+    /// view was captured elsewhere, and one further left refused.
+    #[tokio::test]
+    async fn an_element_of_a_page_that_starts_below_0_is_captured_at_its_place() {
+        use crate::handler::cdp_domains::tests::{call, mock_handler, spawn_recording_mock};
+        // Given a page 3000 px wide scrolled 300 px to the left of where it
+        // opens, in a viewport of 1905 px, and an element at its left edge
+        let mock = spawn_recording_mock().await;
+        mock.respond_with("Page.getLayoutMetrics", |_| {
+            let layout = json!({"pageX": 795, "pageY": 0, "clientWidth": 1905});
+            let visual = json!({"pageX": -300, "pageY": 0, "offsetX": 0, "offsetY": 0});
+            json!({"result": {"cssLayoutViewport": layout, "cssVisualViewport": visual}})
+        });
+        mock.respond_with("Runtime.evaluate", |_| {
+            let value = json!({"status": "ok", "x": -1095, "y": 20, "width": 100, "height": 300, "pageX": -1095, "pageY": 0});
+            json!({"result": {"result": {"type": "object", "value": value}}})
+        });
+        mock.respond_with(
+            "Page.captureScreenshot",
+            |_| json!({"result": {"data": "iVBO"}}),
+        );
+        let handler = mock_handler(mock.http_port);
+        // When it is captured
+        let args = json!({"selector": "#left"});
+        let reply = CaptureScreenshotTool::handle(call("capture_screenshot", args), &handler).await;
+        // Then the page's start is told to the snippet that measures it
+        assert!(reply.is_ok(), "{reply:?}");
+        let mut scripts = mock.commands_named("Runtime.evaluate").into_iter();
+        let start = "const start = [-1095.0,0.0];";
+        assert!(scripts.any(|c| c.params["expression"].to_string().contains(start)));
+        // And the clip is counted from it
+        let sent = &mock.commands_named("Page.captureScreenshot")[0].params;
+        let clip = json!({"x": 0.0, "y": 20.0, "width": 100.0, "height": 300.0, "scale": 1});
+        assert_eq!(sent["clip"], clip);
     }
 
     /// ISSUE-89: an element outside the page fails saying so; one partly

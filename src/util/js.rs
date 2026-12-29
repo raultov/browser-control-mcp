@@ -513,21 +513,40 @@ const CLICK_POINT: &str = "el.scrollIntoView({ behavior: 'instant', block: 'cent
     } \
     return refused;";
 
+/// `pageBox(win, start)`: the box of the page of the window `win`, all that
+/// can be scrolled to, `{x, y, width, height}` in document coordinates. A
+/// page whose text runs right to left, or whose lines stack from the right
+/// (`writing-mode: vertical-rl`), opens at 0 and overflows at negative ones
+/// (#424). The browser says where it starts: Chrome in `start`, and Firefox
+/// by where its scroll ends (`scrollMaxX`), at 0 and not at what overflows.
+/// Less than a pixel below 0 is what they round.
+const PAGE_BOX: &str = "const pageBox = (win, start) => { \
+    const [page, body, scroller] = ['documentElement', 'body', 'scrollingElement'].map(name => native(win.document, name)); \
+    const all = side => Math.max(page[side], body ? body[side] : 0), by = scroller || page, from = low => low < -1 ? low : 0; \
+    const [x, y] = start || [win.scrollMaxX - by.scrollWidth + by.clientWidth, win.scrollMaxY - by.scrollHeight + by.clientHeight]; \
+    return { x: from(x), y: from(y), width: all('scrollWidth'), height: all('scrollHeight') }; };";
+
 /// Scrolls the first element matching `selector` into view (so lazily
 /// drawn content is drawn) and measures it for `capture_screenshot`:
-/// `{status: 'ok', x, y, width, height, cut}` in CSS pixels of the top
-/// document (for an element inside iframes, what its box covers there,
-/// `FRAME_POINTS`), cut to
-/// the page (`cut: true` when part of it was outside), or `missing`, or
+/// `{status: 'ok', x, y, width, height, cut, pageX, pageY}` in CSS pixels of
+/// the top document (for an element inside iframes, what its box covers
+/// there, `FRAME_POINTS`), cut to
+/// the page (`cut: true` when a pixel of it or more was outside), whose box
+/// starts at `pageX` and `pageY` (`PAGE_BOX`), or `missing`, or
 /// `hidden` (no visible box), or `outside` (no part of it in the page,
 /// with its `x` and `y`, even once scrolled to). Document coordinates, so
 /// an element taller than the viewport is captured whole. The scroll
 /// positions of its windows and of at most 50 scrollable ancestors are
 /// kept first, for [`RESTORE_SCROLL`] after the capture (ISSUE-89: the
 /// page was left scrolled); nothing is scrolled for a hidden element, and
-/// they are put back at once for one outside the page.
-pub fn element_box(selector: &str) -> String {
-    status_of(selector, &[FRAME_POINTS, ELEMENT_BOX].join(" "))
+/// they are put back at once for one outside the page. `start` is where the
+/// page starts, when the browser told it (`PAGE_BOX`).
+pub fn element_box(selector: &str, start: Option<(f64, f64)>) -> String {
+    let start = format!("const start = {};", serde_json::json!(start));
+    status_of(
+        selector,
+        &[FRAME_POINTS, PAGE_BOX, &start, ELEMENT_BOX].join(" "),
+    )
 }
 
 /// The key, on the evaluating window, of the scroll positions
@@ -545,11 +564,11 @@ const ELEMENT_BOX: &str = "const win = viewOf(el); \
     if (r.width === 0 || r.height === 0 || win.getComputedStyle(el).visibility !== 'visible') return { status: 'hidden' }; \
     const place = () => { const b = boxOut(framesOver(win), el.getBoundingClientRect()); let w = win; \
         while (w.frameElement) w = viewOf(w.frameElement); \
-        const page = native(w.document, 'documentElement'), body = native(w.document, 'body'); \
-        const pageW = Math.max(page.scrollWidth, page.clientWidth, body ? body.scrollWidth : 0), pageH = Math.max(page.scrollHeight, page.clientHeight, body ? body.scrollHeight : 0); \
+        const page = pageBox(w, start); \
         const x = b.left + w.scrollX, y = b.top + w.scrollY, endX = b.right + w.scrollX, endY = b.bottom + w.scrollY; \
-        const left = Math.max(x, 0), upper = Math.max(y, 0), right = Math.min(endX, pageW), lower = Math.min(endY, pageH); \
-        return { x, y, left, upper, width: right - left, height: lower - upper, cut: left > x || upper > y || right < endX || lower < endY }; }; \
+        const left = Math.max(x, page.x), upper = Math.max(y, page.y), right = Math.min(endX, page.x + page.width), lower = Math.min(endY, page.y + page.height); \
+        const cut = Math.max(left - x, upper - y, endX - right, endY - lower) >= 1; \
+        return { x, y, left, upper, width: right - left, height: lower - upper, cut, page }; }; \
     const saved = []; \
     for (let w = win; ; w = viewOf(w.frameElement)) { saved.push([w, w.scrollX, w.scrollY]); if (!w.frameElement) break; } \
     for (let node = el, w = win, kept = 0; kept < 50; ) { \
@@ -566,7 +585,7 @@ const ELEMENT_BOX: &str = "const win = viewOf(el); \
         delete window[key]; \
         return { status: 'outside', x: at.x, y: at.y }; \
     } \
-    return { status: 'ok', x: at.left, y: at.upper, width: at.width, height: at.height, cut: at.cut };";
+    return { status: 'ok', x: at.left, y: at.upper, width: at.width, height: at.height, cut: at.cut, pageX: at.page.x, pageY: at.page.y };";
 
 /// Whether the elements `a` and `b` name are in two documents, such as a
 /// same-origin iframe's (reached with `>>>`) and the page's: `true` or
@@ -1188,15 +1207,11 @@ const WAIT_CHECK: &str = "const texts = []; \
     if (url !== null) out.url = location.href.includes(url); \
     return out;";
 
-/// The document's scrolling size in CSS pixels, `{width, height}` (what a
-/// full-page capture covers).
-pub const DOCUMENT_SIZE: &str = concat!(
-    "(() => { ",
-    native!(),
-    " const top = native(document, 'documentElement'), body = native(document, 'body'); \
-     return { width: Math.max(top.scrollWidth, body ? body.scrollWidth : 0), \
-     height: Math.max(top.scrollHeight, body ? body.scrollHeight : 0) }; })()"
-);
+/// The box of the document in CSS pixels, `{x, y, width, height}`, what a
+/// full-page capture covers ([`PAGE_BOX`]).
+pub(crate) fn document_box() -> String {
+    format!("(() => {{ {NATIVE} {PAGE_BOX} return pageBox(window); }})()")
+}
 
 /// `pageWindows(win)`: the window `win` and every window under it, at any
 /// depth, each once: the browser's own frames of each window (`win[i]`
@@ -1421,7 +1436,7 @@ mod tests {
         for snippet in [
             scroll_into_view("#a"),
             click_point("#a"),
-            element_box("#a"),
+            element_box("#a", None),
             fill(prepare_fill),
             fill(fill_result),
             fill_dispatch("#a", "x"),
@@ -1445,7 +1460,7 @@ mod tests {
             crate::handler::insights::snippet(None),
             crate::handler::css_styles::sheet_lookup("document", &[]),
             LOADED.to_string(),
-            DOCUMENT_SIZE.to_string(),
+            document_box(),
         ] {
             assert_eq!(snippet.matches(NATIVE).count(), 1, "{snippet}");
         }
@@ -1741,7 +1756,7 @@ mod tests {
         // Given each snippet with a point in a frame
         for snippet in [
             click_point("#a"),
-            element_box("#a"),
+            element_box("#a", None),
             drop_point("#a"),
             html5_drag(&[(1.0, 2.0)], 40),
             prepare_fill("#a", "x", FillMode::Replace),
@@ -1896,7 +1911,7 @@ mod tests {
     /// taken out of the frames it is in and given in document coordinates.
     #[test]
     fn element_box_is_in_document_coordinates() {
-        let expression = element_box("#chart");
+        let expression = element_box("#chart", None);
         assert!(expression.contains("el.scrollIntoView("), "{expression}");
         assert!(
             expression.contains("while (w.frameElement)"),
@@ -1918,7 +1933,7 @@ mod tests {
     /// partly outside the page is cut to it.
     #[test]
     fn element_box_keeps_the_scroll_to_restore() {
-        let expression = element_box("#chart");
+        let expression = element_box("#chart", None);
         let at = |text: &str| {
             expression
                 .find(text)
@@ -1939,7 +1954,7 @@ mod tests {
         // Put back at once, whatever the page's scroll-behavior
         assert!(RESTORE_SCROLL.contains("behavior: 'instant'"));
         // The page's bounds are those of a full-page capture
-        assert!(expression.contains("body.scrollWidth"));
+        assert!(expression.contains(PAGE_BOX) && document_box().contains(PAGE_BOX));
         assert!(expression.contains("cut: "), "{expression}");
         assert!(RESTORE_SCROLL.contains(SCROLL_KEY) && RESTORE_SCROLL.contains("scrollTo("));
     }

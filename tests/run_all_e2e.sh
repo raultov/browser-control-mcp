@@ -90,7 +90,9 @@ status=$?
 # must name as a text's background the layer painted under it, wherever
 # that layer is (contrast_matrix.py), a point click over a frame of
 # another origin must reach the frame at the point in its viewport, wherever
-# the frame is (frame_point_matrix.py),
+# the frame is (frame_point_matrix.py), a page that opens at its right or its
+# bottom edge must give the captures of the same page laid out from left to
+# right (capture_matrix.py),
 # accepting the beforeunload of a page left in any way must name the URL
 # reached, and with --local fail when it is not local (leave_matrix.py),
 # each input action on a tab in the background
@@ -170,6 +172,7 @@ checks=(
   "disabled_matrix.py:disabled controls"
   "contrast_matrix.py:contrast backgrounds"
   "frame_point_matrix.py:point clicks in frames"
+  "capture_matrix.py:captures of right-to-left pages"
   "leave_matrix.py:leaving a beforeunload page"
   "cascade_matrix.py:cascade order"
   "clear_matrix.py:get_network_logs clear"

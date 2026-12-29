@@ -124,6 +124,26 @@ pub(crate) async fn tell_during(mock: &MockFirefox, command: &str, events: Vec<(
     }
 }
 
+/// Has the parent process of `mock` answer the next evaluation of `session`
+/// there with `value`: the mock alone answers each as a lookup of a tab,
+/// numbered as the requests it got.
+pub(crate) async fn parent_answers(
+    mock: &MockFirefox,
+    session: &super::session::FirefoxSession,
+    value: &Value,
+) {
+    let (id, tab) = session.tab(None).await.unwrap();
+    super::debugger::watch_session_tab(session, &id, &tab).await;
+    let client = session.browser().await.unwrap().rdp_client().await.unwrap();
+    let process = super::parent::process(&client).await.unwrap();
+    let rdp = mock.rdp().unwrap();
+    let asked = rdp.requests().len();
+    for number in asked..asked + 50 {
+        let answer = json!({"from": process["consoleActor"], "type": "evaluationResult", "resultID": format!("lookup-{number}"), "result": value});
+        rdp.emit_before_reply("evaluateJSAsync", answer);
+    }
+}
+
 /// Stops the handler's default Firefox session (one BiDi session per mock).
 pub(crate) async fn stop(handler: &McpHandler) {
     handler.firefox(None).await.unwrap().stop().await.unwrap();
