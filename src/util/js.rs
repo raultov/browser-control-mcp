@@ -26,6 +26,44 @@ pub(crate) use slice_text;
 /// [`slice_text`] as a constant, for snippets built with `format!`.
 pub(crate) const SLICE_TEXT: &str = slice_text!();
 
+/// Declares `native(node, name)`: the property `name` of `node` as the
+/// browser defines it, a method ready to be called, and `viewOf(node)`: the
+/// window of the node's document. An `<img>`, a `<form>`, an `<iframe>`, an
+/// `<embed>` or an `<object>` takes, by its `name`, the place of a property
+/// of its document: with `<img name=body>`, `document.body` is the image
+/// (#426), as a field takes the place of its form's (#410). The property is
+/// still on the prototypes, where this reads it. A snippet reads a document,
+/// and what may be one (a root, a scope), in no other way: the test
+/// `documents_are_read_through_native` finds a snippet that does, and
+/// `tests/differential/document_names_matrix.py` tries every name. Each
+/// snippet declares it once.
+macro_rules! native {
+    () => {
+        "const native = (node, name) => { const value = Reflect.get(Object.getPrototypeOf(node), name, node); \
+         return typeof value === 'function' ? value.bind(node) : value; }; \
+         const viewOf = node => native(native(node, 'ownerDocument'), 'defaultView');"
+    };
+}
+pub(crate) use native;
+
+/// [`native`] as a constant, for snippets built with `format!`.
+pub(crate) const NATIVE: &str = native!();
+
+/// A snippet of `$value`, an expression that reads the document through
+/// [`native`].
+macro_rules! of_document {
+    ($value:literal) => {
+        concat!(
+            "(() => { ",
+            crate::util::js::native!(),
+            " return ",
+            $value,
+            "; })()"
+        )
+    };
+}
+pub(crate) use of_document;
+
 /// The separator of a selector that descends into an open shadow root or a
 /// same-origin iframe: `host >>> inner`, chainable.
 pub const PIERCE: &str = ">>>";
@@ -76,7 +114,7 @@ pub fn ref_hint(selector: &str) -> &'static str {
 /// selector" alone did not say why. Only a refused part is looked at, so
 /// valid CSS is never taken for one.
 pub(crate) const RESOLVE: &str = "const bcmQuery = (scope, part) => { \
-        try { return scope.querySelector(part); } catch (e) { \
+        try { return native(scope, 'querySelector')(part); } catch (e) { \
             const playwright = /:(?:has-text|text(?:-is|-matches)?|visible|nth-match|left-of|right-of|above|below|near)(?![\\w-])|^(?:text|role|css|xpath|id|data-testid|internal:[\\w-]+)=|>>/.exec(part); \
             const why = /^\\(*\\.?\\//.test(part) ? 'XPath is not CSS' : playwright && `'${playwright[0]}' is Playwright syntax, not CSS`; \
             if (!why) throw e; \
@@ -115,7 +153,7 @@ pub(crate) const RESOLVE: &str = "const bcmQuery = (scope, part) => { \
 /// browsing context).
 pub fn frame_owner(owner: &str, scroll: bool, then: &str) -> String {
     format!(
-        "(() => {{ {RESOLVE} const el = resolve({}); if (!el) return null; \
+        "(() => {{ {NATIVE} {RESOLVE} const el = resolve({}); if (!el) return null; \
          if ({scroll}) el.scrollIntoView({{ behavior: 'instant', block: 'nearest', inline: 'nearest' }}); \
          return el{then}; }})()",
         string_literal(owner)
@@ -141,7 +179,7 @@ pub fn frame_owner(owner: &str, scroll: bool, then: &str) -> String {
 /// box)` gives what holds a box once out. Measure after any scroll.
 /// `tests/differential/frame_point_matrix.py` holds the layouts.
 const FRAME_POINTS: &str = "const frameMap = frame => { \
-        const win = frame.ownerDocument.defaultView, style = win.getComputedStyle(frame), r = frame.getBoundingClientRect(); \
+        const win = viewOf(frame), style = win.getComputedStyle(frame), r = frame.getBoundingClientRect(); \
         const type = 'browser-control-mcp-point', far = 100000, zoom = frame.currentCSSZoom || 1; let at = [0, 0]; \
         const note = e => { at = [e.offsetX / zoom, e.offsetY / zoom]; e.stopImmediatePropagation(); }; \
         const offset = (x, y) => { frame.dispatchEvent(new win.MouseEvent(type, { clientX: x, clientY: y })); return at; }; \
@@ -156,7 +194,7 @@ const FRAME_POINTS: &str = "const frameMap = frame => { \
         return { out: ([x, y]) => [cx + (d * (x + dx) - b * (y + dy)) / det, cy + (a * (y + dy) - c * (x + dx)) / det], \
             into: ([x, y]) => [a * (x - cx) + b * (y - cy) - dx, c * (x - cx) + d * (y - cy) - dy] }; }; \
     const framesOver = win => { const frames = []; \
-        for (let w = win; w.frameElement; w = w.frameElement.ownerDocument.defaultView) frames.push({ frame: w.frameElement, ...frameMap(w.frameElement) }); \
+        for (let w = win; w.frameElement; w = viewOf(w.frameElement)) frames.push({ frame: w.frameElement, ...frameMap(w.frameElement) }); \
         return frames; }; \
     const outOf = (frames, point) => frames.reduce((at, f) => f.out(at), point); \
     const intoFrames = (frames, point) => frames.reduceRight((at, f) => f.into(at), point); \
@@ -176,7 +214,7 @@ pub fn frame_origin(owner: &str) -> String {
     status_of(owner, &[FRAME_POINTS, FRAME_ORIGIN].join(" "))
 }
 
-const FRAME_ORIGIN: &str = "const frames = [frameMap(el), ...framesOver(el.ownerDocument.defaultView)]; \
+const FRAME_ORIGIN: &str = "const frames = [frameMap(el), ...framesOver(viewOf(el))]; \
          const [x, y] = outOf(frames, [0, 0]), step = 1000; \
          const along = point => { const at = outOf(frames, point); return [(at[0] - x) / step, (at[1] - y) / step]; }; \
          return { status: 'ok', x, y, across: along([step, 0]), down: along([0, step]) };";
@@ -208,16 +246,16 @@ const FRAME_ORIGIN: &str = "const frames = [frameMap(el), ...framesOver(el.owner
 /// what `node` hides, by that or as a closed `<details>`, all but its
 /// summary; `inHiddenContents(node)`, whether an ancestor hides it so.
 pub(crate) const COMPOSED: &str = "const tagOf = node => node.namespaceURI === 'http://www.w3.org/1999/xhtml' ? node.localName.toUpperCase() : node.tagName; \
-    const styleOf = (el, pseudo) => (el.ownerDocument.defaultView || window).getComputedStyle(el, pseudo); \
+    const styleOf = (el, pseudo) => (viewOf(el) || window).getComputedStyle(el, pseudo); \
     const rootsIn = (scope, rootOf) => { const roots = []; \
-        const walk = node => { for (const e of node.querySelectorAll('*')) { const root = rootOf(e); if (root) { roots.push(root); walk(root); } } }; \
+        const walk = node => { for (const e of native(node, 'querySelectorAll')('*')) { const root = rootOf(e); if (root) { roots.push(root); walk(root); } } }; \
         walk(scope); return roots; }; \
     const openRoots = scope => rootsIn(scope, e => e.shadowRoot); \
-    const flatChildren = (node, rootOf) => { const root = rootOf(node); if (root) return Array.from(root.childNodes); \
+    const flatChildren = (node, rootOf) => { const shadow = rootOf(node); if (shadow) return Array.from(shadow.childNodes); \
         const assigned = tagOf(node) === 'SLOT' ? node.assignedNodes({ flatten: true }) : []; \
         return assigned.length ? assigned : Array.from(node.childNodes); }; \
-    const flatParent = node => node.assignedSlot || node.parentElement || (node.parentNode && node.parentNode.host) || null; \
-    const deepestAt = (root, x, y) => { let el = root.elementFromPoint(x, y); \
+    const flatParent = node => node.assignedSlot || node.parentElement || (node.parentNode && native(node.parentNode, 'host')) || null; \
+    const deepestAt = (root, x, y) => { let el = native(root, 'elementFromPoint')(x, y); \
         while (el && el.shadowRoot) { const inner = el.shadowRoot.elementFromPoint(x, y); if (!inner || inner === el) break; el = inner; } \
         return el; }; \
     const rendered = (el, contents) => contents || (el.checkVisibility ? el.checkVisibility() : el.getClientRects().length > 0); \
@@ -245,11 +283,11 @@ pub(crate) const COMPOSED: &str = "const tagOf = node => node.namespaceURI === '
 /// goes through the CSS transforms over it (`FRAME_POINTS`, #291).
 pub fn frame_at((x, y): (f64, f64)) -> String {
     format!(
-        "(() => {{ {COMPOSED} {FRAME_POINTS} let doc = document, x = {x}, y = {y}; \
+        "(() => {{ {NATIVE} {COMPOSED} {FRAME_POINTS} let doc = document, x = {x}, y = {y}; \
          for (let depth = 0; depth < 32; depth++) {{ \
              const el = deepestAt(doc, x, y); \
              if (!el || (el.localName !== 'iframe' && el.localName !== 'frame') || !el.contentWindow) return null; \
-             const style = el.ownerDocument.defaultView.getComputedStyle(el); \
+             const style = viewOf(el).getComputedStyle(el); \
              const pad = side => parseFloat(style['padding' + side]); \
              const inner = frameMap(el).into([x, y]).map(at => Math.floor(at + 0.01)); \
              const width = el.clientWidth - pad('Left') - pad('Right'), height = el.clientHeight - pad('Top') - pad('Bottom'); \
@@ -271,7 +309,7 @@ pub(crate) const POINTER_ARM: &str = "(() => { const key = Symbol.for('browser-c
 /// was there once its root is hovered, a style the browser sets.
 pub(crate) fn pointer_seen() -> String {
     format!(
-        "window[Symbol.for('browser-control-mcp.pointer')] === true || {SCRIPTS_OFF} && document.documentElement.matches(':hover')"
+        "(() => {{ {NATIVE} return window[Symbol.for('browser-control-mcp.pointer')] === true || {SCRIPTS_OFF} && native(document, 'documentElement').matches(':hover'); }})()"
     )
 }
 
@@ -320,7 +358,7 @@ pub fn frame_mark(number: usize) -> String {
 /// [`RESOLVE`]).
 fn on_element(selector: &str, missing: &str, body: &str) -> String {
     format!(
-        "(function() {{ {RESOLVE} const el = resolve({}); if (!el) return {missing}; {body} }})()",
+        "(function() {{ {NATIVE} {RESOLVE} const el = resolve({}); if (!el) return {missing}; {body} }})()",
         string_literal(selector)
     )
 }
@@ -344,7 +382,7 @@ pub fn scroll_into_view(selector: &str) -> String {
 
 const SCROLL_INTO_VIEW: &str = "const before = { x: scrollX, y: scrollY }; \
     el.scrollIntoView({ behavior: 'instant', block: 'center' }); \
-    const r = el.getBoundingClientRect(), win = el.ownerDocument.defaultView; \
+    const r = el.getBoundingClientRect(), win = viewOf(el); \
     if (r.width === 0 && r.height === 0) return { status: 'hidden' }; \
     return { status: 'done', before, after: { x: scrollX, y: scrollY }, in_view: inView(el, r, win) };";
 
@@ -358,13 +396,13 @@ const SCROLL_INTO_VIEW: &str = "const before = { x: scrollX, y: scrollY }; \
 /// The root and the body are left to the viewport, where their overflow
 /// goes; a `clip-path` is not read.
 const IN_VIEW: &str = "const inView = (el, r, win) => { \
-        const doc = el.ownerDocument, cut = { left: Math.max(r.left, 0), top: Math.max(r.top, 0), \
+        const doc = el.ownerDocument, ends = [native(doc, 'body'), native(doc, 'documentElement')], cut = { left: Math.max(r.left, 0), top: Math.max(r.top, 0), \
             right: Math.min(r.right, win.innerWidth), bottom: Math.min(r.bottom, win.innerHeight) }; \
         const paints = s => /paint|strict|content/.test(s.contain); \
         const fixes = s => s.transform !== 'none' || s.perspective !== 'none' || s.filter !== 'none' || paints(s) || /layout/.test(s.contain) || /transform|perspective|filter/.test(s.willChange); \
         const holds = (s, position) => position === 'fixed' ? fixes(s) : position === 'absolute' ? s.position !== 'static' || fixes(s) : true; \
         let position = win.getComputedStyle(el).position; \
-        for (let node = flatParent(el); node && node !== doc.body && node !== doc.documentElement; node = flatParent(node)) { \
+        for (let node = flatParent(el); node && !ends.includes(node); node = flatParent(node)) { \
             const s = win.getComputedStyle(node); \
             if (!holds(s, position)) continue; \
             position = s.position; \
@@ -418,7 +456,7 @@ pub fn click_point(selector: &str) -> String {
 }
 
 const CLICK_POINT: &str = "el.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' }); \
-    const win = el.ownerDocument.defaultView; \
+    const win = viewOf(el); \
     const shown = node => Array.from(node.getClientRects()).some(r => r.width > 0 && r.height > 0); \
     const label = () => { \
         const own = Array.from(el.labels || []).find(shown); \
@@ -448,20 +486,20 @@ const CLICK_POINT: &str = "el.scrollIntoView({ behavior: 'instant', block: 'cent
         } \
         return { status: 'unreachable', by: name(hit), off }; \
     }; \
-    const root = el.getRootNode(); \
-    const named = (el.getAttribute('aria-labelledby') || '').split(/\\s+/).filter(Boolean).map(id => root.getElementById ? root.getElementById(id) : null); \
+    const root = el.getRootNode(), byId = native(root, 'getElementById'); \
+    const named = (el.getAttribute('aria-labelledby') || '').split(/\\s+/).filter(Boolean).map(id => byId ? byId(id) : null); \
     const labelOf = hit => Array.from(el.labels || []).concat(named).some(label => label && (label === hit || label.contains(hit))); \
     const frames = framesOver(win), inside = (view, [x, y]) => x >= 0 && y >= 0 && x < view.innerWidth && y < view.innerHeight; \
     const refusal = point => { \
         let at = point; \
         for (const { frame, into } of frames.slice().reverse()) { \
-            if (!inside(frame.ownerDocument.defaultView, at)) return { status: 'outside' }; \
-            const over = frame.getRootNode().elementFromPoint(at[0], at[1]); \
+            if (!inside(viewOf(frame), at)) return { status: 'outside' }; \
+            const over = native(frame.getRootNode(), 'elementFromPoint')(at[0], at[1]); \
             if (over && over !== frame) return { status: 'covered', by: name(over) }; \
             at = into(at); \
             if (!inside(frame.contentWindow, at)) return { status: 'outside' }; \
         } \
-        const hit = root.elementFromPoint(at[0], at[1]); \
+        const hit = native(root, 'elementFromPoint')(at[0], at[1]); \
         return hit && hit !== el && !el.contains(hit) && !labelOf(hit) ? covered(hit) : null; \
     }; \
     const [px, py] = outOf(frames, middle), points = [[Math.round(px), Math.round(py)]]; \
@@ -502,21 +540,21 @@ pub const RESTORE_SCROLL: &str = "(() => { const key = Symbol.for('browser-contr
     for (const [node, left, top] of saved) { try { node.scrollTo({ left, top, behavior: 'instant' }); } catch (e) {} } \
     return saved.length; })()";
 
-const ELEMENT_BOX: &str = "const win = el.ownerDocument.defaultView; \
+const ELEMENT_BOX: &str = "const win = viewOf(el); \
     const r = el.getBoundingClientRect(); \
     if (r.width === 0 || r.height === 0 || win.getComputedStyle(el).visibility !== 'visible') return { status: 'hidden' }; \
     const place = () => { const b = boxOut(framesOver(win), el.getBoundingClientRect()); let w = win; \
-        while (w.frameElement) w = w.frameElement.ownerDocument.defaultView; \
-        const page = w.document.documentElement, body = w.document.body; \
+        while (w.frameElement) w = viewOf(w.frameElement); \
+        const page = native(w.document, 'documentElement'), body = native(w.document, 'body'); \
         const pageW = Math.max(page.scrollWidth, page.clientWidth, body ? body.scrollWidth : 0), pageH = Math.max(page.scrollHeight, page.clientHeight, body ? body.scrollHeight : 0); \
         const x = b.left + w.scrollX, y = b.top + w.scrollY, endX = b.right + w.scrollX, endY = b.bottom + w.scrollY; \
         const left = Math.max(x, 0), upper = Math.max(y, 0), right = Math.min(endX, pageW), lower = Math.min(endY, pageH); \
         return { x, y, left, upper, width: right - left, height: lower - upper, cut: left > x || upper > y || right < endX || lower < endY }; }; \
     const saved = []; \
-    for (let w = win; ; w = w.frameElement.ownerDocument.defaultView) { saved.push([w, w.scrollX, w.scrollY]); if (!w.frameElement) break; } \
+    for (let w = win; ; w = viewOf(w.frameElement)) { saved.push([w, w.scrollX, w.scrollY]); if (!w.frameElement) break; } \
     for (let node = el, w = win, kept = 0; kept < 50; ) { \
-        node = node.parentElement || (node.parentNode && node.parentNode.host) || null; \
-        if (!node) { if (!w.frameElement) break; node = w.frameElement; w = node.ownerDocument.defaultView; } \
+        node = node.parentElement || (node.parentNode && native(node.parentNode, 'host')) || null; \
+        if (!node) { if (!w.frameElement) break; node = w.frameElement; w = viewOf(node); } \
         if (node.scrollHeight > node.clientHeight || node.scrollWidth > node.clientWidth) { saved.push([node, node.scrollLeft, node.scrollTop]); kept++; } \
     } \
     const key = Symbol.for('browser-control-mcp.scrolled'); \
@@ -535,7 +573,7 @@ const ELEMENT_BOX: &str = "const win = el.ownerDocument.defaultView; \
 /// `false`, and `false` when either names nothing (the tool then says so).
 pub fn in_two_documents(a: &str, b: &str) -> String {
     format!(
-        "(function() {{ {RESOLVE} const a = resolve({}), b = resolve({}); return !!(a && b && a.ownerDocument !== b.ownerDocument); }})()",
+        "(function() {{ {NATIVE} {RESOLVE} const a = resolve({}), b = resolve({}); return !!(a && b && a.ownerDocument !== b.ownerDocument); }})()",
         string_literal(a),
         string_literal(b)
     )
@@ -549,11 +587,11 @@ pub fn drop_point(selector: &str) -> String {
     status_of(selector, &[FRAME_POINTS, DROP_POINT].join(" "))
 }
 
-const DROP_POINT: &str = "let win = el.ownerDocument.defaultView; const frames = framesOver(win); \
+const DROP_POINT: &str = "let win = viewOf(el); const frames = framesOver(win); \
     const box = Array.from(el.getClientRects()).find(r => r.width > 0 && r.height > 0); \
     if (!box || win.getComputedStyle(el).visibility !== 'visible') return { status: 'hidden' }; \
     const [x, y] = outOf(frames, [(box.left + box.right) / 2, (box.top + box.bottom) / 2]); \
-    while (win.frameElement) win = win.frameElement.ownerDocument.defaultView; \
+    while (win.frameElement) win = viewOf(win.frameElement); \
     if (x < 0 || y < 0 || x >= win.innerWidth || y >= win.innerHeight) return { status: 'outside' }; \
     return { status: 'ok', x: Math.round(x), y: Math.round(y) };";
 
@@ -564,8 +602,11 @@ const DROP_POINT: &str = "let win = el.ownerDocument.defaultView; const frames =
 /// starts no drag. It waits for the page ([`UNTIL`]).
 pub(crate) fn animations_done() -> String {
     waiting(
-        "const running = document.getAnimations().filter(a => a.playState === 'running' && a.effect && Number.isFinite(a.effect.getComputedTiming().endTime)); \
-         if (running.length) await until(1000, done => Promise.allSettled(running.map(a => a.finished)).then(done))",
+        concat!(
+            native!(),
+            " const running = native(document, 'getAnimations')().filter(a => a.playState === 'running' && a.effect && Number.isFinite(a.effect.getComputedTiming().endTime)); \
+         if (running.length) await until(1000, done => Promise.allSettled(running.map(a => a.finished)).then(done))"
+        ),
         "running.length",
     )
 }
@@ -579,7 +620,7 @@ pub(crate) fn animations_done() -> String {
 /// press. An iframe's window gets its own events, not the page's (#400).
 pub(crate) fn drag_arm(from: &str) -> String {
     format!(
-        "(() => {{ {RESOLVE} const el = resolve({}), win = el ? el.ownerDocument.defaultView : window; \
+        "(() => {{ {NATIVE} {RESOLVE} const el = resolve({}), win = el ? viewOf(el) : window; \
          const key = Symbol.for('browser-control-mcp.drag'), state = {{ source: null }}; \
          const stop = e => {{ if (state.source) return; state.source = e.composedPath()[0] || e.target; e.preventDefault(); e.stopImmediatePropagation(); }}; \
          win.addEventListener('dragstart', stop, true); \
@@ -608,19 +649,19 @@ pub(crate) fn html5_drag(path: &[(f64, f64)], pause_ms: u128) -> String {
     let points: Vec<[f64; 2]> = path.iter().map(|&(x, y)| [x, y]).collect();
     let path = serde_json::to_string(&points).unwrap_or_else(|_| "[]".to_string());
     format!(
-        "(async () => {{ {UNTIL} {COMPOSED} {FRAME_POINTS} const key = Symbol.for('browser-control-mcp.drag'), state = window[key] || {{}}; \
+        "(async () => {{ {UNTIL} {NATIVE} {COMPOSED} {FRAME_POINTS} const key = Symbol.for('browser-control-mcp.drag'), state = window[key] || {{}}; \
          if (state.disarm) state.disarm(); delete window[key]; \
          const source = state.source, points = {path}; \
          if (!source || !points.length) return {{ status: 'pointer' }}; \
-         const doc = source.ownerDocument, win = doc.defaultView, frames = framesOver(win), path = points.map(point => intoFrames(frames, point)); \
+         const doc = source.ownerDocument, win = viewOf(source), frames = framesOver(win), path = points.map(point => intoFrames(frames, point)); \
          const data = new win.DataTransfer(), task = () => new Promise(resolve => {{ const channel = new MessageChannel(); channel.port1.onmessage = () => resolve(); channel.port2.postMessage(0); }}); \
-         let timers = true; const wait = async () => {{ if (document.hidden || !timers) await task(); else timers = await until({pause_ms}, () => {{}}) !== null; }}; \
+         let timers = true; const wait = async () => {{ if (native(document, 'hidden') || !timers) await task(); else timers = await until({pause_ms}, () => {{}}) !== null; }}; \
          const fire = (node, type, [x, y]) => node.dispatchEvent(new win.DragEvent(type, {{ bubbles: true, cancelable: true, composed: true, dataTransfer: data, clientX: x, clientY: y }})); \
          if (!fire(source, 'dragstart', path[0])) return {{ status: 'refused' }}; \
          let over = null, dropped = false; \
          for (const point of path) {{ \
              await wait(); \
-             const node = deepestAt(doc, point[0], point[1]) || doc.body; \
+             const node = deepestAt(doc, point[0], point[1]) || native(doc, 'body'); \
              if (node !== over) {{ if (over) fire(over, 'dragleave', point); fire(node, 'dragenter', point); over = node; }} \
              dropped = !fire(node, 'dragover', point); \
          }} \
@@ -636,7 +677,7 @@ pub(crate) fn html5_drag(path: &[(f64, f64)], pause_ms: u128) -> String {
 /// the back-forward cache fires no `load` (it is already complete). The
 /// server asks again until it has (`page_wait::holds_before`): a listener
 /// for `load` never ran on a page whose scripts are off ([`SCRIPTS_OFF`]).
-pub(crate) const LOADED: &str = "document.readyState === 'complete'";
+pub(crate) const LOADED: &str = of_document!("native(document, 'readyState') === 'complete'");
 
 /// The HTTP status of the document's own request, from its navigation
 /// timing entry (`responseStatus`), or `null`: a history move within the
@@ -650,7 +691,7 @@ pub const DOCUMENT_STATUS: &str = "(() => { try { const entry = performance.getE
 pub fn form_field(selector: &str) -> String {
     status_of(
         selector,
-        "const W = el.ownerDocument.defaultView; \
+        "const W = viewOf(el); \
          const box = el instanceof W.HTMLInputElement && (el.type === 'checkbox' || el.type === 'radio'); \
          return box ? { status: 'box', checked: el.checked, radio: el.type === 'radio' } : { status: 'field' };",
     )
@@ -701,7 +742,7 @@ pub fn web_storage(action: &str, kind: &str, key: Option<&str>, value: Option<&s
 /// `allowsFeature` false: the name must be in `features()`.
 const FOCUS_BLOCKED: &str = "const focusInto = el => { let got = false; const seen = () => { got = true; }; \
     el.addEventListener('focus', seen, true); el.focus(); el.removeEventListener('focus', seen, true); return got; }; \
-    const focusBlocked = (doc, got) => { const p = doc.featurePolicy; return !got && !doc.hasFocus() && !!p && \
+    const focusBlocked = (doc, got) => { const p = native(doc, 'featurePolicy'); return !got && !native(doc, 'hasFocus')() && !!p && \
     p.features().includes('focus-without-user-activation') && p.allowsFeature('focus-without-user-activation') === false; };";
 
 /// Focuses the element `selector` names (`press_key`): `{status}`
@@ -717,8 +758,8 @@ pub fn focus(selector: &str) -> String {
         selector,
         &format!(
             "{FOCUS_BLOCKED} \
-             {{ let w = el.ownerDocument.defaultView; while (w.frameElement) {{ w.frameElement.focus(); w = w.frameElement.ownerDocument.defaultView; }} }} \
-             const got = focusInto(el); const active = el.getRootNode().activeElement; \
+             {{ let w = viewOf(el); while (w.frameElement) {{ w.frameElement.focus(); w = viewOf(w.frameElement); }} }} \
+             const got = focusInto(el); const active = native(el.getRootNode(), 'activeElement'); \
              return {{ status: active && (active === el || el.contains(active)) ? 'focused' : focusBlocked(el.ownerDocument, got) ? 'focus_blocked' : 'unfocusable' }};"
         ),
     )
@@ -728,7 +769,7 @@ pub fn focus(selector: &str) -> String {
 /// `control`, by `for` or by wrapping it), else `el` itself (#285). The
 /// browser's own association: no other container, and no button that
 /// opens a chooser from a script.
-const FILE_INPUT: &str = "const fileInput = el => { const W = el.ownerDocument.defaultView, c = el.control; \
+const FILE_INPUT: &str = "const fileInput = el => { const W = viewOf(el), c = el.control; \
      return el instanceof W.HTMLLabelElement && c instanceof W.HTMLInputElement && c.type === 'file' ? c : el; };";
 
 /// Whether the element `selector` names, or the file input of the
@@ -741,7 +782,7 @@ pub fn file_input(selector: &str) -> String {
 }
 
 /// [`file_input`]'s checks, on `input` ([`FILE_INPUT`]'s `fileInput`).
-const FILE_INPUT_STATUS: &str = " const input = fileInput(el), W = el.ownerDocument.defaultView; \
+const FILE_INPUT_STATUS: &str = " const input = fileInput(el), W = viewOf(el); \
      const via = input !== el ? { via_label: true, input: 'input' + (input.id ? '#' + input.id : input.name ? '[name=' + input.name + ']' : '') } : {}; \
      if (!(input instanceof W.HTMLInputElement) || input.type !== 'file') return { status: 'not_file' }; \
      if (input.matches(':disabled')) return { status: 'disabled', ...via }; \
@@ -844,7 +885,7 @@ pub fn fill_dispatch(selector: &str, text: &str) -> String {
     fill_snippet(selector, text, FillMode::Replace, FILL_DISPATCH)
 }
 
-const FILL_DISPATCH: &str = "const W = el.ownerDocument.defaultView; \
+const FILL_DISPATCH: &str = "const W = viewOf(el); \
     const fire = () => { el.dispatchEvent(new Event('input', { bubbles: true })); el.dispatchEvent(new Event('change', { bubbles: true })); }; \
     if (el instanceof W.HTMLSelectElement) { fire(); return { status: 'selected', count: el.multiple ? el.selectedOptions.length : null }; } \
     const key = Symbol.for('browser-control-mcp.fill-kind'), kind = el[key]; delete el[key]; \
@@ -864,13 +905,13 @@ const TEXT_OF: &str =
 /// input a code editor reads keys from (Monaco on Firefox, Ace,
 /// CodeMirror 5). Its content is the page's model, out of reach of the
 /// DOM: the keys a user would press select or reach it.
-const CUSTOM_EDITOR: &str = "const custom = (e => { const V = e.ownerDocument.defaultView; \
+const CUSTOM_EDITOR: &str = "const custom = (e => { const V = viewOf(e); \
     const sized = Array.from(e.getClientRects()).some(r => r.width > 2 && r.height > 2); \
     if (e instanceof V.HTMLTextAreaElement || (e instanceof V.HTMLInputElement && ['text', 'search', ''].includes(e.getAttribute('type') || ''))) return !sized; \
     if (e instanceof V.HTMLInputElement || e.isContentEditable) return false; \
     return !!e.editContext || (['textbox', 'searchbox', 'combobox'].includes(e.getAttribute('role')) && e.tabIndex >= 0); })(el);";
 
-const PREPARE_FILL: &str = "const W = el.ownerDocument.defaultView; \
+const PREPARE_FILL: &str = "const W = viewOf(el); \
     if (el instanceof W.HTMLSelectElement) { \
         if (el.matches(':disabled')) return { status: 'not_editable', reason: 'disabled' }; \
         const options = Array.from(el.options); \
@@ -906,15 +947,15 @@ const PREPARE_FILL: &str = "const W = el.ownerDocument.defaultView; \
         while (box && !(box.getBoundingClientRect().width >= 20 && box.getBoundingClientRect().height >= 10)) box = box.parentElement; \
         if (!box) return null; \
         box.scrollIntoView({ behavior: 'instant', block: 'nearest' }); \
-        const win = el.ownerDocument.defaultView, r = box.getBoundingClientRect(); \
+        const win = viewOf(el), r = box.getBoundingClientRect(); \
         const middle = [(Math.max(r.left, 0) + Math.min(r.right, win.innerWidth)) / 2, (Math.max(r.top, 0) + Math.min(r.bottom, win.innerHeight)) / 2]; \
         const [x, y] = outOf(framesOver(win), middle); \
         return { x: Math.round(x), y: Math.round(y) }; })() : null; \
     if (field && el.matches(':disabled')) return { status: 'not_editable', reason: 'disabled' }; \
     if (field && el.readOnly) return { status: 'not_editable', reason: 'read-only' }; \
-    { let w = el.ownerDocument.defaultView; while (w.frameElement) { w.frameElement.focus(); w = w.frameElement.ownerDocument.defaultView; } } \
+    { let w = viewOf(el); while (w.frameElement) { w.frameElement.focus(); w = viewOf(w.frameElement); } } \
     const got = focusInto(el); \
-    const active = el.getRootNode().activeElement; \
+    const active = native(el.getRootNode(), 'activeElement'); \
     if (active !== el && !(el.isContentEditable && active && active.contains(el))) return focusBlocked(el.ownerDocument, got) ? { status: 'focus_blocked' } \
         : { status: 'not_editable', reason: 'it cannot take focus (hidden or inert)', unfocused: true }; \
     const mac = /Mac|iPhone|iPad/.test(W.navigator.platform), mod = mac ? 'Meta' : 'Control'; \
@@ -922,9 +963,9 @@ const PREPARE_FILL: &str = "const W = el.ownerDocument.defaultView; \
     const keys = append ? [{ key: mac ? 'ArrowDown' : 'End', modifiers: [mod] }] : [{ key: 'a', modifiers: [mod] }].concat(clear); \
     if (custom) return { status: 'ready', prefix: '', click: host, keys }; \
     { const doc = el.ownerDocument, key = Symbol.for('browser-control-mcp.fill-elsewhere'), old = doc[key]; \
-      if (old) doc.removeEventListener('input', old.watch, true); \
+      if (old) native(doc, 'removeEventListener')('input', old.watch, true); \
       const watch = e => { const t = e.composedPath()[0]; if (t !== el && !el.contains(t)) watch.fields.add(t); }; \
-      watch.fields = new Set(); doc[key] = { watch }; doc.addEventListener('input', watch, true); } \
+      watch.fields = new Set(); doc[key] = { watch }; native(doc, 'addEventListener')('input', watch, true); } \
     let prefix = ''; \
     if (field) { \
         el[Symbol.for('browser-control-mcp.fill-before')] = el.value; \
@@ -936,17 +977,17 @@ const PREPARE_FILL: &str = "const W = el.ownerDocument.defaultView; \
             el.dispatchEvent(new Event('input', { bubbles: true })); \
         } \
     } else { \
-        const doc = el.ownerDocument, range = doc.createRange(), selection = doc.getSelection(); \
+        const doc = el.ownerDocument, range = native(doc, 'createRange')(), selection = native(doc, 'getSelection')(); \
         range.selectNodeContents(el); \
         if (append) { \
             el[Symbol.for('browser-control-mcp.fill-before')] = textOf(el); \
-            const walker = doc.createTreeWalker(el, 4); let last = null; \
+            const walker = native(doc, 'createTreeWalker')(el, 4); let last = null; \
             while (walker.nextNode()) last = walker.currentNode; \
             if (last) range.setStart(last, last.length); \
             range.collapse(!!last); \
         } \
         selection.removeAllRanges(); selection.addRange(range); \
-        if (!append && text === '' && el.textContent !== '') doc.execCommand('delete'); \
+        if (!append && text === '' && el.textContent !== '') native(doc, 'execCommand')('delete'); \
     } \
     return { status: 'ready', prefix, keys: field ? [] : keys, multiline: !(el instanceof W.HTMLInputElement) };";
 
@@ -965,19 +1006,19 @@ const PREPARE_FILL: &str = "const W = el.ownerDocument.defaultView; \
 pub fn fill_result(selector: &str, text: &str, mode: FillMode) -> String {
     let body = format!(
         "if (custom) return {{ status: 'done', unchecked: true, append }}; \
-             const W = el.ownerDocument.defaultView; \
+             const W = viewOf(el); \
              const field = el instanceof W.HTMLInputElement || el instanceof W.HTMLTextAreaElement; \
              const value = field ? el.value : textOf(el); \
              const before = el[{FILL_BEFORE}]; delete el[{FILL_BEFORE}]; \
-             if (field && !el.ownerDocument.hasFocus() && value !== before) el.dispatchEvent(new Event('change', {{ bubbles: true }})); \
+             if (field && !native(el.ownerDocument, 'hasFocus')() && value !== before) el.dispatchEvent(new Event('change', {{ bubbles: true }})); \
              const expected = append ? (before || '') + text : text; \
              const rejected = text !== '' && value === (append ? (before || '') : ''); \
              const lines = field ? value : (el.innerText || '').replace(/\\u00A0/g, ' ').replace(/\\n+$/, ''); \
              const matches = value === expected || lines === expected; \
              const doc = el.ownerDocument, watched = doc[{FILL_ELSEWHERE}]; delete doc[{FILL_ELSEWHERE}]; \
-             if (watched) doc.removeEventListener('input', watched.watch, true); \
+             if (watched) native(doc, 'removeEventListener')('input', watched.watch, true); \
              const others = watched ? watched.watch.fields.size : 0; \
-             const active = doc.activeElement, lost = others === 0 && (!active || active === doc.body); \
+             const active = native(doc, 'activeElement'), lost = others === 0 && (!active || active === native(doc, 'body')); \
              return {{ status: 'done', matches, empty: value === '', rejected, append, lost, others }};"
     );
     fill_snippet(selector, text, mode, &body)
@@ -994,9 +1035,9 @@ pub fn fill_result(selector: &str, text: &str, mode: FillMode) -> String {
 /// followed into same-origin iframes.
 pub fn insert_text(text: &str) -> String {
     format!(
-        "(() => {{ let doc = document; \
-         for (let frame = doc.activeElement; frame && frame.contentDocument; frame = doc.activeElement) doc = frame.contentDocument; \
-         for (const c of {}) doc.execCommand('insertText', false, c); }})()",
+        "(() => {{ {NATIVE} let doc = document; const focused = () => native(doc, 'activeElement'); \
+         for (let frame = focused(); frame && frame.contentDocument; frame = focused()) doc = frame.contentDocument; \
+         for (const c of {}) native(doc, 'execCommand')('insertText', false, c); }})()",
         string_literal(text)
     )
 }
@@ -1020,23 +1061,23 @@ const DOM_MAX_FRAME_DEPTH: usize = 3;
 /// comment. `state.skipped` counts the iframes another origin keeps out.
 fn serialize_document() -> String {
     format!(
-        "{COMPOSED} const state = {{ frames: 0, skipped: 0 }}; \
+        "{NATIVE} {COMPOSED} const state = {{ frames: 0, skipped: 0 }}; \
          const serialize = (doc, depth) => {{ \
-           const root = doc.documentElement; \
+           const top = native(doc, 'documentElement'); \
            const roots = openRoots(doc); \
-           let html = root.outerHTML; \
-           if (typeof root.getHTML === 'function') {{ \
-             const shell = root.cloneNode(false).outerHTML, close = shell.lastIndexOf('</'); \
-             html = shell.slice(0, close) + root.getHTML({{ shadowRoots: roots }}) + shell.slice(close); \
+           let html = top.outerHTML; \
+           if (typeof top.getHTML === 'function') {{ \
+             const shell = top.cloneNode(false).outerHTML, close = shell.lastIndexOf('</'); \
+             html = shell.slice(0, close) + top.getHTML({{ shadowRoots: roots }}) + shell.slice(close); \
            }} \
-           const frames = [doc, ...roots].flatMap(n => Array.from(n.querySelectorAll('iframe, frame'))); \
+           const frames = [doc, ...roots].flatMap(scope => Array.from(native(scope, 'querySelectorAll')('iframe, frame'))); \
            for (const frame of frames) {{ \
-             let inner = null; \
-             try {{ inner = frame.contentDocument; }} catch (e) {{}} \
-             if (!inner || !inner.documentElement) {{ state.skipped++; continue; }} \
+             let innerDoc = null; \
+             try {{ innerDoc = frame.contentDocument; }} catch (e) {{}} \
+             if (!innerDoc || !native(innerDoc, 'documentElement')) {{ state.skipped++; continue; }} \
              if (depth >= {DOM_MAX_FRAME_DEPTH} || state.frames >= {DOM_MAX_FRAMES}) continue; \
              state.frames++; \
-             html += '\\n<!-- iframe ' + (frame.getAttribute('src') || 'about:blank') + ': -->\\n' + serialize(inner, depth + 1); \
+             html += '\\n<!-- iframe ' + (frame.getAttribute('src') || 'about:blank') + ': -->\\n' + serialize(innerDoc, depth + 1); \
            }} \
            return html; \
          }};"
@@ -1095,7 +1136,7 @@ pub struct WaitConditions<'a> {
 pub fn wait_check(wanted: &WaitConditions) -> String {
     let literal = |value: Option<&str>| value.map_or_else(|| "null".to_string(), string_literal);
     format!(
-        "(() => {{ const text = {}, gone = {}, selector = {}, state = {}, url = {}; {RESOLVE} {COMPOSED} {WAIT_CHECK} }})()",
+        "(() => {{ const text = {}, gone = {}, selector = {}, state = {}, url = {}; {NATIVE} {RESOLVE} {COMPOSED} {WAIT_CHECK} }})()",
         literal(wanted.text),
         literal(wanted.text_gone),
         literal(wanted.selector),
@@ -1107,23 +1148,23 @@ pub fn wait_check(wanted: &WaitConditions) -> String {
 const WAIT_CHECK: &str = "const texts = []; \
     const read = (doc, depth) => { \
         const roots = openRoots(doc); \
-        const top = doc.body || doc.documentElement; \
-        if (doc.body && rendered(top, styleOf(top).display === 'contents')) texts.push(top.innerText); \
-        const shown = text => { const range = doc.createRange(); range.selectNodeContents(text); return range.getClientRects().length > 0; }; \
+        const body = native(doc, 'body'), top = body || native(doc, 'documentElement'); \
+        if (body && rendered(top, styleOf(top).display === 'contents')) texts.push(top.innerText); \
+        const shown = text => { const range = native(doc, 'createRange')(); range.selectNodeContents(text); return range.getClientRects().length > 0; }; \
         const collect = (node, seen) => { for (const child of node.childNodes) { \
             if (child.nodeType === 3) { if (shown(child) && seen()) texts.push(child.textContent); continue; } \
             if (child.nodeType !== 1 || ['STYLE', 'SCRIPT', 'TEMPLATE'].includes(tagOf(child))) continue; \
             if (child.getClientRects().length > 0) texts.push('innerText' in child ? child.innerText : child.textContent); \
-            else if (doc.defaultView.getComputedStyle(child).display === 'contents') collect(child, seen); \
+            else if (styleOf(child).display === 'contents') collect(child, seen); \
         } }; \
-        for (const root of roots) { let away = null; \
-            collect(root, () => { if (away === null) away = hidesContents(root.host) || inHiddenContents(root.host); return !away; }); } \
-        if (!doc.body && top) collect(top, () => true); \
+        for (const shadow of roots) { let away = null; \
+            collect(shadow, () => { if (away === null) away = hidesContents(shadow.host) || inHiddenContents(shadow.host); return !away; }); } \
+        if (!body && top) collect(top, () => true); \
         if (depth >= 3) return; \
-        for (const frame of [doc, ...roots].flatMap(n => Array.from(n.querySelectorAll('iframe, frame')))) { \
-            let inner = null; try { inner = frame.contentDocument; } catch (e) {} \
+        for (const frame of [doc, ...roots].flatMap(scope => Array.from(native(scope, 'querySelectorAll')('iframe, frame')))) { \
+            let innerDoc = null; try { innerDoc = frame.contentDocument; } catch (e) {} \
             const seen = !frame.checkVisibility || frame.checkVisibility({ visibilityProperty: true }) && !hidesContents(frame); \
-            if (seen && inner && inner.documentElement) read(inner, depth + 1); \
+            if (seen && innerDoc && native(innerDoc, 'documentElement')) read(innerDoc, depth + 1); \
         } \
     }; \
     if (text !== null || gone !== null) read(document, 0); \
@@ -1134,19 +1175,23 @@ const WAIT_CHECK: &str = "const texts = []; \
     if (selector !== null) { \
         const el = resolve(selector); \
         const shown = !!el && Array.from(el.getClientRects()).some(r => r.width > 0 && r.height > 0) \
-            && el.ownerDocument.defaultView.getComputedStyle(el).visibility === 'visible'; \
+            && viewOf(el).getComputedStyle(el).visibility === 'visible'; \
         out.selector = { attached: !!el, detached: !el, visible: shown, hidden: !shown }[state]; \
         if (state === 'visible' && el && !shown && !selector.includes('>>>')) \
-            try { out.matches = document.querySelectorAll(selector).length; } catch (e) {} \
+            try { out.matches = native(document, 'querySelectorAll')(selector).length; } catch (e) {} \
     } \
     if (url !== null) out.url = location.href.includes(url); \
     return out;";
 
 /// The document's scrolling size in CSS pixels, `{width, height}` (what a
 /// full-page capture covers).
-pub const DOCUMENT_SIZE: &str = "(() => { const root = document.documentElement, body = document.body; \
-     return { width: Math.max(root.scrollWidth, body ? body.scrollWidth : 0), \
-     height: Math.max(root.scrollHeight, body ? body.scrollHeight : 0) }; })()";
+pub const DOCUMENT_SIZE: &str = concat!(
+    "(() => { ",
+    native!(),
+    " const top = native(document, 'documentElement'), body = native(document, 'body'); \
+     return { width: Math.max(top.scrollWidth, body ? body.scrollWidth : 0), \
+     height: Math.max(top.scrollHeight, body ? body.scrollHeight : 0) }; })()"
+);
 
 /// `pageWindows(win)`: the window `win` and every window under it, at any
 /// depth, each once: the browser's own frames of each window (`win[i]`
@@ -1163,12 +1208,12 @@ const PAGE_WINDOWS: &str = "const pageWindows = top => { \
     const found = [top], seen = new Set(found); \
     const add = win => { if (win && !seen.has(win)) { seen.add(win); found.push(win); } }; \
     const windowOf = el => { if (el.contentWindow) return el.contentWindow; \
-        try { const doc = el.getSVGDocument && el.getSVGDocument(); return doc && doc.defaultView; } catch (e) { return null; } }; \
+        try { const doc = el.getSVGDocument && el.getSVGDocument(); return doc && native(doc, 'defaultView'); } catch (e) { return null; } }; \
     for (let at = 0; at < found.length; at++) { \
         const win = found[at]; let doc = null; \
         for (let i = 0; i < win.length; i++) add(win[i]); \
         try { doc = win.document; } catch (e) {} \
-        if (doc) for (const root of openRoots(doc)) for (const el of root.querySelectorAll('iframe, frame, object, embed')) add(windowOf(el)); \
+        if (doc) for (const shadow of openRoots(doc)) for (const el of shadow.querySelectorAll('iframe, frame, object, embed')) add(windowOf(el)); \
     } \
     return found; };";
 
@@ -1182,7 +1227,7 @@ const PAGE_WINDOWS: &str = "const pageWindows = top => { \
 /// frames of the page's renderer process, more than one for a page
 /// without frames, and 2 for a frame of another origin (#328).
 pub fn page_frames() -> String {
-    format!("(() => {{ {COMPOSED} {PAGE_WINDOWS} return pageWindows(window).length; }})()")
+    format!("(() => {{ {NATIVE} {COMPOSED} {PAGE_WINDOWS} return pageWindows(window).length; }})()")
 }
 
 /// The page metrics JavaScript can read without injection (Firefox's
@@ -1196,7 +1241,7 @@ pub fn page_frames() -> String {
 /// root (#325).
 pub fn page_metrics() -> String {
     format!(
-        "(() => {{ {COMPOSED} {PAGE_WINDOWS} \
+        "(() => {{ {NATIVE} {COMPOSED} {PAGE_WINDOWS} \
     let nodes = 0; \
     const windows = pageWindows(window); \
     for (const win of windows) {{ \
@@ -1204,7 +1249,7 @@ pub fn page_metrics() -> String {
         if (!doc) continue; \
         for (const scope of [doc, ...openRoots(doc)]) {{ \
             nodes++; \
-            const walker = doc.createTreeWalker(scope, NodeFilter.SHOW_ALL); \
+            const walker = native(doc, 'createTreeWalker')(scope, NodeFilter.SHOW_ALL); \
             for (let node = walker.nextNode(); node; node = walker.nextNode()) nodes++; \
         }} \
     }} \
@@ -1247,6 +1292,159 @@ pub use super::top_level_await::{async_form, has_top_level_await, with_top_level
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The Rust sources under `folder`.
+    fn sources(folder: &std::path::Path) -> Vec<std::path::PathBuf> {
+        let entries = std::fs::read_dir(folder).unwrap();
+        let paths = entries.map(|entry| entry.unwrap().path());
+        paths
+            .flat_map(|path| match path.is_dir() {
+                true => sources(&path),
+                false => vec![path],
+            })
+            .filter(|path| path.extension().is_some_and(|kind| kind == "rs"))
+            .collect()
+    }
+
+    /// The string literals of the Rust `source`, without its comments and
+    /// its test module.
+    fn literals(source: &str) -> Vec<&str> {
+        let mut rest = source.split("mod tests {").next().unwrap();
+        let mut found = Vec::new();
+        while let Some(at) = rest.find(['"', '/', '\'']) {
+            let (before, token) = rest.split_at(at);
+            let mut end = 1;
+            if token.starts_with("//") {
+                end = token.find('\n').unwrap_or(token.len());
+            } else if token.starts_with("'\"'") {
+                end = 3;
+            } else if let Some(text) = token.strip_prefix('"') {
+                let (literal, close) = literal(before, text);
+                found.push(literal);
+                end += literal.len() + close;
+            }
+            rest = &token[end..];
+        }
+        found
+    }
+
+    /// The literal whose text starts `text`, after `before` (its `r#` when it
+    /// is a raw one), and the length of what closes it.
+    fn literal<'a>(before: &str, text: &'a str) -> (&'a str, usize) {
+        let prefix = before.trim_end_matches('#');
+        let close = format!("\"{}", "#".repeat(before.len() - prefix.len()));
+        let mut escaped = false;
+        let end = match prefix.ends_with('r') {
+            true => text.find(&close),
+            false => text.find(|c| {
+                let ends = c == '"' && !escaped;
+                escaped = c == '\\' && !escaped;
+                ends
+            }),
+        };
+        (&text[..end.unwrap()], close.len())
+    }
+
+    /// What `script` reads of a document, or of what may be one by its name,
+    /// as a property of it (`doc.body`, `el.getRootNode().activeElement`).
+    fn direct_reads(script: &str) -> Vec<&str> {
+        let read = |(dot, _): (usize, &str)| {
+            let after = &script[dot + 1..];
+            let part = |c: char| !c.is_ascii_alphanumeric() && c != '_';
+            let owner = script[..dot].trim_end_matches('?');
+            let owner = owner.strip_suffix("()").unwrap_or(owner);
+            let name = owner.rsplit(part).next()?;
+            let document = [
+                "document",
+                "doc",
+                "root",
+                "scope",
+                "parentNode",
+                "getRootNode",
+            ]
+            .contains(&name)
+                || name.ends_with("Document")
+                || name.ends_with("Doc");
+            let property = after.split(part).next()?;
+            (document && !property.is_empty())
+                .then(|| &script[owner.len() - name.len()..dot + 1 + property.len()])
+        };
+        script.match_indices('.').filter_map(read).collect()
+    }
+
+    /// #426: an element named like a property of `document` takes its place
+    /// (`<img name=body>`), so no snippet of the sources reads a document but
+    /// through `native`.
+    #[test]
+    fn documents_are_read_through_native() {
+        // Given scripts that read one directly, which are told
+        for (script, read) in [
+            ("const b = doc.body;", "doc.body"),
+            ("frame.contentDocument?.title", "contentDocument?.title"),
+            (
+                "el.getRootNode().activeElement",
+                "getRootNode().activeElement",
+            ),
+            ("el.ownerDocument.defaultView", "ownerDocument.defaultView"),
+        ] {
+            assert_eq!(direct_reads(script), [read], "{script}");
+        }
+        // When the string literals of the sources are looked at
+        let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut seen = 0;
+        for path in sources(&folder) {
+            let source = std::fs::read_to_string(&path).unwrap().replace('\r', "");
+            for literal in literals(&source) {
+                seen += usize::from(literal.contains("native("));
+                // A message of the server's, not a script
+                let literal = literal.replace("no WebMCP API (document.modelContext)", "");
+                // Then none does
+                let reads = direct_reads(&literal);
+                assert!(reads.is_empty(), "{}: {reads:?}", path.display());
+            }
+        }
+        assert!(seen > 30, "{seen} snippets were looked at");
+    }
+
+    /// #426: each snippet declares `native` once: twice does not compile, and
+    /// without it the first read of the document throws.
+    #[test]
+    fn snippets_declare_native_once() {
+        let fill =
+            |snippet: fn(&str, &str, FillMode) -> String| snippet("#a", "x", FillMode::Append);
+        let limits = crate::util::outline::SNAPSHOT_LIMITS;
+        for snippet in [
+            scroll_into_view("#a"),
+            click_point("#a"),
+            element_box("#a"),
+            fill(prepare_fill),
+            fill(fill_result),
+            fill_dispatch("#a", "x"),
+            focus("#a"),
+            file_input("#a"),
+            insert_text("x"),
+            frame_owner("e1", true, ""),
+            frame_origin("e1"),
+            frame_at((1.0, 2.0)),
+            in_two_documents("#a", "#b"),
+            drag_arm("#a"),
+            html5_drag(&[(1.0, 2.0)], 40),
+            animations_done(),
+            pointer_seen(),
+            dom_query(None, 1, 1),
+            page_frames(),
+            page_metrics(),
+            crate::util::outline::snapshot(Some("#a"), None, limits, 0),
+            crate::util::outline::changes_read(0),
+            crate::util::outline::find(Some("x"), None, 0),
+            crate::handler::insights::snippet(None),
+            crate::handler::css_styles::sheet_lookup("document", &[]),
+            LOADED.to_string(),
+            DOCUMENT_SIZE.to_string(),
+        ] {
+            assert_eq!(snippet.matches(NATIVE).count(), 1, "{snippet}");
+        }
+    }
 
     /// #266, #268: the text the server cuts in the page is cut between
     /// surrogate pairs (half of an emoji's pair is a lone surrogate, which
@@ -1409,7 +1607,7 @@ mod tests {
             "{check}"
         );
         assert!(
-            check.contains("!el.ownerDocument.hasFocus() && value !== before"),
+            check.contains("!native(el.ownerDocument, 'hasFocus')() && value !== before"),
             "{check}"
         );
     }
@@ -1447,7 +1645,7 @@ mod tests {
             prepare_fill("#a", "x", FillMode::Replace),
             fill_result("#a", "x", FillMode::Replace),
         ] {
-            assert!(expression.contains("const W = el.ownerDocument.defaultView;"));
+            assert!(expression.contains("const W = viewOf(el);"));
             assert!(!expression.contains("instanceof HTML"), "{expression}");
         }
         assert!(RESOLVE.contains("target.split('>>>')"));
@@ -1479,7 +1677,9 @@ mod tests {
         // Given every element snippet, which resolves its selector so
         let snippet = click_point("button:has-text(\"Save\")");
         // Then a part querySelector throws on is looked at, and only then
-        assert!(snippet.contains("try { return scope.querySelector(part); } catch (e) {"));
+        assert!(
+            snippet.contains("try { return native(scope, 'querySelector')(part); } catch (e) {")
+        );
         assert!(snippet.contains("el = bcmQuery(scope, part);"));
         // And Playwright's syntax and XPath are named, with what to use
         for said in [
@@ -1521,8 +1721,8 @@ mod tests {
             "const refusal = point => { let at = point; for (const { frame, into } of frames.slice().reverse()) {",
             "over !== frame",
             "at = into(at);",
-            "const root = el.getRootNode();",
-            "const hit = root.elementFromPoint(at[0], at[1]);",
+            "const root = el.getRootNode(),",
+            "const hit = native(root, 'elementFromPoint')(at[0], at[1]);",
         ] {
             assert!(expression.contains(part), "{part}: {expression}");
         }
@@ -1594,16 +1794,16 @@ mod tests {
             "{check}"
         );
         assert!(
-            check.contains("for (const root of roots) { let away = null;"),
+            check.contains("for (const shadow of roots) { let away = null;"),
             "{check}"
         );
         // #408: nothing of what is hidden with its contents, nor of a
         // hidden body or iframe; #415: a document without a body is read
         for needle in [
-            "hidesContents(root.host) || inHiddenContents(root.host)",
-            "if (doc.body && rendered(top, styleOf(top).display === 'contents')) texts.push(top.innerText);",
+            "hidesContents(shadow.host) || inHiddenContents(shadow.host)",
+            "if (body && rendered(top, styleOf(top).display === 'contents')) texts.push(top.innerText);",
             "frame.checkVisibility({ visibilityProperty: true }) && !hidesContents(frame)",
-            "if (!doc.body && top) collect(top, () => true);",
+            "if (!body && top) collect(top, () => true);",
         ] {
             assert!(check.contains(needle), "{needle}");
         }
@@ -1668,16 +1868,13 @@ mod tests {
         );
         assert!(
             html5.contains(
-                "if (document.hidden || !timers) await task(); else timers = await until(40, () => {}) !== null;"
+                "if (native(document, 'hidden') || !timers) await task(); else timers = await until(40, () => {}) !== null;"
             ),
             "{html5}"
         );
         // #400: in the document of the element dragged, its frame's too,
         // and through its open shadow roots
-        assert!(
-            arm.contains("win = el ? el.ownerDocument.defaultView : window"),
-            "{arm}"
-        );
+        assert!(arm.contains("win = el ? viewOf(el) : window"), "{arm}");
         assert!(
             html5.contains("deepestAt(doc, point[0], point[1])"),
             "{html5}"
@@ -1881,9 +2078,7 @@ mod tests {
         assert!(frame_owner("e3", true, "").contains("if (true) el.scrollIntoView("));
         let origin = frame_origin("e3");
         assert!(
-            origin.contains(
-                "const frames = [frameMap(el), ...framesOver(el.ownerDocument.defaultView)];"
-            ),
+            origin.contains("const frames = [frameMap(el), ...framesOver(viewOf(el))];"),
             "{origin}"
         );
         assert!(
@@ -1924,14 +2119,11 @@ mod tests {
         let found = frame_at((100.0, 50.0));
         assert!(
             found.contains(
-                "const deepestAt = (root, x, y) => { let el = root.elementFromPoint(x, y); while (el && el.shadowRoot) { const inner = el.shadowRoot.elementFromPoint(x, y);"
+                "const deepestAt = (root, x, y) => { let el = native(root, 'elementFromPoint')(x, y); while (el && el.shadowRoot) { const inner = el.shadowRoot.elementFromPoint(x, y);"
             ),
             "{found}"
         );
-        assert!(
-            found.contains("const win = frame.ownerDocument.defaultView,"),
-            "{found}"
-        );
+        assert!(found.contains("const win = viewOf(frame),"), "{found}");
         assert!(
             found.contains("new win.MouseEvent(type, { clientX: x, clientY: y })"),
             "{found}"
@@ -1979,7 +2171,7 @@ mod tests {
             assert!(expression.contains(guard), "{expression}");
             assert!(
                 expression.contains(
-                    "const p = doc.featurePolicy; return !got && !doc.hasFocus() && !!p && "
+                    "const p = native(doc, 'featurePolicy'); return !got && !native(doc, 'hasFocus')() && !!p && "
                 ),
                 "{expression}"
             );
@@ -2012,7 +2204,7 @@ mod tests {
         let check = fill_result("#b", "nope", FillMode::Replace);
         assert!(
             check.contains(
-                "const active = doc.activeElement, lost = others === 0 && (!active || active === doc.body);"
+                "const active = native(doc, 'activeElement'), lost = others === 0 && (!active || active === native(doc, 'body'));"
             ),
             "{check}"
         );
@@ -2030,17 +2222,17 @@ mod tests {
             "{prepare}"
         );
         assert!(
-            prepare.contains("doc.addEventListener('input', watch, true);"),
+            prepare.contains("native(doc, 'addEventListener')('input', watch, true);"),
             "{prepare}"
         );
         assert!(prepare.contains(FILL_ELSEWHERE), "{prepare}");
         let check = fill_result("#d1", "1234", FillMode::Replace);
         assert!(
-            check.contains("doc.removeEventListener('input', watched.watch, true);"),
+            check.contains("native(doc, 'removeEventListener')('input', watched.watch, true);"),
             "{check}"
         );
         assert!(
-            check.contains("lost = others === 0 && (!active || active === doc.body);"),
+            check.contains("lost = others === 0 && (!active || active === native(doc, 'body'));"),
             "{check}"
         );
     }
@@ -2122,7 +2314,10 @@ mod tests {
             prepare.contains("el.setSelectionRange(el.value.length, el.value.length)"),
             "{prepare}"
         );
-        assert!(prepare.contains("createTreeWalker(el, 4)"), "{prepare}");
+        assert!(
+            prepare.contains("native(doc, 'createTreeWalker')(el, 4)"),
+            "{prepare}"
+        );
         // A field without a caret (number, email, date) is retyped whole
         assert!(
             prepare.contains("catch (e) { kept = false; prefix = el.value; }"),
@@ -2151,7 +2346,10 @@ mod tests {
             prepare.contains("range.selectNodeContents(el)"),
             "{prepare}"
         );
-        assert!(prepare.contains("execCommand('delete')"), "{prepare}");
+        assert!(
+            prepare.contains("native(doc, 'execCommand')('delete')"),
+            "{prepare}"
+        );
         let result = fill_result("#rich", "x", FillMode::Replace);
         assert!(result.contains("\\uFEFF"), "{result}");
     }
@@ -2166,7 +2364,7 @@ mod tests {
             "{expression}"
         );
         assert!(
-            expression.contains("el.getRootNode().activeElement"),
+            expression.contains("native(el.getRootNode(), 'activeElement')"),
             "{expression}"
         );
         assert_eq!(embedded_text(&expression), text);

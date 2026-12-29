@@ -37,7 +37,9 @@ pub(crate) struct Shown {
 /// The page's state for an input action: `hidden`, `unfocused` (shown,
 /// without the focus) or `focused`. Read without awaiting a promise, so a
 /// page paused in the debugger still answers.
-pub(crate) const PAGE_STATE: &str = "document.visibilityState === 'hidden' ? 'hidden' : document.hasFocus() ? 'focused' : 'unfocused'";
+pub(crate) const PAGE_STATE: &str = crate::util::js::of_document!(
+    "native(document, 'visibilityState') === 'hidden' ? 'hidden' : native(document, 'hasFocus')() ? 'focused' : 'unfocused'"
+);
 
 /// `Page.startScreencast`'s params: the smallest frame, which nothing
 /// reads (unacknowledged, Chrome sends one, and keeps drawing the page).

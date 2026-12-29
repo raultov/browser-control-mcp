@@ -192,7 +192,7 @@ mod tests {
             "for (const scope of [doc, ...openRoots(doc)])",
             "const windows = pageWindows(window);",
             "for (let i = 0; i < win.length; i++) add(win[i]);",
-            "for (const root of openRoots(doc)) for (const el of root.querySelectorAll('iframe, frame, object, embed')) add(windowOf(el));",
+            "for (const shadow of openRoots(doc)) for (const el of shadow.querySelectorAll('iframe, frame, object, embed')) add(windowOf(el));",
             "Nodes: nodes, Frames: windows.length",
         ] {
             assert!(snippet.contains(needle), "{needle}");

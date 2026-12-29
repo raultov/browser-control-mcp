@@ -4261,8 +4261,9 @@ mod tests {
         let insert = &mock.bidi().commands_named("script.evaluate")[1].params;
         let expression = insert["expression"].as_str().unwrap();
         assert!(
-            expression
-                .contains(r#"for (const c of "\t\n") doc.execCommand('insertText', false, c);"#),
+            expression.contains(
+                r#"for (const c of "\t\n") native(doc, 'execCommand')('insertText', false, c);"#
+            ),
             "{expression}"
         );
         // And in the context the keys are typed into

@@ -181,6 +181,14 @@ implementation uses its own protocol.
   `form_names_matrix.py`). A tool that reads the tree, or a new
   place in it, adds its column or row to
   `tests/differential/tree_matrix.py` in the same commit.
+- **A document is read through `util::js::NATIVE`.** An element named like
+  a property of `document` takes its place (`<img name=body>`, #426), as a
+  field takes its form's (#410): a snippet reads a document, and what may
+  be one (a root, a scope), with `native(node, name)`, and a node's window
+  with `viewOf(node)`, which ask the prototypes. The unit test
+  `documents_are_read_through_native` finds a snippet that does not. A tool
+  that runs a snippet in the page adds its cell to
+  `tests/differential/document_names_matrix.py` in the same commit.
 - **No reply nests with the page.** The protocol clients read a message up
   to 320 levels of JSON deep: past that a command fails
   (`UnreadableReply`) and an event is lost, and Chrome refuses a reply over

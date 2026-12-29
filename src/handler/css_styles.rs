@@ -8,6 +8,7 @@
 //! are worked out here (neither browser marks them).
 
 use crate::handler::cdp_domains::cdp_target::CdpTarget;
+use crate::util::js::{COMPOSED, NATIVE, native};
 use rust_mcp_sdk::{
     macros,
     schema::{CallToolError, CallToolRequestParams, CallToolResult},
@@ -355,7 +356,7 @@ const MAX_PAIRS_NAMED: usize = 5;
 pub(crate) fn longhands_lookup(names: &[String]) -> String {
     let names = serde_json::to_string(names).unwrap_or_else(|_| "[]".into());
     format!(
-        "(() => {{ const style = document.createElementNS('http://www.w3.org/1999/xhtml', 'div').style; \
+        "(() => {{ {NATIVE} const style = native(document, 'createElementNS')('http://www.w3.org/1999/xhtml', 'div').style; \
          const out = {{}}; for (const name of {names}) {{ style.cssText = ''; style.setProperty(name, 'initial'); \
            const set = []; for (let i = 0; i < style.length; i++) set.push(style.item(i)); \
            if (set.length && !(set.length === 1 && set[0] === name)) out[name] = set; }} \
@@ -900,14 +901,14 @@ pub(crate) fn firefox_sheet_rules(applied: &Value) -> Vec<SheetRules> {
 pub(crate) fn sheet_lookup(element: &str, sheets: &[SheetRules]) -> String {
     let wanted: Vec<Value> = sheets.iter().map(|s| json!([s.id, s.rules])).collect();
     let wanted = Value::Array(wanted).to_string();
-    let composed = crate::util::js::COMPOSED;
     format!(
-        "(() => {{ const el = {element}; if (!el) return null; const doc = el.ownerDocument; {composed} \
+        "(() => {{ {NATIVE} const el = {element}; if (!el) return null; const doc = el.ownerDocument; {COMPOSED} \
          const roots = new Set(), chain = []; for (let node = el; node; node = flatParent(node)) chain.unshift(node); \
          for (const node of chain) {{ if (node.shadowRoot) roots.add(node.shadowRoot); \
            const slots = []; for (let slot = node.assignedSlot; slot; slot = slot.assignedSlot) slots.unshift(slot.getRootNode()); \
            for (const root of slots) roots.add(root); }} \
-         for (let root = el.getRootNode(); root; root = root.host && root.host.getRootNode()) {{ roots.delete(root); roots.add(root); }} \
+         const above = root => {{ const host = native(root, 'host'); return host && host.getRootNode(); }}; \
+         for (let root = el.getRootNode(); root; root = above(root)) {{ roots.delete(root); roots.add(root); }} \
          const wanted = {wanted}, selectors = new Set(wanted.flatMap(([, rules]) => rules.map(([sel]) => sel))); \
          const keysOf = rules => {{ const keys = new Set(); const walk = (list, depth) => {{ for (const r of list) {{ \
            if (r.style && selectors.has(r.selectorText)) keys.add(r.selectorText + '\\n' + r.style.cssText); \
@@ -917,10 +918,10 @@ pub(crate) fn sheet_lookup(element: &str, sheets: &[SheetRules]) -> String {
            let rules = null; try {{ rules = sheet.cssRules; }} catch (e) {{}} \
            if (rules && depth < 4) for (const r of rules) if (r.styleSheet) add(r.styleSheet, depth + 1); \
            sheets.push({{ sheet, keys: rules ? keysOf(rules) : null }}); }}; \
-         for (const r of roots) for (const s of [...(r.styleSheets || []), ...(r.adoptedStyleSheets || [])]) add(s, 0); \
+         for (const root of roots) for (const list of ['styleSheets', 'adoptedStyleSheets']) for (const s of native(root, list) || []) add(s, 0); \
          const holding = new Map(wanted.map(([id, rules]) => [id, sheets.filter(s => s.keys && rules.every(([sel, text]) => s.keys.has(sel + '\\n' + text)))])); \
          const out = {{}}, taken = new Set(); \
-         const give = (id, s) => {{ out[id] = s.sheet.href || doc.URL; taken.add(s); }}; \
+         const give = (id, s) => {{ out[id] = s.sheet.href || native(doc, 'URL'); taken.add(s); }}; \
          for (let given = true; given; ) {{ given = false; for (const [id] of wanted) {{ if (id in out) continue; \
            const left = holding.get(id).filter(s => !taken.has(s)); if (left.length === 1) {{ give(id, left[0]); given = true; }} }} }} \
          for (const [id] of wanted.slice().reverse()) {{ if (id in out) continue; \
@@ -1164,7 +1165,7 @@ async fn stylesheet_urls(
 /// Firefox (#332, `sheet_matrix.py`: Chrome named no sheet).
 async fn document_url(target: &CdpTarget, object: &str) -> Option<String> {
     let params = json!({"objectId": object, "returnByValue": true,
-        "functionDeclaration": "function () { return this.ownerDocument.URL; }"});
+        "functionDeclaration": concat!("function () { ", native!(), " return native(this.ownerDocument, 'URL'); }")});
     let answer = command(target, "Runtime.callFunctionOn", params)
         .await
         .ok()?;
@@ -2080,8 +2081,8 @@ mod tests {
             // `::part` ones in those of the hosts outside
             "if (node.shadowRoot) roots.add(node.shadowRoot);",
             "slot = slot.assignedSlot) slots.unshift(slot.getRootNode());",
-            "root = root.host && root.host.getRootNode())",
-            "for (const r of roots) for (const s of",
+            "const host = native(root, 'host'); return host && host.getRootNode();",
+            "for (const root of roots) for (const list of ['styleSheets', 'adoptedStyleSheets'])",
         ] {
             assert!(snippet.contains(part), "{part}");
         }

@@ -17,7 +17,7 @@
 //! their playback state, but a decorative video (autoplay, muted, loop, no
 //! controls, no label) is left out (#166).
 
-use super::js::{RESOLVE, string_literal};
+use super::js::{NATIVE, RESOLVE, string_literal};
 
 /// Most characters `snapshot` returns: a large page would flood the agent
 /// (`find_in_snapshot` searches the whole outline instead).
@@ -72,7 +72,7 @@ pub const FIND_LIMITS: Limits = Limits {
 const MAX_DEPTH: u32 = 1000;
 
 /// What the outline and the page audit (`handler::audit`) share, declared
-/// at the top of their snippets ([`element_helpers`]): `refOf(el)`, an
+/// at the top of their snippets ([`element_helpers`]), after [`NATIVE`]: `refOf(el)`, an
 /// element's ref, kept in the top window's map (the one `js::RESOLVE`
 /// reads), the same for an element across outlines and audits while it is
 /// in the page (entries of removed elements are dropped), numbered above
@@ -187,9 +187,9 @@ const unrendered = el => styleOf(el).display !== 'contents'
 const referencedText = el => inHiddenContents(el) ? '' : clean(textAlternative(el, el, unrendered(el)));
 const contentText = (el, named) => clean(textAlternative(el, el, false, named));
 const idText = (el, attribute) => {
-    const root = el.getRootNode(), ids = el.getAttribute(attribute);
-    if (!ids || !root.getElementById) return '';
-    return clean(ids.split(/\s+/).map(id => root.getElementById(id)).filter(Boolean).map(referencedText).join(' '));
+    const byId = native(el.getRootNode(), 'getElementById'), ids = el.getAttribute(attribute);
+    if (!ids || !byId) return '';
+    return clean(ids.split(/\s+/).map(id => byId(id)).filter(Boolean).map(referencedText).join(' '));
 };
 const ownText = el => {
     const parts = [];
@@ -210,7 +210,7 @@ const labelsOf = el => {
     let map = labelMaps.get(root);
     if (!map) {
         map = new Map();
-        for (const label of root.querySelectorAll ? root.querySelectorAll('label') : []) {
+        for (const label of native(root, 'querySelectorAll')('label')) {
             const control = label.control;
             if (control) map.set(control, (map.get(control) || []).concat(label));
         }
@@ -249,17 +249,17 @@ pub(crate) fn element_helpers(floor: u64) -> String {
 /// its siblings were not counted; `id` hid the form's own).
 pub(crate) const ELEMENT_LOCATORS: &str = r#"const esc = text => window.CSS && CSS.escape ? CSS.escape(text) : text.replace(/[^\w-]/g, '\\$&');
 const selectorOf = el => {
-    const root = el.getRootNode(), parts = [];
+    const root = el.getRootNode(), all = native(root, 'querySelectorAll'), host = native(root, 'host'), parts = [];
     for (let node = el; node && node.nodeType === 1 && parts.length < 5; node = node.parentElement) {
         const id = node.getAttribute('id');
-        if (id && root.querySelectorAll && root.querySelectorAll('#' + esc(id)).length === 1) { parts.unshift('#' + esc(id)); break; }
+        if (id && all('#' + esc(id)).length === 1) { parts.unshift('#' + esc(id)); break; }
         const alike = other => other.localName === node.localName && other.namespaceURI === node.namespaceURI;
         let at = 1, others = false;
         for (let s = node.previousElementSibling; s; s = s.previousElementSibling) if (alike(s)) at++;
         for (let s = node.nextElementSibling; s && !others; s = s.nextElementSibling) others = alike(s);
         parts.unshift(node.localName + (at > 1 || others ? ':nth-of-type(' + at + ')' : ''));
     }
-    return (root.host ? selectorOf(root.host) + ' >>> ' : '') + parts.join(' > ');
+    return (host ? selectorOf(host) + ' >>> ' : '') + parts.join(' > ');
 };
 const snippetOf = el => { const html = el.outerHTML || '', end = html.indexOf('>'); return cut(clean(end > 0 ? html.slice(0, end + 1) : html), 150); };"#;
 
@@ -285,13 +285,12 @@ const OUTLINE: &str = r#"const outline = (root, maxDepth, maxChars, maxOptions, 
     const up = node => {
         const parent = flatParent(node);
         if (parent) return parent;
-        const doc = node.parentNode;
-        if (!doc || doc.nodeType !== 9) return null;
-        try { return doc.defaultView ? doc.defaultView.frameElement : null; } catch (e) { return null; }
+        const doc = node.parentNode, view = doc && native(doc, 'nodeType') === 9 ? native(doc, 'defaultView') : null;
+        try { return view ? view.frameElement : null; } catch (e) { return null; }
     };
     const holds = (outer, node) => { for (let n = node; n; n = up(n)) if (n === outer) return true; return false; };
     const findModal = scope => {
-        try { for (const root of [scope, ...rootsIn(scope, shadowOf)]) { const found = root.querySelector('dialog:modal'); if (found) return found; } } catch (e) {}
+        try { for (const root of [scope, ...rootsIn(scope, shadowOf)]) { const found = native(root, 'querySelector')('dialog:modal'); if (found) return found; } } catch (e) {}
         return null;
     };
     const modals = new Map();
@@ -359,7 +358,7 @@ const OUTLINE: &str = r#"const outline = (root, maxDepth, maxChars, maxOptions, 
         if (el.paused || el.ended) out.push('[time=' + seconds(el.currentTime) + (isFinite(el.duration) ? '/' + seconds(el.duration) : '') + ']');
         return out;
     };
-    const handles = (el, event) => el.hasAttribute('on' + event) || el !== el.ownerDocument.body && typeof el['on' + event] === 'function';
+    const handles = (el, event) => el.hasAttribute('on' + event) || el !== native(el.ownerDocument, 'body') && typeof el['on' + event] === 'function';
     const roleOf = el => {
         const explicit = firstRole(el);
         if (explicit === 'presentation' || explicit === 'none') return null;
@@ -476,12 +475,12 @@ const OUTLINE: &str = r#"const outline = (root, maxDepth, maxChars, maxOptions, 
         }
     };
     const walkDocument = (doc, depth) => {
-        const top = doc.body || doc.documentElement, style = top && styleOf(top);
+        const top = native(doc, 'body') || native(doc, 'documentElement'), style = top && styleOf(top);
         if (style && rendered(top, style.display === 'contents') && !inHiddenContents(top)) walk(top, depth, style.visibility !== 'visible');
         flush();
     };
     const visit = (el, depth) => {
-        const view = el.ownerDocument.defaultView, style = view.getComputedStyle(el);
+        const view = viewOf(el), style = view.getComputedStyle(el);
         const contents = style.display === 'contents', invisible = style.visibility !== 'visible';
         if (el.getAttribute('aria-hidden') === 'true' || !rendered(el, contents)) return;
         if (el.inert === true || outsideModal(el)) return;
@@ -523,8 +522,8 @@ const OUTLINE: &str = r#"const outline = (root, maxDepth, maxChars, maxOptions, 
         if (NAMED_BY_TEXT.has(role) && !name) foldText(at, depth, role);
         if (role === 'treeitem' && name) dropText(at, depth, name);
     };
-    const start = root.nodeType === 9 ? root.body || root.documentElement : root;
-    if (start && !inertFrom(start)) { if (root.nodeType === 9) walkDocument(root, 0); else if (!inHiddenContents(start)) visit(start, 0); }
+    const whole = native(root, 'nodeType') === 9, start = whole ? native(root, 'body') || native(root, 'documentElement') : root;
+    if (start && !inertFrom(start)) { if (whole) walkDocument(root, 0); else if (!inHiddenContents(start)) visit(start, 0); }
     flush();
     return { lines, truncated, foreign };
 };"#;
@@ -540,11 +539,11 @@ pub fn snapshot(selector: Option<&str>, depth: Option<u32>, limits: Limits, floo
     let depth = depth.unwrap_or(MAX_DEPTH);
     let Limits { chars, options } = limits;
     format!(
-        "(() => {{ {RESOLVE} {helpers} {OUTLINE} const target = {target}; \
+        "(() => {{ {NATIVE} {RESOLVE} {helpers} {OUTLINE} const target = {target}; \
          const root = target === null ? document : resolve(target); \
          if (!root) return {{ status: 'missing' }}; \
          const result = outline(root, {depth}, {chars}, {options}); \
-         return {{ status: 'ok', url: location.href, title: document.title, text: result.lines.join('\\n'), truncated: result.truncated, foreign: result.foreign, refs: refCount() }}; }})()"
+         return {{ status: 'ok', url: location.href, title: native(document, 'title'), text: result.lines.join('\\n'), truncated: result.truncated, foreign: result.foreign, refs: refCount() }}; }})()"
     )
 }
 
@@ -559,7 +558,7 @@ pub fn snapshot(selector: Option<&str>, depth: Option<u32>, limits: Limits, floo
 pub fn changes_read(floor: u64) -> String {
     let helpers = element_helpers(floor);
     format!(
-        "(() => {{ {helpers} {OUTLINE} const key = Symbol.for('browser-control-mcp.outline-read'); \
+        "(() => {{ {NATIVE} {helpers} {OUTLINE} const key = Symbol.for('browser-control-mcp.outline-read'); \
          const same = document[key] === true; document[key] = true; \
          const result = outline(document, {MAX_DEPTH}, {CHANGES_MAX_CHARS}, {SNAPSHOT_MAX_OPTIONS}, true); \
          return {{ same, lines: result.lines, truncated: result.truncated, refs: refCount() }}; }})()"
@@ -575,7 +574,7 @@ pub fn changes_read(floor: u64) -> String {
 pub fn find(text: Option<&str>, regex: Option<&str>, floor: u64) -> String {
     let helpers = element_helpers(floor);
     format!(
-        "(() => {{ {helpers} {OUTLINE} const {{ lines, foreign }} = outline(document, {MAX_DEPTH}, {FIND_MAX_CHARS}, {FIND_MAX_OPTIONS}); \
+        "(() => {{ {NATIVE} {helpers} {OUTLINE} const {{ lines, foreign }} = outline(document, {MAX_DEPTH}, {FIND_MAX_CHARS}, {FIND_MAX_OPTIONS}); \
          return Object.assign({}, {{ foreign, refs: refCount() }}); }})()",
         filter_call("lines", text, regex)
     )
@@ -728,7 +727,7 @@ mod tests {
         let parts = [
             "const labelsOf = el =>",
             "new WeakMap()",
-            "querySelectorAll('label')",
+            "native(root, 'querySelectorAll')('label')",
             "label.control",
             "const labels = labelsOf(el);",
         ];
@@ -816,7 +815,7 @@ mod tests {
     #[test]
     fn handlers_set_from_script_count() {
         assert!(
-            OUTLINE.contains("const handles = (el, event) => el.hasAttribute('on' + event) || el !== el.ownerDocument.body && typeof el['on' + event] === 'function';"),
+            OUTLINE.contains("const handles = (el, event) => el.hasAttribute('on' + event) || el !== native(el.ownerDocument, 'body') && typeof el['on' + event] === 'function';"),
             "{OUTLINE}"
         );
         assert!(
@@ -1150,8 +1149,8 @@ mod tests {
             "if (depth >= maxDepth || hidesContents(el)) return;",
             "if (!doc) {",
             "else walkDocument(doc, depth + 1);",
-            "if (root.nodeType === 9) walkDocument(root, 0); else if (!inHiddenContents(start)) visit(start, 0);",
-            "const top = doc.body || doc.documentElement",
+            "if (whole) walkDocument(root, 0); else if (!inHiddenContents(start)) visit(start, 0);",
+            "const top = native(doc, 'body') || native(doc, 'documentElement')",
             "walk(top, depth, style.visibility !== 'visible');",
         ] {
             assert!(OUTLINE.contains(needle), "{needle}");

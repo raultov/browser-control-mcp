@@ -7,6 +7,7 @@
 
 use crate::handler::cdp_domains::cdp_target::CdpTarget;
 use crate::handler::cdp_domains::log::{ConsoleMessage, LogState};
+use crate::util::js::NATIVE;
 use crate::util::outline::{ELEMENT_LOCATORS, element_helpers};
 use rust_mcp_sdk::{
     macros,
@@ -519,10 +520,10 @@ async fn resolve_elements(
 fn locate_function(floor: u64) -> String {
     let helpers = element_helpers(floor);
     format!(
-        "function() {{ if (this.nodeType !== 1) return null; \
-         const frames = []; let view = this.ownerDocument.defaultView; \
+        "function() {{ if (this.nodeType !== 1) return null; {NATIVE} \
+         const frames = []; let view = viewOf(this); \
          for (let n = 0; n < 32; n++) {{ let frame = null; try {{ frame = view.frameElement; }} catch (e) {{}} \
-           if (!frame) break; frames.unshift(frame); view = frame.ownerDocument.defaultView; }} \
+           if (!frame) break; frames.unshift(frame); view = viewOf(frame); }} \
          const window = view; {helpers} {ELEMENT_LOCATORS} \
          if (view !== view.top) return {{ ref: null, selector: null, snippet: snippetOf(this) }}; \
          return {{ ref: refOf(this), selector: frames.concat(this).map(selectorOf).join(' >>> '), snippet: snippetOf(this), refs: refCount() }}; }}"

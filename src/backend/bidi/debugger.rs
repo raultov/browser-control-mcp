@@ -2835,7 +2835,7 @@ mod tests {
                 "\nconsole.log('hello from e2e');\n",
             ]});
             let asked = params["expression"].as_str().unwrap_or_default();
-            assert!(asked.contains("document.scripts"), "{asked}");
+            assert!(asked.contains("native(document, 'scripts')"), "{asked}");
             ts::evaluate_success(ts::remote(&page))
         });
         let handler = ts::handler(&mock);

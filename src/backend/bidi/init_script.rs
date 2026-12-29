@@ -29,13 +29,17 @@ const SANDBOX: &str = "browser-control-mcp init_script";
 /// loads is of its page's origin: Firefox then keeps the empty document's
 /// window for it, and calls the function there only. Measured on Firefox
 /// 162.
-const PASSING: &str = r"(() => {
-  if (document.readyState === 'loading') return false;
+const PASSING: &str = concat!(
+    "(() => { ",
+    crate::util::js::native!(),
+    r"
+  if (native(document, 'readyState') === 'loading') return false;
   const frame = window.frameElement;
   if (!frame) return true;
   const to = frame.hasAttribute('srcdoc') ? '' : frame.src || frame.data || '';
   return to !== '' && !/^(about|javascript):/.test(to) && URL.parse(to)?.origin !== origin;
-})()";
+})()"
+);
 
 /// The function Firefox calls for `source`. It evaluates the script
 /// globally, which its top-level `var` and functions need to be the page's

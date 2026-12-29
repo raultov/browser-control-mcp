@@ -10,6 +10,14 @@ from a copy of its code: entries describe the differences from that release.
 
 ## [Unreleased]
 
+### Fixed
+
+- The tools read a page with an `<img>`, `<form>`, `<iframe>`, `<embed>` or
+  `<object>` named like a property of `document` as one with any other name:
+  with `<img name=body>` `snapshot` answered an empty outline, with
+  `querySelector` or `defaultView` the tools given a selector failed with a
+  `TypeError`, and with `readyState` a move back took 30 s (#426).
+
 ## [1.20.3] - 2026-12-28
 
 Fixes only: input on pages whose scripts are off, the active tab staying in

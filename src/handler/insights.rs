@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 /// [`layout_shift`] makes the score. A function of `since`, see [`snippet`].
 const SNIPPET: &str = concat!(
     "((since) => { ",
+    crate::util::js::native!(),
     crate::util::js::slice_text!(),
     r#"
     const types = (window.PerformanceObserver && PerformanceObserver.supportedEntryTypes) || [];
@@ -107,7 +108,7 @@ const SNIPPET: &str = concat!(
         duration_ms: ms(r.duration), transfer_size: r.transferSize })), 'duration_ms');
     const domSize = (() => {
         let nodes = 0, maxDepth = 0, maxChildren = 0, widest = null;
-        const stack = document.documentElement ? [[document.documentElement, 1]] : [];
+        const html = native(document, 'documentElement'), stack = html ? [[html, 1]] : [];
         while (stack.length) {
             const [node, depth] = stack.pop();
             nodes++;
@@ -121,7 +122,7 @@ const SNIPPET: &str = concat!(
         return { nodes, max_depth: maxDepth, widest_element: widest, max_children: maxChildren };
     })();
     const dpr = window.devicePixelRatio || 1;
-    const allImages = Array.from(document.querySelectorAll('img')).map(img => {
+    const allImages = Array.from(native(document, 'querySelectorAll')('img')).map(img => {
         const r = img.getBoundingClientRect();
         if (r.width <= 0 || r.height <= 0 || !img.complete || !img.naturalWidth) return null;
         const natural = img.naturalWidth * img.naturalHeight, shown = r.width * r.height * dpr * dpr;

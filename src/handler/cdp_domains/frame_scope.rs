@@ -12,6 +12,7 @@
 
 use crate::handler::cdp_domains::cdp_target::{Attached, CdpTarget};
 use crate::handler::frames::{FrameReader, FrameTables, Route};
+use crate::util::js::NATIVE;
 use cdp_browser_lite::{CdpError, CdpResult, EventFilter, Tab, WsResponse};
 use rust_mcp_sdk::schema::CallToolError;
 use serde_json::{Value, json};
@@ -303,7 +304,9 @@ impl ChromeFrames {
     /// from some 60 on it was deeper than the protocol client parses, which
     /// dropped it, so each outline waited 10 s for it and had no closed root.
     async fn closed_roots(&self, scope: &FrameScope) -> Vec<u64> {
-        let small = format!("document.getElementsByTagName('*').length <= {CLOSED_ROOT_SCAN_MAX}");
+        let small = format!(
+            "(() => {{ {NATIVE} return native(document, 'getElementsByTagName')('*').length <= {CLOSED_ROOT_SCAN_MAX}; }})()"
+        );
         if scope.value(&small).await.ok() != Some(Value::Bool(true)) {
             return Vec::new();
         }
@@ -360,7 +363,7 @@ impl FrameReader for ChromeFrames {
                 let call = json!({
                     "objectId": first,
                     "functionDeclaration": format!(
-                        "function (...nodes) {{ const __bcm_closed_roots__ = new Map(nodes.map(node => node.getRootNode()).filter(root => root.mode === 'closed').map(root => [root.host, root])); return (\n{expression}\n); }}"
+                        "function (...nodes) {{ const __bcm_closed_roots__ = new Map(nodes.map(node => node.getRootNode()).filter(shadow => shadow.mode === 'closed').map(shadow => [shadow.host, shadow])); return (\n{expression}\n); }}"
                     ),
                     "arguments": roots.iter().map(|id| json!({"objectId": id})).collect::<Vec<_>>(),
                     "returnByValue": true,
@@ -825,7 +828,7 @@ mod tests {
         for part in [
             "const __bcm_closed_roots__ = new Map(",
             "node.getRootNode()",
-            "root.mode === 'closed'",
+            "shadow.mode === 'closed'",
             "OUTLINE_EXPRESSION",
         ] {
             assert!(declaration.contains(part), "{part}: {declaration}");

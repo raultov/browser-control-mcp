@@ -7,6 +7,7 @@
 use crate::handler::McpHandler;
 use crate::handler::cdp_domains::log::{LogState, canonical_level};
 use crate::handler::frames::TabRefs;
+use crate::util::js::NATIVE;
 use crate::util::outline::{ELEMENT_LOCATORS, element_helpers};
 use rust_mcp_sdk::{
     macros,
@@ -106,12 +107,12 @@ pub(crate) const CHECK_IDS: [(&str, &str); 23] = [
 /// highest ref number given, see `handler::frames::TabRefs`). `checked` is how
 /// many things a check looked at (0: it did not apply), `count` how many
 /// failed. It walks the document and its open shadow roots (at most 20 000
-/// elements) and needs [`element_helpers`] and [`ELEMENT_LOCATORS`]
-/// declared before it.
+/// elements) and needs [`NATIVE`], [`element_helpers`] and
+/// [`ELEMENT_LOCATORS`] declared before it.
 const AUDIT: &str = r#"const audit = (wanted, maxElements) => {
     const doc = document, notes = [], audits = [], elements = [], MAX = 20000;
     const collect = root => {
-        const walker = doc.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
+        const walker = native(doc, 'createTreeWalker')(root, NodeFilter.SHOW_ELEMENT);
         for (let node = walker.nextNode(); node; node = walker.nextNode()) {
             if (elements.length >= MAX) return;
             elements.push(node);
@@ -150,7 +151,7 @@ const AUDIT: &str = r#"const audit = (wanted, maxElements) => {
         const links = elements.filter(el => (matches(el, 'a[href]') || roleAttr(el) === 'link') && exposed(el));
         add('accessibility', 'link-name', 'Links without an accessible name: give them text or aria-label',
             links.filter(el => !contentName(el)).map(el => ({ el })), links.length);
-        const html = doc.documentElement, lang = html.getAttribute('lang');
+        const html = native(doc, 'documentElement'), lang = html.getAttribute('lang');
         let validLang = false; try { validLang = !!lang && !!lang.trim() && Intl.getCanonicalLocales(lang.trim()).length > 0; } catch (e) {}
         add('accessibility', 'html-lang', 'The page does not declare a valid language: add <html lang="...">',
             validLang ? [] : [{ el: html, detail: lang === null ? 'no lang attribute' : 'lang ' + JSON.stringify(lang) + ' is not a language tag' }], 1);
@@ -176,8 +177,8 @@ const AUDIT: &str = r#"const audit = (wanted, maxElements) => {
         const referring = elements.filter(el => REFERENCES.some(a => el.hasAttribute(a)));
         const broken = [];
         for (const el of referring) for (const attribute of REFERENCES) {
-            const root = el.getRootNode();
-            const missing = (el.getAttribute(attribute) || '').split(/\s+/).filter(id => id && root.getElementById && !root.getElementById(id));
+            const byId = native(el.getRootNode(), 'getElementById');
+            const missing = (el.getAttribute(attribute) || '').split(/\s+/).filter(id => id && byId && !byId(id));
             if (missing.length) broken.push({ el, detail: attribute + ' names missing id ' + missing.map(id => JSON.stringify(id)).join(', ') });
         }
         add('accessibility', 'aria-references', 'aria-labelledby or aria-describedby name ids that do not exist', broken, referring.length);
@@ -227,7 +228,7 @@ const AUDIT: &str = r#"const audit = (wanted, maxElements) => {
                 if (!shadow || !shadow.elementsFromPoint) return [node];
                 return deep(shadow.elementsFromPoint(x, y).filter(node => node.getRootNode() === shadow)).concat(node);
             });
-            return deep(doc.elementsFromPoint(x, y));
+            return deep(native(doc, 'elementsFromPoint')(x, y));
         };
         // What is painted under the middle of the element's text, top first:
         // the element, then what the browser has beneath it there, an
@@ -236,17 +237,17 @@ const AUDIT: &str = r#"const audit = (wanted, maxElements) => {
         // pointer events: else the ancestors.
         const ownTexts = el => shownChildren(el, Array.from(el.childNodes)).filter(n => n.nodeType === 3 && n.data.trim());
         const under = el => {
-            const chain = ancestorsOf(el), root = doc.documentElement;
+            const chain = ancestorsOf(el), top = native(doc, 'documentElement'), body = native(doc, 'body');
             if (chain.some(node => getComputedStyle(node).pointerEvents === 'none')) return chain;
             const text = ownTexts(el)[0];
-            const range = doc.createRange(); range.selectNodeContents(text);
+            const range = native(doc, 'createRange')(); range.selectNodeContents(text);
             const rect = Array.from(range.getClientRects()).find(r => r.width > 0 && r.height > 0);
             const stack = rect ? stackAt(rect.left + rect.width / 2, rect.top + rect.height / 2) : [], at = stack.indexOf(el);
             if (at < 0) return chain;
-            const below = stack.slice(at).filter(node => node !== root);
+            const below = stack.slice(at).filter(node => node !== top);
             // The body's background is the page's when the root has none, also past the body's box.
-            if (doc.body && !below.includes(doc.body) && clear(root)) below.push(doc.body);
-            return below.concat(root);
+            if (body && !below.includes(body) && clear(top)) below.push(body);
+            return below.concat(top);
         };
         const PICTURES = new Set(['IMG', 'VIDEO', 'CANVAS', 'SVG', 'IFRAME', 'OBJECT', 'EMBED']);
         const backgroundOf = el => {
@@ -280,12 +281,12 @@ const AUDIT: &str = r#"const audit = (wanted, maxElements) => {
         add('accessibility', 'color-contrast', 'Text with too little contrast against its background (WCAG AA)', faint, texts.length - unknown);
     }
     if (wanted.includes('seo')) {
-        const title = clean(doc.title);
-        add('seo', 'document-title', 'The page has no <title>', title ? [] : [{ el: doc.querySelector('title'), detail: 'empty or missing title' }], 1);
-        const description = doc.querySelector('meta[name="description" i]');
+        const title = clean(native(doc, 'title')), first = native(doc, 'querySelector'), all = selector => Array.from(native(doc, 'querySelectorAll')(selector));
+        add('seo', 'document-title', 'The page has no <title>', title ? [] : [{ el: first('title'), detail: 'empty or missing title' }], 1);
+        const description = first('meta[name="description" i]');
         add('seo', 'meta-description', 'The page has no meta description',
             description && clean(description.getAttribute('content')) ? [] : [{ el: description, detail: description ? 'empty content' : 'no <meta name="description">' }], 1);
-        const viewport = doc.querySelector('meta[name="viewport" i]'), content = viewport ? viewport.getAttribute('content') || '' : '';
+        const viewport = first('meta[name="viewport" i]'), content = viewport ? viewport.getAttribute('content') || '' : '';
         add('seo', 'viewport', 'The page has no viewport meta tag with a width or initial-scale',
             /width|initial-scale/i.test(content) ? [] : [{ el: viewport, detail: viewport ? 'content ' + JSON.stringify(content) : 'no <meta name="viewport">' }], 1);
         const VAGUE = new Set(['click here', 'click this', 'go', 'here', 'information', 'learn more', 'more', 'more info', 'more information',
@@ -298,7 +299,7 @@ const AUDIT: &str = r#"const audit = (wanted, maxElements) => {
         add('seo', 'crawlable-anchors', 'Links a crawler cannot follow: give them a real href',
             allAnchors.filter(el => /^\s*javascript:/i.test(el.getAttribute('href') || '') || (!el.hasAttribute('href') && (el.hasAttribute('onclick') || roleAttr(el) === 'link')))
                 .map(el => ({ el, detail: el.hasAttribute('href') ? 'javascript: href' : 'no href' })), allAnchors.length);
-        const canonicals = Array.from(doc.querySelectorAll('link[rel~="canonical" i]')), wrong = [];
+        const canonicals = all('link[rel~="canonical" i]'), wrong = [];
         if (canonicals.length > 1) wrong.push({ el: canonicals[1], detail: canonicals.length + ' canonical links' });
         for (const link of canonicals.slice(0, 1)) {
             let url = null; try { url = new URL(link.getAttribute('href') || '', location.href); } catch (e) {}
@@ -306,12 +307,12 @@ const AUDIT: &str = r#"const audit = (wanted, maxElements) => {
             else if (location.protocol === 'https:' && url.protocol === 'http:') wrong.push({ el: link, detail: 'points to http: from an https: page' });
         }
         add('seo', 'canonical', 'The canonical link is not valid', wrong, canonicals.length);
-        const robots = Array.from(doc.querySelectorAll('meta[name="robots" i], meta[name="googlebot" i]'));
+        const robots = all('meta[name="robots" i], meta[name="googlebot" i]');
         add('seo', 'is-crawlable', 'A robots meta tag keeps the page out of search results',
             robots.filter(m => (m.getAttribute('content') || '').split(',').some(rule => ['noindex', 'none'].includes(rule.trim().toLowerCase()))).map(el => ({ el, detail: 'content ' + JSON.stringify(el.getAttribute('content')) })), 1);
     }
     if (wanted.includes('best_practices')) {
-        const doctype = doc.doctype, quirks = doc.compatMode !== 'CSS1Compat';
+        const doctype = native(doc, 'doctype'), quirks = native(doc, 'compatMode') !== 'CSS1Compat';
         const doctypeIssue = !doctype ? 'no <!DOCTYPE html>' : doctype.name.toLowerCase() !== 'html' ? 'doctype ' + doctype.name : quirks ? 'the page renders in quirks mode' : null;
         add('best_practices', 'doctype', 'The page lacks <!DOCTYPE html> and renders in quirks mode', doctypeIssue ? [{ detail: doctypeIssue }] : [], 1);
         const local = ['localhost', '127.0.0.1', '[::1]'].includes(location.hostname);
@@ -366,7 +367,7 @@ impl AuditPageTool {
         let wanted = serde_json::to_string(&wanted).unwrap_or_else(|_| "[]".into());
         let helpers = element_helpers(refs.floor());
         format!(
-            "(() => {{ {helpers} {ELEMENT_LOCATORS} {AUDIT} return audit({wanted}, {MAX_ELEMENTS}); }})()"
+            "(() => {{ {NATIVE} {helpers} {ELEMENT_LOCATORS} {AUDIT} return audit({wanted}, {MAX_ELEMENTS}); }})()"
         )
     }
 
@@ -563,7 +564,10 @@ mod tests {
     /// black was `#fff on #fff`), and text over an image is not checked.
     #[test]
     fn a_text_background_is_what_is_painted_under_it() {
-        assert!(AUDIT.contains("doc.elementsFromPoint("), "{AUDIT}");
+        assert!(
+            AUDIT.contains("native(doc, 'elementsFromPoint')(x, y)"),
+            "{AUDIT}"
+        );
         assert!(AUDIT.contains("for (const node of under(el))"), "{AUDIT}");
         assert!(AUDIT.contains("PICTURES.has("), "{AUDIT}");
         // And the ancestors remain where hit testing cannot say
@@ -615,7 +619,7 @@ mod tests {
         );
         assert!(
             element_helpers(0).contains(
-                "const flatParent = node => node.assignedSlot || node.parentElement || (node.parentNode && node.parentNode.host) || null;"
+                "const flatParent = node => node.assignedSlot || node.parentElement || (node.parentNode && native(node.parentNode, 'host')) || null;"
             ),
             "the audit's snippet declares it"
         );
@@ -669,7 +673,7 @@ mod tests {
         let all = tool(json!({})).snippet(refs);
         assert!(
             all.starts_with(&format!(
-                "(() => {{ {} {ELEMENT_LOCATORS} {AUDIT}",
+                "(() => {{ {NATIVE} {} {ELEMENT_LOCATORS} {AUDIT}",
                 element_helpers(0)
             )),
             "{all}"
@@ -694,7 +698,7 @@ mod tests {
             "(distance(c, o.rect) < 12 ||",
             "'click here', 'click this', 'go', 'here'",
             "Math.abs(box.width / box.height - natural) / natural > 0.1",
-            "doc.compatMode !== 'CSS1Compat'",
+            "native(doc, 'compatMode') !== 'CSS1Compat'",
             "Intl.getCanonicalLocales(lang.trim())",
         ] {
             assert!(AUDIT.contains(needle), "{needle}");

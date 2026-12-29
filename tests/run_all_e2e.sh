@@ -115,7 +115,8 @@ status=$?
 # subdomains, or none when it has expired (cookie_matrix.py),
 # wait_for must see, and snapshot list, a shown text wherever it is, and no
 # hidden one (wait_text_matrix.py), a form's fields named like its
-# properties must change no reply (form_names_matrix.py), the raw tools
+# properties must change no reply (form_names_matrix.py), nor an element
+# named like a property of the document (document_names_matrix.py), the raw tools
 # must give a reply or an event nested deep, or say at once that they
 # cannot (deep_message_matrix.py),
 # get_css_styles must leave unmarked the declaration whose value the
@@ -181,6 +182,7 @@ checks=(
   "emulate_matrix.py:emulation per tab"
   "wait_text_matrix.py:shown and hidden text"
   "form_names_matrix.py:fields named as properties"
+  "document_names_matrix.py:elements named as properties"
   "deep_message_matrix.py:deeply nested messages"
   "route_type_matrix.py:typed routes"
   "load_matrix.py:prepared loads"

@@ -68,7 +68,9 @@ fn compact(row: &mut serde_json::Map<String, Value>, shared_frame: bool) {
 }
 
 /// Whether the page has the API it registers its tools with.
-const HAS_API: &str = "Boolean(document.modelContext || navigator.modelContext)";
+const HAS_API: &str = crate::util::js::of_document!(
+    "Boolean(native(document, 'modelContext') || navigator.modelContext)"
+);
 
 /// What an empty list says when the page has no WebMCP API: Chrome answers
 /// `WebMCP.enable` with the feature off too, so the domain being on does

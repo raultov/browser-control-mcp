@@ -22,7 +22,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 /// Whether a page is shown, and its URL.
-const PAGE: &str = "({ state: document.visibilityState, url: location.href })";
+const PAGE: &str = crate::util::js::of_document!(
+    "{ state: native(document, 'visibilityState'), url: location.href }"
+);
 
 /// How long a page is given to say so: one a script keeps busy does not hold
 /// up the action.

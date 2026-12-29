@@ -75,7 +75,9 @@ impl SearchScriptsTool {
 }
 
 /// The page's inline scripts: `{url, texts}`.
-pub(crate) const INLINE_SCRIPTS: &str = "({ url: location.href, texts: Array.from(document.scripts).filter(s => !s.src).map(s => s.text) })";
+pub(crate) const INLINE_SCRIPTS: &str = crate::util::js::of_document!(
+    "{ url: location.href, texts: Array.from(native(document, 'scripts')).filter(s => !s.src).map(s => s.text) }"
+);
 
 /// What a match in an inline script the debugger no longer holds says.
 const RELEASED_NOTE: &str = "an inline script of the page that the debugger no longer holds (it already ran and the browser released it, as after coming back to the page from the back-forward cache): reload the page to set a breakpoint in it; the line counts from the script's first line";

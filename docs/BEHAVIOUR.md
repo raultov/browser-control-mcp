@@ -547,6 +547,12 @@ property of the form (`id`, `children`, `disabled`...) must be read by
 `snapshot`, `audit_page`, `click_element`, `scroll` and `get_css_styles`
 as with a field of any name, and each selector `audit_page` gives must name
 the element of its ref (37 names; 1.20.0 failed 5 on each browser, #410), and
+`document_names_matrix.py`: a page, and a frame of it, with an `<img>`, a
+`<form>`, an `<object>` or an `<embed>` named like each property of
+`document` (an `<iframe>`, like 14 of them), which the browser gives in the
+property's place, must be read by each of 21 tools as the same page with
+other names (105 cells; 314 names on Chrome 158, 295 on Firefox 162; 1.20.3
+failed 20 of the 21 with `<img>` on Chrome and 19 on Firefox, #426), and
 `route_type_matrix.py`: a `mock_route` narrowed to a kind of request
 (`Image`, `Script`, `Fetch` or `XHR`) must fail the loads of that kind
 alone, counting each, let another kind fall through to an older route,

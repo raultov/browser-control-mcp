@@ -33,11 +33,14 @@ const DEFAULT_QUALITY: u32 = 100;
 /// Why a page in the background is not captured.
 const BACKGROUND: &str = "The tab is in the background (its page is hidden) and Chrome draws no frames for it, so nothing was captured: bring it to the front with switch_tab first.";
 
+/// The page's `visibilityState`.
+const VISIBILITY: &str = crate::util::js::of_document!("native(document, 'visibilityState')");
+
 /// Whether the page is hidden (its tab in the background, or the window
 /// minimized). Read without awaiting a promise, so a page paused in the
 /// debugger still answers; a page that does not answer counts as shown.
 pub(crate) async fn hidden(target: &crate::handler::cdp_domains::cdp_target::CdpTarget) -> bool {
-    let params = json!({"expression": "document.visibilityState", "returnByValue": true});
+    let params = json!({"expression": VISIBILITY, "returnByValue": true});
     let reply = target.send_raw_command("Runtime.evaluate", params).await;
     reply
         .ok()
