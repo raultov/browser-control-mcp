@@ -32,13 +32,13 @@ impl ReloadTool {
         let script = args.init_script.as_deref();
         super::init_script::set(&session, args.tab_id.as_ref(), &target, script).await?;
         // Subscribed first: `load` can fire before the reply is read.
-        let mut page_events = target.on_domain("Page");
+        let mut documents = super::documents::Documents::of(&target);
         let reload = async {
             let reply = send_reload(&target)
                 .await
                 .map_err(|e| crate::handler::cdp_failure("Failed to reload page", &e))?;
-            let loaded = super::navigate::wait_for_load(&mut page_events).await;
-            Ok::<_, String>((reply, loaded))
+            let deadline = tokio::time::Instant::now() + crate::handler::navigation::LOAD_TIMEOUT;
+            Ok::<_, String>((reply, documents.finished(deadline).await))
         };
         // A page paused in the debugger (or showing a dialog) while it
         // loads never fires `load`: the call ends saying so, as on Firefox.
@@ -54,8 +54,8 @@ impl ReloadTool {
         };
         let browser = resp.result.unwrap_or_else(|| json!({}));
         let network = session.network_state(args.tab_id.clone())?;
-        let outcome = super::navigate::finish(&target, "", browser, loaded).await;
-        let outcome = super::navigate::with_status(outcome, &target, &network).await?;
+        let outcome = documents.outcome(&target, ("", browser), loaded).await;
+        let outcome = super::navigate::with_status(outcome, &network).await?;
         // The page's server may now redirect elsewhere.
         super::navigate::stay_local(&target, handler.flags.local, &outcome.url).await?;
         let state = session.init_script_state(args.tab_id.clone())?;
@@ -81,28 +81,16 @@ async fn send_reload(target: &CdpTarget) -> CdpResult<WsResponse> {
         Some(own) => CdpTarget::tab(own.session().clone()),
         None => target.clone(),
     };
-    let reply = from.send_raw_command("Page.reload", json!({})).await;
-    if !reply.as_ref().is_err_and(|e| is_transient(&e.to_string())) {
-        return reply;
-    }
-    // Right after a navigation Chrome may still be committing the new
-    // document: retry once after a short pause.
-    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-    from.send_raw_command("Page.reload", json!({})).await
-}
-
-/// Whether a `Page.reload` error is the transient one Chrome returns while
-/// it is still committing a navigation, worth one retry.
-fn is_transient(error: &str) -> bool {
-    error.contains("Not attached to an active page")
+    // Right after a navigation Chrome may still be committing a document.
+    super::navigate::once_active(&from, "Page.reload", json!({})).await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::handler::cdp_domains::tests::{
-        call, committed_url, fire_load_after, mock_handler, register_tab_on, reply_text,
-        spawn_recording_mock,
+        call, committed_url, fire_load_after, inactive_page, mock_handler, register_tab_on,
+        reply_text, spawn_recording_mock,
     };
     use rust_mcp_sdk::schema::CallToolRequestParams;
     use serde_json::json;
@@ -127,8 +115,7 @@ mod tests {
     async fn reload_reports_url_after_load() {
         // Given a Chrome showing /page
         let mock = spawn_recording_mock().await;
-        committed_url(mock, "http://127.0.0.1:8/page");
-        fire_load_after(mock, "Page.reload");
+        fire_load_after(mock, "Page.reload", "http://127.0.0.1:8/page");
         let handler = mock_handler(mock.http_port);
         // When reload runs
         let reply = ReloadTool::handle(call("reload", json!({})), &handler)
@@ -151,8 +138,7 @@ mod tests {
     async fn local_mode_refuses_a_reload_that_ends_remote() {
         // Given a --local Chrome whose reload lands on a remote page
         let mock = spawn_recording_mock().await;
-        committed_url(mock, "http://127.0.0.2:8/m.html");
-        fire_load_after(mock, "Page.reload");
+        fire_load_after(mock, "Page.reload", "http://127.0.0.2:8/m.html");
         let mut handler = mock_handler(mock.http_port);
         handler.flags.local = true;
         // When reload runs
@@ -290,27 +276,23 @@ mod tests {
     /// status 401. A 401 without a challenge stays a page with its status.
     #[tokio::test]
     async fn a_reload_asking_for_authentication_fails_saying_so() {
-        use crate::handler::cdp_domains::tests::fire_events_after;
+        use crate::handler::cdp_domains::tests::{fire_events_after, landed};
         for challenged in [true, false] {
             // Given a page whose reload is answered 401, with a Basic
             // challenge or none
             let mock = spawn_recording_mock().await;
             let url = "http://127.0.0.1:8/flip";
-            committed_url(mock, url);
-            mock.respond_with("Page.getFrameTree", move |_| {
-                json!({"frameTree": {"frame": {"id": "F1", "loaderId": "L2", "url": url}}})
-            });
             let headers = match challenged {
                 true => json!({"WWW-Authenticate": "Basic realm=\"flip\""}),
                 false => json!({}),
             };
             let request = json!({"requestId": "L2", "loaderId": "L2", "type": "Document", "request": {"url": url, "method": "GET", "headers": {}}});
             let response = json!({"requestId": "L2", "loaderId": "L2", "type": "Document", "response": {"url": url, "status": 401, "statusText": "Unauthorized", "headers": headers}});
-            let events = vec![
+            let mut events = vec![
                 ("Network.requestWillBeSent", request),
                 ("Network.responseReceived", response),
-                ("Page.loadEventFired", json!({"timestamp": 1.0})),
             ];
+            events.extend(landed("L2", url));
             fire_events_after(mock, "Page.reload", events);
             let handler = mock_handler(mock.http_port);
             // When reload runs
@@ -334,16 +316,17 @@ mod tests {
     /// Reloads a tab whose page crashed, or not: whether the tab's session
     /// asked Chrome for it, and whether the one that did was detached then.
     async fn reloaded(crashed: bool) -> (bool, bool) {
+        use crate::handler::cdp_domains::tests::landed;
         let mock = spawn_recording_mock().await;
-        committed_url(mock, "http://127.0.0.1:8/page");
         let handler = mock_handler(mock.http_port);
         let session = handler.session(None).await.unwrap();
         let id = register_tab_on(&session, mock.http_port).await;
         let tab = crate::util::sync::read(&session.tabs).tabs[&id].tab.clone();
         let loaded = tab.session_id().to_string();
         mock.respond_with("Page.reload", move |_| {
-            let load = json!({"timestamp": 1.0});
-            mock.emit("Page.loadEventFired", load, Some(&loaded));
+            for (event, params) in landed("L1", "http://127.0.0.1:8/page") {
+                mock.emit(event, params, Some(&loaded));
+            }
             json!({})
         });
         let state = session.dialog_state(Some(id.clone())).unwrap();
@@ -378,15 +361,30 @@ mod tests {
         assert_eq!(reloaded(true).await, (false, true));
     }
 
-    /// PAG-RL1: reload right after navigate retries the transient
-    /// "Not attached to an active page" error, and only that one.
-    #[test]
-    fn reload_retries_only_the_not_attached_error() {
-        // Given the error Chrome returns mid-navigation and an unrelated one
-        let transient = r#"Protocol { code: -32000, message: "Not attached to an active page" }"#;
-        let other = r#"Protocol { code: -32601, message: "'Page.reload' wasn't found" }"#;
-        // When / Then only the first is retried
-        assert!(is_transient(transient));
-        assert!(!is_transient(other));
+    /// PAG-RL1: a reload right after a navigation, refused while Chrome
+    /// commits a document ("Not attached to an active page"), is sent again
+    /// until Chrome takes it; one refused for another reason fails.
+    #[tokio::test]
+    async fn a_reload_refused_as_a_page_commits_is_sent_again() {
+        // Given a tab that commits a page as it is reloaded
+        let mock = spawn_recording_mock().await;
+        let refused = inactive_page(3);
+        mock.respond_with("Page.reload", move |_| {
+            refused().unwrap_or_else(|| json!({}))
+        });
+        fire_load_after(mock, "Page.reload", "http://127.0.0.1:8/page");
+        let handler = mock_handler(mock.http_port);
+        // When it is reloaded
+        let reply = ReloadTool::handle(call("reload", json!({})), &handler).await;
+        // Then it was, once Chrome took the command
+        assert!(reply_text(&reply.unwrap()).starts_with("Page reloaded."));
+        assert_eq!(mock.commands_named("Page.reload").len(), 4);
+        // And one Chrome does not know fails with its error
+        let unknown = json!({"error": {"code": -32601, "message": "'Page.reload' wasn't found"}});
+        mock.respond_with("Page.reload", move |_| unknown.clone());
+        let failed = ReloadTool::handle(call("reload", json!({})), &handler).await;
+        let error = failed.unwrap_err().to_string();
+        assert!(error.contains("'Page.reload' wasn't found"), "{error}");
+        assert_eq!(mock.commands_named("Page.reload").len(), 5);
     }
 }

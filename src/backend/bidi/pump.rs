@@ -856,7 +856,7 @@ fn made_by(request: &Value) -> crate::handler::MadeBy {
 /// document. Firefox 161 also gives the request of an `<object>` or an
 /// `<embed>` the navigation of the page it is in (#247), by its
 /// `destination`; one without a destination is taken for the document.
-fn is_document(request: &Value) -> bool {
+pub(super) fn is_document(request: &Value) -> bool {
     !matches!(
         opt_string(request, "destination").as_deref(),
         Some("object" | "embed")

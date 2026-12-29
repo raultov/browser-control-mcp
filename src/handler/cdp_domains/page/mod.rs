@@ -1,4 +1,5 @@
 pub mod capture_screenshot;
+mod documents;
 pub mod emulate;
 pub mod handle_dialog;
 pub(crate) mod init_script;

@@ -32,10 +32,6 @@ fn no_trace_note(own: Option<NetworkThrottling>) -> String {
 /// The page's viewport and device pixel ratio.
 const VIEWPORT: &str = "({ width: innerWidth, height: innerHeight, ratio: devicePixelRatio })";
 
-/// The document's HTTP status, from its navigation timing (0 when the
-/// browser does not tell).
-const STATUS: &str = "(performance.getEntriesByType('navigation')[0] || {}).responseStatus || 0";
-
 /// How long the page runs after `load`.
 #[cfg(not(test))]
 const SETTLE: std::time::Duration = std::time::Duration::from_secs(2);
@@ -121,11 +117,7 @@ async fn examine(
     let since = crate::handler::lighthouse::now_ms();
     let navigation = page::navigate(&tab.tab, url, local);
     let mut outcome = super::tools::unless_auth(tab, navigation).await?;
-    // BiDi's navigation gives no status: the page's own timing does.
-    if outcome.status.is_none() {
-        let status = page::run_snippet(&tab.tab, STATUS).await.ok();
-        outcome.status = status.and_then(|s| s.as_i64()).filter(|s| *s > 0);
-    }
+    outcome.status = super::tools::document_status(tab, &outcome).await;
     tokio::time::sleep(SETTLE).await;
     let page = checks(args, tab, refs).await?;
     let mut findings = args.findings(outcome, page, (&tab.log, since)).await;

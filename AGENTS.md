@@ -218,6 +218,14 @@ implementation uses its own protocol.
   (a 204, a download) leaves the page current (#356). A way of getting a
   document, or of keeping it, adds its cell to
   `tests/differential/document_matrix.py` in the same commit.
+- **A navigation's reply is of one document.** Its URL, its HTTP status and
+  its ids are read from what the tab told of the document it shows
+  (`cdp_domains/page/documents.rs`, `backend/bidi/documents.rs`), never
+  from two questions, nor the status by the navigation the call started: a
+  page goes on to another by script, and Firefox asks for the other under
+  the page's own navigation (#425). A way of getting a document, or of
+  leaving it, adds its cell to `tests/differential/navigation_matrix.py`
+  in the same commit.
 - **Firefox `get_issues` is under observation.** Firefox has no issues
   feed: the tool reads its security and deprecation console messages as
   issues, in a buffer of its own next to the console's, and three issues

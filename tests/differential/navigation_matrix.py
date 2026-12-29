@@ -13,7 +13,8 @@ a document must answer the status the server gave it, with the note from
 400 up: a URL, a redirect, a reload, a move back or forward (to another
 document or within the same one, or from a failed navigation's error
 page, also of a tab's first navigation, #302), and a page holding an
-`<object>`; and each way of reaching a page
+`<object>`; a page kept in the back-forward cache and a move within the
+page by URL give the status of the page too; and each way of reaching a page
 that asks for HTTP authentication (a URL, a reload, a move back or
 forward, open_tab, lighthouse_report) must fail naming it, as `navigate`
 does, while a 401 whose challenges ask for no login (#303: Bearer) is a
@@ -25,6 +26,12 @@ may stay open: whatever asked for it (a load, a link, a frame, a `fetch`), the
 next loads must take their usual time (Firefox took 5 s for the next one that
 asks for a login, and at times failed `open_tab` after 10 s), and the request
 end; what has the credentials (the URL, an intercept of the agent's) logs in.
+`onward/...`: a page that goes on to another by script (#425), however it does
+and whatever loaded it: the status is the one the site sent for the URL the
+reply names, the page's or the other's, never one's with the other's. On
+Chrome `navigate` and `reload` wait for the other one, and name it, when the
+page goes on before its `load`. One that stops loading without its `load`
+(`window.stop()`, or a script that goes to a 204) is answered as it stops.
 Whatever the way, `list_tabs` gives the URL the page is at (#375: Firefox
 announces no event for a move back from a `#fragment` to the page without
 one, and the list kept the URL the tab had left).
@@ -44,6 +51,7 @@ import socket
 import sys
 import threading
 import time
+import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -102,6 +110,9 @@ WAYS = {
     "forward-same-document": ([to("/status/404"), PUSH, BACK, FORWARD], 404),
     "object-page": ([to("/object.html")], 200),
     "back-to-object-page": ([to("/object.html"), to("/second.html"), BACK], 200),
+    "back-to-a-kept-page": ([to("/kept.html"), to("/status/404"), BACK], 200),
+    "fragment": ([to("/basic.html"), to("/basic.html#there")], 200),
+    "fragment-of-an-error": ([to("/status/404"), to("/status/404#there")], 404),
     "url-asking-auth": ([to("/auth")], AUTH),
     "reload-asking-auth": ([RENEW, to("/session"), EXPIRE, RELOAD], AUTH),
     "back-to-asking-auth": ([RENEW, to("/session"), to("/second.html"), EXPIRE, BACK], AUTH),
@@ -188,8 +199,10 @@ def run(server, site, steps):
     return reply, href, listed
 
 
-def checked(reply, href, listed, status):
-    """Whether `reply` is what a document of `status` gives, and why not."""
+def checked(reply, href, listed, status, browser):
+    """Whether `reply` is what a document of `status` (one, or one for each
+    browser) gives, and why not."""
+    status = status[browser] if isinstance(status, dict) else status
     if status == AUTH:
         ok = reply.is_error and "asks for HTTP authentication" in reply.text
         return ok, reply.short(160)
@@ -208,6 +221,72 @@ def checked(reply, href, listed, status):
     note = "the server answered HTTP %d" % status
     ok = body.get("status") == status and (note in notes) == (status >= 400)
     return ok, "status %s, notes %s; wanted %d" % (body.get("status"), notes, status)
+
+
+# ---- onward: a page that goes on to another by script ----
+
+# How a page goes on, once told to (`go`): before its `load`, or at it. Or
+# how it stops loading, and stays.
+BEFORE_LOAD = {
+    "inline": "<script>go()</script>",
+    "timer": "<script>setTimeout(go)</script><img src='/slow?ms=300'>",
+    "form": "<form action='OTHER'></form><script>if (told()) document.forms[0].submit()</script>",
+}
+AT_LOAD = {
+    "load": "<script>addEventListener('load', go)</script>",
+    "pageshow": "<script>addEventListener('pageshow', go)</script>",
+}
+STAYS = {
+    "stop": "<script>if (told()) window.stop()</script>",
+    "nocontent": "<script>if (told()) location.replace('/status/204')</script>",
+}
+GOES = {**BEFORE_LOAD, **AT_LOAD, **STAYS}
+# Its WebSocket (refused) keeps it out of the back-forward caches: a move back
+# runs its scripts again.
+ONWARD_PAGE = ("<title>first</title><script>window.socket = new WebSocket('ws://' + location.host + '/no-socket');"
+               " const told = () => localStorage.onward;"
+               " const go = () => { if (told()) location.replace('OTHER') }</script>")
+# Each cell: how the page goes on, what loads it, and the status the site
+# answers it and the other with.
+ONWARD = {"%s-%s-%d-to-%d" % (how, by, *sent): (how, by, sent) for how in GOES
+          for by in ("navigate", "reload", "back") for sent in ((200, 404), (404, 200))}
+# The most the reply may take, in ms: a page that goes on or stops fires no
+# `load`, and waiting for it takes 30 s.
+ONWARD_LIMIT = 5000
+
+
+def goes_on(server, site, cell):
+    """Runs `cell` of ONWARD in a new tab, and checks the last reply."""
+    how, by, (status, other_status) = ONWARD[cell]
+    other = "/status/%d" % other_status
+    html = (ONWARD_PAGE + GOES[how]).replace("OTHER", other)
+    page = "/page?" + urllib.parse.urlencode({"status": status, "html": html})
+    sent = {page: status, other: other_status}
+    server.call("open_tab", {"url": site.url("/basic.html")})
+    tell = lambda on: server.call("evaluate_js", {"expression": "localStorage.onward = '%s'" % on})
+    tell("")
+    if by != "navigate":
+        server.call("navigate", {"url": site.url(page)})
+        tell("yes")
+    if by == "back":
+        server.call("navigate", {"url": site.url("/second.html")})
+        reply = server.call("navigate", {"history": "back"}, timeout=60)
+    elif by == "reload":
+        reply = server.call("reload", {}, timeout=60)
+    else:
+        tell("yes")
+        reply = server.call("navigate", {"url": site.url(page)}, timeout=60)
+    server.call("close_tab", {})
+    if reply.is_error or reply.ms > ONWARD_LIMIT:
+        return False, "%d ms: %s" % (reply.ms, reply.short(160))
+    body = body_of(reply)
+    named = body["url"].replace(site.url(""), "").rstrip("?")
+    waits = server.browser == "chrome" and how in BEFORE_LOAD and by != "back"
+    if named not in ((other,) if waits else (page,) if how in STAYS else sent):
+        return False, "it names %s" % named[:80]
+    notes = "the server answered HTTP %d" % sent[named] in (body.get("notes") or [])
+    ok = body.get("status") == sent[named] and notes == (sent[named] >= 400)
+    return ok, "status %s, notes %s for %s; the site sent %d" % (body.get("status"), body.get("notes"), named[:40], sent[named])
 
 
 # ---- proxy: behind one that asks for credentials ----
@@ -490,16 +569,17 @@ def main():
     command = [args.bin, "--browser", args.browser, "--tool-groups", "perf"] + ([] if args.visible else ["--headless"])
     site = Site()
     server = Server(command, timeout=120)
+    server.browser = args.browser
     failures = count = 0
+    cells = {way: lambda cell=cell: checked(*run(server, site, cell[0]), cell[1], args.browser) for way, cell in WAYS.items()}
+    cells.update({"onward/" + cell: lambda cell=cell: goes_on(server, site, cell) for cell in ONWARD})
     try:
-        for way, (steps, status) in WAYS.items():
-            if args.only and args.only != way:
+        for way, cell in cells.items():
+            if args.only and args.only not in (way, way.split("/")[0]):
                 continue
             count += 1
-            if isinstance(status, dict):
-                status = status[args.browser]
             try:
-                ok, detail = checked(*run(server, site, steps), status)
+                ok, detail = cell()
             except Exception as error:  # a cell that cannot run is a failure
                 ok, detail = False, str(error)[:220]
             failures += not ok

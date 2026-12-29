@@ -138,7 +138,7 @@ mod tests {
     use crate::handler::McpHandler;
     use crate::handler::cdp_domains::page::{navigate::NavigateTool, reload::ReloadTool};
     use crate::handler::cdp_domains::tests::{
-        call, committed_url, fire_load_after, mock_handler, reply_text, spawn_recording_mock,
+        call, fire_load_after, mock_handler, reply_text, spawn_recording_mock,
     };
     use cdp_browser_lite::test_support::mock_devtools::MockDevTools;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -149,7 +149,6 @@ mod tests {
     /// A Chrome that loads pages and names the scripts it is given S1, S2…
     async fn chrome() -> (&'static MockDevTools, McpHandler) {
         let mock = spawn_recording_mock().await;
-        committed_url(mock, "http://a/");
         mock.respond_with("Runtime.compileScript", |_| json!({}));
         let added = AtomicUsize::new(1);
         mock.respond_with(
@@ -169,12 +168,12 @@ mod tests {
         mock.clear_commands();
         let reply = match tool {
             "reload" => {
-                fire_load_after(mock, "Page.reload");
+                fire_load_after(mock, "Page.reload", "http://a/");
                 let args = json!({"init_script": script});
                 ReloadTool::handle(call(tool, args), handler).await
             }
             _ => {
-                fire_load_after(mock, "Page.navigate");
+                fire_load_after(mock, "Page.navigate", "http://a/");
                 let args = json!({"url": "http://a/", "init_script": script});
                 NavigateTool::handle(call(tool, args), handler).await
             }

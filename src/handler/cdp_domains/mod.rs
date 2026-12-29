@@ -103,18 +103,38 @@ pub(crate) mod tests {
         received.recv().unwrap()
     }
 
-    /// Emits `Page.loadEventFired` on the session of the next `command` the
-    /// mock receives, as Chrome does after a navigation or a reload.
+    /// Loads a document at `url`, of the loader `L1`, on the session of the
+    /// next `command` the mock receives, a navigation or a reload.
     pub(crate) fn fire_load_after(
         mock: &'static cdp_browser_lite::test_support::mock_devtools::MockDevTools,
         command: &'static str,
+        url: &str,
     ) {
-        fire_after(
-            mock,
-            command,
-            "Page.loadEventFired",
-            json!({"timestamp": 1.0}),
-        );
+        fire_events_after(mock, command, landed("L1", url));
+    }
+
+    /// What Chrome tells of the document of `loader` as it loads at `url`:
+    /// that the top frame, `F1`, commits it, then its `load`.
+    pub(crate) fn landed(loader: &str, url: &str) -> Vec<(&'static str, serde_json::Value)> {
+        let frame = json!({"id": "F1", "loaderId": loader, "url": url});
+        let committed = json!({"frame": frame, "type": "Navigation"});
+        vec![
+            ("Page.frameNavigated", committed),
+            ("Page.loadEventFired", json!({"timestamp": 1.0})),
+        ]
+    }
+
+    /// Chrome's refusal of a command on a tab that commits a document ("Not
+    /// attached to an active page"): of the first `refusals` ones.
+    pub(crate) fn inactive_page(
+        refusals: u64,
+    ) -> impl Fn() -> Option<serde_json::Value> + Send + Sync + 'static {
+        let asked = std::sync::atomic::AtomicU64::new(0);
+        move || {
+            let before = asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let error = json!({"code": -32000, "message": "Not attached to an active page"});
+            (before < refusals).then(|| json!({"error": error}))
+        }
     }
 
     /// Emits `event` on the session of the next `command` the mock receives.

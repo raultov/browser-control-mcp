@@ -1,9 +1,10 @@
+use super::documents::Documents;
 use crate::backend::BackendError;
 use crate::handler::NetworkState;
 use crate::handler::cdp_domains::cdp_target::CdpTarget;
 use crate::handler::interruption::Interruption;
 use crate::handler::navigation::{
-    DOWNLOAD, LOAD_TIMEOUT, NOT_LOADED_NOTE, NavigationOutcome, document_response, load_before,
+    DOWNLOAD, LOAD_TIMEOUT, NavigationOutcome, document_response, load_before,
 };
 use crate::handler::{BrowserSession, McpHandler, is_local_address};
 use rust_mcp_sdk::{
@@ -323,7 +324,7 @@ async fn unblock(target: &CdpTarget) {
 /// took the navigation; `None` when a dialog or a pause of the page
 /// interrupted the command.
 async fn load_blank(target: &CdpTarget) -> Option<bool> {
-    let mut page_events = target.on_domain("Page");
+    let mut documents = Documents::of(target);
     let blank = json!({"url": "about:blank"});
     let result = match target.send_raw_command("Page.navigate", blank).await {
         Ok(reply) => reply.result,
@@ -335,8 +336,9 @@ async fn load_blank(target: &CdpTarget) -> Option<bool> {
         .as_ref()
         .is_some_and(|r| r.get("errorText").is_none());
     if let Some(loader) = result.as_ref().and_then(|r| r["loaderId"].as_str()) {
-        let loaded = wait_for_load_of(&mut page_events, loader);
-        let _ = tokio::time::timeout(BLANK_WAIT, loaded).await;
+        documents.awaiting(loader);
+        let deadline = tokio::time::Instant::now() + BLANK_WAIT;
+        documents.finished(deadline).await;
     }
     Some(blanked)
 }
@@ -360,27 +362,28 @@ async fn send_navigation(
         .await
 }
 
-/// Navigates `target` and waits (at most [`LOAD_TIMEOUT`]) for the new
-/// document to fire `load`. Chrome answers `Page.navigate` as soon as the
-/// navigation starts and reports a network error only as `errorText` inside
-/// a successful reply: that becomes a tool error here ([`check_error`]).
-/// `network` is the tab's request log, where the document's HTTP status is.
+/// Navigates `target` and waits (at most [`LOAD_TIMEOUT`]) for the document
+/// the tab ends on to load ([`Documents`]). Chrome answers `Page.navigate`
+/// as soon as the navigation starts and reports a network error only as
+/// `errorText` inside a successful reply: that becomes a tool error here
+/// ([`check_error`]). `network` is the tab's request log, where the
+/// document's HTTP status is.
 pub(crate) async fn load_and_wait(
     target: &CdpTarget,
     network: &Mutex<NetworkState>,
     url: &str,
 ) -> Result<NavigationOutcome, CallToolError> {
     // Subscribed first: `load` can fire before the reply is read.
-    let mut page_events = target.on_domain("Page");
+    let mut documents = Documents::of(target);
     let deadline = tokio::time::Instant::now() + LOAD_TIMEOUT;
-    let reply = match send_navigation(target, url).await {
-        Ok(reply) => reply,
+    let browser = match send_navigation(target, url).await {
+        Ok(reply) => reply.result.unwrap_or_else(|| json!({})),
         // Chrome answers once the response headers arrive: a slow server
         // outlasts the command timeout while the navigation goes on.
         Err(cdp_browser_lite::CdpError::Timeout { .. }) => {
-            let loaded = load_before(&mut page_events, deadline, is_load).await;
-            let outcome = finish(target, url, json!({}), loaded).await;
-            return with_status(outcome, target, network).await;
+            let loaded = documents.finished(deadline).await;
+            let outcome = documents.outcome(target, (url, json!({})), loaded);
+            return with_status(outcome.await, network).await;
         }
         Err(e) => {
             return Err(CallToolError::from_message(crate::handler::cdp_failure(
@@ -389,62 +392,40 @@ pub(crate) async fn load_and_wait(
             )));
         }
     };
-    let browser = reply.result.unwrap_or_else(|| json!({}));
-    shown_failure(&mut page_events, &browser, network, url).await?;
-    // Same-document navigations (fragment, history) have no loader and fire
-    // no `load`; their URL is the one `navigatedWithinDocument` gives: the
-    // history entry may still hold the previous one (ISSUE-70).
-    if browser.get("loaderId").is_none() {
-        let frame = browser.get("frameId").and_then(Value::as_str);
-        if let Some(moved) = moved_within_document(&mut page_events, frame).await {
-            let outcome = NavigationOutcome {
-                url: moved,
-                browser,
-                ..Default::default()
-            };
-            return with_status(outcome, target, network).await;
+    shown_failure(&mut documents.events, &browser, network, url).await?;
+    let loaded = match browser["loaderId"].as_str() {
+        Some(loader) => {
+            documents.awaiting(loader);
+            documents.finished(deadline).await
         }
-        let outcome = finish(target, url, browser, true).await;
-        return with_status(outcome, target, network).await;
-    }
-    let loader = browser
-        .get("loaderId")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    let loaded = wait_for_load_of(&mut page_events, loader).await;
-    let outcome = finish(target, url, browser, loaded).await;
-    with_status(outcome, target, network).await
+        // Same-document navigations (fragment, history) have no loader and
+        // fire no `load`. The tab's history may hold the previous URL still
+        // (ISSUE-70): the page itself tells, once it has moved.
+        None => {
+            moved_within_document(&mut documents.events, browser["frameId"].as_str()).await;
+            true
+        }
+    };
+    let outcome = documents.outcome(target, (url, browser), loaded).await;
+    with_status(outcome, network).await
 }
 
 /// How long a same-document navigation waits for Chrome's
 /// `navigatedWithinDocument` (it comes with or right after the reply).
 const WITHIN_DOCUMENT_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
 
-/// The URL `Page.navigatedWithinDocument` gives for `frame` (the page's
-/// frame, from the `Page.navigate` reply; any frame when unknown), within
-/// [`WITHIN_DOCUMENT_WAIT`]; `None` when it does not come.
-async fn moved_within_document(
-    events: &mut cdp_browser_lite::EventFilter,
-    frame: Option<&str>,
-) -> Option<String> {
-    use tokio_stream::StreamExt;
-    let moved = async {
-        while let Some(event) = events.next().await {
-            let Ok(event) = event else { continue };
-            if event.method.as_deref() != Some("Page.navigatedWithinDocument") {
-                continue;
-            }
-            let params = event.params.unwrap_or_default();
-            if frame.is_none_or(|f| params["frameId"] == f) {
-                return params["url"].as_str().map(str::to_string);
-            }
-        }
-        None
-    };
-    tokio::time::timeout(WITHIN_DOCUMENT_WAIT, moved)
-        .await
-        .ok()
-        .flatten()
+/// Waits (at most [`WITHIN_DOCUMENT_WAIT`]) for `frame` (the page's frame,
+/// from the `Page.navigate` reply; any frame when unknown) to move within
+/// its document (`Page.navigatedWithinDocument`).
+async fn moved_within_document(events: &mut cdp_browser_lite::EventFilter, frame: Option<&str>) {
+    let deadline = tokio::time::Instant::now() + WITHIN_DOCUMENT_WAIT;
+    load_before(events, deadline, |event| {
+        event.as_ref().is_ok_and(|e| {
+            e.method.as_deref() == Some("Page.navigatedWithinDocument")
+                && frame.is_none_or(|f| e.params.as_ref().is_some_and(|p| p["frameId"] == f))
+        })
+    })
+    .await;
 }
 
 /// Moves `target` one entry `step` in its history and waits (at most
@@ -457,12 +438,9 @@ async fn traverse_and_wait(
     network: &Mutex<NetworkState>,
     step: HistoryStep,
 ) -> Result<NavigationOutcome, CallToolError> {
-    let failure = "CDP Error";
-    let history = history_once_read(target)
-        .await
-        .map_err(|e| CallToolError::from_message(crate::handler::cdp_failure(failure, &e)))?
-        .result
-        .unwrap_or_default();
+    let refused = |e| CallToolError::from_message(crate::handler::cdp_failure("CDP Error", &e));
+    let history = once_active(target, "Page.getNavigationHistory", json!({})).await;
+    let history = history.map_err(refused)?.result.unwrap_or_default();
     let index = history["currentIndex"].as_i64().unwrap_or_default() + step.delta();
     let entry = usize::try_from(index)
         .ok()
@@ -471,46 +449,45 @@ async fn traverse_and_wait(
         .ok_or_else(|| CallToolError::from_message(step.missing()))?;
     let url = entry["url"].as_str().unwrap_or_default().to_string();
     // Subscribed first: the commit can come before the reply is read.
-    let mut page_events = target.on_domain("Page");
+    let mut documents = Documents::of(target);
     let deadline = tokio::time::Instant::now() + LOAD_TIMEOUT;
     let move_to = json!({"entryId": entry["id"]});
-    crate::handler::send_or(target, "Page.navigateToHistoryEntry", move_to, failure).await?;
-    let loaded = load_before(&mut page_events, deadline, is_commit).await
-        && document_loaded(target, deadline).await;
-    let outcome = finish(target, &url, json!({}), loaded).await;
-    with_status(outcome, target, network).await
+    let moved = once_active(target, "Page.navigateToHistoryEntry", move_to).await;
+    moved.map_err(refused)?;
+    let loaded = documents.moved(deadline).await && document_loaded(target, deadline).await;
+    let outcome = documents.outcome(target, (&url, json!({})), loaded).await;
+    with_status(outcome, network).await
 }
 
-/// What Chrome answers `Page.getNavigationHistory` while the tab commits
-/// a document: the error page of a navigation that failed commits a few
-/// milliseconds after `Page.navigate` answered (#294, #302; measured on
-/// Chrome 158).
+/// What Chrome answers a reload or a command on the tab's history while the
+/// tab commits a document: the error page of a navigation that failed
+/// commits a few milliseconds after `Page.navigate` answered (#294, #302;
+/// measured on Chrome 158), and the page another goes on to at any time.
 const NOT_ACTIVE: &str = "Not attached to an active page";
 
-/// How long a history move waits for Chrome to read the tab's history
-/// ([`NOT_ACTIVE`]), and how often it asks again.
-const HISTORY_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
-const HISTORY_POLL: std::time::Duration = std::time::Duration::from_millis(50);
+/// How long a command waits for Chrome to take it ([`NOT_ACTIVE`]), and how
+/// often it is sent again.
+const ACTIVE_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+const ACTIVE_POLL: std::time::Duration = std::time::Duration::from_millis(10);
 
-/// `Page.getNavigationHistory` of `target`, asked again while Chrome
-/// refuses it as [`NOT_ACTIVE`], for at most [`HISTORY_WAIT`]. The move
-/// went through the page's own `history.go` before (#294), which went to
-/// the page the tab was created with (#302).
-async fn history_once_read(
+/// Sends `method` to `target`, again while Chrome refuses it as
+/// [`NOT_ACTIVE`], for at most [`ACTIVE_WAIT`]: what it refuses did nothing.
+/// A history move went through the page's own `history.go` before (#294),
+/// which went to the page the tab was created with (#302).
+pub(super) async fn once_active(
     target: &CdpTarget,
+    method: &str,
+    params: Value,
 ) -> cdp_browser_lite::CdpResult<cdp_browser_lite::WsResponse> {
-    let deadline = tokio::time::Instant::now() + HISTORY_WAIT;
+    let deadline = tokio::time::Instant::now() + ACTIVE_WAIT;
     loop {
-        let read = target
-            .send_raw_command("Page.getNavigationHistory", json!({}))
-            .await;
-        match read {
+        match target.send_raw_command(method, params.clone()).await {
             Err(e)
                 if e.to_string().contains(NOT_ACTIVE) && tokio::time::Instant::now() < deadline =>
             {
-                tokio::time::sleep(HISTORY_POLL).await;
+                tokio::time::sleep(ACTIVE_POLL).await;
             }
-            read => return read,
+            answer => return answer,
         }
     }
 }
@@ -575,19 +552,6 @@ const NEW_TAB_PAGES: [&str; 4] = [
     "chrome-search://local-ntp/",
 ];
 
-/// Whether `event` commits a new document in the top frame, or moves
-/// within the current one.
-fn is_commit(event: &cdp_browser_lite::CdpResult<cdp_browser_lite::WsResponse>) -> bool {
-    event.as_ref().is_ok_and(|e| match e.method.as_deref() {
-        Some("Page.navigatedWithinDocument") => true,
-        Some("Page.frameNavigated") => e
-            .params
-            .as_ref()
-            .is_some_and(|p| p.pointer("/frame/parentId").is_none()),
-        _ => false,
-    })
-}
-
 /// Whether the tab's document finished loading before `deadline`.
 async fn document_loaded(target: &CdpTarget, deadline: tokio::time::Instant) -> bool {
     let read = async || {
@@ -641,32 +605,8 @@ fn navigation_failed(reason: &str, url: &str) -> CallToolError {
     navigation_error(reason, url).into()
 }
 
-/// The outcome once the page settled: its committed URL, plus a note when
-/// `load` did not fire in time.
-pub(crate) async fn finish(
-    target: &CdpTarget,
-    requested: &str,
-    browser: Value,
-    loaded: bool,
-) -> NavigationOutcome {
-    let url = committed_url(target)
-        .await
-        .unwrap_or_else(|| requested.to_string());
-    let notes = if loaded {
-        Vec::new()
-    } else {
-        vec![NOT_LOADED_NOTE.to_string()]
-    };
-    NavigationOutcome {
-        url,
-        browser,
-        notes,
-        status: None,
-    }
-}
-
 /// `outcome` with its document's HTTP status, read from the tab's request
-/// log `network` (the document request id is its loader id); a failure
+/// log `network` (a document's request id is its loader id); a failure
 /// when the document asks for a login ([`asks_login`]), as `navigate`
 /// fails on Chrome's
 /// `ERR_INVALID_AUTH_CREDENTIALS`: Chrome reloads such a page, or moves
@@ -674,16 +614,12 @@ pub(crate) async fn finish(
 /// ([`failed_document`]), as `navigate` fails on Chrome's `errorText`.
 pub(crate) async fn with_status(
     outcome: NavigationOutcome,
-    target: &CdpTarget,
     network: &Mutex<NetworkState>,
 ) -> Result<NavigationOutcome, CallToolError> {
-    let loader = match outcome.browser.get("loaderId").and_then(Value::as_str) {
-        Some(id) => Some(id.to_string()),
-        None => main_loader(target).await,
-    };
-    let document = document_response(network, loader.as_deref(), &outcome.url).await;
+    let loader = outcome.document.as_deref();
+    let document = document_response(network, loader, &outcome.url).await;
     if document.is_none()
-        && let Some(error) = failed_document(network, loader.as_deref()).await
+        && let Some(error) = failed_document(network, loader).await
     {
         return Err(navigation_failed(&error, &outcome.url));
     }
@@ -724,66 +660,9 @@ fn asks_login(document: &crate::handler::NetworkRequest) -> bool {
         .is_some_and(|header| login_challenge(header, Reading::FirstOfEachHeader).is_some())
 }
 
-/// The loader id of the tab's current document (its document request id),
-/// for replies that carry none (`Page.reload`, a timed-out navigation).
-async fn main_loader(target: &CdpTarget) -> Option<String> {
-    let reply = target
-        .send_raw_command("Page.getFrameTree", json!({}))
-        .await
-        .ok()?
-        .result?;
-    let loader = reply.pointer("/frameTree/frame/loaderId")?.as_str()?;
-    Some(loader.to_string())
-}
-
-/// Waits for `Page.loadEventFired` on `events`; `false` after [`LOAD_TIMEOUT`].
-pub(crate) async fn wait_for_load(events: &mut cdp_browser_lite::EventFilter) -> bool {
-    let deadline = tokio::time::Instant::now() + LOAD_TIMEOUT;
-    load_before(events, deadline, is_load).await
-}
-
-/// Waits (at most [`LOAD_TIMEOUT`]) for the `load` of the document the
-/// navigation of `loader` commits: only after its `Page.frameNavigated`.
-/// A `load` before that is the previous document's, still loading when the
-/// navigation started; answering on it let the agent's next navigation
-/// cancel the new page before it was in the history (ISSUE-94).
-async fn wait_for_load_of(
-    events: &mut (
-             impl tokio_stream::Stream<Item = cdp_browser_lite::CdpResult<cdp_browser_lite::WsResponse>>
-             + Unpin
-         ),
-    loader: &str,
-) -> bool {
-    // Atomic, not `Cell`: the wait is held across awaits in `Send` futures.
-    let committed = std::sync::atomic::AtomicBool::new(false);
-    let deadline = tokio::time::Instant::now() + LOAD_TIMEOUT;
-    let ours = |event: &cdp_browser_lite::CdpResult<cdp_browser_lite::WsResponse>| {
-        let Ok(event) = event else { return false };
-        match event.method.as_deref() {
-            Some("Page.frameNavigated") => {
-                let params = event.params.as_ref();
-                let id = params.and_then(|p| p.pointer("/frame/loaderId"));
-                if id.and_then(Value::as_str) == Some(loader) {
-                    committed.store(true, std::sync::atomic::Ordering::Relaxed);
-                }
-                false
-            }
-            Some("Page.loadEventFired") => committed.load(std::sync::atomic::Ordering::Relaxed),
-            _ => false,
-        }
-    };
-    load_before(events, deadline, ours).await
-}
-
-fn is_load(event: &cdp_browser_lite::CdpResult<cdp_browser_lite::WsResponse>) -> bool {
-    event
-        .as_ref()
-        .is_ok_and(|e| e.method.as_deref() == Some("Page.loadEventFired"))
-}
-
 /// The URL of the current history entry (the committed document, after
 /// redirects), read without running script in the page.
-async fn committed_url(target: &CdpTarget) -> Option<String> {
+pub(super) async fn committed_url(target: &CdpTarget) -> Option<String> {
     let reply = target
         .send_raw_command("Page.getNavigationHistory", json!({}))
         .await
@@ -863,7 +742,8 @@ pub(crate) mod tests {
     }
 
     use crate::handler::cdp_domains::tests::{
-        call, committed_url, fire_events_after, mock_handler, reply_text, spawn_recording_mock,
+        call, committed_url, fire_events_after, inactive_page, landed, mock_handler, reply_text,
+        spawn_recording_mock,
     };
 
     /// #376: the warning before a seeded relaunch lists each tab at the page
@@ -947,12 +827,8 @@ pub(crate) mod tests {
             "Runtime.evaluate",
             |_| json!({"result": {"result": {"type": "boolean", "value": true}}}),
         );
-        let committed = json!({"frame": {"id": "F1", "loaderId": "L7", "url": "", "securityOrigin": "", "mimeType": "text/html"}, "type": "Navigation"});
-        fire_events_after(
-            mock,
-            "Page.navigateToHistoryEntry",
-            vec![("Page.frameNavigated", committed)],
-        );
+        let entry = urls[usize::from(current == 0)];
+        fire_events_after(mock, "Page.navigateToHistoryEntry", landed("L7", entry));
     }
 
     /// ISSUE-31: history 'back' moves to the previous entry, waits for the
@@ -981,20 +857,20 @@ pub(crate) mod tests {
 
     /// A tab on Chrome's error page (a navigation to `http://127.0.0.1:9/`
     /// that failed after `entries`), whose history Chrome refuses to read
-    /// ("Not attached to an active page") `refusals` times, as while it
-    /// commits the error page; then a move to another entry commits it.
+    /// `refusals` times, as while it commits the error page; then a move to
+    /// another entry commits it.
     fn error_page_history(
         mock: &'static cdp_browser_lite::test_support::mock_devtools::MockDevTools,
         entries: &'static [&'static str],
         refusals: u64,
     ) {
         use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
-        let asked = AtomicU64::new(0);
+        let refused = inactive_page(refusals);
         let current = Arc::new(AtomicU64::new(entries.len() as u64));
         let read = current.clone();
         mock.respond_with("Page.getNavigationHistory", move |_| {
-            if asked.fetch_add(1, SeqCst) < refusals {
-                return json!({"error": {"code": -32000, "message": "Not attached to an active page"}});
+            if let Some(refusal) = refused() {
+                return refusal;
             }
             let urls = entries.iter().copied().chain(["http://127.0.0.1:9/"]);
             let entries: Vec<Value> = (1..)
@@ -1012,12 +888,8 @@ pub(crate) mod tests {
             "Runtime.evaluate",
             |_| json!({"result": {"result": {"type": "boolean", "value": true}}}),
         );
-        let committed = json!({"frame": {"id": "F1", "loaderId": "L7", "url": "", "securityOrigin": "", "mimeType": "text/html"}, "type": "Navigation"});
-        fire_events_after(
-            mock,
-            "Page.navigateToHistoryEntry",
-            vec![("Page.frameNavigated", committed)],
-        );
+        let previous = entries.last().copied().unwrap_or_default();
+        fire_events_after(mock, "Page.navigateToHistoryEntry", landed("L7", previous));
     }
 
     /// Chrome: a move onto the entry of a navigation whose server does not
@@ -1032,10 +904,6 @@ pub(crate) mod tests {
             mock,
             0,
             ["http://127.0.0.1:8/one", "http://127.0.0.1:9/two"],
-        );
-        mock.respond_with(
-            "Page.getFrameTree",
-            |_| json!({"frameTree": {"frame": {"id": "F1", "loaderId": "L7"}}}),
         );
         let url = "http://127.0.0.1:9/two";
         fire_events_after(
@@ -1096,6 +964,32 @@ pub(crate) mod tests {
                 .iter()
                 .all(|c| c.params["expression"] != "history.go(-1)")
         );
+    }
+
+    /// Chrome: a page that goes on to another commits it at any time, and
+    /// Chrome refuses the move itself then, though it has just read the
+    /// history: the move is sent again, and goes to the same entry.
+    #[tokio::test]
+    async fn a_move_refused_as_another_page_commits_is_sent_again() {
+        // Given a tab whose page goes on to another as it is moved back
+        let mock = spawn_recording_mock().await;
+        two_entry_history(mock, 1);
+        let refused = inactive_page(2);
+        mock.respond_with("Page.navigateToHistoryEntry", move |_| {
+            refused().unwrap_or_else(|| json!({}))
+        });
+        let handler = mock_handler(mock.http_port);
+        // When it goes back
+        let back = json!({"history": "back"});
+        let reply = NavigateTool::handle(call("navigate", back), &handler)
+            .await
+            .unwrap();
+        // Then it moved, once Chrome took the move
+        let text = reply_text(&reply);
+        assert!(text.starts_with("Went back to http://127.0.0.1:8/one."));
+        let sent = mock.commands_named("Page.navigateToHistoryEntry");
+        assert_eq!(sent.len(), 3);
+        assert!(sent.iter().all(|move_to| move_to.params["entryId"] == 7));
     }
 
     /// #302 (Chrome): back from the error page of a tab's first navigation
@@ -1306,8 +1200,11 @@ pub(crate) mod tests {
             "Page.navigate",
             |_| json!({"frameId": "F1", "loaderId": "L1"}),
         );
-        committed_url(mock, "http://127.0.0.1:8/final");
-        fire_events_after(mock, "Page.navigate", vec![committed("L1"), load_event()]);
+        fire_events_after(
+            mock,
+            "Page.navigate",
+            landed("L1", "http://127.0.0.1:8/final"),
+        );
         let handler = mock_handler(mock.http_port);
         // When navigate runs
         let args = json!({"url": "http://127.0.0.1:8/start"});
@@ -1335,8 +1232,7 @@ pub(crate) mod tests {
             "Page.navigate",
             |_| json!({"frameId": "F1", "loaderId": "L1"}),
         );
-        committed_url(mock, "http://127.0.0.1:8/");
-        fire_events_after(mock, "Page.navigate", vec![committed("L1"), load_event()]);
+        fire_events_after(mock, "Page.navigate", landed("L1", "http://127.0.0.1:8/"));
         let handler = mock_handler(mock.http_port);
         // When navigate runs
         let args = json!({"url": "http://127.0.0.1:8/"});
@@ -1366,8 +1262,7 @@ pub(crate) mod tests {
             "Page.navigate",
             |_| json!({"frameId": "F1", "loaderId": "L1"}),
         );
-        committed_url(mock, "http://127.0.0.1:8/");
-        fire_events_after(mock, "Page.navigate", vec![committed("L1"), load_event()]);
+        fire_events_after(mock, "Page.navigate", landed("L1", "http://127.0.0.1:8/"));
         let handler = mock_handler(mock.http_port);
         let session = handler.session(None).await.unwrap();
         session.target(None).await.unwrap();
@@ -1396,8 +1291,11 @@ pub(crate) mod tests {
             Some("about:blank") => json!({"frameId": "F1"}),
             _ => json!({"frameId": "F1", "loaderId": "L1"}),
         });
-        committed_url(mock, "http://127.0.0.2:8/m.html");
-        fire_events_after(mock, "Page.navigate", vec![committed("L1"), load_event()]);
+        fire_events_after(
+            mock,
+            "Page.navigate",
+            landed("L1", "http://127.0.0.2:8/m.html"),
+        );
         let mut handler = mock_handler(mock.http_port);
         handler.flags.local = true;
         // When navigate runs
@@ -1430,8 +1328,11 @@ pub(crate) mod tests {
             Some("about:blank") => json!({"frameId": "F1", "loaderId": "L2"}),
             _ => json!({"frameId": "F1", "loaderId": "L1"}),
         });
-        committed_url(mock, "http://127.0.0.2:8/m.html");
-        fire_events_after(mock, "Page.navigate", vec![committed("L1"), load_event()]);
+        fire_events_after(
+            mock,
+            "Page.navigate",
+            landed("L1", "http://127.0.0.2:8/m.html"),
+        );
         let blank_loaded = Arc::new(AtomicBool::new(false));
         let loaded = blank_loaded.clone();
         tokio::spawn(async move {
@@ -1441,7 +1342,7 @@ pub(crate) mod tests {
             let session = mock.commands_named("Page.navigate")[1].session_id.clone();
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
             loaded.store(true, Ordering::SeqCst);
-            for (event, params) in [committed("L2"), load_event()] {
+            for (event, params) in landed("L2", "about:blank") {
                 mock.emit(event, params, session.as_deref());
             }
         });
@@ -1696,8 +1597,11 @@ pub(crate) mod tests {
             json!({"frameId": "F1", "loaderId": "L-blank"})
         });
         mock.respond_with("Page.handleJavaScriptDialog", |_| json!({}));
-        committed_url(mock, "http://127.0.0.2:8/burst.html");
-        fire_events_after(mock, "Page.navigate", vec![committed("L1"), load_event()]);
+        fire_events_after(
+            mock,
+            "Page.navigate",
+            landed("L1", "http://127.0.0.2:8/burst.html"),
+        );
         let mut handler = mock_handler(mock.http_port);
         handler.flags.local = true;
         // When navigate runs
@@ -1724,33 +1628,9 @@ pub(crate) mod tests {
         assert!(started.elapsed() < BLANK_WAIT, "{:?}", started.elapsed());
     }
 
-    /// ISSUE-94: only the `load` of the document the navigation commits
-    /// (its `frameNavigated` carries the reply's loader) ends the wait; a
-    /// `load` before it is the previous document's, still loading when the
-    /// navigation started: answering then let the next navigation cancel
-    /// the page before it was in the history.
-    #[tokio::test]
-    async fn only_the_new_documents_load_ends_the_wait() {
-        use crate::handler::cdp_domains::tests::make_event;
-        let load = || Ok(make_event("Page.loadEventFired", json!({"timestamp": 1.0})));
-        let navigated = |loader: &str| {
-            let frame = json!({"frame": {"id": "F1", "loaderId": loader, "url": "http://a/"}});
-            Ok(make_event("Page.frameNavigated", frame))
-        };
-        // Given the previous document's load, then an iframe's commit
-        let stale = vec![load(), navigated("L-iframe"), load()];
-        // When the wait for loader L2 reads them, they do not end it
-        let mut events = tokio_stream::iter(stale);
-        assert!(!wait_for_load_of(&mut events, "L2").await);
-        // But L2's commit followed by a load does
-        let fresh = vec![load(), navigated("L2"), load()];
-        let mut events = tokio_stream::iter(fresh);
-        assert!(wait_for_load_of(&mut events, "L2").await);
-    }
-
     /// ISSUE-70: a navigation to a fragment of the current page answers
-    /// the URL Chrome's `navigatedWithinDocument` gives for the page's own
-    /// frame, not the history entry, which may still hold the previous URL.
+    /// the URL the page has once its own frame moved within its document,
+    /// not the history entry, which may still hold the previous URL.
     #[tokio::test]
     async fn fragment_navigation_reports_the_new_url() {
         // Given a same-document navigation whose history entry is stale, and
@@ -1758,6 +1638,10 @@ pub(crate) mod tests {
         let mock = spawn_recording_mock().await;
         mock.respond_with("Page.navigate", |_| json!({"frameId": "F1"}));
         committed_url(mock, "http://127.0.0.1:8/page");
+        mock.respond_with("Page.getFrameTree", |_| {
+            let frame = json!({"id": "F1", "loaderId": "L1", "url": "http://127.0.0.1:8/page", "urlFragment": "#/contact"});
+            json!({"frameTree": {"frame": frame}})
+        });
         fire_events_after(
             mock,
             "Page.navigate",
@@ -1824,35 +1708,22 @@ pub(crate) mod tests {
         assert!(error.contains("while running navigate"), "{error}");
     }
 
-    /// The CDP events of a document response with `status` on loader `L1`.
+    /// The CDP events of the document of `loader` at `url`, answered with
+    /// `status`: its request, its response, its commit and its `load`.
+    fn document_of(loader: &str, url: &str, status: i64) -> Vec<(&'static str, Value)> {
+        let request = json!({"requestId": loader, "loaderId": loader, "type": "Document", "request": {"url": url, "method": "GET", "headers": {}}});
+        let response = json!({"requestId": loader, "loaderId": loader, "type": "Document", "response": {"url": url, "status": status, "statusText": "", "headers": {}}});
+        let mut events = vec![
+            ("Network.requestWillBeSent", request),
+            ("Network.responseReceived", response),
+        ];
+        events.extend(landed(loader, url));
+        events
+    }
+
+    /// [`document_of`] a page on loader `L1`.
     fn document_events(status: i64) -> Vec<(&'static str, Value)> {
-        let url = "http://127.0.0.1:8/page";
-        vec![
-            (
-                "Network.requestWillBeSent",
-                json!({"requestId": "L1", "loaderId": "L1", "type": "Document", "request": {"url": url, "method": "GET", "headers": {}}}),
-            ),
-            (
-                "Network.responseReceived",
-                json!({"requestId": "L1", "loaderId": "L1", "type": "Document", "response": {"url": url, "status": status, "statusText": "", "headers": {}}}),
-            ),
-            committed("L1"),
-            load_event(),
-        ]
-    }
-
-    /// Chrome's `Page.frameNavigated` for the top document of `loader`.
-    fn committed(loader: &str) -> (&'static str, Value) {
-        let frame = json!({"id": "F1", "loaderId": loader, "url": "http://127.0.0.1:8/page"});
-        (
-            "Page.frameNavigated",
-            json!({"frame": frame, "type": "Navigation"}),
-        )
-    }
-
-    /// Chrome's `Page.loadEventFired`.
-    fn load_event() -> (&'static str, Value) {
-        ("Page.loadEventFired", json!({"timestamp": 1.0}))
+        document_of("L1", "http://127.0.0.1:8/page", status)
     }
 
     /// AUD-EV-11: the document's HTTP status is in the reply; an error
@@ -1877,6 +1748,38 @@ pub(crate) mod tests {
         let body = body(&reply);
         assert_eq!(body["status"], 404, "{body}");
         assert_eq!(body["notes"][0], "the server answered HTTP 404");
+    }
+
+    /// #425: a page that goes on to another by script before its `load` is
+    /// answered as the other, with the status the server gave that one: the
+    /// reply had the URL of the second and the status of the first.
+    #[tokio::test]
+    async fn a_page_that_goes_on_to_another_has_the_status_of_the_other() {
+        for (first, second) in [(200, 404), (404, 200)] {
+            // Given a page answered `first` whose script goes to one
+            // answered `second`: only the second fires `load`
+            let mock = spawn_recording_mock().await;
+            mock.respond_with(
+                "Page.navigate",
+                |_| json!({"frameId": "F1", "loaderId": "L1"}),
+            );
+            let mut events = document_of("L1", "http://127.0.0.1:8/first", first);
+            events.pop();
+            events.extend(document_of("L2", "http://127.0.0.1:8/second", second));
+            fire_events_after(mock, "Page.navigate", events);
+            let handler = mock_handler(mock.http_port);
+            // When navigate runs
+            let args = json!({"url": "http://127.0.0.1:8/first"});
+            let reply = NavigateTool::handle(call("navigate", args), &handler)
+                .await
+                .unwrap();
+            // Then all it says is of the second
+            let body = body(&reply);
+            assert_eq!(body["url"], "http://127.0.0.1:8/second");
+            assert_eq!(body["status"], second, "{body}");
+            assert_eq!(body["browser"]["loaderId"], "L2", "{body}");
+            assert_eq!(body.get("notes").is_some(), second >= 400, "{body}");
+        }
     }
 
     /// AUD-EV-11: an error status with an empty body is a navigation that

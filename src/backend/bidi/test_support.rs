@@ -94,6 +94,36 @@ pub(crate) fn remote(value: &Value) -> Value {
     }
 }
 
+/// What Firefox tells of the document of `request` (its id and its URL),
+/// asked for by `navigation` and answered with `status`: the request, its
+/// response and the commit.
+pub(crate) fn document_of(
+    navigation: &str,
+    (id, url): (&str, &str),
+    status: i64,
+) -> Vec<(&'static str, Value)> {
+    let request = json!({"request": id, "url": url, "method": "GET", "headers": []});
+    let of_request = |response: Value| json!({"context": "ctx-0", "navigation": navigation, "request": request, "response": response});
+    let response = json!({"status": status, "statusText": "", "headers": []});
+    let committed =
+        json!({"context": "ctx-0", "navigation": navigation, "url": url, "timestamp": 1});
+    vec![
+        ("network.beforeRequestSent", of_request(Value::Null)),
+        ("network.responseCompleted", of_request(response)),
+        ("browsingContext.navigationCommitted", committed),
+    ]
+}
+
+/// Tells `events` once `mock` gets `command`, before the tool that sent it
+/// goes on: it reads the reply after them.
+pub(crate) async fn tell_during(mock: &MockFirefox, command: &str, events: Vec<(&str, Value)>) {
+    let bidi = mock.bidi();
+    bidi.wait_for_command(command, WAIT).await.unwrap();
+    for (event, params) in events {
+        bidi.emit(event, params);
+    }
+}
+
 /// Stops the handler's default Firefox session (one BiDi session per mock).
 pub(crate) async fn stop(handler: &McpHandler) {
     handler.firefox(None).await.unwrap().stop().await.unwrap();

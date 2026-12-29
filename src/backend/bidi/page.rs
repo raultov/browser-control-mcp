@@ -1,5 +1,6 @@
 //! Page, runtime and input operations on one Firefox tab.
 
+use super::documents::Documents;
 use super::protocol_error;
 use super::remote_value;
 use crate::backend::error::BackendError;
@@ -11,7 +12,9 @@ use crate::handler::cdp_domains::page::navigate::HistoryStep;
 use crate::handler::cdp_domains::page::wait_for::CheckError;
 use crate::handler::evaluation::{self, Evaluation, Reading};
 use crate::handler::interruption::{Blockable, Interruption};
-use crate::handler::navigation::{LOAD_TIMEOUT, NOT_LOADED_NOTE, NavigationOutcome, load_before};
+use crate::handler::navigation::{
+    LOAD_TIMEOUT, NOT_LOADED_NOTE, NavigationOutcome, RESPONSE_WAIT, load_before,
+};
 use crate::handler::page_wait;
 use bidi_browser_lite::bidi_lite::error::codes;
 use bidi_browser_lite::{BidiError, ReadinessState, Tab};
@@ -171,18 +174,22 @@ pub(crate) async fn blank(tab: &Tab) -> bool {
 /// The URL `tab` shows now (where a navigation that did not finish left
 /// it), from the browsing context tree: no script runs in the page.
 pub(crate) async fn landed(tab: &Tab) -> String {
-    settled(tab, json!({}), "").await.url
+    url_now(tab).await.unwrap_or_default()
 }
 
 /// [`navigate`] without the `--local` check.
 async fn load(tab: &Tab, url: &str) -> Result<NavigationOutcome, BackendError> {
     let method = "browsingContext.navigate";
+    // Subscribed first: the document commits before Firefox answers.
+    let mut documents = Documents::of(tab);
     let wait = tab.navigate(url, ReadinessState::Complete);
-    let Some(reply) = outlasting_timeout(tab, method, wait).await? else {
-        return Ok(not_loaded(tab, url).await);
+    let wait = documents.during(outlasting_timeout(tab, method, wait));
+    let Some(reply) = wait.await? else {
+        return Ok(not_loaded(tab, documents, url).await);
     };
     let reply = reply.map_err(|e| navigation_error(method, url, &e))?;
-    Ok(settled(tab, reply.result.unwrap_or_else(|| json!({})), url).await)
+    let browser = reply.result.unwrap_or_else(|| json!({}));
+    Ok(documents.outcome(tab, (url, browser)).await)
 }
 
 /// Runs a navigation command waiting for `load` (failing at once on a
@@ -212,10 +219,9 @@ async fn outlasting_timeout(
 }
 
 /// The outcome of a navigation that did not fire `load` in time.
-async fn not_loaded(tab: &Tab, requested: &str) -> NavigationOutcome {
-    let mut outcome = settled(tab, json!({}), requested).await;
-    outcome.notes.push(NOT_LOADED_NOTE.to_string());
-    outcome
+async fn not_loaded(tab: &Tab, documents: Documents, requested: &str) -> NavigationOutcome {
+    let outcome = documents.outcome(tab, (requested, json!({}))).await;
+    outcome.noting(Some(NOT_LOADED_NOTE.to_string()))
 }
 
 /// `browsingContext.traverseHistory` one entry `step`, then waits (within
@@ -228,115 +234,40 @@ pub(crate) async fn traverse(
 ) -> Result<NavigationOutcome, BackendError> {
     let deadline = tokio::time::Instant::now() + LOAD_TIMEOUT;
     // Subscribed first: Firefox answers once the entry is committed.
-    let mut events = tab.on_module("browsingContext");
-    let mut requests = tab.on_module("network");
+    let mut documents = Documents::of(tab);
     let method = "browsingContext.traverseHistory";
     let params = json!({"context": tab.context_id(), "delta": step.delta()});
-    unless_prompt(tab, method, tab.send_raw_command(method, params))
-        .await?
-        .map_err(|e| match e {
-            BidiError::ProtocolError { error, .. } if error == "no such history entry" => {
-                BackendError::InvalidArgument(step.missing())
-            }
-            other => protocol_error(method, &other),
-        })?;
-    if let Some(failed) = document_failed(&mut requests).await {
+    let traverse = unless_prompt(tab, method, tab.send_raw_command(method, params));
+    documents.during(traverse).await?.map_err(|e| match e {
+        BidiError::ProtocolError { error, .. } if error == "no such history entry" => {
+            BackendError::InvalidArgument(step.missing())
+        }
+        other => protocol_error(method, &other),
+    })?;
+    if let Some(failed) = documents.failure().await {
         return Err(failed);
     }
     let read = async || evaluate(tab, crate::util::js::LOADED).await.ok();
-    let loaded = page_wait::holds_before(deadline, read).await;
-    // Its id names the document's request, whose status the reply gives (#253).
-    let browser = match navigation_seen(&mut events).await {
-        Some(navigation) => json!({"navigation": navigation}),
-        None => json!({}),
-    };
-    let mut outcome = settled(tab, browser, "").await;
-    if !loaded {
-        outcome.notes.push(NOT_LOADED_NOTE.to_string());
+    let loaded = page_wait::holds_before(deadline, read);
+    if !documents.during(loaded).await {
+        return Ok(not_loaded(tab, documents, "").await);
     }
-    Ok(outcome)
-}
-
-/// The failure of a navigation's document request among the `network`
-/// events `events` already received (Firefox sends `network.fetchError`
-/// before it commits its error page, and answers the move after that): a
-/// move onto the entry of a navigation whose server does not answer
-/// committed the error page, whose `load` the move then waited 10 s for,
-/// and said "Went forward" (measured on Firefox 162).
-async fn document_failed(
-    events: &mut (
-             impl tokio_stream::Stream<
-        Item = bidi_browser_lite::BidiResult<bidi_browser_lite::WsResponse>,
-    > + Unpin
-         ),
-) -> Option<BackendError> {
-    use tokio_stream::StreamExt;
-    let mut failed = None;
-    while let Ok(Some(event)) = tokio::time::timeout(std::time::Duration::ZERO, events.next()).await
-    {
-        let Ok(event) = event else { continue };
-        let Some(params) = event
-            .params
-            .filter(|_| event.method.as_deref() == Some("network.fetchError"))
-        else {
-            continue;
-        };
-        if params.get("navigation").is_some_and(Value::is_string) {
-            failed = Some(BackendError::Navigation {
-                reason: params["errorText"]
-                    .as_str()
-                    .unwrap_or("network error")
-                    .to_string(),
-                url: params["request"]["url"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_string(),
-            });
-        }
-    }
-    failed
-}
-
-/// The id of the last navigation `events` (the tab's `browsingContext`
-/// events) already announced, by the time the move loaded: `None` for an
-/// entry of the same document (`pushState`, a fragment), which starts none.
-async fn navigation_seen(
-    events: &mut (
-             impl tokio_stream::Stream<
-        Item = bidi_browser_lite::BidiResult<bidi_browser_lite::WsResponse>,
-    > + Unpin
-         ),
-) -> Option<String> {
-    use tokio_stream::StreamExt;
-    let mut seen = None;
-    // Only what came already: a later navigation is not this move's.
-    while let Ok(Some(event)) = tokio::time::timeout(std::time::Duration::ZERO, events.next()).await
-    {
-        let Ok(event) = event else { continue };
-        let started = matches!(
-            event.method.as_deref(),
-            Some("browsingContext.navigationStarted" | "browsingContext.navigationCommitted")
-        );
-        if let (true, Some(params)) = (started, event.params.as_ref())
-            && let Some(navigation) = params.get("navigation").and_then(Value::as_str)
-        {
-            seen = Some(navigation.to_string());
-        }
-    }
-    seen
+    Ok(documents.outcome(tab, ("", json!({}))).await)
 }
 
 /// The HTTP status of the document the tab shows at `url`, as its
-/// navigation timing entry gives it: for a history move within the same
-/// document, whose request was logged under a navigation id the move does
-/// not name. `None` for a URL that is not http(s), or a page that tells
-/// none.
+/// navigation timing entry gives it: for a move that asked for none, within
+/// the same document (#253) or to a page Firefox kept. `None` for a URL
+/// that is not http(s), or a page that tells none in time or is at another
+/// URL by now, whose status is not the one of `url` (#425).
 pub(crate) async fn document_status(tab: &Tab, url: &str) -> Option<i64> {
     if !(url.starts_with("http://") || url.starts_with("https://")) {
         return None;
     }
-    let status = evaluate(tab, crate::util::js::DOCUMENT_STATUS).await.ok()?;
-    status.as_i64().filter(|status| *status > 0)
+    let told = evaluate(tab, crate::util::js::DOCUMENT_STATUS);
+    let told = tokio::time::timeout(RESPONSE_WAIT, told).await.ok()?.ok()?;
+    let status = told[1].as_i64().filter(|_| told[0] == url)?;
+    (status > 0).then_some(status)
 }
 
 /// How long to wait before retrying a reload Firefox aborted with
@@ -348,6 +279,8 @@ const ABORTED_RETRY: std::time::Duration = std::time::Duration::from_millis(50);
 /// after `load` (as MDN does); retry that once, briefly.
 pub(crate) async fn reload(tab: &Tab) -> Result<NavigationOutcome, BackendError> {
     let method = "browsingContext.reload";
+    // Subscribed first: the document commits before Firefox answers.
+    let mut documents = Documents::of(tab);
     let aborted = |error: &BackendError| matches!(error, BackendError::Navigation { reason, .. } if reason.contains("NS_BINDING_ABORTED"));
     let once = || async {
         let Some(reply) =
@@ -360,18 +293,13 @@ pub(crate) async fn reload(tab: &Tab) -> Result<NavigationOutcome, BackendError>
             Err(e) => Err(with_tab_url(tab, navigation_error(method, "", &e)).await),
         }
     };
-    let reply = match once().await {
-        Ok(Some(reply)) => reply,
-        Ok(None) => return Ok(not_loaded(tab, "").await),
-        Err(error) if aborted(&error) => {
-            tokio::time::sleep(ABORTED_RETRY).await;
-            match once().await {
-                Ok(Some(reply)) => reply,
-                Ok(None) => return Ok(not_loaded(tab, "").await),
-                Err(error) => return Err(error),
-            }
-        }
-        Err(error) => return Err(error),
+    let mut reloaded = documents.during(once()).await;
+    if reloaded.as_ref().is_err_and(aborted) {
+        tokio::time::sleep(ABORTED_RETRY).await;
+        reloaded = documents.during(once()).await;
+    }
+    let Some(reply) = reloaded? else {
+        return Ok(not_loaded(tab, documents, "").await);
     };
     let browser = reply.result.unwrap_or_else(|| json!({}));
     let requested = browser
@@ -379,7 +307,7 @@ pub(crate) async fn reload(tab: &Tab) -> Result<NavigationOutcome, BackendError>
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string();
-    Ok(settled(tab, browser, &requested).await)
+    Ok(documents.outcome(tab, (&requested, browser)).await)
 }
 
 /// `failure` naming the URL of `tab` when it names none: a reload's
@@ -415,19 +343,6 @@ fn navigation_error(method: &str, url: &str, error: &BidiError) -> BackendError 
             }
         }
         other => protocol_error(method, other),
-    }
-}
-
-/// The outcome of a finished navigation: the committed URL of the tab
-/// (after redirects; BiDi's reply carries the requested one) and the BiDi
-/// ids of the reply.
-async fn settled(tab: &Tab, browser: Value, requested: &str) -> NavigationOutcome {
-    let url = url_now(tab).await.unwrap_or_else(|| requested.to_string());
-    NavigationOutcome {
-        url,
-        browser,
-        notes: Vec::new(),
-        status: None,
     }
 }
 
@@ -1739,33 +1654,6 @@ mod tests {
         ts::stop(&handler).await;
     }
 
-    /// Firefox: a move whose document request failed (`network.fetchError`
-    /// of a navigation, before the move answered) fails with its error and
-    /// URL; a failed request of the page's own (no navigation), or none,
-    /// is no failure of the move.
-    #[tokio::test]
-    async fn a_moves_failed_document_is_its_failure() {
-        let fetch_error = |navigation: Value| {
-            let params = json!({"navigation": navigation, "errorText": "NS_ERROR_CONNECTION_REFUSED", "request": {"request": "1", "url": "http://127.0.0.1:9/"}});
-            Ok(bidi_browser_lite::WsResponse {
-                method: Some("network.fetchError".into()),
-                params: Some(params),
-                ..Default::default()
-            })
-        };
-        let failed = |events: Vec<_>| async move {
-            let mut events =
-                tokio_stream::StreamExt::chain(tokio_stream::iter(events), tokio_stream::pending());
-            document_failed(&mut events).await.map(|e| e.to_string())
-        };
-        assert_eq!(
-            failed(vec![fetch_error(json!("nav-1"))]).await.as_deref(),
-            Some("Navigation failed: NS_ERROR_CONNECTION_REFUSED (http://127.0.0.1:9/)")
-        );
-        assert_eq!(failed(vec![fetch_error(Value::Null)]).await, None);
-        assert_eq!(failed(Vec::new()).await, None);
-    }
-
     /// #276 (Firefox): code that navigates the page while the command
     /// awaits its promise fails saying so as the tab's new document
     /// commits: after a form's submit() Firefox left `script.evaluate`
@@ -2089,41 +1977,5 @@ mod tests {
             }
         }
         ts::stop(&handler).await;
-    }
-
-    /// #253 (Firefox): a history move names the navigation Firefox
-    /// announced for it (whose request holds the document's status), the
-    /// last one when a redirect started another; an entry of the same
-    /// document announces none.
-    #[tokio::test]
-    async fn a_history_move_names_its_navigation() {
-        let event = |method: &str, navigation: &str| {
-            Ok(bidi_browser_lite::WsResponse {
-                method: Some(method.to_string()),
-                params: Some(
-                    json!({"context": "ctx-0", "navigation": navigation, "url": "http://a/"}),
-                ),
-                ..Default::default()
-            })
-        };
-        // Given the events of a move, of a redirected one, and of a same-document one
-        let moved = vec![
-            event("browsingContext.navigationStarted", "n1"),
-            event("browsingContext.navigationCommitted", "n1"),
-            event("browsingContext.load", "n1"),
-        ];
-        let redirected = vec![
-            event("browsingContext.navigationStarted", "n1"),
-            event("browsingContext.navigationStarted", "n2"),
-        ];
-        let same_document = vec![event("browsingContext.historyUpdated", "n9")];
-        // When the navigation each announced is read
-        let seen = async |events: Vec<_>| navigation_seen(&mut tokio_stream::iter(events)).await;
-        // Then it is its last one, and none for the same document
-        assert_eq!(seen(moved).await.as_deref(), Some("n1"));
-        assert_eq!(seen(redirected).await.as_deref(), Some("n2"));
-        assert_eq!(seen(same_document).await, None);
-        // And the page tells the status of a same-document move
-        assert!(crate::util::js::DOCUMENT_STATUS.contains("responseStatus"));
     }
 }

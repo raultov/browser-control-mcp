@@ -103,6 +103,9 @@ class Handler(SimpleHTTPRequestHandler):
             return self.redirect(302, query.get("to", "/basic.html"))
         if path == "/kept.html":
             return self.send_body(200, "<!doctype html><title>Kept</title><h1>Kept page</h1>")
+        if path == "/page":
+            # The page `html` gives, answered with `status`.
+            return self.send_body(int(query.get("status", "200")), "<!doctype html>" + query.get("html", ""))
         if path == "/bytes":
             return self.send_body(200, b"x" * int(query.get("n", "0")), "text/plain")
         if path == "/chain":
@@ -111,7 +114,8 @@ class Handler(SimpleHTTPRequestHandler):
             return self.redirect(302, "/second.html")
         if path.startswith("/status/"):
             code = int(path.rsplit("/", 1)[1])
-            return self.send_body(code, f"<!doctype html><title>Status {code}</title><h1>Status {code}</h1>")
+            page = f"<!doctype html><title>Status {code}</title><h1>Status {code}</h1>"
+            return self.send_body(code, "" if code == 204 else page)
         if path == "/slow":
             time.sleep(int(query.get("ms", "2000")) / 1000)
             return self.send_body(200, "<!doctype html><title>Slow</title><h1>Slow page</h1>")

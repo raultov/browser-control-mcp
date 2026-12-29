@@ -17,6 +17,23 @@ from a copy of its code: entries describe the differences from that release.
   with `<img name=body>` `snapshot` answered an empty outline, with
   `querySelector` or `defaultView` the tools given a selector failed with a
   `TypeError`, and with `readyState` a move back took 30 s (#426).
+- `navigate` and `reload` give the URL and the HTTP status of one page when a page
+  goes on to another by script: with `location.replace('/missing')` in it the
+  reply had the URL of one and the status of the other, so a 404 read as 200 or a
+  page that loaded as an error. On Chrome it was with a script that runs as the
+  page loads, on Firefox with a `load` handler, and on both with `reload` and
+  `history` moves (#425). `lighthouse_report` checks the status of the page it
+  names too.
+- `navigate` and `reload` on Chrome answer at once on a page that stops loading
+  without its `load` event (`window.stop()`, or a script that goes to a download
+  or a 204): they took 30 s.
+- `navigate` with `history` on Chrome no longer fails with "Not attached to an
+  active page" when the page goes on to another at that moment, and `reload` no
+  longer takes 0.5 s more then.
+- `navigate` on Firefox no longer fails as a download of the URL when it is the
+  page that starts one from its `load` handler. It gives the status of a URL that
+  only changes the `#fragment`, and of a page kept in the back-forward cache: it
+  gave none, after 0.5 s.
 
 ## [1.20.3] - 2026-12-28
 

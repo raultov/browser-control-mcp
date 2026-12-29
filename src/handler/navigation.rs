@@ -255,7 +255,7 @@ fn unquoted(value: &str) -> &str {
 /// How long a document's response may take to reach the tab's request log
 /// after `load`: the log is fed by an event listener that runs apart from
 /// the tool.
-const RESPONSE_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
+pub(crate) const RESPONSE_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// The document request of navigation `id` (Chrome's loader id, BiDi's
 /// navigation id) once its response is logged, for an http(s) `url` (other
@@ -334,6 +334,11 @@ pub(crate) async fn first_of<I, T>(
 pub(crate) struct NavigationOutcome {
     /// The committed URL of the top-level document, after redirects.
     pub(crate) url: String,
+    /// The request of that document in the tab's log (on Chrome its loader
+    /// id), whose HTTP status is the reply's: never another document's, as
+    /// when the page goes on to one by script (#425). `None` when the
+    /// navigation loaded none, as a move within the page.
+    pub(crate) document: Option<String>,
     /// Protocol ids of the navigation (CDP `frameId`/`loaderId`, BiDi
     /// `navigation`), for agents that correlate them with raw events.
     pub(crate) browser: Value,
@@ -667,8 +672,7 @@ mod tests {
         let outcome = NavigationOutcome {
             url: "http://127.0.0.1:8/final".into(),
             browser: json!({"navigation": "n1"}),
-            notes: vec![],
-            status: None,
+            ..Default::default()
         };
         // When it becomes a reply
         let reply = outcome.to_json(Some("tab-1"));

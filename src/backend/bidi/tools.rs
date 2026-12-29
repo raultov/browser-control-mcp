@@ -42,7 +42,7 @@ use crate::handler::chrome_instance::{
     close_instance, list_tabs, open_instance, open_tab, switch_tab,
 };
 use crate::handler::interruption::{Blockable, Interruption};
-use crate::handler::navigation::{LoginAnswer, NavigationOutcome};
+use crate::handler::navigation::{LoginAnswer, NavigationOutcome, document_response};
 use crate::handler::{McpHandler, NetworkRequest, TargetArgs, parse_args};
 use crate::util::js::FillMode;
 use crate::util::sync::{read, write};
@@ -283,16 +283,16 @@ pub(crate) async fn navigate(params: CallToolRequestParams, handler: &McpHandler
         local,
     };
     let outcome = unless_paused_replacing(&session, on, "navigate", navigation).await?;
-    let document = navigation_document(&tab, &outcome, &url).await;
-    let attachment = document.as_ref().is_some_and(NetworkRequest::is_attachment);
-    if attachment || became_download(&tab, &outcome, &url).await {
+    // A page that is shown is no download, though it may start one.
+    if outcome.document.is_none() && became_download(&tab, &outcome, &url).await {
         return Err(BackendError::Navigation {
             reason: crate::handler::navigation::DOWNLOAD.to_string(),
             url,
         }
         .into());
     }
-    let outcome = outcome.with_status(document.and_then(|d| d.response_status));
+    let status = document_status(&tab, &outcome).await;
+    let outcome = outcome.with_status(status);
     let outcome = outcome.noting(tab.init_script.lock().await.note(script));
     Ok(outcome.reply(&format!("Navigated to {}.", outcome.url), Some(&id)))
 }
@@ -320,14 +320,7 @@ async fn traverse_history(
         local,
     };
     let outcome = unless_paused_replacing(&session, on, "navigate", traversal).await?;
-    let document = navigation_document(&tab, &outcome, &outcome.url).await;
-    let status = match document.and_then(|d| d.response_status) {
-        // An entry of the same document starts no navigation (#253).
-        None if outcome.browser.get("navigation").is_none() => {
-            page::document_status(&tab.tab, &outcome.url).await
-        }
-        status => status,
-    };
+    let status = document_status(&tab, &outcome).await;
     let outcome = outcome.with_status(status);
     let outcome = outcome.noting(tab.init_script.lock().await.note(script));
     Ok(outcome.reply(&format!("{} {}.", step.went(), outcome.url), Some(&id)))
@@ -396,9 +389,11 @@ fn login_failure(request: &NetworkRequest) -> BackendError {
 /// say it became a download.
 const DOWNLOAD_WAIT: std::time::Duration = std::time::Duration::from_millis(300);
 
-/// Whether Firefox turned the navigation into a download (a type it saves,
-/// with or without Content-Disposition): its `downloadWillBegin` names the
-/// navigation. Waited for a moment only when the tab is not on `url`.
+/// Whether Firefox turned the navigation into a download: its document's
+/// response says so, or (a type it saves, with or without
+/// Content-Disposition) its `downloadWillBegin` names the navigation.
+/// Waited for a moment only when the tab is not on `url`, or its document
+/// has no response yet.
 async fn became_download(
     tab: &super::session::FirefoxTab,
     outcome: &NavigationOutcome,
@@ -409,25 +404,33 @@ async fn became_download(
     };
     let deadline = tokio::time::Instant::now() + DOWNLOAD_WAIT;
     loop {
-        if tab.network.lock().await.is_download(navigation) {
-            return true;
-        }
-        if outcome.url == url || tokio::time::Instant::now() >= deadline {
-            return false;
+        let (download, answered) = {
+            let network = tab.network.lock().await;
+            let document = network.document(navigation);
+            let attachment = document.is_some_and(NetworkRequest::is_attachment);
+            let answered = document.is_none_or(|d| d.response_status.is_some());
+            (attachment || network.is_download(navigation), answered)
+        };
+        let there = outcome.url == url && answered;
+        if download || there || tokio::time::Instant::now() >= deadline {
+            return download;
         }
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     }
 }
 
-/// The logged document request of the navigation `outcome` reports (by
-/// its BiDi `navigation` id), when `url` is http(s).
-async fn navigation_document(
+/// The HTTP status of the page `outcome` names: its request's, or, when the
+/// navigation loaded none, the one the page itself tells.
+pub(super) async fn document_status(
     tab: &super::session::FirefoxTab,
     outcome: &NavigationOutcome,
-    url: &str,
-) -> Option<NetworkRequest> {
-    let navigation = outcome.browser.get("navigation").and_then(Value::as_str);
-    crate::handler::navigation::document_response(&tab.network, navigation, url).await
+) -> Option<i64> {
+    let request = outcome.document.as_deref();
+    if request.is_none() {
+        return page::document_status(&tab.tab, &outcome.url).await;
+    }
+    let document = document_response(&tab.network, request, &outcome.url).await;
+    document?.response_status
 }
 
 /// `reload`.
@@ -448,8 +451,8 @@ pub(crate) async fn reload(params: CallToolRequestParams, handler: &McpHandler) 
         local,
     };
     let outcome = unless_paused_replacing(&session, on, "reload", reload).await?;
-    let document = navigation_document(&tab, &outcome, &outcome.url).await;
-    let outcome = outcome.with_status(document.and_then(|d| d.response_status));
+    let status = document_status(&tab, &outcome).await;
+    let outcome = outcome.with_status(status);
     let outcome = outcome.noting(tab.init_script.lock().await.note(script));
     Ok(outcome.reply("Page reloaded.", Some(&id)))
 }
@@ -1951,13 +1954,77 @@ mod tests {
     /// AUD-EV-11 (Firefox): the document's HTTP status is in the reply.
     #[tokio::test]
     async fn navigate_reports_the_http_status() {
-        let (_mock, handler) = navigation_answered(404, json!([])).await;
-        let args = json!({"url": "http://127.0.0.1:8/page"});
-        let reply = navigate(call("navigate", args), &handler).await.unwrap();
-        let body = ts::json_of(&reply);
+        let (mock, handler) = navigation_answered(200, json!([])).await;
+        let url = "http://127.0.0.1:8/page";
+        let load = navigate(call("navigate", json!({"url": url})), &handler);
+        let told = ts::document_of("n1", ("r2", url), 404);
+        let told = ts::tell_during(&mock, "browsingContext.navigate", told);
+        let (reply, ()) = tokio::join!(load, told);
+        let body = ts::json_of(&reply.unwrap());
         assert_eq!(body["status"], 404, "{body}");
         assert_eq!(body["notes"][0], "the server answered HTTP 404");
         ts::stop(&handler).await;
+    }
+
+    /// What `tool` (`navigate` with `args`, or `reload`) answers on a Firefox
+    /// that loads by `command` a page at `/first` answered `status`, whose
+    /// `load` handler asks for another, answered `next`, under the page's
+    /// own navigation.
+    async fn page_that_goes_on(
+        (tool, command, args): (&str, &str, &Value),
+        (status, next): (i64, i64),
+    ) -> Value {
+        let first = "http://127.0.0.1:8/first";
+        let mock = MockFirefox::start(false).await.unwrap();
+        mock.bidi()
+            .respond_with(command, move |_| json!({"navigation": "n1", "url": first}));
+        mock.bidi().respond_with(
+            "browsingContext.getTree",
+            move |_| json!({"contexts": [{"context": "ctx-0", "url": first, "children": null}]}),
+        );
+        page_with_point(&mock, json!(true));
+        let handler = ts::started(&mock).await;
+        let mut told = ts::document_of("n1", ("r1", first), status);
+        told.extend(ts::document_of(
+            "n1",
+            ("r2", "http://127.0.0.1:8/second"),
+            next,
+        ));
+        told.pop();
+        let told = ts::tell_during(&mock, command, told);
+        let call = call(tool, args.clone());
+        let (reply, ()) = match tool {
+            "reload" => tokio::join!(reload(call, &handler), told),
+            _ => tokio::join!(navigate(call, &handler), told),
+        };
+        ts::stop(&handler).await;
+        ts::json_of(&reply.unwrap())
+    }
+
+    /// #425 (Firefox): a page whose `load` handler goes on to another is
+    /// answered with its own status, whatever loaded it. Firefox asks for
+    /// the other under the navigation of the page, and the reply had the URL
+    /// of the first and the status of the second.
+    #[tokio::test]
+    async fn a_page_that_goes_on_to_another_keeps_its_own_status() {
+        let (url, back) = (
+            json!({"url": "http://127.0.0.1:8/first"}),
+            json!({"history": "back"}),
+        );
+        for by in [
+            ("navigate", "browsingContext.navigate", &url),
+            ("navigate", "browsingContext.traverseHistory", &back),
+            ("reload", "browsingContext.reload", &json!({})),
+        ] {
+            for (status, next) in [(200, 404), (404, 200)] {
+                // Given a page that goes on to another, When it is loaded
+                let body = page_that_goes_on(by, (status, next)).await;
+                // Then the status is the one of the page the reply names
+                assert_eq!(body["url"], "http://127.0.0.1:8/first", "{by:?}: {body}");
+                assert_eq!(body["status"], status, "{by:?}: {body}");
+                assert_eq!(body.get("notes").is_some(), status >= 400, "{body}");
+            }
+        }
     }
 
     /// AUD-EV-21 (Firefox): a URL Firefox downloads fails, saying so (it

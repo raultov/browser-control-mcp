@@ -505,17 +505,20 @@ mod tests {
     async fn loading_tab(
         mock: &'static cdp_browser_lite::test_support::mock_devtools::MockDevTools,
     ) -> LoadingTab {
+        use crate::handler::cdp_domains::tests::landed;
+        tab_told(mock, landed("L1", "http://127.0.0.1:8/page")).await
+    }
+
+    /// [`loading_tab`], whose navigation tells `events`.
+    async fn tab_told(
+        mock: &'static cdp_browser_lite::test_support::mock_devtools::MockDevTools,
+        events: Vec<(&'static str, serde_json::Value)>,
+    ) -> LoadingTab {
         use crate::handler::cdp_domains::tests::{fire_events_after, mock_handler};
         mock.respond_with(
             "Page.navigate",
             |_| serde_json::json!({"frameId": "F1", "loaderId": "L1"}),
         );
-        let frame = serde_json::json!({"frame": {"id": "F1", "loaderId": "L1", "url": "http://127.0.0.1:8/page"}, "type": "Navigation"});
-        let load = serde_json::json!({"timestamp": 1.0});
-        let events = vec![
-            ("Page.frameNavigated", frame),
-            ("Page.loadEventFired", load),
-        ];
         fire_events_after(mock, "Page.navigate", events);
         let handler = mock_handler(mock.http_port);
         let session = handler.session(None).await.unwrap();
@@ -563,9 +566,12 @@ mod tests {
     /// reaches the blank page (NAV-09).
     #[tokio::test]
     async fn open_tab_keeps_the_entries_the_page_pushes() {
-        use crate::handler::cdp_domains::tests::spawn_recording_mock;
+        use crate::handler::cdp_domains::tests::{landed, spawn_recording_mock};
         // Given a tab whose page pushed an entry while it loaded
         let mock = spawn_recording_mock().await;
+        let pushed = serde_json::json!({"frameId": "F1", "url": "http://127.0.0.1:8/page?step=2"});
+        let mut events = landed("L1", "http://127.0.0.1:8/page");
+        events.insert(1, ("Page.navigatedWithinDocument", pushed));
         mock.respond_with("Page.getNavigationHistory", |_| {
             let urls = [
                 "about:blank",
@@ -578,7 +584,7 @@ mod tests {
                 .collect();
             serde_json::json!({"currentIndex": 2, "entries": entries})
         });
-        let (_handler, session, _browser, tab_id) = loading_tab(mock).await;
+        let (_handler, session, _browser, tab_id) = tab_told(mock, events).await;
         // When open_tab navigates the tab to the URL
         let url = open_url(&session, &tab_id, "http://127.0.0.1:8/page", false).await;
         // Then the history is not reset

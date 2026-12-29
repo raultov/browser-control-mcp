@@ -679,10 +679,15 @@ pub(crate) fn html5_drag(path: &[(f64, f64)], pause_ms: u128) -> String {
 /// for `load` never ran on a page whose scripts are off ([`SCRIPTS_OFF`]).
 pub(crate) const LOADED: &str = of_document!("native(document, 'readyState') === 'complete'");
 
-/// The HTTP status of the document's own request, from its navigation
-/// timing entry (`responseStatus`), or `null`: a history move within the
-/// same document starts no navigation whose request names it (#253).
-pub const DOCUMENT_STATUS: &str = "(() => { try { const entry = performance.getEntriesByType('navigation')[0]; return (entry && entry.responseStatus) || null; } catch (e) { return null; } })()";
+/// `[URL, status]` of the document: the HTTP status of its own request,
+/// from its navigation timing entry (`responseStatus`), or `null`. A history
+/// move within the same document starts no navigation whose request names it
+/// (#253).
+pub(crate) const DOCUMENT_STATUS: &str = of_document!(
+    "(() => { try { const entry = performance.getEntriesByType('navigation')[0]; \
+     return [native(document, 'URL'), (entry && entry.responseStatus) || null]; } \
+     catch (e) { return null; } })()"
+);
 
 /// What `fill_form` does with the element `selector` names:
 /// `{status: 'missing'}`, `{status: 'box', checked, radio}` for a checkbox
