@@ -32,12 +32,11 @@ reply names, the page's or the other's, never one's with the other's. When the
 page goes on before its `load` the other one is waited for, and named, also
 when that one goes on too, its server answers late or it is the one before,
 which the back-forward cache may have kept; when it fails to load, so
-does the call (but for a `history` move on Chrome, which names the first). One
-that stops loading without its `load` (`window.stop()`, or a script that goes to
-a 204, to a link no application takes or to a URL the browser refuses) is
-answered as it stops, one that gives itself another URL as it loads (`pushState`,
-a fragment) once it has loaded, one whose server answers late once it did, and
-one that opens a dialog at once, naming it.
+does the call. One that stops loading without its `load` (`window.stop()`, or a
+script that goes to a 204, to a link no application takes or to a URL the
+browser refuses) is answered as it stops, one that gives itself another URL as it
+loads (`pushState`, a fragment) once it has loaded, one whose server answers late
+once it did, and one that opens a dialog at once, naming it.
 `hurry/...`: a call sent right after the reply about such a page, onto one that
 fails to load, fails too, and at once.
 `local/...`: with `--local`, a page that goes on before its `load` to one that is
@@ -121,6 +120,9 @@ WAYS = {
     "object-page": ([to("/object.html")], 200),
     "back-to-object-page": ([to("/object.html"), to("/second.html"), BACK], 200),
     "back-to-a-kept-page": ([to("/kept.html"), to("/status/404"), BACK], 200),
+    # Past the navigations whose requests the server keeps.
+    "back-to-a-page-kept-for-long": ([to("/kept.html"), to("/basic.html"), to("/second.html"), to("/status/404"),
+                                      BACK, BACK, BACK], 200),
     "fragment": ([to("/basic.html"), to("/basic.html#there")], 200),
     "fragment-of-an-error": ([to("/status/404"), to("/status/404#there")], 404),
     "url-asking-auth": ([to("/auth")], AUTH),
@@ -287,10 +289,8 @@ ONWARD = {"%s-%s-%d-to-%d" % (how, by, *sent): (how, by, sent) for how in GOES
           for by in ("navigate", "reload", "back") for sent in ((200, 404), (404, 200))
           if how not in {**DIALOGS, **FAILS} or sent[0] == 200}
 # Firefox tells nothing of a link of an application once it answered the move:
-# such a page is answered after 30 s. On Chrome a move to a page that goes on
-# answers with either, and a page that goes back to a kept one after 30 s.
-UNTOLD = {"firefox": ("application-back-200-to-404", "application-back-404-to-200"),
-          "chrome": ("refused-back-200-to-404", *("backwards-%s-404-to-200" % by for by in ("navigate", "reload", "back")))}
+# such a page is answered after 30 s.
+UNTOLD = ("application-back-200-to-404", "application-back-404-to-200")
 # The most the reply may take, in ms: a page that goes on or stops fires no
 # `load`, and waiting for it takes 30 s.
 ONWARD_LIMIT = 5000
@@ -341,15 +341,14 @@ def goes_on(server, site, cell):
     if how in DIALOGS:
         ok = reply.is_error and 'dialog ("hello")' in reply.text and reply.ms <= ONWARD_LIMIT
         return ok, "%d ms: %s" % (reply.ms, reply.short(160))
-    waits = server.browser == "firefox" or by != "back"
-    if how in FAILS and waits:
+    if how in FAILS:
         ok = reply.is_error and "(%s)" % refused in reply.text and reply.ms <= ONWARD_LIMIT
         return ok, "%d ms: %s" % (reply.ms, reply.short(160))
     if reply.is_error or reply.ms > ONWARD_LIMIT:
         return False, "%d ms: %s" % (reply.ms, reply.short(160))
     body = body_of(reply)
     named = body["url"].replace(site.url(""), "").rstrip("?")
-    waits = waits and how in BEFORE_LOAD
+    waits = how in BEFORE_LOAD
     moved = page + "#moved" if how == "fragment" else "/moved"
     if named not in ((other,) if waits else (page,) if how in STAYS else (moved,) if how in MOVES else (page, other)):
         return False, "it names %s" % named[:80]
@@ -365,8 +364,7 @@ def goes_on(server, site, cell):
 # Over https: Firefox asks a person before a page of 127.0.0.1 sends a form to
 # an http site that is not local, and the page waits for the answer.
 REMOTE = "https://remote.test"
-# Each cell: how the page goes on, and what loads it. On Chrome a move to such
-# a page answers with it, and the tab goes on.
+# Each cell: how the page goes on, and what loads it.
 LOCAL = {"%s-%s" % (how, by): (how, by) for how in ("inline", "timer", "form", "chain") for by in ("navigate", "reload", "back")}
 
 
@@ -705,7 +703,7 @@ def main():
 
     cells = {way: lambda cell=cell: checked(*run(server, site, cell[0]), cell[1], args.browser) for way, cell in WAYS.items()}
     cells.update({"onward/" + cell: lambda cell=cell: goes_on(server, site, cell)
-                  for cell in ONWARD if cell not in UNTOLD[args.browser]})
+                  for cell in ONWARD if args.browser == "chrome" or cell not in UNTOLD})
     cells.update({"hurry/" + by: lambda by=by: hurries(server, site, by) for by in HURRY})
     try:
         run_cells(cells)
@@ -713,8 +711,7 @@ def main():
         server.close()
     server = Server(command + ["--local", "--tool-groups", "network"], timeout=120)
     try:
-        run_cells({"local/" + cell: lambda cell=cell: stays_local(server, site, cell)
-                   for cell in LOCAL if args.browser == "firefox" or not cell.endswith("-back")})
+        run_cells({"local/" + cell: lambda cell=cell: stays_local(server, site, cell) for cell in LOCAL})
     finally:
         server.close()
     proxy = ThreadingHTTPServer(("127.0.0.1", 0), Proxy)

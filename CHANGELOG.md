@@ -47,8 +47,15 @@ from a copy of its code: entries describe the differences from that release.
 - `navigate`, `reload`, `open_tab` and `lighthouse_report` on Firefox wait for the
   page that a script goes on to as the first one loads (`location.replace` in it, a
   timer, a form it submits), as on Chrome: they answered with the first page while
-  the tab was leaving it. So do `history` moves on Firefox. With `--local` they now
-  check that page too: when it was not local the tab stayed on it, unsaid.
+  the tab was leaving it. So do `history` moves, on both browsers. With `--local`
+  Firefox now checks that page too: when it was not local the tab stayed on it,
+  unsaid.
+- `navigate` and `reload` on Chrome answer at once with the page that a script goes
+  back to (`history.back()`) as the first one loads, when the back-forward cache
+  kept it: they took 30 s.
+- `navigate` with `history` on Chrome gives the status of a page kept in the
+  back-forward cache however long ago it loaded: from the third move back on it gave
+  none, after 0.5 s.
 - `navigate` and `reload` on Firefox answer with the page when its script goes to a
   link of an application (`mailto:`) as it loads: they failed with
   `NS_ERROR_UNKNOWN_PROTOCOL` though the tab was on the page.

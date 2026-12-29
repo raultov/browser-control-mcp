@@ -55,7 +55,7 @@ impl ReloadTool {
         let browser = resp.result.unwrap_or_else(|| json!({}));
         let network = session.network_state(args.tab_id.clone())?;
         let outcome = documents.outcome(&target, ("", browser), loaded).await;
-        let outcome = super::navigate::with_status(outcome, &network).await?;
+        let outcome = super::navigate::with_status(&target, outcome, &network).await?;
         // The page's server may now redirect elsewhere.
         super::navigate::stay_local(&target, handler.flags.local, &outcome.url).await?;
         let state = session.init_script_state(args.tab_id.clone())?;

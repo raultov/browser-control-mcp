@@ -12,7 +12,7 @@ use crate::handler::cdp_domains::page::navigate::HistoryStep;
 use crate::handler::cdp_domains::page::wait_for::CheckError;
 use crate::handler::evaluation::{self, Evaluation, Reading};
 use crate::handler::interruption::{Blockable, Interruption};
-use crate::handler::navigation::{LOAD_TIMEOUT, NOT_LOADED_NOTE, NavigationOutcome, RESPONSE_WAIT};
+use crate::handler::navigation::{LOAD_TIMEOUT, NOT_LOADED_NOTE, NavigationOutcome, told_status};
 use crate::handler::page_wait;
 use bidi_browser_lite::bidi_lite::error::codes;
 use bidi_browser_lite::{BidiError, ReadinessState, Tab};
@@ -270,19 +270,11 @@ pub(crate) async fn traverse(
     unless_prompt(tab, method, Box::pin(moving)).await?
 }
 
-/// The HTTP status of the document the tab shows at `url`, as its
-/// navigation timing entry gives it: for a move that asked for none, within
-/// the same document (#253) or to a page Firefox kept. `None` for a URL
-/// that is not http(s), or a page that tells none in time or is at another
-/// URL by now, whose status is not the one of `url` (#425).
+/// The HTTP status of the document the tab shows at `url`, as the page tells
+/// it ([`told_status`]): for a move that asked for none, within the same
+/// document (#253) or to a page Firefox kept.
 pub(crate) async fn document_status(tab: &Tab, url: &str) -> Option<i64> {
-    if !(url.starts_with("http://") || url.starts_with("https://")) {
-        return None;
-    }
-    let told = evaluate(tab, crate::util::js::DOCUMENT_STATUS);
-    let told = tokio::time::timeout(RESPONSE_WAIT, told).await.ok()?.ok()?;
-    let status = told[1].as_i64().filter(|_| told[0] == url)?;
-    (status > 0).then_some(status)
+    told_status(url, evaluate(tab, crate::util::js::DOCUMENT_STATUS)).await
 }
 
 /// How long to wait before retrying a reload Firefox aborted with

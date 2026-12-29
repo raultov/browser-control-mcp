@@ -284,6 +284,26 @@ pub(crate) async fn document_response(
     }
 }
 
+/// The HTTP status of the document a tab shows at `url`, as the page tells
+/// it when `asked` ([`crate::util::js::DOCUMENT_STATUS`]): for one whose
+/// request the tab's log has not. `None` for a URL that is not http(s), or a
+/// page that tells none in time or is at another URL by now, whose status is
+/// not the one of `url` (#425).
+pub(crate) async fn told_status<E>(
+    url: &str,
+    asked: impl Future<Output = Result<Value, E>>,
+) -> Option<i64> {
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return None;
+    }
+    let told = tokio::time::timeout(RESPONSE_WAIT, asked)
+        .await
+        .ok()?
+        .ok()?;
+    let status = told[1].as_i64().filter(|_| told[0] == url)?;
+    (status > 0).then_some(status)
+}
+
 /// Waits for the event `is_load` picks on `events` until `deadline` (the
 /// navigation's start plus [`LOAD_TIMEOUT`]); `false` when it does not come.
 /// A navigation command can outlast the protocol's own command timeout

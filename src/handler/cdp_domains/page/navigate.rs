@@ -4,7 +4,7 @@ use crate::handler::NetworkState;
 use crate::handler::cdp_domains::cdp_target::CdpTarget;
 use crate::handler::interruption::Interruption;
 use crate::handler::navigation::{
-    DOWNLOAD, LOAD_TIMEOUT, NavigationOutcome, document_response, load_before,
+    DOWNLOAD, LOAD_TIMEOUT, NavigationOutcome, document_response, load_before, told_status,
 };
 use crate::handler::{BrowserSession, McpHandler, is_local_address};
 use rust_mcp_sdk::{
@@ -383,7 +383,7 @@ pub(crate) async fn load_and_wait(
         Err(cdp_browser_lite::CdpError::Timeout { .. }) => {
             let loaded = documents.finished(deadline).await;
             let outcome = documents.outcome(target, (url, json!({})), loaded);
-            return with_status(outcome.await, network).await;
+            return with_status(target, outcome.await, network).await;
         }
         Err(e) => {
             return Err(CallToolError::from_message(crate::handler::cdp_failure(
@@ -407,7 +407,7 @@ pub(crate) async fn load_and_wait(
         }
     };
     let outcome = documents.outcome(target, (url, browser), loaded).await;
-    with_status(outcome, network).await
+    with_status(target, outcome, network).await
 }
 
 /// How long a same-document navigation waits for Chrome's
@@ -429,10 +429,10 @@ async fn moved_within_document(events: &mut cdp_browser_lite::EventFilter, frame
 }
 
 /// Moves `target` one entry `step` in its history and waits (at most
-/// [`LOAD_TIMEOUT`]) for the entry's document to be committed, then for it
-/// to finish loading ([`crate::util::js::LOADED`]): a page restored from
-/// the back-forward cache fires no `load`, and an entry of the same
-/// document (`pushState`, a fragment) only `navigatedWithinDocument`.
+/// [`LOAD_TIMEOUT`]) for the entry's document to be committed, then for the
+/// one the tab ends on to load, as a URL's ([`Documents::finished`]). An
+/// entry of the same document (`pushState`, a fragment) commits none, but
+/// `navigatedWithinDocument`: it is asked whether it has loaded.
 async fn traverse_and_wait(
     target: &CdpTarget,
     network: &Mutex<NetworkState>,
@@ -454,9 +454,13 @@ async fn traverse_and_wait(
     let move_to = json!({"entryId": entry["id"]});
     let moved = once_active(target, "Page.navigateToHistoryEntry", move_to).await;
     moved.map_err(refused)?;
-    let loaded = documents.moved(deadline).await && document_loaded(target, deadline).await;
+    let loaded = documents.moved(deadline).await
+        && match documents.shows_another() {
+            true => documents.finished(deadline).await,
+            false => document_loaded(target, deadline).await,
+        };
     let outcome = documents.outcome(target, (&url, json!({})), loaded).await;
-    with_status(outcome, network).await
+    with_status(target, outcome, network).await
 }
 
 /// What Chrome answers a reload or a command on the tab's history while the
@@ -606,18 +610,38 @@ fn navigation_failed(reason: &str, url: &str) -> CallToolError {
 }
 
 /// `outcome` with its document's HTTP status, read from the tab's request
-/// log `network` (a document's request id is its loader id); a failure
+/// log `network` (a document's request id is its loader id), or told by the
+/// page of `target` when the log has no request of it: the back-forward
+/// cache keeps a page for longer than the log its navigation. A failure
 /// when the document asks for a login ([`asks_login`]), as `navigate`
 /// fails on Chrome's
 /// `ERR_INVALID_AUTH_CREDENTIALS`: Chrome reloads such a page, or moves
 /// back to it, without an error (#295); and when its request failed
 /// ([`failed_document`]), as `navigate` fails on Chrome's `errorText`.
 pub(crate) async fn with_status(
+    target: &CdpTarget,
     outcome: NavigationOutcome,
     network: &Mutex<NetworkState>,
 ) -> Result<NavigationOutcome, CallToolError> {
     let loader = outcome.document.as_deref();
-    let document = document_response(network, loader, &outcome.url).await;
+    let logged = match loader {
+        Some(loader) => network.lock().await.document(loader).is_some(),
+        None => false,
+    };
+    let told = match logged {
+        true => None,
+        false => {
+            let asked = crate::handler::snippet_value(target, crate::util::js::DOCUMENT_STATUS);
+            // Boxed: every load holds this rare question, and those of
+            // `lighthouse_report` outgrew a thread's stack with it.
+            Box::pin(told_status(&outcome.url, asked)).await
+        }
+    };
+    let document = match told {
+        Some(status) if login_header(status).is_none() => None,
+        // Whether it asks for a login is in its headers.
+        _ => document_response(network, loader, &outcome.url).await,
+    };
     if document.is_none()
         && let Some(error) = failed_document(network, loader).await
     {
@@ -627,7 +651,8 @@ pub(crate) async fn with_status(
         let reason = crate::handler::navigation::login_required(document.as_ref());
         return Err(navigation_failed(&reason, &outcome.url));
     }
-    Ok(outcome.with_status(document.and_then(|d| d.response_status)))
+    let status = document.and_then(|document| document.response_status);
+    Ok(outcome.with_status(status.or(told)))
 }
 
 /// The network error of the document request `loader` of the tab's log
@@ -649,15 +674,21 @@ async fn failed_document(network: &Mutex<NetworkState>, loader: Option<&str>) ->
 /// credentials were rejected loads, #387), with a challenge Chrome answers
 /// with a login. One with only others (`Bearer`) is a page (#303).
 fn asks_login(document: &crate::handler::NetworkRequest) -> bool {
-    use crate::handler::navigation::{PROXY_ASKS, Reading, login_challenge};
-    let header = match document.response_status {
-        Some(401) => "www-authenticate",
-        Some(PROXY_ASKS) => "proxy-authenticate",
-        _ => return false,
-    };
-    document
-        .response_header(header)
+    use crate::handler::navigation::{Reading, login_challenge};
+    let header = document.response_status.and_then(login_header);
+    header
+        .and_then(|header| document.response_header(header))
         .is_some_and(|header| login_challenge(header, Reading::FirstOfEachHeader).is_some())
+}
+
+/// The header with the challenges of an answer of `status`, when it may ask
+/// for a login.
+fn login_header(status: i64) -> Option<&'static str> {
+    match status {
+        401 => Some("www-authenticate"),
+        crate::handler::navigation::PROXY_ASKS => Some("proxy-authenticate"),
+        _ => None,
+    }
 }
 
 /// The URL of the current history entry (the committed document, after
@@ -810,6 +841,17 @@ pub(crate) mod tests {
         current: u64,
         urls: [&'static str; 2],
     ) {
+        entries_of(mock, current, urls);
+        let entry = urls[usize::from(current == 0)];
+        fire_events_after(mock, "Page.navigateToHistoryEntry", landed("L7", entry));
+    }
+
+    /// [`history_of`], a move to an entry telling nothing of its page.
+    fn entries_of(
+        mock: &'static cdp_browser_lite::test_support::mock_devtools::MockDevTools,
+        current: u64,
+        urls: [&'static str; 2],
+    ) {
         let index = Arc::new(std::sync::atomic::AtomicU64::new(current));
         let read = index.clone();
         mock.respond_with("Page.getNavigationHistory", move |_| {
@@ -827,8 +869,6 @@ pub(crate) mod tests {
             "Runtime.evaluate",
             |_| json!({"result": {"result": {"type": "boolean", "value": true}}}),
         );
-        let entry = urls[usize::from(current == 0)];
-        fire_events_after(mock, "Page.navigateToHistoryEntry", landed("L7", entry));
     }
 
     /// ISSUE-31: history 'back' moves to the previous entry, waits for the
@@ -1779,6 +1819,116 @@ pub(crate) mod tests {
             assert_eq!(body["status"], second, "{body}");
             assert_eq!(body["browser"]["loaderId"], "L2", "{body}");
             assert_eq!(body.get("notes").is_some(), second >= 400, "{body}");
+        }
+    }
+
+    /// A history move to a page that goes on to another by script before its
+    /// `load` is of the other, once it has loaded, as a URL's is: it answered
+    /// with the first, which said that it was complete as the tab left it.
+    #[tokio::test]
+    async fn a_move_to_a_page_that_goes_on_is_of_the_other() {
+        // Given an entry whose page goes on to one whose server answers later
+        let mock = spawn_recording_mock().await;
+        let urls = ["http://127.0.0.1:8/one", "http://127.0.0.1:8/two"];
+        entries_of(mock, 1, urls);
+        let mut first = document_of("L7", urls[0], 200);
+        first.pop();
+        fire_events_after(mock, "Page.navigateToHistoryEntry", first);
+        tokio::spawn(async move {
+            let within = std::time::Duration::from_secs(5);
+            let moved = mock.wait_for_command("Page.navigateToHistoryEntry", within);
+            let session = moved.await.unwrap().session_id;
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            for (event, params) in document_of("L2", "http://127.0.0.1:8/other", 404) {
+                mock.emit(event, params, session.as_deref());
+            }
+        });
+        let handler = mock_handler(mock.http_port);
+        // When the tab goes back
+        let back = json!({"history": "back"});
+        let reply = NavigateTool::handle(call("navigate", back), &handler)
+            .await
+            .unwrap();
+        // Then the reply is of the other alone
+        let body = body(&reply);
+        assert_eq!(body["url"], "http://127.0.0.1:8/other", "{body}");
+        assert_eq!(body["status"], 404, "{body}");
+        assert_eq!(body["notes"], json!(["the server answered HTTP 404"]));
+    }
+
+    /// A page whose script goes back, as it loads, to one the back-forward
+    /// cache kept stops, and the other is shown a moment later: the reply is
+    /// of that one. It named the page left, or took 30 s.
+    #[tokio::test]
+    async fn a_page_left_for_one_chrome_kept_is_not_the_one_named() {
+        // Given such a page, the other shown by the time Chrome is asked more
+        let mock = spawn_recording_mock().await;
+        mock.respond_with(
+            "Page.navigate",
+            |_| json!({"frameId": "F1", "loaderId": "L1"}),
+        );
+        let mut left = document_of("L1", "http://127.0.0.1:8/left", 200);
+        left.pop();
+        left.push(("Page.frameStoppedLoading", json!({"frameId": "F1"})));
+        fire_events_after(mock, "Page.navigate", left);
+        let kept = json!({"id": "F1", "loaderId": "L0", "url": "http://127.0.0.1:8/kept"});
+        mock.respond_with("Page.getFrameTree", move |_| {
+            let asked = mock.commands_named("Page.getFrameTree");
+            let session = asked.last().and_then(|asked| asked.session_id.clone());
+            let shown = json!({"frame": kept, "type": "BackForwardCacheRestore"});
+            mock.emit("Page.frameNavigated", shown, session.as_deref());
+            json!({"frameTree": {"frame": kept}})
+        });
+        let handler = mock_handler(mock.http_port);
+        // When navigate loads it
+        let args = json!({"url": "http://127.0.0.1:8/left"});
+        let reply = NavigateTool::handle(call("navigate", args), &handler)
+            .await
+            .unwrap();
+        // Then the reply names the other
+        let body = body(&reply);
+        assert_eq!(body["url"], "http://127.0.0.1:8/kept", "{body}");
+        assert_eq!(body["browser"]["loaderId"], "L0", "{body}");
+        assert!(body.get("notes").is_none(), "{body}");
+    }
+
+    /// A move back to a page the back-forward cache kept for longer than the
+    /// tab's log keeps a navigation has the status the page itself tells: it
+    /// had none, after 0.5 s, from the third move back on.
+    #[tokio::test]
+    async fn a_page_kept_longer_than_the_log_has_its_status() {
+        for (told, status) in [(json!(404), json!(404)), (json!(null), json!(null))] {
+            // Given an entry whose page Chrome kept, its request not logged
+            let mock = spawn_recording_mock().await;
+            let urls = ["http://127.0.0.1:8/kept", "http://127.0.0.1:8/two"];
+            entries_of(mock, 1, urls);
+            let frame = json!({"id": "F1", "loaderId": "L0", "url": urls[0]});
+            let shown = json!({"frame": frame, "type": "BackForwardCacheRestore"});
+            fire_events_after(
+                mock,
+                "Page.navigateToHistoryEntry",
+                vec![("Page.frameNavigated", shown)],
+            );
+            mock.respond_with("Runtime.evaluate", move |params| {
+                let asked = params["expression"].as_str().unwrap_or_default();
+                let page = json!([urls[0], told]);
+                let value = match asked == crate::util::js::DOCUMENT_STATUS {
+                    true => page,
+                    false => json!(true),
+                };
+                json!({"result": {"result": {"type": "object", "value": value}}})
+            });
+            let handler = mock_handler(mock.http_port);
+            // When the tab goes back to it
+            let back = json!({"history": "back"});
+            let reply = NavigateTool::handle(call("navigate", back), &handler)
+                .await
+                .unwrap();
+            // Then the reply has the page's word, with its note
+            let body = body(&reply);
+            assert_eq!(body["url"], urls[0], "{body}");
+            assert_eq!(body["status"], status, "{body}");
+            assert_eq!(body.get("notes").is_some(), !status.is_null(), "{body}");
         }
     }
 
