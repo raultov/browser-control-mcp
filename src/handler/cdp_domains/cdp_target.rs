@@ -1,7 +1,7 @@
 use crate::handler::DebuggerState;
 use crate::handler::cdp_domains::debugger::with_script_url;
 use crate::handler::debugging::{PauseLocation, Paused};
-use crate::handler::dialogs::{DialogState, OpenDialog, unless_blocked};
+use crate::handler::dialogs::{Asked, DialogState, OpenDialog, unless_blocked};
 use crate::handler::interruption::Interruption;
 use cdp_browser_lite::{BrowserClient, CdpClient, CdpResult, EventFilter, Tab, WsResponse};
 use rust_mcp_sdk::schema::CallToolError;
@@ -227,7 +227,7 @@ impl CdpTarget {
         if let Some(open) = self.open_dialog().await {
             return Ok(Err(blocked_error(&open)));
         }
-        self.raced(method, send, events).await
+        self.raced_guarding(method, send, events).await
     }
 
     /// Runs `work` (one command, or a `call` made of several such as a
@@ -257,7 +257,7 @@ impl CdpTarget {
         if let Some(open) = self.open_dialog().await {
             return Err(CallToolError::from_message(open.blocking()));
         }
-        let outcome = self.raced(call, work, events).await;
+        let outcome = self.raced_guarding(call, work, events).await;
         outcome.unwrap_or_else(|stopped| Err(CallToolError::from_message(stopped.during(call))))
     }
 
@@ -296,6 +296,33 @@ impl CdpTarget {
         Err(self.kept(stopped).await)
     }
 
+    /// [`Self::raced`] for a `call` refused while a dialog is open: also
+    /// unless the tab's state tells of one late. A dialog announced just
+    /// before the call listened is in none of its `events`, nor in the state
+    /// it read first when the task that keeps that is behind: the capture of
+    /// an element whose page opens one as it scrolls waited 10 s for the
+    /// command timeout (1 in 4 on a debug build).
+    async fn raced_guarding<T>(
+        &self,
+        call: &str,
+        work: impl Future<Output = T>,
+        events: EventStream,
+    ) -> Result<T, Interruption> {
+        let told_late = async {
+            if let Some(state) = &self.dialog
+                && let Some(open) = Asked::read(state).await.dialog
+            {
+                return open;
+            }
+            std::future::pending().await
+        };
+        tokio::select! {
+            biased;
+            outcome = self.raced(call, work, events) => outcome,
+            open = told_late => Err(Interruption::Dialog(open)),
+        }
+    }
+
     /// `stopped` once the tab has it: a pause with its script's URL, and a
     /// dialog in the tab's state, which refuses the next command. The task
     /// that keeps that state reads the same event, and a tool that goes on
@@ -309,7 +336,7 @@ impl CdpTarget {
             }
             Interruption::Dialog(opened) => {
                 if let Some(state) = &self.dialog {
-                    crate::handler::dialogs::Asked::read(state).await;
+                    Asked::read(state).await;
                 }
                 Interruption::Dialog(opened)
             }
@@ -957,6 +984,52 @@ mod tests {
         // Then its next one names the dialog, and was not sent
         assert!(next.contains("alert dialog is open on this tab"), "{next}");
         assert!(mock.commands_named("Page.captureScreenshot").is_empty());
+    }
+
+    /// A dialog that opened between two commands of a tool ends the second as
+    /// soon as the tab's state has it, naming it: no event says it again, and
+    /// the capture of an element whose page opens one as it scrolls waited
+    /// 10 s for the command timeout. So it ends a read of the frames.
+    #[tokio::test]
+    async fn a_dialog_the_state_tells_late_ends_the_command() {
+        use crate::handler::cdp_domains::tests::{mock_handler, on_own_runtime};
+        use cdp_browser_lite::test_support::mock_devtools::{MockDevTools, MockWsBehavior};
+        // Given a page that answers after 3 s, and the state of its tab, told
+        // of a dialog 50 ms after a command is sent
+        let mock = on_own_runtime(|| MockDevTools::start(MockWsBehavior::StayOpen));
+        mock.respond_with("Page.captureScreenshot", |_| {
+            std::thread::sleep(Duration::from_secs(3));
+            json!({})
+        });
+        let handler = mock_handler(mock.http_port);
+        let session = handler.session(None).await.unwrap();
+        let target = session.target(None).await.unwrap();
+        let state = session.dialog_state(None).unwrap();
+        let told = async || {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let opening = json!({"type": "alert", "message": "scrolled"});
+            let opened = Some(OpenDialog::from_chrome(&opening));
+            state.lock().await.announced(opened);
+        };
+        let started = std::time::Instant::now();
+        // When a tool waits for a capture, or for what the frames say
+        let capture = target.send_raw_command("Page.captureScreenshot", json!({}));
+        let (capture, ()) = tokio::join!(capture, told());
+        state.lock().await.announced(None);
+        let read = async {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            Ok(7)
+        };
+        let (read, ()) = tokio::join!(target.reading("snapshot", read), told());
+        // Then both end, naming the dialog
+        assert!(started.elapsed() < Duration::from_secs(2));
+        let opened = "The page opened a JavaScript alert dialog (\"scrolled\") while running";
+        for (ended, call) in [
+            (capture.unwrap_err().to_string(), "Page.captureScreenshot"),
+            (read.unwrap_err().to_string(), "snapshot"),
+        ] {
+            assert!(ended.contains(&format!("{opened} {call}")), "{ended}");
+        }
     }
 
     /// AUD-EV-05: a dialog still interrupts a command, quoting it.

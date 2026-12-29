@@ -41,6 +41,13 @@ command waits for the page: snapshot, find_in_snapshot and a selector in a
 frame of another origin waited 10 to 30 s, the last then saying that the
 frame was not known); Firefox answers the read while the dialog is open.
 
+A page that opens a dialog as capture_screenshot scrolls to an element, however
+it notices, must be where it was once the dialog is closed, and the capture
+answer at once: Chrome runs nothing of the page meanwhile, and it stayed at the
+element (#423), some captures waiting 10 s. On Firefox the capture succeeds with
+the dialog open, or before the page notices, also of what is to the left of
+where a right-to-left page opens, captured another way (#424).
+
 Usage (from the repository root):
     python3 -I tests/differential/dialog_matrix.py [--browser chrome|firefox]
         [--bin target/debug/browser-control-mcp] [--only cell]
@@ -175,6 +182,30 @@ READS = {
 # on: 1.20.2 waited 10 s for its next one in 1 of 4 on Chrome.
 READ_ROUNDS = {"read-screenshot": 8}
 
+# A page that opens a dialog as its element, inside a box that scrolls too, is
+# scrolled to: `scrolled` does once the element is in view.
+SCROLLING = """<!doctype html><html %s><head><link rel=icon href=data:,></head><body style="margin: 0">
+<div style="width: 3000px; height: 9000px">top</div>
+<div id=box style="width: 3000px; height: 300px; overflow: auto"><div style="height: 900px"></div>
+<p id=far style="height: 100px">far</p><div style="height: 900px"></div></div><div style="height: 3000px">end</div>
+<script>let armed = false, always = false; const far = document.getElementById('far'), box = document.getElementById('box');
+const scrolled = () => { if (!armed || far.getBoundingClientRect().top > innerHeight) return; armed = always; alert('scrolled') };
+const place = () => [scrollX, scrollY, box.scrollTop].join(); %s</script></body></html>"""
+SCROLLS = {
+    "scroll-listener": "addEventListener('scroll', scrolled)",
+    "scroll-each": "always = true; addEventListener('scroll', () => { if (armed) alert('scrolled') })",
+    "scroll-box": "box.addEventListener('scroll', scrolled)",
+    "scroll-timer": "setInterval(scrolled, 1)",
+    "scroll-frame": "(function each() { scrolled(); requestAnimationFrame(each) })()",
+    "scroll-observer": "onload = () => new IntersectionObserver(scrolled).observe(far)",
+    # Chrome's capture resizes the page.
+    "scroll-resize": "addEventListener('resize', scrolled)",
+    # The dialog opens before the capture's first script has run.
+    "scroll-busy": "function late() { armed = false; setTimeout(() => { for (const t = Date.now(); Date.now() - t < 400;); alert('scrolled') }, 30); return 1 }",
+}
+# Where the page is before: to the side of where it opens, and in its box.
+PLACES = ((0, 0, 0), (40, 500, 30))
+
 LIMIT_MS = 2000
 
 # The cells whose dialog cannot open during the action: (browser, cell,
@@ -194,6 +225,9 @@ def serve():
         def do_GET(self):
             framing = self.path == "/framing.html"
             body = FRAMING % self.server.server_port if framing else PAGE
+            way, _, direction = self.path.strip("/").partition(":")
+            if way in SCROLLS:
+                body = (SCROLLING % (direction and "dir=" + direction, SCROLLS[way])).encode()
             self.send_response(200)
             self.send_header("Content-Type", "text/html")
             self.send_header("Content-Length", str(len(body)))
@@ -297,6 +331,50 @@ def run_read(server, base, browser, cell):
         server.call("close_tab", {"tab_id": tab})
 
 
+def capture_from(server, base, cell, place):
+    """Captures the element of the page `cell`, scrolled to `place`, and closes
+    the dialogs it opened: the reply, where the page was and is, and how many."""
+    tab = tab_of(server.call("open_tab", {"url": base + "/" + cell}))
+    try:
+        evaluate(server, tab, "(scrollTo(%d, %d), box.scrollTop = %d, 1)" % place)
+        time.sleep(0.2)
+        before = evaluate(server, tab, "armed = true, place()")
+        busy = cell.startswith("scroll-busy")
+        if busy:
+            evaluate(server, tab, "late()")
+            time.sleep(0.1)
+        reply = server.call("capture_screenshot", {"tab_id": tab, "selector": "#far"}, timeout=60)
+        time.sleep(0.5 if busy else 0.1)
+        closed = 0
+        while closed < 5 and not server.call("handle_dialog", {"tab_id": tab, "accept": True}).is_error:
+            closed += 1
+            time.sleep(0.1)
+        return reply, before, evaluate(server, tab, "place()"), closed
+    finally:
+        server.call("close_tab", {"tab_id": tab})
+
+
+def run_scroll(server, base, browser, cell):
+    """Whether the page `cell` is back where it was once the dialog it opened
+    during an element's capture is closed, the capture answering at once: with
+    the image, or an error naming the dialog."""
+    for x, y, inside in PLACES:
+        place = (-x if cell.endswith("rtl") else x, y, inside)
+        # The capture may be over before the page notices: seldom on Chrome,
+        # where the cell needs the dialog.
+        for _ in range(5):
+            reply, before, after, closed = capture_from(server, base, cell, place)
+            named = not reply.is_error or '"scrolled"' in reply.text
+            if after != before or reply.ms > LIMIT_MS or not named:
+                return False, "at %s, then at %s; %d ms, error %s: %s; %d dialogs closed" % (
+                    before, after, reply.ms, reply.is_error, reply.short(120), closed)
+            if closed or browser == "firefox":
+                break
+        else:
+            return False, "the page opened no dialog, from %s" % before
+    return True, ""
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--browser", default="chrome", choices=["chrome", "firefox"])
@@ -350,6 +428,16 @@ def main():
                     ok, detail = run_read(server, base, args.browser, cell)
                 except Exception as error:  # a cell that cannot run is a failure
                     ok, detail = False, str(error)[:220]
+            failures += not ok
+            print("%s %-30s %s" % ("PASS" if ok else "FAIL", cell, "" if ok else detail), flush=True)
+        for cell in [way + direction for way in SCROLLS for direction in ("", ":rtl")]:
+            if args.only and args.only not in (cell, "scroll"):
+                continue
+            count += 1
+            try:
+                ok, detail = run_scroll(server, base, args.browser, cell)
+            except Exception as error:  # a cell that cannot run is a failure
+                ok, detail = False, str(error)[:220]
             failures += not ok
             print("%s %-30s %s" % ("PASS" if ok else "FAIL", cell, "" if ok else detail), flush=True)
     finally:

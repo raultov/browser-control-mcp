@@ -344,10 +344,16 @@ async fn element_clip_params(
 }
 
 /// Puts back the scroll an element capture changed (`util::js::RESTORE_SCROLL`,
-/// best effort), on every way out of the capture (ISSUE-89).
+/// best effort), on every way out of the capture (ISSUE-89). While a dialog
+/// blocks the page, it is queued: Chrome runs it once the dialog closes
+/// (#423: the page stayed at the element), after a measure the dialog held
+/// back. Run twice, it puts nothing more back.
 async fn restore_scroll(target: &crate::handler::cdp_domains::cdp_target::CdpTarget) {
     let restore = json!({"expression": crate::util::js::RESTORE_SCROLL});
-    let _ = target.send_raw_command("Runtime.evaluate", restore).await;
+    let restored = target.send_raw_command("Runtime.evaluate", restore.clone());
+    if restored.await.is_err() {
+        target.queue_raw_command("Runtime.evaluate", restore);
+    }
 }
 
 /// The note of an element captured only in part: the rest is outside the
@@ -754,6 +760,41 @@ mod tests {
                 .into_iter()
                 .any(|c| c.params["expression"].as_str() == Some(crate::util::js::RESTORE_SCROLL));
             assert!(restored);
+        }
+    }
+
+    /// #423 (Chrome): while a dialog the page opened as it scrolled blocks
+    /// it, putting the scroll back is left for Chrome to run once the dialog
+    /// closes; it was refused, and the page stayed at the element. Without a
+    /// dialog it is put back once.
+    #[tokio::test]
+    async fn the_scroll_is_put_back_once_a_dialog_closes() {
+        use crate::handler::cdp_domains::tests::{mock_handler, spawn_recording_mock};
+        use crate::handler::dialogs::{DialogState, OpenDialog};
+        for blocked in [true, false] {
+            // Given a tab whose page a dialog blocks, or not
+            let mock = spawn_recording_mock().await;
+            let handler = mock_handler(mock.http_port);
+            let session = handler.session(None).await.unwrap();
+            let mut dialog = DialogState::default();
+            if blocked {
+                let alert = json!({"type": "alert", "message": "scrolled"});
+                dialog.announced(Some(OpenDialog::from_chrome(&alert)));
+            }
+            let dialog = std::sync::Arc::new(tokio::sync::Mutex::new(dialog));
+            let target = session.target(None).await.unwrap().guarding(dialog);
+            mock.clear_commands();
+            // When the scroll is put back
+            restore_scroll(&target).await;
+            // Then Chrome has it to run, once (and answers its own commands)
+            let after = target.send_raw_command("Page.getNavigationHistory", json!({}));
+            after.await.unwrap();
+            let sent = mock.commands_named("Runtime.evaluate");
+            assert_eq!(sent.len(), 1);
+            assert_eq!(
+                sent[0].params["expression"],
+                crate::util::js::RESTORE_SCROLL
+            );
         }
     }
 

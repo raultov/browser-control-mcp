@@ -23,6 +23,10 @@ from a copy of its code: entries describe the differences from that release.
   captured from another place on Chrome, and on Firefox `full_page` lacked what
   overflows (#424). On Firefox that part needs the debugger port: without it the
   capture fails saying so.
+- `capture_screenshot` with a `selector` on Chrome puts the scroll back once the
+  dialog that the page opens as it is scrolled closes: the page stayed at the
+  element (#423). The capture no longer waits 10 s when that dialog opens between
+  two of its commands (9 of 50 on a busy machine).
 - `navigate` and `reload` give the URL and the HTTP status of one page when a page
   goes on to another by script: with `location.replace('/missing')` in it the
   reply had the URL of one and the status of the other, so a 404 read as 200 or a

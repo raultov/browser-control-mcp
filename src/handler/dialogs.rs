@@ -150,9 +150,10 @@ impl DialogState {
     }
 }
 
-/// How long `handle_dialog`, and a command a dialog stopped, wait for the
-/// tab's state to have the dialog: the browser sent its event before anything
-/// the agent saw of it, but the task that keeps the state may not have read it.
+/// How long `handle_dialog`, a command a dialog stopped, and one that waits
+/// for its answer look for the dialog in the tab's state: the browser sent its
+/// event before anything the agent saw of it, but the task that keeps the
+/// state may not have read it.
 const OPENING_WAIT: std::time::Duration = std::time::Duration::from_millis(200);
 
 /// The dialog `handle_dialog` answers, as the tab's state held it before

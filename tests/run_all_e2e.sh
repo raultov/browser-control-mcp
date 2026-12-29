@@ -101,7 +101,8 @@ status=$?
 # leave the active and the shown tab as they were (background_matrix.py),
 # each input action whose handler opens a dialog, in front and in the
 # background, must answer within 2 s naming it, succeed when its effect
-# happened and fail saying what was not done (dialog_matrix.py),
+# happened and fail saying what was not done, and a page that opens one as
+# an element's capture scrolls it be put back (dialog_matrix.py),
 # each action that waits for the page must do its work within 4 s on one
 # whose scripts are off, or that has a clock of its own (waits_matrix.py),
 # a tab a page shows during an action, a new one or one already open, must be

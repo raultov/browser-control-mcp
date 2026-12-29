@@ -139,6 +139,13 @@ implementation uses its own protocol.
   closes the logins nobody sees (`fetch::unseen_logins`) stands aside
   enabled for no request instead: Chrome asks a session it disabled no more
   for the documents open then (#409).
+- **A call puts back what it changed, dialog or not.** A dialog can open
+  between any two commands of a call, and Chrome runs nothing of the page
+  until it closes: what a tool changes for a moment (a page shown for an
+  input, #305, the scroll of a capture, #423) is then put back by a command
+  it queues (`CdpTarget::queue_raw_command`), or the page keeps it. A tool
+  that changes the page for a moment adds its cell to
+  `tests/differential/dialog_matrix.py` in the same commit.
 - **A clear removes what it returned.** Whatever the filters, the next
   `get_network_logs` lists what the one before a `clear` listed, less
   what the `clear` returned (#337: a socket's close returned with

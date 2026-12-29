@@ -153,6 +153,8 @@ server only when a sentence of the README is broken too (see the README's
 - `full_page` at most 16 384 CSS pixels per side (a text note says when cut), so the image has up to that times the device pixel ratio (a page 9 050 px tall at an emulated ratio of 2 gives one image 18 100 px tall, measured on both browsers)
 - `selector` captures one element (CSS, `host >>> inner` or a snapshot ref), scrolled into view for the capture and the page's scroll put back after it, whole even when taller than the viewport, cut to the page when partly outside it (with a note)
 - a hidden or zero-size element is refused before anything scrolls, and one still outside the page once scrolled to is refused with the scroll put back
+- a dialog the page opens as its element is scrolled to (from a `scroll` listener, a timer, an animation frame, an `IntersectionObserver`, or the `resize` that Chrome's capture causes) fails the capture on Chrome, naming it, and the scroll is put back once the dialog closes: Chrome runs nothing of the page until then, and the page stayed at the element (#423). Firefox gives the image with the dialog open. `dialog_matrix.py` `scroll-`: 16 cells for both, each from two places, Chrome 158 and Firefox 162
+- on Chrome 158 a capture of an element or of `full_page` takes the scroll bars off the tab until it loads another page, so a page that was at its very end is put back 15 px before it
 - a page that opens at its right or its bottom edge (`dir=rtl`, `writing-mode: vertical-rl`) overflows at negative document coordinates, and gives the images of the same page laid out from left to right, an element's and `full_page`'s (#424; `capture_matrix.py`). Chrome counts a clip from the page's left edge, not from where it opens, and one `Page.getLayoutMetrics` reply tells how far that is (its layout viewport is counted from the edge, its visual one from where the page opens). Firefox's BiDi cuts a document's capture at `(0, 0)`: a box that starts before it is captured in Firefox's parent process, by the code BiDi's own capture runs, through the debugger port (measured on Firefox 162: 128 ms for a page of 3000 × 1500, 125 ms by BiDi). Without that port it is refused, saying so; the viewport is captured wherever the page is scrolled
 - on Chrome a minimized window is restored for the capture and minimized again, and a tab in the background of its window (hidden) is refused, naming `switch_tab`
 
@@ -702,6 +704,9 @@ leave a background page hidden once the dialog is closed; and a drag and
 a long text during which a timer of the page opens a dialog must fail
 naming it (Firefox: the drag notes it; on a hidden Firefox page the
 drag's timer fires after the drag answered, and that cell is skipped);
+an element's capture whose page opens a dialog as it is scrolled, in any of 8
+ways, must answer within 2 s and leave the page where it was once the dialog
+is closed (16 cells, #423; 1.20.3 failed 14 on Chrome);
 and each dialog of a chain (an alert, a confirm and a prompt, or three
 alerts of one text, one opened as the last closes) must be named by the
 `handle_dialog` that closes it, with a call between them and without (6
@@ -927,7 +932,10 @@ open. A tool that goes on after a command the dialog stopped has its next one
 refused at once too: `capture_screenshot`, whose first command only tells
 whether the page is shown, sent the capture before the server had noted the
 dialog, and waited 10 s for it in 15 of 60 captures (1.20.2 on Chrome 158; none
-of 260 now).
+of 260 now). A command sent just after the dialog opened, of which no event tells
+it, ends as soon as the server has noted the dialog: the capture of an element
+whose page opens one as it scrolls waited 10 s in 9 of 50 tries on a loaded
+machine (1.20.3 on Chrome 158; none of 100 now).
 
 Accepting a `beforeunload` completes a move whose call already ended, with
 the dialog as its error. With `--local` the accept checks where the tab
