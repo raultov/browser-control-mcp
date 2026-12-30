@@ -195,8 +195,10 @@ async fn load(tab: &Tab, url: &str) -> Result<NavigationOutcome, BackendError> {
 /// The outcome of a navigation on the page the tab ends on, once it has
 /// loaded ([`Documents::finished`]). Firefox answers a load (`answer`) after
 /// it, but for a page that gives itself another URL first, stops loading or
-/// goes on to another; and a history move (no `answer`) as its entry commits,
-/// also of a page the back-forward cache restores, which fires no `load`.
+/// goes on to another, and for one the page left gives itself another URL
+/// before ([`Documents::note_early`]); and a history move (no `answer`) as its
+/// entry commits, also of a page the back-forward cache restores, which fires
+/// no `load`.
 /// One that did not load by `deadline` is answered with a note.
 async fn settled(
     tab: &Tab,
@@ -206,6 +208,9 @@ async fn settled(
 ) -> Result<NavigationOutcome, BackendError> {
     let answered = answer.is_some();
     let mut now = documents.at(tab).await;
+    if let Some(answer) = &answer {
+        documents.note_early(answer);
+    }
     if !answered || documents.still_loads() {
         let page_says = async || {
             let ask = evaluate_params(tab, crate::util::js::LOADED, "none");

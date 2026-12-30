@@ -35,6 +35,11 @@ pub(crate) struct Documents {
     shown: Option<Document>,
     /// Since when the tab is on its way to another page, not shown yet.
     leaves: Option<Instant>,
+    /// Whether the navigation told last goes to another document, not shown
+    /// yet: nothing the page left does meanwhile moves the tab.
+    elsewhere: bool,
+    /// The URL the page the tab was at gave itself since, if it did.
+    renamed: Option<String>,
 }
 
 /// A document of a tab's top frame.
@@ -88,6 +93,8 @@ impl Documents {
             awaited: None,
             shown: None,
             leaves: None,
+            elsewhere: false,
+            renamed: None,
         }
     }
 
@@ -101,7 +108,9 @@ impl Documents {
     }
 
     /// Notes what `event` tells; whether it moved the tab, to another
-    /// document or within the one it shows.
+    /// document or within the one it shows. A page may give itself another
+    /// URL as it is left (a timer, or its `beforeunload` handler, that calls
+    /// `replaceState`): that moves nothing.
     fn note(&mut self, event: &WsResponse) -> bool {
         let (Some(method), Some(params)) = (event.method.as_deref(), event.params.as_ref()) else {
             return false;
@@ -110,8 +119,12 @@ impl Documents {
         if method == "Page.frameNavigated" {
             return self.committed(params);
         }
-        let within = method == "Page.navigatedWithinDocument";
+        let named = method == "Page.navigatedWithinDocument";
+        let within = named && !self.elsewhere;
         let Some(shown) = self.shown.as_mut() else {
+            if named && params["frameId"].as_str() == self.top.as_deref() {
+                self.renamed = params["url"].as_str().map(str::to_string);
+            }
             return within;
         };
         let own = params["frameId"] == shown.frame.as_str();
@@ -131,17 +144,21 @@ impl Documents {
     }
 
     /// Notes whether the tab is on its way to another page, as `method` tells
-    /// of its top frame: until it shows it, moves within its own or stops.
+    /// of its top frame: until it shows it or stops, or goes to a place within
+    /// its document instead.
     fn note_leaving(&mut self, method: &str, params: &Value) {
         let frame = params.get("frameId").or(params.pointer("/frame/id"));
         if self.top.is_none() || frame.and_then(Value::as_str) != self.top.as_deref() {
             return;
         }
         match method {
-            "Page.frameStartedNavigating" => self.leaves = Some(Instant::now()),
-            "Page.frameNavigated" | "Page.navigatedWithinDocument" | "Page.frameStoppedLoading" => {
-                self.leaves = None;
+            "Page.frameStartedNavigating" => {
+                let how = params["navigationType"].as_str().unwrap_or_default();
+                self.elsewhere = !matches!(how, "sameDocument" | "historySameDocument");
+                self.leaves = self.elsewhere.then(Instant::now);
             }
+            "Page.frameNavigated" => (self.leaves, self.elsewhere) = (None, false),
+            "Page.frameStoppedLoading" => self.leaves = None,
             _ => {}
         }
     }
@@ -187,6 +204,11 @@ impl Documents {
     /// How the document shown is done loading, if it is.
     fn over(&self) -> Option<Over> {
         self.shown.as_ref()?.over
+    }
+
+    /// The URL the page the tab was at gave itself since, if it did.
+    pub(crate) fn renamed(&mut self) -> Option<String> {
+        self.renamed.take()
     }
 
     /// Whether the tab shows a document since: not the one it was, which may
@@ -312,6 +334,8 @@ mod tests {
             awaited: awaited.map(str::to_string),
             shown: None,
             leaves: None,
+            elsewhere: false,
+            renamed: None,
         }
     }
 
@@ -345,25 +369,34 @@ mod tests {
         Some((loader.to_string(), url.to_string()))
     }
 
+    /// The start of a navigation of `frame`, of a `kind` Chrome names.
+    fn starts(frame: &str, kind: &str) -> WsResponse {
+        let to = json!({"frameId": frame, "url": "http://a/next", "loaderId": "L9", "navigationType": kind});
+        make_event("Page.frameStartedNavigating", to)
+    }
+
+    /// A move of the page within its document.
+    fn within() -> WsResponse {
+        let moved = json!({"frameId": "F1", "url": "http://a/1#x"});
+        make_event("Page.navigatedWithinDocument", moved)
+    }
+
     /// #431: Chrome answers nothing asked of a page whose tab waits for a
     /// server: the page is not waited for once the tab has been on its way to
-    /// another for a second. One that shows it, or stays, is, as is one that
-    /// only a frame of the page leaves.
+    /// another for a second, also when it gives itself another URL meanwhile.
+    /// One that shows it, or stays, is, as is one that only a frame of the
+    /// page leaves, and one that moves within itself.
     #[tokio::test(start_paused = true)]
     async fn a_page_left_for_a_silent_server_is_not_waited_for() {
-        let goes = |frame: &str| {
-            let to = json!({"frameId": frame, "url": "http://a/silent", "loaderId": "L9"});
-            make_event("Page.frameStartedNavigating", to)
-        };
-        let within = json!({"frameId": "F1", "url": "http://a/#x"});
-        let within = make_event("Page.navigatedWithinDocument", within);
+        let goes = |frame: &str| starts(frame, "differentDocument");
         for (told, answer) in [
             (vec![goes("F1")], None),
             (vec![goes("F1"), stopped("F2"), framed_commit("L2")], None),
+            (vec![goes("F1"), within(), within()], None),
             (vec![goes("F2")], Some(7)),
             (vec![goes("F1"), commit("L9", "http://a/late")], Some(7)),
             (vec![goes("F1"), stopped("F1")], Some(7)),
-            (vec![goes("F1"), within], Some(7)),
+            (vec![starts("F1", "sameDocument")], Some(7)),
             (vec![], Some(7)),
         ] {
             // Given a tab that tells so, whose page answers 5 s later
@@ -515,16 +548,23 @@ mod tests {
     }
 
     /// A history move ends at the commit of its entry's document, or as the
-    /// page moves within the one it shows; not at a frame's commit.
+    /// page moves within the one it shows; not at a frame's commit, nor, on
+    /// its way to another document, as the page left gives itself another URL
+    /// (a timer that calls `replaceState`): the call answered there, as if the
+    /// tab had moved.
     #[tokio::test]
     async fn a_move_is_a_commit_or_one_within_the_document() {
         let soon = || Instant::now() + Duration::from_millis(50);
-        let within = json!({"frameId": "F1", "url": "http://a/1#x"});
-        let within = make_event("Page.navigatedWithinDocument", within);
+        let goes = |how: &str| starts("F1", &format!("history{how}Document"));
+        let there = || commit("L2", "http://a/2");
         for (told, moves) in [
             (vec![load(), framed_commit("L9")], false),
-            (vec![commit("L2", "http://a/2")], true),
-            (vec![within], true),
+            (vec![there()], true),
+            (vec![within()], true),
+            (vec![goes("Same"), within()], true),
+            (vec![goes("Different"), within(), within()], false),
+            (vec![goes("Different"), stopped("F1"), within()], false),
+            (vec![goes("Different"), within(), there()], true),
         ] {
             assert_eq!(documents(told, None).moved(soon()).await, moves);
         }

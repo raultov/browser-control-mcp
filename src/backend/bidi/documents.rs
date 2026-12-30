@@ -51,9 +51,12 @@ pub(super) struct Documents {
     shown: Option<Document>,
     /// How many documents were shown.
     commits: usize,
-    /// Whether the page told that it moved within itself (`pushState`, a
-    /// fragment, a history move over one).
-    within: bool,
+    /// The navigation of the first move of the page within itself told, if
+    /// one was: none is named (empty) but for a fragment's.
+    within: Option<String>,
+    /// Whether Firefox answered the command before its page
+    /// ([`Self::note_early`]).
+    early: bool,
     /// Whether the page shown started a navigation that asked for nothing
     /// yet: one to `about:blank` or a `blob:` never does.
     leaves: bool,
@@ -128,7 +131,8 @@ impl Documents {
             asked: VecDeque::new(),
             shown: None,
             commits: 0,
-            within: false,
+            within: None,
+            early: false,
             leaves: false,
             told: Instant::now(),
             started: None,
@@ -168,6 +172,21 @@ impl Documents {
         self.at(tab).await;
         let followed = if left { self.stays() } else { self.showed };
         followed.then(|| Some(json!({}))).ok_or(failure)
+    }
+
+    /// Notes whether Firefox gave `answer` before the page of the command:
+    /// it does as the page the tab leaves gives itself another URL (a timer,
+    /// or its `beforeunload` or `pagehide` handler, that calls
+    /// `replaceState`), up to some ms before it says that the tab goes. The
+    /// page is to come then. A move within the page that is the command's own
+    /// is told by the navigation answered.
+    pub(super) fn note_early(&mut self, answer: &Value) {
+        let own = answer["navigation"].as_str();
+        let within = self.within.as_deref();
+        self.early = self.shown.is_none() && within.is_some() && within != own;
+        if self.early && self.asked.is_empty() {
+            (self.leaves, self.told) = (true, Instant::now());
+        }
     }
 
     /// Whether the tab stays on a page of the call, whose navigation failed
@@ -282,7 +301,7 @@ impl Documents {
                 self.started = text("navigation");
                 // Without a page shown it is the call's own: one Firefox
                 // kept commits nothing.
-                self.leaves = self.shown.is_some();
+                self.leaves = self.shown.is_some() || self.early;
                 self.told = Instant::now();
             }
             "browsingContext.navigationCommitted" => {
@@ -305,7 +324,8 @@ impl Documents {
                 }
             }
             "browsingContext.historyUpdated" | "browsingContext.fragmentNavigated" => {
-                self.within = true;
+                let navigation = || text("navigation").unwrap_or_default();
+                self.within.get_or_insert_with(navigation);
                 if let (Some(shown), Some(url)) = (self.shown.as_mut(), text("url")) {
                     shown.url = url;
                 }
@@ -382,9 +402,10 @@ impl Documents {
 
     /// Whether the tab shows a page of the call whose `load` it did not tell:
     /// Firefox answered as the page went on to another, gave itself another
-    /// URL (`pushState`, a fragment) or stopped loading.
+    /// URL (`pushState`, a fragment) or stopped loading. Or it answered before
+    /// that page.
     pub(super) fn still_loads(&self) -> bool {
-        self.shown.is_some() && !self.loaded()
+        self.early || self.shown.is_some() && !self.loaded()
     }
 
     /// Notes the failure `params` tell when it is a document's: Firefox shows
@@ -453,17 +474,18 @@ impl Documents {
     /// asked for, or within its own.
     pub(super) async fn moves(&mut self, tab: &Tab) -> bool {
         self.at(tab).await;
-        self.shown.is_some() || !self.asked.is_empty() || self.within
+        self.shown.is_some() || !self.asked.is_empty() || self.within.is_some()
     }
 
     /// The failure of the page the tab ended on, if it is one: Firefox tells
     /// it (`network.fetchError`), then commits its page for it, which never
     /// fires `load`. It tells nothing of some (a port it blocks): its page
     /// names them. A failure told of another page the tab went on to is none
-    /// while a page is shown. With no page shown, it is of a history move
-    /// (`answered`: Firefox said that the navigation succeeded) whose
-    /// document was asked for since: one asked for before is of a page that
-    /// was going on to another, which the move cut short.
+    /// while a page is shown. With no page shown, it is of a history move, or
+    /// of a command answered before its page (`answered`: Firefox said that
+    /// the navigation succeeded), whose document was asked for since: one
+    /// asked for before is of a page that was going on to another, which the
+    /// move cut short.
     pub(super) fn failure(&mut self, answered: bool) -> Option<BackendError> {
         let told = self.failed.take();
         let failure = match &self.shown {
@@ -471,7 +493,7 @@ impl Documents {
                 .filter(|told| told.reason != ABORTED)
                 .or_else(|| named_by(&shown.url)),
             Some(_) => None,
-            None => told.filter(|told| told.ours && !answered),
+            None => told.filter(|told| told.ours && (!answered || self.early)),
         }?;
         Some(BackendError::Navigation {
             reason: failure.reason,

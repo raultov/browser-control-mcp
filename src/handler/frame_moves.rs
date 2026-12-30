@@ -33,6 +33,8 @@ pub(crate) struct FrameTold {
 pub(crate) enum Does {
     /// It starts to go to the page at this URL.
     Goes(String),
+    /// It starts to go to this URL within the page it shows.
+    Moves(String),
     /// It goes to another by itself: one the move did not take is none of its.
     Leaves,
     /// It shows it, loaded or not.
@@ -95,9 +97,10 @@ impl<E: FrameEvents> FrameMoves<E> {
 
     /// Notes what `told` says, a frame that starts to go one of the move's.
     fn starts(&mut self, told: FrameTold) {
+        let shown = matches!(told.does, Does::Moves(_));
         match told.does {
-            Does::Goes(url) if !self.went(&told.frame) => {
-                let (shown, leaves, over) = (false, false, false);
+            Does::Goes(url) | Does::Moves(url) if !self.went(&told.frame) => {
+                let (leaves, over) = (false, false);
                 let going = Move {
                     url,
                     shown,
@@ -118,6 +121,7 @@ impl<E: FrameEvents> FrameMoves<E> {
         };
         match told.does {
             Does::Goes(_) | Does::Leaves => going.leaves = true,
+            Does::Moves(_) => {}
             Does::Shows => (going.shown, going.leaves) = (true, false),
             Does::Stops => going.over = true,
         }
@@ -271,6 +275,25 @@ mod tests {
         let note = frames.settled(deadline, never).await.unwrap();
         assert_eq!(note.as_deref(), Some(FRAME_NOT_LOADED_NOTE));
         assert_eq!(start.elapsed(), Duration::from_secs(30));
+    }
+
+    /// #427: a frame moved within the page it shows is over as it stops: it
+    /// shows no other.
+    #[tokio::test(start_paused = true)]
+    async fn a_frame_moved_within_its_page_shows_it() {
+        // Given a move that takes a frame to a fragment of its page
+        let (tell, mut frames) = told();
+        let fragment = Does::Moves("http://a/F1#there".into());
+        tell.send(told_of("F1", fragment)).unwrap();
+        frames.during(async {}).await;
+        assert!(frames.went("F1"));
+        // When it stops, Then the move is over, and did not fail
+        let start = Instant::now();
+        let deadline = start + Duration::from_secs(30);
+        let later = tells(&tell, "F1", vec![(5, Does::Stops)]);
+        let (settled, ()) = tokio::join!(frames.settled(deadline, never), later);
+        assert_eq!(settled.unwrap(), None);
+        assert_eq!(start.elapsed(), Duration::from_millis(5));
     }
 
     /// #427: a move whose frame gets no page (a 204, a download) moved

@@ -111,6 +111,11 @@ class Handler(SimpleHTTPRequestHandler):
             time.sleep(int(query.get("ms", "0")) / 1000)
             headers = [("Connection", "close")] if "close" in query else []
             return self.send_body(int(query.get("status", "200")), "<!doctype html>" + query.get("html", ""), headers=headers)
+        if path == "/after":
+            # What `to`, another path of the site, gives, after `ms`.
+            time.sleep(int(query.get("ms", "0")) / 1000)
+            self.path = query["to"]
+            return self.do_GET()
         if path == "/hangup":
             # No answer: the connection closes.
             self.close_connection = True

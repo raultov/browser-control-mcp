@@ -2218,6 +2218,67 @@ mod tests {
         }
     }
 
+    /// Firefox: a page may give itself another URL as it is left (a timer, or
+    /// its `beforeunload` or `pagehide` handler, that calls `replaceState`).
+    /// Firefox answers the command there, before or after it asks for the page
+    /// of the call, and the reply named the page left: the one of the call is
+    /// waited for, and fails when it gives none (a 204).
+    #[tokio::test]
+    async fn a_page_that_renames_itself_as_it_is_left_is_not_the_one_named() {
+        let page = shown_then(&[ts::load_of(LOADED_PAGE)]);
+        let mut unanswered = page[0].1.clone();
+        unanswered["errorText"] = json!("NS_BINDING_ABORTED");
+        let given_up = ("network.fetchError", unanswered);
+        let starts = json!({"context": "ctx-0", "navigation": "n1", "url": LOADED_PAGE});
+        let starts = ("browsingContext.navigationStarted", starts);
+        let (there, none) = ("\"status\": 200", "failed: NS_BINDING_ABORTED");
+        let [url, _, reload] = ways_to_load();
+        for by in [url, reload] {
+            for (told, later, expected) in [
+                (vec![], page.clone(), there),
+                (vec![], [&[starts.clone()][..], &page].concat(), there),
+                (page[..1].to_vec(), page[1..].to_vec(), there),
+                (vec![], vec![page[0].clone(), given_up.clone()], none),
+                (page[..1].to_vec(), vec![given_up.clone()], none),
+            ] {
+                // Given a page that renames itself as the command is answered
+                let mock = MockFirefox::start(false).await.unwrap();
+                page_with_point(&mock, json!(true));
+                let told = [told, vec![moves_itself()]].concat();
+                // When the call's page comes later
+                let later = tell_later(&mock, by.1, later);
+                let (reply, ()) = tokio::join!(loading(&mock, by.clone(), told), later);
+                // Then the reply is of it alone, or why there is none
+                let said = reply.as_ref().map_or_else(ToString::to_string, ts::text);
+                assert!(said.contains(expected), "{by:?}: {said}");
+                assert!(
+                    said.contains(LOADED_PAGE) && !said.contains("/moved"),
+                    "{said}"
+                );
+            }
+        }
+    }
+
+    /// Firefox: a URL that changes the fragment alone moves the tab within its
+    /// page, which is told by the navigation of the call: nothing is waited
+    /// for.
+    #[tokio::test]
+    async fn a_move_to_a_fragment_waits_for_no_page() {
+        let [url, ..] = ways_to_load();
+        let moved = json!({"context": "ctx-0", "navigation": "n1", "url": LOADED_PAGE});
+        let moved = ("browsingContext.fragmentNavigated", moved);
+        // Given a page that also renames itself once it is moved
+        let told = vec![moved, moves_itself()];
+        let mock = MockFirefox::start(false).await.unwrap();
+        page_with_point(&mock, json!(true));
+        // When it is navigated to a fragment
+        let start = std::time::Instant::now();
+        let body = ts::json_of(&loading(&mock, url, told).await.unwrap());
+        // Then it is answered at once, where it is
+        assert!(start.elapsed() < std::time::Duration::from_millis(900));
+        assert_eq!(body["url"], "http://127.0.0.1:8/moved", "{body}");
+    }
+
     /// Tells `events` 100 ms after `mock` gets `command`.
     async fn tell_later(mock: &MockFirefox, command: &str, events: Vec<(&str, Value)>) {
         ts::tell_during(mock, command, vec![]).await;

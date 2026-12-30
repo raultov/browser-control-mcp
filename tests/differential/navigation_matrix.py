@@ -53,14 +53,20 @@ download) nothing moves, and the call fails, as it does for the tab's own page.
 `frames/page-...`: a move of the page itself waits for no frame: neither those of a
 page the browser kept (its back-forward cache), nor one that its `popstate` handler
 adds, nor does it fail when the page adds an entry of its own at once.
+`left/...`: a page that gives itself another URL as the tab leaves it, on a timer or
+from its `beforeunload` or `pagehide` handler (as one that saves its scroll position
+with `history.replaceState`), is not the one the reply names: Firefox answers its own
+command at that change, up to some ms before it says that the tab goes. When the
+other gives no page the call fails, on Chrome too, which took the change for the move.
 `opened/...`: `open_tab`, in front or behind, says of a page what `navigate` says:
 its URL and its notes (#437), or why it fails, at once when `navigate` does (#429:
 Chrome took 30 s for a page that opens a dialog as it loads), naming the tab.
 `silent/...`: a server that takes the request and never answers it (#431) is waited
 for 30 s, whatever asks it, and the reply is of the page the tab is still at, with
-the note; a page that stops, or moves within itself, before it goes to one is
-answered as it does (on Firefox one that stops is waited for as well). Chrome
-answers nothing asked of the page meanwhile, and each took 10 s more.
+the note, also when that page gives itself another URL meanwhile; one that stops, or
+moves within itself, before it goes to such a server is answered as it does (on
+Firefox one that stops is waited for as well). Chrome answers nothing asked of the
+page meanwhile, and each took 10 s more.
 `unasked/...`: what a browser asks a person before it goes on, in a window no tool
 can answer, is not asked (#428, on Firefox): a form a local page sends to an `http`
 site is sent, a reload sends again the form its page answered, and headless a page
@@ -535,6 +541,48 @@ def moves_within_a_frame(server, site, how):
     return outcome
 
 
+# ---- left: a page that gives itself another URL as the tab leaves it ----
+
+RENAMES = {
+    "timer": "let n = 0; setInterval(() => history.replaceState({}, '', '#' + n++), 50)",
+    "beforeunload": "onbeforeunload = () => { history.replaceState({left: 1}, '') }",
+    "pagehide": "onpagehide = () => { history.replaceState({left: 1}, '') }",
+}
+# What the site gives the tab for it, after LEFT_MS.
+THERE = page_at(html="<title>there</title>")
+LEFT_FOR = {"page": THERE, "no-content": "/status/204", "download": "/download"}
+LEFT_MS = 700
+LEFT = {"%s-%s-%s" % (how, by, gives): (how, by, gives) for how in RENAMES for by in ("navigate", "back", "reload")
+        for gives in LEFT_FOR if by != "reload" or gives == "page"}
+
+
+def leaves(server, site, cell):
+    """Runs `cell` of LEFT in a new tab: the reply is of the page it goes to, or
+    fails and the tab stays."""
+    how, by, gives = LEFT[cell]
+    there = "/after?" + urllib.parse.urlencode({"ms": LEFT_MS, "to": LEFT_FOR[gives]})
+    renames = "<script>window.same = 1; %s</script>" % RENAMES[how]
+    first = turning(there) if by == "back" else "/second.html"
+    page = turning(there, renames) if by == "reload" else page_at(html=renames)
+    urllib.request.urlopen(site.url("/turn/off"), timeout=10).read()
+    server.call("open_tab", {"url": site.url(first)})
+    server.call("navigate", {"url": site.url(page)})
+    urllib.request.urlopen(site.url("/turn/on"), timeout=10).read()
+    call, wanted = {"navigate": (("navigate", {"url": site.url(there)}), there), "back": (("navigate", {"history": "back"}), first),
+                    "reload": (("reload", {}), page)}[by]
+    reply = server.call(*call, timeout=60)
+    same = body_of(server.call("evaluate_js", {"expression": "window.same === 1"})).get("value")
+    server.call("close_tab", {})
+    detail = "%d ms, %s the page left: %s" % (reply.ms, "at" if same else "not at", reply.short(200))
+    if gives != "page":
+        return reply.is_error and "Navigation failed:" in reply.text and same is True and reply.ms <= ONWARD_LIMIT, detail
+    if reply.is_error:
+        return False, detail
+    body = body_of(reply)
+    named = body["url"].split("#")[0] == site.url(wanted) and body.get("status") == 200 and not body.get("notes")
+    return named and same is False and LEFT_MS <= reply.ms <= ONWARD_LIMIT, detail
+
+
 # ---- local: with --local, a page that goes on to one that is not local ----
 
 # A site that is not local, by http: Firefox asks a person before a page of
@@ -676,6 +724,9 @@ def opens_as_navigate(server, site, way):
 
 SILENT = "/slow?ms=120000"
 STOPS = page_at(html="<script>window.stop(); location = '%s'</script>" % SILENT)
+# One that calls replaceState on a timer, and one that does so as it is left.
+RENAMED_OFTEN = page_at(html="<script>setInterval(() => history.replaceState({}, ''), 50)</script>")
+RENAMED_LAST = page_at(html="<script>onbeforeunload = () => { history.replaceState({}, '', '#left') }</script>")
 LEFT_BY_FRAGMENT = page_at(html="<script>onhashchange = () => { location = '%s' }</script>" % SILENT)
 # Each cell: the steps, the page the reply is of, and on which browsers the
 # last step waits for the server.
@@ -684,6 +735,8 @@ SILENCES = {
     "navigate": ([to("/second.html"), to(SILENT)], "/second.html", BOTH),
     "reload": ([TURN_BACK, to(turning(SILENT)), TURN, RELOAD], turning(SILENT), BOTH),
     "back": ([TURN_BACK, to(turning(SILENT)), to("/second.html"), TURN, BACK], "/second.html", BOTH),
+    "renamed-navigate": ([to(RENAMED_OFTEN), to(SILENT)], RENAMED_OFTEN, BOTH),
+    "renamed-back": ([TURN_BACK, to(turning(SILENT)), to(RENAMED_LAST), TURN, BACK], RENAMED_LAST + "#left", BOTH),
     "stop": ([to(STOPS)], STOPS, ("firefox",)),
     "fragment": ([to(LEFT_BY_FRAGMENT), to(LEFT_BY_FRAGMENT + "#there")], LEFT_BY_FRAGMENT + "#there", ()),
 }
@@ -1157,6 +1210,7 @@ def main():
     cells.update({"frames/" + cell: lambda cell=cell: moves_a_frame(server, site, cell) for cell in MOVED})
     cells.update({"frames/" + how: lambda how=how: moves_within_a_frame(server, site, how) for how in WITHIN})
     cells.update({"frames/page-" + how: lambda how=how: moves_the_page(server, site, how) for how in OF_THE_PAGE})
+    cells.update({"left/" + cell: lambda cell=cell: leaves(server, site, cell) for cell in LEFT})
     try:
         run_cells(cells)
     finally:

@@ -30,12 +30,15 @@ fn told(event: WsResponse, sessions: &[String]) -> Option<FrameTold> {
     let ours = event.session_id.is_some_and(|own| sessions.contains(&own));
     let (frame, does) = match method.as_str() {
         "Page.frameStartedNavigating" => {
-            let of_history = text("/navigationType")?.starts_with("history");
-            let goes = Does::Goes(text("/url")?.to_string());
-            (text("/frameId")?, (ours && of_history).then_some(goes)?)
+            let url = text("/url")?.to_string();
+            let goes = match text("/navigationType")? {
+                "historyDifferentDocument" => Does::Goes(url),
+                "historySameDocument" => Does::Moves(url),
+                _ => return None,
+            };
+            (text("/frameId")?, ours.then_some(goes)?)
         }
         "Page.frameNavigated" => (text("/frame/id")?, Does::Shows),
-        "Page.navigatedWithinDocument" => (text("/frameId")?, Does::Shows),
         "Page.frameStoppedLoading" => (text("/frameId")?, Does::Stops),
         _ => return None,
     };
@@ -51,7 +54,8 @@ mod tests {
 
     /// #427: a frame goes when a history move takes it, in a session of the
     /// tab: not one of another tab, nor one that goes somewhere by itself. It
-    /// shows its page and stops in whichever session it is by then.
+    /// shows its page and stops in whichever session it is by then. The page
+    /// it leaves may give itself another URL meanwhile: it shows no other.
     #[test]
     fn what_chrome_tells_of_a_frame_is_read() {
         let goes = |how: &str| {
@@ -60,9 +64,10 @@ mod tests {
         };
         let of = |method: &str, params: Value| make_event(method, params);
         let went = Some(Does::Goes("http://a/1".into()));
+        let moved = Some(Does::Moves("http://a/1".into()));
         for (event, session, does) in [
-            (goes("historyDifferentDocument"), "S1", went.clone()),
-            (goes("historySameDocument"), "S2", went),
+            (goes("historyDifferentDocument"), "S1", went),
+            (goes("historySameDocument"), "S2", moved),
             (goes("historyDifferentDocument"), "S9", None),
             (goes("differentDocument"), "S1", None),
             (
@@ -73,7 +78,7 @@ mod tests {
             (
                 of("Page.navigatedWithinDocument", json!({"frameId": "F2"})),
                 "S1",
-                Some(Does::Shows),
+                None,
             ),
             (
                 of("Page.frameStoppedLoading", json!({"frameId": "F2"})),

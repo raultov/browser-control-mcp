@@ -234,7 +234,9 @@ implementation uses its own protocol.
   page goes on to another by script, and Firefox asks for the other under
   the page's own navigation (#425). Nor is Firefox's answer the page's
   `load`: it comes at the page's own `pushState`, and as a script goes on
-  to another page, which is then waited for (`Documents::finished`). A way
+  to another page, which is then waited for (`Documents::finished`); and at
+  the `replaceState` of the page left, before the call's own has started
+  (`Documents::note_early`). A way
   of getting a document, or of leaving it, adds its cell to
   `tests/differential/navigation_matrix.py` in the same commit.
 - **`--local` holds between calls.** A page a call loaded may go on to one

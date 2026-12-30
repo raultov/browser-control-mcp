@@ -35,8 +35,14 @@ from a copy of its code: entries describe the differences from that release.
   failed with "History was not updated for index" when the frame's server took
   more than 1 s, though the frame got to its page (#427).
 - `navigate` with `history` onto an entry whose server gives no page now (a 204, a
-  download) fails on Chrome, as on Firefox: it answered after 30 s that it went
-  there, with the tab where it was.
+  download) fails on Chrome, as on Firefox: it answered that it went there, with the
+  tab where it was, after 30 s, or at once when the page gave itself another URL
+  meanwhile.
+- `navigate` and `reload` on Firefox answer with the page of the call when the page
+  they leave gives itself another URL then, on a timer or as it is left
+  (`history.replaceState` in its `beforeunload` or `pagehide` handler, as to keep its
+  scroll position): they answered at that change with the page left, before the tab
+  had gone.
 - `navigate` with `history` on Firefox answers with the page when it adds an entry
   at once as it is moved to (`pushState` in its `popstate` or `pageshow` handler):
   it failed with "History was not updated for index", though the tab had moved.

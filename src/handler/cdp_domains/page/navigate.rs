@@ -457,7 +457,8 @@ async fn traverse_and_wait(
     let outcome = documents.outcome(target, (requested, json!({})), loaded);
     let mut outcome = outcome.await.noting(note);
     if !moved {
-        outcome.url = still_at(&history, outcome.url);
+        let renamed = documents.renamed();
+        outcome.url = renamed.unwrap_or_else(|| still_at(&history, outcome.url));
     }
     with_status(target, outcome, network).await
 }
@@ -491,8 +492,8 @@ fn of_frames_only(target: &CdpTarget, frames: &FrameMoves<impl FrameEvents>) -> 
 }
 
 /// The URL a tab is at while its server does not answer a history move, by
-/// its history `before` it: Chrome's gives by then the entry the tab waits
-/// for, `awaited`.
+/// its history `before` it (its page may have given itself another since):
+/// Chrome's gives by then the entry the tab waits for, `awaited`.
 fn still_at(before: &Value, awaited: String) -> String {
     let there = current_entry(before)["url"].as_str();
     there.map_or(awaited, str::to_string)
@@ -1280,14 +1281,18 @@ pub(crate) mod tests {
 
     /// #427: an entry whose server gives no page now (a 204, a download) moves
     /// nothing, and the call fails naming its URL once the frame, or the tab
-    /// itself, stops: it said that it went back, after 30 s.
+    /// itself, stops: it said that it went back, after 30 s, or at once when
+    /// the page it was to leave gives itself another URL meanwhile.
     #[tokio::test]
     async fn a_move_to_an_entry_without_a_page_fails() {
         for frame in ["F2", "T-page-1"] {
             // Given a move that takes a frame, or the tab, and shows nothing
             let mock = spawn_recording_mock().await;
             let (handler, _) = tab_with_a_frame(mock).await;
-            let then = vec![("Page.frameStoppedLoading", json!({"frameId": frame}))];
+            let renamed = json!({"frameId": frame, "url": PAGE, "navigationType": "historyApi"});
+            let renamed = ("Page.navigatedWithinDocument", renamed);
+            let stops = ("Page.frameStoppedLoading", json!({"frameId": frame}));
+            let then = vec![renamed.clone(), stops, renamed];
             moves_telling(mock, None, (taken(frame), then));
             // When the tab goes back
             let start = std::time::Instant::now();
