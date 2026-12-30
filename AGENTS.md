@@ -198,6 +198,13 @@ implementation uses its own protocol.
   `documents_are_read_through_native` finds a snippet that does not. A tool
   that runs a snippet in the page adds its cell to
   `tests/differential/document_names_matrix.py` in the same commit.
+- **An element is scrolled to with `util::js::INTO_VIEW`.** A snippet calls
+  `intoView(el, how)`, never `scrollIntoView`: on a page that snaps Firefox
+  moves twice for it, and what is measured in between is of a place the page
+  leaves (#439). The unit test `elements_are_scrolled_into_view_in_one_place`
+  finds a snippet that does not. A tool that scrolls to an element, or a way
+  a page snaps, adds its column or row to
+  `tests/differential/snap_matrix.py` in the same commit.
 - **No reply nests with the page.** The protocol clients read a message up
   to 320 levels of JSON deep: past that a command fails
   (`UnreadableReply`) and an event is lost, and Chrome refuses a reply over

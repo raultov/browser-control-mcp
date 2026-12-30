@@ -17,6 +17,11 @@ from a copy of its code: entries describe the differences from that release.
   loaded until someone typed the password, and no reply said why (#440). It uses no
   keyring now, as Puppeteer and Playwright launch it. One with imported cookies
   (`copy_cookies`), and the user's own (`--user-profile`), still need it.
+- On Firefox, the tools that scroll to an element work on a page that snaps
+  (`scroll-snap-type` on its root, as pages of full-height sections have) (#439):
+  `drag` dropped beside its target and said that it was done, `click_element`
+  clicked another place now and then, `scroll` gave a position the page left at
+  once, and `capture_screenshot` left the page scrolled.
 
 ## [1.21.1] - 2026-12-30
 

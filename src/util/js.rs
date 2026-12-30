@@ -146,18 +146,46 @@ pub(crate) const RESOLVE: &str = "const bcmQuery = (scope, part) => { \
         return el; \
     };";
 
+/// Scrolls an element into view, for every snippet that does:
+/// `intoView(el, {block, inline})`, at once whatever the page's
+/// `scroll-behavior`. Where the page snaps (`scroll-snap-type` on its root),
+/// Firefox 162 moves twice for one `scrollIntoView`: at once to where it
+/// snaps, and some 20 ms later to the place asked for, where it stays. A
+/// snippet that measured between the two gave a place the page left: a click
+/// or a drop went to another element, and a capture put back the scroll before
+/// the second move (#439). So it goes there with the snapping off, and is then
+/// asked for the same place with it on, which moves it once, to where Chrome
+/// goes (turned on alone, it did not always snap on a page that scrolls
+/// smoothly). Only the root of the tab's page does so, not a frame's nor a box
+/// that snaps. An inline style goes over any rule (an `!important` one in a
+/// layer too), and no policy of the page refuses one a script sets so.
+/// `tests/differential/snap_matrix.py` holds the ways a page snaps.
+const INTO_VIEW: &str = "const intoView = (el, how) => { \
+        const go = () => el.scrollIntoView({ behavior: 'instant', ...how }); \
+        let top = viewOf(el); while (top.frameElement) top = viewOf(top.frameElement); \
+        const page = native(top.document, 'documentElement'), style = page.style, snap = 'scroll-snap-type'; \
+        if (!('scrollMaxX' in top) || !style || top.getComputedStyle(page).scrollSnapType === 'none') return go(); \
+        const had = page.getAttribute('style'), was = [style.getPropertyValue(snap), style.getPropertyPriority(snap)]; \
+        const by = native(top.document, 'scrollingElement') || page; \
+        style.setProperty(snap, 'none', 'important'); \
+        try { go(); } finally { \
+            const there = { left: by.scrollLeft, top: by.scrollTop, behavior: 'instant' }; \
+            style.setProperty(snap, ...was); \
+            if (had === null) page.removeAttribute('style'); \
+            by.scrollTo(there); \
+        } };";
+
 /// The `<iframe>` element whose ref is `owner` (a ref of the document it
 /// runs in), or `null`; with `scroll`, scrolled into view first (the
 /// nearest edge, so a visible frame does not move). `then` follows the
 /// element (`.contentWindow` for Firefox, which serializes a window as its
 /// browsing context).
 pub fn frame_owner(owner: &str, scroll: bool, then: &str) -> String {
-    format!(
-        "(() => {{ {NATIVE} {RESOLVE} const el = resolve({}); if (!el) return null; \
-         if ({scroll}) el.scrollIntoView({{ behavior: 'instant', block: 'nearest', inline: 'nearest' }}); \
-         return el{then}; }})()",
-        string_literal(owner)
-    )
+    let scrolled = match scroll {
+        true => format!("{INTO_VIEW} intoView(el, {{ block: 'nearest', inline: 'nearest' }});"),
+        false => String::new(),
+    };
+    on_element(owner, "null", &format!("{scrolled} return el{then};"))
 }
 
 /// How a point goes through an `<iframe>`, for every snippet that takes
@@ -376,12 +404,12 @@ fn status_of(selector: &str, body: &str) -> String {
 /// of its box is left once cut by the viewport and by each ancestor that
 /// clips it (#348).
 pub fn scroll_into_view(selector: &str) -> String {
-    let body = [COMPOSED, IN_VIEW, SCROLL_INTO_VIEW].join(" ");
+    let body = [COMPOSED, IN_VIEW, INTO_VIEW, SCROLL_INTO_VIEW].join(" ");
     status_of(selector, &body)
 }
 
 const SCROLL_INTO_VIEW: &str = "const before = { x: scrollX, y: scrollY }; \
-    el.scrollIntoView({ behavior: 'instant', block: 'center' }); \
+    intoView(el, { block: 'center' }); \
     const r = el.getBoundingClientRect(), win = viewOf(el); \
     if (r.width === 0 && r.height === 0) return { status: 'hidden' }; \
     return { status: 'done', before, after: { x: scrollX, y: scrollY }, in_view: inView(el, r, win) };";
@@ -452,10 +480,11 @@ pub fn scroll_by(left: &str, top: &str) -> String {
 /// pixel of the page is several of the frame's: when the nearest whole
 /// point misses the element, the ones around it are tried.
 pub fn click_point(selector: &str) -> String {
-    status_of(selector, &[FRAME_POINTS, CLICK_POINT].join(" "))
+    let body = [FRAME_POINTS, INTO_VIEW, CLICK_POINT].join(" ");
+    status_of(selector, &body)
 }
 
-const CLICK_POINT: &str = "el.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' }); \
+const CLICK_POINT: &str = "intoView(el, { block: 'center', inline: 'center' }); \
     const win = viewOf(el); \
     const shown = node => Array.from(node.getClientRects()).some(r => r.width > 0 && r.height > 0); \
     const label = () => { \
@@ -543,10 +572,8 @@ const PAGE_BOX: &str = "const pageBox = (win, start) => { \
 /// page starts, when the browser told it (`PAGE_BOX`).
 pub fn element_box(selector: &str, start: Option<(f64, f64)>) -> String {
     let start = format!("const start = {};", serde_json::json!(start));
-    status_of(
-        selector,
-        &[FRAME_POINTS, PAGE_BOX, &start, ELEMENT_BOX].join(" "),
-    )
+    let body = [FRAME_POINTS, INTO_VIEW, PAGE_BOX, &start, ELEMENT_BOX].join(" ");
+    status_of(selector, &body)
 }
 
 /// The key, on the evaluating window, of the scroll positions
@@ -578,7 +605,7 @@ const ELEMENT_BOX: &str = "const win = viewOf(el); \
     } \
     const key = Symbol.for('browser-control-mcp.scrolled'); \
     window[key] = saved; \
-    el.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' }); \
+    intoView(el, { block: 'center', inline: 'center' }); \
     const at = place(); \
     if (at.width <= 0 || at.height <= 0) { \
         for (const [node, left, top] of saved) { try { node.scrollTo({ left, top, behavior: 'instant' }); } catch (e) {} } \
@@ -888,7 +915,7 @@ pub fn prepare_fill(selector: &str, text: &str, mode: FillMode) -> String {
         selector,
         text,
         mode,
-        &format!("{FOCUS_BLOCKED} {FRAME_POINTS} {PREPARE_FILL}"),
+        &format!("{FOCUS_BLOCKED} {FRAME_POINTS} {INTO_VIEW} {PREPARE_FILL}"),
     )
 }
 
@@ -974,7 +1001,7 @@ const PREPARE_FILL: &str = "const W = viewOf(el); \
         let box = el.parentElement; \
         while (box && !(box.getBoundingClientRect().width >= 20 && box.getBoundingClientRect().height >= 10)) box = box.parentElement; \
         if (!box) return null; \
-        box.scrollIntoView({ behavior: 'instant', block: 'nearest' }); \
+        intoView(box, { block: 'nearest' }); \
         const win = viewOf(el), r = box.getBoundingClientRect(); \
         const middle = [(Math.max(r.left, 0) + Math.min(r.right, win.innerWidth)) / 2, (Math.max(r.top, 0) + Math.min(r.bottom, win.innerHeight)) / 2]; \
         const [x, y] = outOf(framesOver(win), middle); \
@@ -1428,6 +1455,64 @@ mod tests {
             }
         }
         assert!(seen > 30, "{seen} snippets were looked at");
+    }
+
+    /// #439: one place scrolls an element into view, as Firefox needs more
+    /// than the call on a page that snaps.
+    #[test]
+    fn elements_are_scrolled_into_view_in_one_place() {
+        // Given the string literals of the sources
+        let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let sources = sources(&folder).into_iter();
+        let calls: usize = sources
+            .map(|path| std::fs::read_to_string(path).unwrap())
+            .map(|source| {
+                literals(&source)
+                    .join("\n")
+                    .matches("scrollIntoView")
+                    .count()
+            })
+            .sum();
+        // Then the helper alone calls `scrollIntoView`
+        assert_eq!((calls, INTO_VIEW.matches("scrollIntoView").count()), (1, 1));
+        // And each snippet that scrolls to an element has it, once
+        for snippet in [
+            scroll_into_view("#a"),
+            click_point("#a"),
+            element_box("#a", None),
+            prepare_fill("#a", "x", FillMode::Replace),
+            frame_owner("e1", true, ""),
+        ] {
+            assert_eq!(snippet.matches(INTO_VIEW).count(), 1, "{snippet}");
+            assert_eq!(snippet.matches("intoView(").count(), 1, "{snippet}");
+        }
+        assert!(!frame_owner("e1", false, "").contains("intoView"));
+    }
+
+    /// #439: on Firefox the snapping of the tab's page, the topmost one a
+    /// frame's script reaches, is off for the scroll, by its root's inline
+    /// style, and the page is then asked for the same place with it on.
+    #[test]
+    fn a_page_that_snaps_does_not_while_an_element_is_scrolled_to() {
+        let steps = [
+            "while (top.frameElement) top = viewOf(top.frameElement);",
+            "native(top.document, 'documentElement')",
+            "!('scrollMaxX' in top)",
+            "scrollSnapType === 'none') return go();",
+            "style.setProperty(snap, 'none', 'important');",
+            "try { go(); } finally {",
+            "const there = { left: by.scrollLeft, top: by.scrollTop, behavior: 'instant' };",
+            "style.setProperty(snap, ...was);",
+            "if (had === null) page.removeAttribute('style');",
+            "by.scrollTo(there);",
+        ];
+        let at = steps.map(|step| {
+            let found = INTO_VIEW.find(step);
+            found.unwrap_or_else(|| panic!("{step}: {INTO_VIEW}"))
+        });
+        assert!(at.is_sorted(), "{at:?}");
+        // The page's policy may refuse the text of the attribute
+        assert!(!INTO_VIEW.contains("setAttribute"));
     }
 
     /// #426: each snippet declares `native` once: twice does not compile, and
@@ -1916,7 +2001,7 @@ mod tests {
     #[test]
     fn element_box_is_in_document_coordinates() {
         let expression = element_box("#chart", None);
-        assert!(expression.contains("el.scrollIntoView("), "{expression}");
+        assert!(expression.contains("intoView(el, "), "{expression}");
         assert!(
             expression.contains("while (w.frameElement)"),
             "{expression}"
@@ -1943,13 +2028,13 @@ mod tests {
                 .find(text)
                 .unwrap_or_else(|| panic!("{text}: {expression}"))
         };
-        assert!(at("status: 'hidden'") < at("el.scrollIntoView("));
-        assert!(at(SCROLL_KEY) < at("el.scrollIntoView("));
+        assert!(at("status: 'hidden'") < at("intoView(el, "));
+        assert!(at(SCROLL_KEY) < at("intoView(el, "));
         // The windows are kept first, whatever the number of boxes
         assert!(at("saved.push([w, w.scrollX") < at("kept < 50"));
         // An element still outside once scrolled to is refused, the scroll
         // put back (one in a scrolled box was refused before scrolling)
-        let (scrolled, outside) = (at("el.scrollIntoView("), at("status: 'outside'"));
+        let (scrolled, outside) = (at("intoView(el, "), at("status: 'outside'"));
         assert!(scrolled < outside);
         assert!(
             expression[scrolled..outside]
@@ -2097,9 +2182,12 @@ mod tests {
     fn frame_owner_and_origin() {
         let quiet = frame_owner("e3", false, ".contentWindow");
         assert!(quiet.contains("const el = resolve(\"e3\")"), "{quiet}");
-        assert!(quiet.contains("if (false) el.scrollIntoView("), "{quiet}");
+        assert!(!quiet.contains("scrollIntoView"), "{quiet}");
         assert!(quiet.ends_with("return el.contentWindow; })()"), "{quiet}");
-        assert!(frame_owner("e3", true, "").contains("if (true) el.scrollIntoView("));
+        assert!(
+            frame_owner("e3", true, "")
+                .contains("intoView(el, { block: 'nearest', inline: 'nearest' });")
+        );
         let origin = frame_origin("e3");
         assert!(
             origin.contains("const frames = [frameMap(el), ...framesOver(viewOf(el))];"),

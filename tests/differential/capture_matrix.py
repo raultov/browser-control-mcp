@@ -22,6 +22,7 @@ import json
 import os
 import sys
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlencode, urlparse
 
@@ -115,7 +116,7 @@ class Page:
     """A tab showing the page laid out in `way`."""
 
     def __init__(self, server, base, way, more=""):
-        self.server = server
+        self.server, self.snaps = server, "scroll-snap" in way.get("html", "")
         query = {key: value for key, value in way.items() if key not in ("scroll", "ratio")}
         server.call("emulate", {"device_scale_factor": way["ratio"]} if "ratio" in way else {"reset": True})
         server.call("navigate", {"url": base + "/page?" + urlencode({**query, "more": more})})
@@ -130,6 +131,8 @@ class Page:
         where = "[scrollX, scrollY]"
         before = self.value(where)
         reply = self.server.request("tools/call", {"name": "capture_screenshot", "arguments": args}, 60)["result"]
+        if self.snaps:  # Firefox moved such a page some 20 ms later (#439, snap_matrix.py)
+            time.sleep(0.2)
         after = self.value(where)
         blocks = reply["content"]
         image = next((block["data"] for block in blocks if block["type"] == "image"), None)
