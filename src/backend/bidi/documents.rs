@@ -477,6 +477,11 @@ impl Documents {
         self.shown.is_some() || !self.asked.is_empty() || self.within.is_some()
     }
 
+    /// Whether the tab showed another since, as far as it told.
+    pub(super) fn shows_another(&self) -> bool {
+        self.commits > 0
+    }
+
     /// The failure of the page the tab ended on, if it is one: Firefox tells
     /// it (`network.fetchError`), then commits its page for it, which never
     /// fires `load`. It tells nothing of some (a port it blocks): its page

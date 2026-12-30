@@ -1079,7 +1079,7 @@ mod tests {
                 prepared: json!({"status": status}),
                 ..Blocking::default()
             };
-            let acted = crate::handler::stay_local::acted(filled(&page, "#s"));
+            let acted = crate::handler::stay_local::tests::acted(filled(&page, "#s"));
             assert_eq!(acted.await, acts, "{status}");
         }
     }

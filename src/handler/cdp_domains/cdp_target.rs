@@ -682,7 +682,7 @@ mod tests {
     #[tokio::test]
     async fn input_acts_on_the_page_unless_refused() {
         use crate::handler::cdp_domains::tests::{mock_handler, spawn_recording_mock};
-        use crate::handler::stay_local::acted;
+        use crate::handler::stay_local::tests::acted;
         let mock = spawn_recording_mock().await;
         let handler = mock_handler(mock.http_port);
         let session = handler.session(None).await.unwrap();

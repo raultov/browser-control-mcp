@@ -2768,6 +2768,29 @@ mod tests {
         ts::stop(&handler).await;
     }
 
+    /// #432 (Firefox): a page that is not local, where a click led, fails as
+    /// --local once a call loads it again, as on Chrome: the call took the tab
+    /// there, though its URL is the same (it opens an alert as it loads).
+    #[tokio::test]
+    async fn local_mode_refuses_a_remote_page_loaded_again() {
+        // Given a --local Firefox on a remote page, whose reload fails
+        let there = "http://127.0.0.2:8/there";
+        let mock = MockFirefox::start(false).await.unwrap();
+        let handler = failing_on(&mock, there, there);
+        // When it is reloaded, and shown again
+        let shown = json!({"context": "ctx-0", "navigation": "n5", "timestamp": 1, "url": there});
+        let shown = vec![("browsingContext.navigationCommitted", shown)];
+        let telling = ts::tell_during(&mock, "browsingContext.reload", shown);
+        let (reloaded, ()) = tokio::join!(reload(call("reload", json!({})), &handler), telling);
+        // Then it fails naming --local, and the tab is sent to about:blank
+        let error = reloaded.unwrap_err().to_string();
+        assert!(error.contains("--local"), "{error}");
+        let sent = mock.bidi().commands_named("browsingContext.navigate");
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].params["url"], "about:blank");
+        ts::stop(&handler).await;
+    }
+
     /// NAV-08 (#117, Firefox): a failure on a local page keeps its error, as
     /// does one that takes the tab nowhere from a page that is not local, where
     /// a click led it: a page that asks before it is left, a 204 (#432).

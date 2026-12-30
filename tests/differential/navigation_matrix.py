@@ -48,7 +48,8 @@ also when the other page opens a dialog or pauses, when an input call failed
 meanwhile (`failed-input`) and in the tab a browser starts with (`start-...`); calls
 sent with one that loads another page (`at-once`) read nothing of it, nor stop the
 load. Where a click leads stays, also when a call does not leave it: the page asks
-before, or the URL is a 204 or a download (`click-held`...).
+before, or the URL is a 204 or a download (`click-held`...); not when a call loads
+that page again (`click-again`).
 `frames/...`: a move over the entry a link followed in a frame added (#427) is of
 the page, which stays, and is answered once the frame has loaded what its server
 gives it now, wherever the frame is and however late: Chrome took 30 s, and
@@ -721,6 +722,19 @@ def stays_where_a_click_led(server, site, how):
     return ok, "%s; then %s" % (unleft.short(300), after.short(300))
 
 
+def loads_again_where_a_click_led(server, site):
+    """A page of REMOTE a click led to, which a `reload` loads again, and which
+    opens a dialog then: the call took the tab there, so it goes back."""
+    server.call("open_tab", {"url": site.url(page_at(html="<a href='%s/there'>go</a>" % REMOTE))})
+    routed(server, "there<script>if (localStorage.again) alert('hello'); localStorage.again = 1</script>")
+    server.call("click_element", {"selector": "a"})
+    went, reply = goes_there(server), server.call("reload", {})
+    href = body_of(server.call("evaluate_js", {"expression": "location.href"})).get("value")
+    server.call("close_tab", {})
+    ok = went and reply.is_error and "--local" in reply.text and href == "about:blank"
+    return ok, "at %s: %s" % (href, reply.short(300))
+
+
 def then_left(server, site, cell):
     """Runs `cell` of THEN in a new tab of a server with --local: the next call
     must leave the tab on about:blank and say why, unless the call that loaded
@@ -1322,6 +1336,7 @@ def main():
         cells.update({"local/" + cell: lambda cell=cell: then_left(server, site, cell) for cell in THEN})
         cells["local/click"] = lambda: click_leads_there(server, site)
         cells.update({"local/click-" + how: lambda how=how: stays_where_a_click_led(server, site, how) for how in UNLEFT})
+        cells["local/click-again"] = lambda: loads_again_where_a_click_led(server, site)
         cells["local/failed-input"] = lambda: failed_input_leads_nowhere(server, site)
         cells["local/at-once"] = lambda: read_at_once(server, site)
         cells.update({"local/start-" + how: lambda how=how: start_tab_left(server, site, how) for how in ("script", "raw", "instance")})

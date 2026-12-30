@@ -32,6 +32,7 @@ use crate::util::sync::read;
 use rust_mcp_sdk::schema::{CallToolError, CallToolResult, ContentBlock, TextContent};
 use serde_json::value::{RawValue, to_raw_value};
 use std::collections::BTreeMap;
+use std::pin::Pin;
 use std::sync::Arc;
 use tokio::sync::{Mutex, OwnedRwLockReadGuard, RwLock};
 
@@ -93,30 +94,28 @@ impl Followed {
 }
 
 tokio::task_local! {
-    /// Whether the tab the running call of an input tool addresses is followed.
-    static ACTED_ON: Followed;
+    /// The tab the running call of an input tool addresses.
+    static ACTED_ON: Arc<Addressed>;
 }
 
 /// The running call of an input tool acts on the page: where that leads is not
-/// checked, as when a person does it. Nothing in a call of any other tool.
-pub(crate) async fn acts() {
-    if let Ok(followed) = ACTED_ON.try_with(Clone::clone) {
-        *followed.on.lock().await = false;
-    }
+/// checked, as when a person does it. But a page that went on by itself since
+/// the call began is none that it led to: the tab stays followed, and the call
+/// fails. Nothing in a call of any other tool. Boxed, as the command that asks
+/// where the tab is goes by here too.
+pub(crate) fn acts() -> Pin<Box<dyn Future<Output = ()> + Send>> {
+    let tab = ACTED_ON.try_with(Clone::clone);
+    Box::pin(async move {
+        let Ok(tab) = tab else { return };
+        let mut on = tab.followed.on.lock().await;
+        *on = *on && tab.is_away().await == Some(true);
+    })
 }
 
 /// The page of a tab, on either browser.
 enum Page {
     Chrome(Arc<BrowserSession>, CdpTarget),
     Firefox(Arc<FirefoxSession>, bidi_browser_lite::Tab),
-}
-
-/// Whether `run`, a step of an input tool, acts on the page ([`acts`]).
-#[cfg(test)]
-pub(crate) async fn acted<T>(run: impl Future<Output = T>) -> bool {
-    let followed = Followed::from_start("about:blank");
-    ACTED_ON.scope(followed.clone(), run).await;
-    !followed.is_on().await
 }
 
 impl BrowserSession {
@@ -286,13 +285,14 @@ async fn reading(
     name: &str,
     call: ToolFuture<'_>,
 ) -> Result<CallToolResult, String> {
+    let before = before.map(Arc::new);
     let outcome = match &before {
-        Some(tab) if is_input(name) => ACTED_ON.scope(tab.followed.clone(), call).await,
+        Some(tab) if is_input(name) => ACTED_ON.scope(tab.clone(), call).await,
         _ => call.await,
     };
     // The error as text: the tool error type is not `Send`.
     let outcome = outcome.map_err(|e| e.to_string());
-    let Some(tab) = before.or_else(|| find(None)) else {
+    let Some(tab) = before.or_else(|| find(None).map(Arc::new)) else {
         return outcome;
     };
     match tab.sent_back().await {
@@ -368,7 +368,7 @@ fn with_note(reply: &str, note: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::backend::bidi::test_support as ts;
     use crate::handler::cdp_domains::tests::{call, fire_events_after, landed};
@@ -474,6 +474,14 @@ mod tests {
             at,
             mock: Mock::Firefox(mock),
         }
+    }
+
+    /// Whether `run`, a step of an input tool, acts on the page ([`acts`]).
+    pub(crate) async fn acted<T>(run: impl Future<Output = T>) -> bool {
+        let tab = Arc::new(chrome(false).await.tab());
+        tab.followed.begin().await;
+        ACTED_ON.scope(tab.clone(), run).await;
+        !tab.followed.is_on().await
     }
 
     impl Shown {
@@ -649,6 +657,27 @@ mod tests {
             // When one is pressed, Then it is not
             shown.reply("press_key", json!({"key": "a"})).await;
             assert!(!shown.tab().followed.is_on().await);
+        }
+    }
+
+    /// #432: a page that goes on by itself once an input call began, before it
+    /// acts, is none that it led to: the call fails, and the page is left.
+    #[tokio::test]
+    async fn a_page_that_goes_on_before_the_input_is_left() {
+        for shown in [chrome(false).await, firefox(false).await] {
+            shown.call("navigate", Some(LOCAL)).await.unwrap();
+            // When the page goes on as a key is to be pressed
+            let pressing = async {
+                shown.move_to(REMOTE);
+                acts().await;
+                Ok(CallToolResult::text_content(vec!["pressed".into()]))
+            };
+            let on = ("press_key", &TargetArgs::default());
+            let pressed = following(&shown.handler, shown.browser, on, Box::pin(pressing)).await;
+            // Then the call fails, and the tab was sent back
+            let error = pressed.unwrap_err().to_string();
+            assert!(error.contains("press_key ran meanwhile"), "{error}");
+            assert_eq!(shown.url(), "about:blank");
         }
     }
 

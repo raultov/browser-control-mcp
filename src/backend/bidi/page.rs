@@ -131,7 +131,8 @@ const NAVIGATE: &str = "browsingContext.navigate";
 /// (#117). Then the prompt is dismissed and the tab sent back to about:blank,
 /// and the error is the `--local` one. A navigation that took the tab nowhere
 /// (its page asks before it is left, the URL is a download) keeps its own
-/// outcome, and the tab the page a click led it to, as on Chrome (#432).
+/// outcome, and the tab the page a click led it to, as on Chrome (#432): the
+/// tab shows no other document, and is at the URL it was at.
 pub(crate) async fn stay_local_after(
     tab: &Tab,
     local: bool,
@@ -141,16 +142,15 @@ pub(crate) async fn stay_local_after(
         return navigating.await;
     }
     let before = landed(tab).await;
-    let navigated = navigating.await;
-    let (landed, nowhere) = match &navigated {
+    let mut documents = Documents::of(tab);
+    let navigated = documents.during(navigating).await;
+    let now = documents.at(tab).await;
+    let (landed, waits) = match &navigated {
         // One that has not loaded yet has a note.
-        Ok(outcome) => {
-            let nowhere = outcome.document.is_none() && outcome.notes.is_empty();
-            (outcome.url.clone(), nowhere)
-        }
-        Err(_) => (landed(tab).await, true),
+        Ok(outcome) => (outcome.url.clone(), !outcome.notes.is_empty()),
+        Err(_) => (now.unwrap_or_default(), false),
     };
-    if nowhere && landed == before {
+    if !waits && landed == before && !documents.shows_another() {
         return navigated;
     }
     if navigated.is_err() && crate::handler::navigation::left_local(local, &landed) {
@@ -1421,7 +1421,7 @@ mod tests {
             mock.bidi()
                 .respond_with("script.evaluate", move |_| found.clone());
             let setting = set_files(&tab.tab, "#f", vec!["/tmp/a".into()]);
-            let acted = crate::handler::stay_local::acted(setting).await;
+            let acted = crate::handler::stay_local::tests::acted(setting).await;
             assert_eq!(acted, acts);
         }
     }
