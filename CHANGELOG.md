@@ -14,7 +14,7 @@ from a copy of its code: entries describe the differences from that release.
 
 - `docs/TESTER-BRIEF.md`, linked from the README ("Reporting issues"): what is
   a bug of this server and what is not, what to check before filing an issue,
-  and its format. It is what the automated tester works from, for anyone who
+  and its format. The automated tester works from it, and so can anyone who
   wants to help by reporting.
 
 ### Fixed

@@ -925,7 +925,7 @@ outside it, it is not.
   `wait_for`, `inspect_dom`, selectors and refs, `get_css_styles`) reach
   the top document, its open shadow roots, slotted content and its
   same-origin iframes, nested ones included. A closed shadow root is read
-  by `snapshot` on Chrome only; a frame of another origin through its own
+  by the outline on Chrome only; a frame of another origin through its own
   target, where a tool says it does; `audit_page` does not audit the
   content of iframes.
 - **`audit_page` and `lighthouse_report` are this server's own checks.**

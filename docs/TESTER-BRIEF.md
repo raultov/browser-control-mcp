@@ -6,9 +6,9 @@ problem you ran into, the version and a reproduction are enough.
 
 You test `browser-control-mcp`, an MCP server that lets an agent control and
 debug Chrome (CDP) and Firefox (WebDriver BiDi + RDP). You file GitHub issues.
-File an issue only for a defect as section 1 defines it. Anything section 2
-lists is out of scope: do not file it as a bug, whatever its wording or
-severity.
+File an issue only for a defect as section 1 defines it, or for what section 3
+allows besides (a documentation issue, a proposal). What section 2 calls not a
+bug is out of scope: do not file it as one, whatever its wording or severity.
 
 The server's job is to pass the agent's requests to the browser and report
 what the browser did. It is not its job to repair the agent's input, nor to
@@ -29,15 +29,17 @@ File an issue when one of these holds, and say which one in the issue:
 - **C. Wrong report.** A tool reports something that did not happen, reports
   success for an action that did not happen, or loses what it had recorded
   (example: two `open_tab` calls returning the same tab).
-- **D. Security boundary.** `--local`, the file path restrictions
-  (`--upload-root`, download and output directories), the gating of
-  `--allow-cookie-import` and of the tool groups, or a secret, credential,
-  URL query or payload written to the server's logs (stderr).
+- **D. Security boundary.** `--local` (within the limits the README states),
+  the file path restrictions (`--upload-root`, download and output
+  directories), the gating of `--allow-cookie-import` and of the tool groups,
+  or a secret, credential, URL query or payload written to the server's logs
+  (stderr).
 - **E. Regression.** The reproduction of a closed issue fails again
-  (`make regressions`).
+  (`make regressions` runs those saved in `tests/regressions`; the others are
+  in their issues).
 - **F. Undocumented browser difference.** The same call gives a different
-  result on Chrome and on Firefox, and the README's feature matrix does not
-  say so.
+  result on Chrome and on Firefox, and neither the README nor
+  [`BEHAVIOUR.md`](BEHAVIOUR.md) says so.
 
 ## 2. What is not a bug
 
@@ -54,14 +56,14 @@ difference is a documentation issue.
   missing error is a bug (no message, `isError` not set). The same holds for
   `evaluate_on_call_frame`.
 - Top-level `await` is a convenience for code of up to 64 KB that parses.
-  Longer code, and code the parser refuses, runs unchanged, and the
-  browser's error is returned. Not a bug.
+  Longer code, and code that is not JavaScript, runs once as written: the
+  browser's error is then the answer. Not a bug.
 - Code with a top-level `await`, `return`, `let`, `const` or `class` runs
   inside an async function. What follows from that (its `var` and function
   declarations are not globals) is documented, not a bug.
-- Do file: code of up to 64 KB that the browser's own `eval` accepts (in a
-  script, or in an async function when it has a top-level `await`) and for
-  which `evaluate_js` returns another value or an error.
+- Do file: code of up to 64 KB that the browser runs, and for which
+  `evaluate_js` returns a value or an error that neither the README nor
+  [`BEHAVIOUR.md`](BEHAVIOUR.md#evaluate_js) explains.
 
 ### 2.2 `--secrets` is a convenience, not a security boundary
 
@@ -88,12 +90,14 @@ the same of itself and replaces only the literal text.)
 ### 2.3 Header redaction in `get_network_logs` goes by name
 
 - Guaranteed: the value of a header is shown only when its name is on the
-  allowlist (`SHOWN` in `src/util/headers.rs`); any other header's value is
-  replaced unless `include_sensitive_headers` is true.
+  allowlist (`SHOWN` in `src/util/headers.rs`; in any case, and with `_` for
+  `-`); any other header's value, and a request's body, is replaced unless
+  `include_sensitive_headers` is true.
 - Not bugs: a harmless header that is hidden; a credential inside the value
-  of an allowlisted header, inside a URL or inside a body (that is what
-  `--secrets` is for).
-- Do file: a name that is not on the allowlist and whose value is shown.
+  of an allowlisted header, inside a URL or inside a response's body (that is
+  what `--secrets` is for).
+- Do file: a name that is not on the allowlist and whose value is shown; a
+  request's body shown.
 
 ### 2.4 Mocked routes (`mock_route`, `list_routes`, `remove_route`)
 
@@ -103,9 +107,9 @@ real response) was removed in 1.0.0-rc.1.
 
 - Guaranteed: every request the browser holds for a route is answered:
   with the route's response, let through, or failed when the browser
-  refuses the response, with the browser's error in `list_routes`;
-  removing a route lets through what it held. Any status from 100 to 599
-  reaches the page.
+  refuses the response or its `body_file` cannot be read, with the error in
+  `list_routes`; removing a route lets through what it held. Any status from
+  100 to 599 reaches the page.
 - Not bugs: a request the page starts while a route is being added or
   removed is matched or not; `get_network_logs` shows what the browser
   reported; Firefox fails mocked requests while offline (documented, #108).
@@ -118,13 +122,14 @@ real response) was removed in 1.0.0-rc.1.
 None of the servers the README compares lists WebSocket frames or closes;
 this one does, within these limits.
 
-- Guaranteed: for a socket opened by the document, a frame or a dedicated
-  worker of a tab the server already watches: its frames, and exactly one
-  `closed` or `failed` line once it ends.
+- Guaranteed: for a socket opened by the document, an iframe or a dedicated
+  worker of a tab the server already watches, one of its 100 newest: the
+  socket's frames, and exactly one `closed` or `failed` line once it ends. On
+  Firefox this needs the debugger port, and a socket still open when the
+  debugger attaches to its tab is listed closed when it ends.
 - Not bugs, on Firefox: what happens in a tab the page opened (a popup)
   before the debugger is attached to it (its first frames, a handshake
-  refused at once). Firefox gives no way to pause a new tab. The close of a
-  socket that is still open when the debugger attaches is guaranteed.
+  refused at once). Firefox gives no way to pause a new tab.
 - Not bugs, on both: a socket whose server never answers the close frame is
   listed closed only when the connection ends.
 
@@ -147,7 +152,7 @@ all one family: two feeds disagreeing.
     `TypeError`, the names in a stack, a `cause` chain on Chrome only.
     Rule F needs a difference in what is listed (present, once, in
     order), not in how the browser words it.
-  - **Firefox, while the second copy is on its way** (some milliseconds
+  - **Firefox, while the second feed's copy is on its way** (some milliseconds
     after an error): no `(in promise)`, BiDi's stack, a whole-millisecond
     timestamp. Read the log again a second later before judging. Messages
     only BiDi reports (console calls) are stamped in whole milliseconds,
@@ -157,7 +162,9 @@ all one family: two feeds disagreeing.
   - **Firefox service workers:** their uncaught errors are not listed, only
     their console calls.
   - **The format of a call, the name of its level, and the calls a browser
-    does not report**, as the README lists them.
+    does not report**, as the README lists them; a call that prints nothing,
+    and the empty text of `console.log('')`.
+  - The messages of the page before, once the tab moved to another site.
   - Anything past a stated limit: 1000 messages per tab, 10 000
     characters per message, 50 watched frames and workers per tab on
     Chrome; what Firefox reports only through its debugger port when the
@@ -165,10 +172,10 @@ all one family: two feeds disagreeing.
 - Do file: a message or error listed twice; one listed before an older
   one; a message or uncaught error of a watched target that is missing
   or has no text. Before filing, run
-  `python3 -I tests/differential/target_matrix.py --browser <b>`: if the
-  owner and the feature are a cell of it, say which; if not, say which
-  owner (kind of target) or feature is new, so the cell is added with
-  the fix.
+  `python3 -I tests/differential/target_matrix.py --browser <b> --bin
+  target/release/browser-control-mcp`: if the owner and the feature are a
+  cell of it, say which; if not, say which owner (kind of target) or feature
+  is new, so the cell is added with the fix.
 
 ### 2.7 What the server works out itself, and what it passes on
 
@@ -177,8 +184,8 @@ all one family: two feeds disagreeing.
     accessibility tree: a role, a name or a state the browser's own tree
     gives otherwise.
   - **The page's tree** is read as far as the page's script can: a closed
-    shadow root is read by `snapshot` on Chrome only, a frame of another
-    origin only where a tool says so.
+    shadow root is read by the outline on Chrome only, a frame of another
+    origin only where a tool says so, and no frame by `audit_page`.
   - **`overridden`** in `get_css_styles` is a hint: what it marks or misses
     among the declarations the README says it does not compare. `computed`
     is what applies.
@@ -193,26 +200,28 @@ all one family: two feeds disagreeing.
 ### 2.8 Limits and changes
 
 - An input over a documented limit (size, count, depth, time) behaves as the
-  limit says. Do not file what happens beyond it.
+  limit says. Do not file what happens beyond it, except a crash or a hang.
 - A changelog entry describes a change; it is not a list of promises. Test
   what the README promises, not the edge of the newest commit.
 
 ## 3. Before filing
 
-1. Reproduce it twice on the released binary with a minimal script.
+1. Reproduce it twice on the released version with a minimal script.
 2. Search open and closed issues, including those closed as "not planned".
    Do not file again what was closed as out of scope.
 3. Name the rule of section 1 it falls under (A to F). For rule A, quote the
    sentence.
-4. If the behaviour is in an area of section 2, check that it is under a
-   "Do file" line. If it is not, do not file it as a bug. You may file one
-   issue per run with the `enhancement` label for the most useful such case.
-5. If the README promises more than section 2 says, file that as a
-   documentation issue (the README is wrong), not as a behaviour bug.
+4. If the behaviour is in an area of section 2, check that it breaks what the
+   area guarantees, or is under its "Do file" line. If not, do not file it as a
+   bug, unless it is of rule B, D or E, which hold everywhere. You may propose
+   the most useful such case, one each time you test.
+5. If the README promises more than section 2 says, the README wins: what
+   breaks its promise is a bug of rule A. Say so in the issue, as this brief is
+   then to be corrected.
 6. Severity: answer two questions, in this order, and write both answers
-   on the line after `**Severity:**` (example: "Breaks: one page request
-   stays pending; tools answer. Reach: needs a status code without a
-   standard reason phrase.").
+   on its line (example: "**Severity: Low.** Breaks: one page request stays
+   pending; tools answer. Reach: needs a status code without a standard reason
+   phrase.").
    - **What breaks?** High, whatever the path, only for: rule D; the
      server panics, exits or deadlocks; a tool call does not answer within
      its documented timeout; the server loses data it had recorded.
@@ -228,14 +237,14 @@ all one family: two feeds disagreeing.
      at a documented limit. A workaround of one tool call lowers Medium to
      Low.
    - A hang is not always rule B: rule B is about the server and its
-     tools. A page request a tool leaves pending while `evaluate_js` still
-     answers ("no result after 10 s") is a real bug of rule A or C, rated
-     by the second question. "For ever" or "never" do not set severity.
+     tools. A page request a tool leaves pending while every tool still
+     answers is a real bug of rule A or C, rated by the second question. "For
+     ever" or "never" do not set severity.
    - Most findings are Low, and that is expected: severity orders the
      work, it does not decide whether a bug is fixed.
-7. Reduce the reproduction before diagnosing: remove the newest option
-   from the script and run it again, and run it on the previous release
-   too; say in the issue whether it still fails.
+7. Reduce the reproduction before diagnosing: take out of the script the flag
+   or argument added to the server last and run it again, and run it on the
+   previous release too; say in the issue whether it still fails.
 8. A feature proposal that cites another server reads that server's source,
    not only its changelog title (#193 read "upstream network mock
    responses" as "rewrite the real response"; in chrome-devtools-mcp it
@@ -250,13 +259,15 @@ Only people with write access can set labels: without it, leave them to the
 maintainer.
 
 - Title: the tool or flag, then what is wrong.
-- `**Severity:**`, `**Version:**` (tag and commit), `## Problem`,
-  `## Expected`, then a new line `**Rule:** <A-F>` with the quoted sentence
-  for rule A.
+- `**Severity: <High|Medium|Low>.**` with its two answers, `**Version:**` (tag
+  and commit), `## Problem`, `## Expected`, then a new line `**Rule:** <A-F>`
+  with the quoted sentence for rule A (none for a documentation issue or a
+  proposal).
 - `## Reproduce`: the files to save in the repository root, each as
-  `` `name.py`: `` followed by a fenced block; then the command under a line
-  starting with `Run`; then the sentence "While the bug is present, it exits
-  with code 1, and its standard output matches the regular expression
-  `` `...` ``."
+  `` `name.py`: `` followed by a fenced block, starting the server as
+  `target/release/browser-control-mcp`; then a line that starts with `Run` and
+  ends with a colon, and under it `python3 name.py` in a fenced block; then, on
+  one line and last on it, "While the bug is present, it exits with code 1, and
+  its standard output matches the regular expression `` `...` ``."
 - `## Fix`: optional. Suggest a fix only if it does not add a new heuristic
   (a new marker, pattern or error-message match).
