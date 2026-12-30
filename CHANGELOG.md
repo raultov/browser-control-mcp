@@ -10,6 +10,14 @@ from a copy of its code: entries describe the differences from that release.
 
 ## [Unreleased]
 
+### Fixed
+
+- A Chrome launched on a fresh profile loads its pages while the desktop's keyring
+  is locked, as an automatic login leaves it on Linux, or does not answer: no page
+  loaded until someone typed the password, and no reply said why (#440). It uses no
+  keyring now, as Puppeteer and Playwright launch it. One with imported cookies
+  (`copy_cookies`), and the user's own (`--user-profile`), still need it.
+
 ## [1.21.1] - 2026-12-30
 
 Fixes, and one change for servers that run with `--local`: when a script takes a

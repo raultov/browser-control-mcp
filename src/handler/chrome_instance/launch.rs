@@ -55,6 +55,13 @@ pub(crate) const DEFAULT_PORT: u16 = 9222;
 /// does not have.
 const WEBMCP_SWITCH: &str = "--enable-features=WebMCP,WebMCPTesting,DevToolsWebMCPSupport";
 
+/// What starts Chrome without the desktop's keyring, on Linux and on macOS;
+/// each ignores the other's, and Windows has none to ask. Chrome asks the
+/// keyring for the key of its cookies, and while it is locked (an automatic
+/// login leaves it so) it opens a prompt and loads no page until someone
+/// answers it, headless too (#440). Puppeteer and Playwright pass both.
+const KEYRING_SWITCHES: [&str; 2] = ["--password-store=basic", "--use-mock-keychain"];
+
 /// The page a launched Chrome's first tab opens, as on Firefox.
 const START_PAGE: &str = "about:blank";
 
@@ -175,6 +182,11 @@ impl LaunchParams {
         } else {
             vec!["--disable-infobars".to_string()]
         };
+        // Nothing in a profile that is deleted with the browser needs the
+        // keyring; the cookies of the other two are encrypted with its key.
+        if profile == ProfileMode::Ephemeral {
+            extra_args.extend(KEYRING_SWITCHES.map(str::to_string));
+        }
         if self.enable_webmcp {
             let switch = WEBMCP_SWITCH.to_string();
             if !extra_args.contains(&switch) {
@@ -398,19 +410,46 @@ mod tests {
         assert_eq!(plan.profile, ProfileMode::Ephemeral);
     }
 
+    /// The arguments of `params`' plan but [`KEYRING_SWITCHES`], which every
+    /// fresh profile has.
+    fn chosen_args(params: &LaunchParams) -> Vec<String> {
+        let mut args = params.plan().extra_args;
+        args.retain(|arg| !KEYRING_SWITCHES.contains(&arg.as_str()));
+        args
+    }
+
     #[test]
     fn given_automation_disabled_when_planning_then_disable_infobars_is_added() {
-        let params = default_params();
-        assert_eq!(
-            params.plan().extra_args,
-            vec!["--disable-infobars".to_string()]
-        );
+        assert_eq!(chosen_args(&default_params()), ["--disable-infobars"]);
     }
 
     #[test]
     fn given_automation_enabled_when_planning_then_no_extra_args() {
         let params = LaunchParams::new("127.0.0.1".into(), 9222, flags(true, false, false));
-        assert!(params.plan().extra_args.is_empty());
+        assert!(chosen_args(&params).is_empty());
+    }
+
+    /// #440: a Chrome on a fresh profile does not ask the desktop's keyring,
+    /// which holds every page while it is locked; the profiles whose cookies
+    /// its key encrypted still do.
+    #[test]
+    fn a_fresh_profile_does_not_use_the_desktops_keyring() {
+        let asks_none = |params: &LaunchParams| {
+            let args = params.plan().extra_args;
+            KEYRING_SWITCHES.map(|switch| args.iter().filter(|arg| *arg == switch).count())
+        };
+        // Given the default instance and another, on profiles of their own
+        let mut second = default_params();
+        second.secondary = true;
+        // Then Chrome is told to use no keyring, on Linux and on macOS
+        assert_eq!(asks_none(&default_params()), [1, 1]);
+        assert_eq!(asks_none(&second), [1, 1]);
+        // But not on a profile with imported cookies, nor on the user's own
+        let mut seeded = default_params();
+        seeded.set_seed_profile(Some(std::path::PathBuf::from("/tmp/seed")));
+        assert_eq!(asks_none(&seeded), [0, 0]);
+        let own = LaunchParams::new("127.0.0.1".into(), 9222, flags(false, false, true));
+        assert_eq!(asks_none(&own), [0, 0]);
     }
 
     #[test]
@@ -482,10 +521,10 @@ mod tests {
         let mut params = default_params();
         params.set_enable_webmcp(true);
         assert_eq!(
-            params.plan().extra_args,
-            vec![
-                "--disable-infobars".to_string(),
-                "--enable-features=WebMCP,WebMCPTesting,DevToolsWebMCPSupport".to_string(),
+            chosen_args(&params),
+            [
+                "--disable-infobars",
+                "--enable-features=WebMCP,WebMCPTesting,DevToolsWebMCPSupport",
             ]
         );
     }
@@ -495,11 +534,11 @@ mod tests {
         let mut params = LaunchParams::new("127.0.0.1".into(), 9222, flags(true, true, false));
         params.set_features(vec![ChromeFeature::WebglSoftware]);
         assert_eq!(
-            params.plan().extra_args,
-            vec![
-                "--use-gl=angle".to_string(),
-                "--use-angle=swiftshader".to_string(),
-                "--enable-unsafe-swiftshader".to_string(),
+            chosen_args(&params),
+            [
+                "--use-gl=angle",
+                "--use-angle=swiftshader",
+                "--enable-unsafe-swiftshader",
             ]
         );
     }
@@ -518,11 +557,7 @@ mod tests {
 
     #[test]
     fn given_no_features_when_planning_then_no_feature_switches_are_added() {
-        let params = default_params();
-        assert_eq!(
-            params.plan().extra_args,
-            vec!["--disable-infobars".to_string()]
-        );
+        assert_eq!(chosen_args(&default_params()), ["--disable-infobars"]);
     }
 
     #[test]
