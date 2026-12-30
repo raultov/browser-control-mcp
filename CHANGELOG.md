@@ -17,6 +17,23 @@ from a copy of its code: entries describe the differences from that release.
   loaded until someone typed the password, and no reply said why (#440). It uses no
   keyring now, as Puppeteer and Playwright launch it. One with imported cookies
   (`copy_cookies`), and the user's own (`--user-profile`), still need it.
+- On Chrome, a tool called while its tab waits for the server of the page it goes to
+  (a link just clicked, a form sent) waits for that page once, up to 10 s from when
+  the tab left, and acts on it (#442). When it does not come, the call fails naming
+  the URL and what to do, or does without the page where it can (`press_key`,
+  `capture_screenshot`, `save_pdf`, `cookies`, the logs), and on a tab that left
+  before that is at once. Each command of a tool waited 10 s: most tools took 10 to
+  40 s, then failed naming one of them, and the code of an `evaluate_js` that had
+  failed ran later, in the page that came.
+- So does a frame of another origin that waits for its own server, as a payment's
+  may: `snapshot` took 20 s, and gives the page around it now, saying where the frame
+  goes; `set_breakpoint` and `pause_on_exceptions` took 30 s, and answer at once.
+- `lighthouse_report` of a page whose server has not answered after 30 s fails
+  saying so, on both browsers: it gave the scores of `about:blank`, where the load
+  starts.
+- `wait_for` with a selector inside a frame of another origin follows the frame to
+  its next page, on both browsers: after a click that took it there, it timed out
+  though the element was shown.
 - On Firefox, the tools that scroll to an element work on a page that snaps
   (`scroll-snap-type` on its root, as pages of full-height sections have) (#439):
   `drag` dropped beside its target and said that it was done, `click_element`

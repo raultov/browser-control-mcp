@@ -30,6 +30,7 @@ use crate::handler::cdp_domains::debugger;
 use crate::handler::cdp_domains::event_pump::ListenerHandles;
 use crate::handler::cdp_domains::log::LogState;
 use crate::handler::cdp_domains::network::{FRAME_GONE, NAVIGATED_AWAY};
+use crate::handler::cdp_domains::page::leaving;
 use crate::handler::init_script::InitScript;
 use crate::handler::routes::RouteState;
 use crate::handler::{DebuggerState, NetworkState};
@@ -46,8 +47,10 @@ use tokio_stream::StreamExt;
 pub(crate) const MAX_WATCHED: usize = 50;
 
 /// The domains enabled on a watched frame's session: `Page` tells when
-/// the frame navigates within its origin, keeping its target (#173).
-const FRAME_DOMAINS: [&str; 6] = ["Runtime", "Log", "Network", "Debugger", "Audits", "Page"];
+/// the frame navigates within its origin, keeping its target (#173), and
+/// whether it is on its way to a page, when Chrome answers none of the others
+/// (`page::leaving`): it goes first.
+const FRAME_DOMAINS: [&str; 6] = ["Page", "Runtime", "Log", "Network", "Debugger", "Audits"];
 
 /// The domains enabled on a watched worker's session: not `Log`, whose
 /// worker messages the tab already reports (as `info` for `console.log`).
@@ -248,7 +251,11 @@ async fn detached(attached: Option<Attached>, target_id: Option<&str>, sinks: &F
         attached.detach(sinks).await;
     }
     if let Some(target_id) = target_id {
-        sinks.debugger.lock().await.forget_frame_target(target_id);
+        let frames = sinks.debugger.lock().await.forget_frame_target(target_id);
+        for frame in frames {
+            // Whoever waits for its page waits no more.
+            frame.page.lock().await.leaves = None;
+        }
         sinks.routes.lock().await.frames.remove(target_id);
         sinks.init_script.lock().await.ids.remove(target_id);
         let mut network = sinks.network.lock().await;
@@ -418,11 +425,11 @@ async fn watch_frame(
         ),
     );
     let session = frame.session_id().to_string();
-    sinks
-        .debugger
-        .lock()
-        .await
-        .register_frame(target_id, frame.clone());
+    let page = {
+        let mut state = sinks.debugger.lock().await;
+        state.register_frame(target_id, frame.clone()).page
+    };
+    listeners.push(leaving::watch_frame(&target, target_id, page));
     let state = sinks.debugger.clone();
     let watch = debugger::start_debugger_listener_in(&target, state, Some(session));
     listeners.push(watch);
@@ -688,6 +695,38 @@ mod tests {
         mock.emit("Target.detachedFromTarget", gone, Some(&tab));
         eventually(|| sinks.watched.load(Ordering::Relaxed) == 1).await;
         assert_eq!(sinks.watched.load(Ordering::Relaxed), 1);
+    }
+
+    /// #442: a frame of another origin tells in its own session that it is on
+    /// its way to another page, from the first of its domains on; one that goes
+    /// is on its way no more.
+    #[tokio::test]
+    async fn a_frame_tells_that_it_is_on_its_way() {
+        // Given a watched frame
+        let watched = watched_tab().await;
+        attach(&watched, "AUTO-F", "iframe");
+        let session = frame_session(&watched).await;
+        let (mock, sinks) = (watched.mock, &watched.sinks);
+        assert_eq!(session_of(mock, "Page.enable"), [Some(session.clone())]);
+        let enabled = mock.commands().into_iter().map(|c| c.method);
+        let enabled: Vec<String> = enabled.filter(|m| m.ends_with(".enable")).collect();
+        assert_eq!(enabled[0], "Page.enable", "{enabled:?}");
+        let page = sinks.debugger.lock().await.debugged_frames()[0]
+            .page
+            .clone();
+        let note = || page.try_lock().ok()?.leaves.as_ref().map(|l| l.note());
+        // When it leaves for a server, then its target goes
+        let away = json!({"frameId": "T-iframe", "url": "http://pay.test/", "navigationType": "differentDocument"});
+        mock.emit("Page.frameStartedNavigating", away, Some(&session));
+        eventually(|| note().is_some()).await;
+        let told = note().unwrap();
+        let gone = json!({"sessionId": "AUTO-F", "targetId": "T-iframe"});
+        let tab = Some(watched.tab.session_id());
+        mock.emit("Target.detachedFromTarget", gone, tab);
+        // Then both are known
+        assert!(told.starts_with("The frame is on its way to http://pay.test/, which"));
+        eventually(|| note().is_none()).await;
+        assert_eq!(page.lock().await.leaves, None);
     }
 
     /// #227: a frame of another origin gets what the tab emulates (but

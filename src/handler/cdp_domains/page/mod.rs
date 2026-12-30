@@ -4,6 +4,7 @@ pub mod emulate;
 mod frame_moves;
 pub mod handle_dialog;
 pub(crate) mod init_script;
+pub(crate) mod leaving;
 pub mod navigate;
 pub mod record_video;
 pub mod reload;
@@ -193,15 +194,24 @@ pub(crate) async fn process_dialog_event(
 }
 
 /// Starts the listeners of [`process_dialog_event`]: the `Page` events and
-/// the `Inspector` ones (a crash, ISSUE-102).
+/// the `Inspector` ones (a crash, ISSUE-102). The first tell too whether the
+/// tab is on its way to another page ([`leaving::note_leaving`], #442).
 pub(crate) fn start_dialog_listener(
     target: &crate::handler::cdp_domains::cdp_target::CdpTarget,
     state: Arc<Mutex<crate::handler::dialogs::DialogState>>,
 ) -> [tokio::task::JoinHandle<()>; 2] {
     use crate::handler::cdp_domains::event_pump::spawn_state_listener;
-    let process = |event, state| async move { process_dialog_event(&event, &state).await };
+    let top: Option<Arc<str>> = target.tab_target_id().map(Arc::from);
+    let process = move |event, state: Arc<Mutex<_>>| {
+        let top = top.clone();
+        async move {
+            let tab = (leaving::Shown::Tab, top.as_deref());
+            leaving::note_leaving(&event, tab, &state).await;
+            process_dialog_event(&event, &state).await;
+        }
+    };
     [
-        spawn_state_listener(target, "Page", state.clone(), process),
+        spawn_state_listener(target, "Page", state.clone(), process.clone()),
         spawn_state_listener(target, "Inspector", state, process),
     ]
 }

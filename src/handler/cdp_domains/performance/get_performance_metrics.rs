@@ -97,6 +97,26 @@ async fn read_metrics(target: &CdpTarget) -> Result<BTreeMap<String, f64>, CallT
         .collect())
 }
 
+/// [`read_metrics`], enabled first where they are not: Chrome answers an
+/// empty list until the domain is enabled on this session; tabs enable it
+/// when registered, so this only runs for a session that missed it.
+async fn metrics_of(target: &CdpTarget) -> Result<BTreeMap<String, f64>, CallToolError> {
+    let metrics = read_metrics(target).await?;
+    if !metrics.is_empty() {
+        return Ok(metrics);
+    }
+    let _ = target
+        .send_raw_command("Performance.enable", serde_json::json!({}))
+        .await;
+    let metrics = read_metrics(target).await?;
+    if metrics.is_empty() {
+        return Err(CallToolError::from_message(
+            "Chrome returned no metrics for this tab (Performance.getMetrics answered an empty list even after Performance.enable)",
+        ));
+    }
+    Ok(metrics)
+}
+
 impl GetPerformanceMetricsTool {
     pub async fn handle(
         params: CallToolRequestParams,
@@ -105,25 +125,14 @@ impl GetPerformanceMetricsTool {
         let args: GetPerformanceMetricsTool = crate::handler::parse_args(params)?;
         let session = handler.session(args.instance_id.clone()).await?;
         let target = session.target(args.tab_id.clone()).await?;
+        // All of one page: the one that comes, when the tab is on its way to
+        // one, or what Chrome counts of the page it shows, if none does.
+        let _ = target.page_answers(None).await;
         if args.collects_garbage() {
             let method = "HeapProfiler.collectGarbage";
             crate::handler::send_or(&target, method, serde_json::json!({}), "CDP Error").await?;
         }
-        let mut metrics = read_metrics(&target).await?;
-        // Chrome answers an empty list until the domain is enabled on this
-        // session; tabs enable it when registered, so this only runs for a
-        // session that missed it.
-        if metrics.is_empty() {
-            let _ = target
-                .send_raw_command("Performance.enable", serde_json::json!({}))
-                .await;
-            metrics = read_metrics(&target).await?;
-        }
-        if metrics.is_empty() {
-            return Err(CallToolError::from_message(
-                "Chrome returned no metrics for this tab (Performance.getMetrics answered an empty list even after Performance.enable)",
-            ));
-        }
+        let mut metrics = metrics_of(&target).await?;
         metrics.extend(dom_counters(&target).await);
         let frames_note = match page_frames(&target).await {
             Ok(frames) => {

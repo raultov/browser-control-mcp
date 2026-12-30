@@ -162,6 +162,10 @@ impl CaptureScreenshotTool {
         let base64_data = data.ok_or_else(|| {
             CallToolError::from_message("No data returned from Page.captureScreenshot")
         })?;
+        // Of the page the tab still shows, when it is on its way to another.
+        let leaving = target.leaving().await.map(|leaving| leaving.note());
+        let notes: Vec<String> = [note, leaving].into_iter().flatten().collect();
+        let note = (!notes.is_empty()).then(|| notes.join(" "));
         Ok(image_reply(base64_data.to_string(), format, note))
     }
 }
@@ -347,13 +351,10 @@ async fn element_clip_params(
 /// best effort), on every way out of the capture (ISSUE-89). While a dialog
 /// blocks the page, it is queued: Chrome runs it once the dialog closes
 /// (#423: the page stayed at the element), after a measure the dialog held
-/// back. Run twice, it puts nothing more back.
+/// back. Run twice, or in another page, it puts nothing back.
 async fn restore_scroll(target: &crate::handler::cdp_domains::cdp_target::CdpTarget) {
     let restore = json!({"expression": crate::util::js::RESTORE_SCROLL});
-    let restored = target.send_raw_command("Runtime.evaluate", restore.clone());
-    if restored.await.is_err() {
-        target.queue_raw_command("Runtime.evaluate", restore);
-    }
+    target.put("Runtime.evaluate", restore).await;
 }
 
 /// The note of an element captured only in part: the rest is outside the

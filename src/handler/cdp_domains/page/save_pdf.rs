@@ -199,7 +199,12 @@ impl SavePdfTool {
             })?,
         };
         let result = reply.result.unwrap_or_default();
-        args.deliver(result["data"].as_str(), path).await
+        let mut delivered = args.deliver(result["data"].as_str(), path).await?;
+        // Of the page the tab still shows, when it is on its way to another.
+        let leaving = target.leaving().await.map(|leaving| leaving.note());
+        let note = leaving.map(|note| ContentBlock::TextContent(note.into()));
+        delivered.content.extend(note);
+        Ok(delivered)
     }
 }
 

@@ -39,6 +39,9 @@ pub(crate) async fn set(
     }
     let state = session.init_script_state(tab_id.cloned())?;
     let debugger = session.debugger_state(tab_id.cloned())?;
+    // Nor does it run one on a tab on its way to another page, which the call
+    // it is for ends.
+    target.stay().await;
     let source = init_script::asked(argument);
     if let Some(source) = source {
         check(target, source).await?;
@@ -54,8 +57,8 @@ pub(crate) async fn set(
     let frames = debugger.lock().await.debugged_frames();
     for frame in frames {
         // Best effort: the frame may be going away.
-        let (tab, id) = (CdpTarget::tab(frame.tab), frame.target_id);
-        let _ = replace_in(&tab, &id, &mut script.ids, source).await;
+        let (tab, id) = (frame.target(), &frame.target_id);
+        let _ = replace_in(&tab, id, &mut script.ids, source).await;
     }
     Ok(())
 }

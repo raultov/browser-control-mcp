@@ -35,6 +35,11 @@ const POLL: Duration = Duration::from_millis(20);
 /// How often the page's DOM watch is read.
 const READ_EVERY: Duration = Duration::from_millis(10);
 
+/// How long after [`MAX`] the page may answer the last read: none is waited
+/// for longer, as Chrome holds them all while the tab waits for a server, which
+/// a click on a link starts (#442: its call took 2 s).
+const LAST_READ: Duration = Duration::from_millis(100);
+
 /// How many times the page may not answer the watch (its document was
 /// being replaced) before it is given up.
 const MAX_MISSES: u32 = 3;
@@ -137,15 +142,22 @@ impl Page {
         };
     }
 
+    /// [`Self::value`], if it answers by [`LAST_READ`] after `deadline`.
+    async fn value_by(&self, deadline: Instant, expression: &str) -> Option<serde_json::Value> {
+        let value = Box::pin(self.value(expression));
+        let value = tokio::time::timeout_at(deadline + LAST_READ, value);
+        value.await.ok()?
+    }
+
     /// Starts counting the DOM's changes ([`WATCH`]); whether it answered.
-    async fn watch(&self) -> bool {
-        self.value(WATCH).await == Some(json!(true))
+    async fn watch(&self, deadline: Instant) -> bool {
+        self.value_by(deadline, WATCH).await == Some(json!(true))
     }
 
     /// What the watch counted ([`READ`]); `None` when the page did not
     /// answer, or holds no watch (a new document).
-    async fn read(&self) -> Option<Counted> {
-        serde_json::from_value(self.value(READ).await?).ok()
+    async fn read(&self, deadline: Instant) -> Option<Counted> {
+        serde_json::from_value(self.value_by(deadline, READ).await?).ok()
     }
 }
 
@@ -161,7 +173,7 @@ async fn dom_quiet(
     mutations: &mut u64,
 ) -> Option<bool> {
     loop {
-        let counted = page.read().await?;
+        let counted = page.read(deadline).await?;
         *mutations = counted.mutations;
         let page_quiet = Duration::from_secs_f64(counted.quiet_ms.max(0.0) / 1000.0);
         let quiet = page_quiet.min(since.elapsed());
@@ -194,7 +206,7 @@ pub(crate) async fn settle(
     loop {
         if !watching {
             round = Instant::now();
-            watching = page.watch().await;
+            watching = page.watch(deadline).await;
         }
         let quiet = match watching {
             true => dom_quiet(page, round, deadline, &mut counted).await,

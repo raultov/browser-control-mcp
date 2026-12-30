@@ -125,6 +125,8 @@ impl NavigateTool {
             args.import_cookies(handler, &session).await?;
         }
         let target = session.target_to_load(args.tab_id.clone()).await?;
+        // The call leaves the page anyway, and asks it for things first.
+        target.stay().await;
         let script = args.init_script.as_deref();
         super::init_script::set(&session, args.tab_id.as_ref(), &target, script).await?;
         let network = session.network_state(args.tab_id.clone())?;

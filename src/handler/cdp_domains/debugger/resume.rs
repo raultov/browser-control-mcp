@@ -90,8 +90,8 @@ async fn refused(
 pub(super) async fn remove_pause_script(target: &CdpTarget, script: Option<String>) {
     if let Some(identifier) = script {
         let params = serde_json::json!({ "identifier": identifier });
-        let _ = target
-            .send_raw_command("Page.removeScriptToEvaluateOnNewDocument", params)
+        target
+            .put("Page.removeScriptToEvaluateOnNewDocument", params)
             .await;
     }
 }

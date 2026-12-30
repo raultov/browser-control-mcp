@@ -1,6 +1,7 @@
 use crate::handler::McpHandler;
 use crate::handler::cdp_domains::cdp_target::CdpTarget;
 use crate::handler::cdp_domains::object_group;
+use crate::handler::cdp_domains::page::leaving;
 use crate::handler::evaluation::{self, Evaluation, Reading};
 use rust_mcp_sdk::{
     macros,
@@ -55,6 +56,7 @@ impl EvaluateJsTool {
         let wait = args.wait()?;
         let session = handler.session(args.instance_id).await?;
         let target = session.target(args.tab_id.clone()).await?;
+        let wait = page_first(&target, wait, args.timeout_ms.is_some()).await?;
         // Chrome cannot await a promise while the page is paused in the
         // debugger (no microtask runs): the call would wait for the timeout.
         let awaiting = match target.is_paused().await {
@@ -98,11 +100,36 @@ impl EvaluateJsTool {
             true => form.wrapped.as_str(),
             false => args.expression.as_str(),
         };
-        let evaluated = evaluate(code).await;
-        evaluated
-            .map(|evaluation| evaluation.reply())
-            .map_err(|e| CallToolError::from_message(evaluation::error_text(&e, &args.expression)))
+        let error = match evaluate(code).await {
+            Ok(evaluation) => return Ok(evaluation.reply()),
+            Err(error) if evaluation::is_unfinished(&error) => target.explained(error, &[]).await,
+            Err(error) => error,
+        };
+        let error = evaluation::error_text(&error, &args.expression);
+        Err(CallToolError::from_message(error))
     }
+}
+
+/// The least the code gets of a call that waited for its page first.
+const AFTER_THE_PAGE: Duration = Duration::from_secs(1);
+
+/// Waits for the page of `target` to answer when the tab is on its way to
+/// another, for as long as any call, or as the agent `asked` to `wait`: what is
+/// left of `wait` for the code then. The code does not run on a page that does
+/// not come: Chrome would run it whenever one does, long after the call (#442).
+async fn page_first(
+    target: &CdpTarget,
+    wait: Duration,
+    asked: bool,
+) -> Result<Duration, CallToolError> {
+    if target.leaving().await.is_none() {
+        return Ok(wait);
+    }
+    let started = Instant::now();
+    let answers = target.page_answers(asked.then(|| started + wait)).await;
+    answers.map_err(|leaving| CallToolError::from_message(leaving.unsent("the code")))?;
+    let left = wait.saturating_sub(started.elapsed());
+    Ok(left.max(wait.min(AFTER_THE_PAGE)))
 }
 
 /// How an evaluation's promise is waited for.
@@ -184,10 +211,9 @@ pub(crate) async fn evaluate_remote(
         Err(Failure::Blocked(text)) => return Err(text),
         Err(Failure::Said(text)) => Err(text),
     };
-    let release = json!({"objectGroup": group});
-    let _ = target
-        .send_raw_command("Runtime.releaseObjectGroup", release)
-        .await;
+    // Not waited for: the code may have sent the tab to another page, and
+    // Chrome releases nothing before that one comes.
+    target.queue_raw_command("Runtime.releaseObjectGroup", json!({"objectGroup": group}));
     outcome
 }
 
@@ -347,7 +373,8 @@ async fn settled(target: &CdpTarget, promise: &Value) -> Result<Value, String> {
 
 /// What [`evaluation::READ`] answers for the remote object `object_id` of
 /// Chrome's `subtype` (one string, however deep the value), or `None` when
-/// it could not run.
+/// it could not run: the code may have sent the tab to another page, and the
+/// object is gone by when Chrome asks one again.
 async fn read_in_page(
     target: &CdpTarget,
     object_id: &str,
@@ -359,11 +386,9 @@ async fn read_in_page(
         "arguments": [{"value": evaluation::EVAL_MAX_CHARS}, {"value": subtype}],
         "returnByValue": true,
     });
-    let reply = target
-        .send_raw_command("Runtime.callFunctionOn", params)
-        .await
-        .ok()?
-        .result?;
+    let read = target.send_raw_command("Runtime.callFunctionOn", params);
+    let read = target.unless_left(leaving::LEAST, read).await;
+    let reply = read.ok()?.ok()?.result?;
     if reply.get("exceptionDetails").is_some() {
         return None;
     }
@@ -374,6 +399,7 @@ async fn read_in_page(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::handler::cdp_domains::page::leaving::{Leaving, Shown};
     use crate::handler::cdp_domains::tests::spawn_mock_chrome_server;
     use crate::handler::chrome_instance::MockChromeManager;
     use rust_mcp_sdk::schema::CallToolRequestParams;
@@ -458,8 +484,36 @@ mod tests {
     // A responder reply with a "result" key is sent as the whole message,
     // hence the double "result" below.
     use crate::handler::cdp_domains::tests::{
-        call, mock_handler, reply_text, spawn_recording_mock,
+        call, mock_handler, received, reply_text, spawn_recording_mock,
     };
+
+    /// #442: code is not sent to a tab that waits for a server which has not
+    /// answered: Chrome would run it whenever a page comes, long after the
+    /// call failed, in that page.
+    #[tokio::test]
+    async fn code_is_not_run_in_a_page_that_has_not_come() {
+        // Given a tab on its way to a page that does not come
+        let mock = spawn_recording_mock().await;
+        let handler = mock_handler(mock.http_port);
+        let session = handler.session(None).await.unwrap();
+        session.target(None).await.unwrap();
+        let state = session.dialog_state(None).unwrap();
+        state.lock().await.leaves = Some(Leaving::silent("http://b.test/slow"));
+        mock.clear_commands();
+        // When code is run
+        let code = call("evaluate_js", json!({"expression": "document.title = 1"}));
+        let error = EvaluateJsTool::handle(code, &handler).await.unwrap_err();
+        // Then it is refused, saying it did not run, and nothing was sent
+        let error = error.to_string();
+        assert!(error.contains(": the code was not run."), "{error}");
+        assert!(mock.commands_named("Runtime.evaluate").is_empty());
+        // And once the page answers, it runs, and the tab is on its way no more
+        state.lock().await.leaves = Some(Leaving::to(Shown::Tab, "http://b.test/slow"));
+        let code = json!({"expression": "document.title = 1", "timeout_ms": 1000});
+        let ran = EvaluateJsTool::handle(call("evaluate_js", code), &handler).await;
+        ran.unwrap();
+        assert!(state.lock().await.leaves.is_none());
+    }
 
     /// ISSUE-43, #135: an expression awaiting at its top level, which a
     /// script refuses or reads as a call, runs as an async function (as on
@@ -642,8 +696,8 @@ mod tests {
             (read["objectId"].as_str(), read["returnByValue"].as_bool()),
             (Some("o1"), Some(true))
         );
-        let released = &mock.commands_named("Runtime.releaseObjectGroup")[0].params;
-        assert_eq!(released["objectGroup"], group);
+        let released = received(mock, "Runtime.releaseObjectGroup", 1).await;
+        assert_eq!(released[0].params["objectGroup"], group);
     }
 
     /// #275: each evaluation holds its objects in a group of its own and
@@ -686,8 +740,8 @@ mod tests {
             (Some("p1"), evaluated[0].clone())
         );
         // And each released only its own
-        let released: Vec<String> = mock
-            .commands_named("Runtime.releaseObjectGroup")
+        let released: Vec<String> = received(mock, "Runtime.releaseObjectGroup", 2)
+            .await
             .iter()
             .map(|c| group(&c.params))
             .collect();
@@ -1207,6 +1261,7 @@ mod tests {
             error.to_string(),
             "ReferenceError: x_not_defined is not defined"
         );
-        assert_eq!(mock.commands_named("Runtime.releaseObjectGroup").len(), 2);
+        let released = received(mock, "Runtime.releaseObjectGroup", 2).await;
+        assert_eq!(released.len(), 2);
     }
 }

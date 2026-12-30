@@ -1056,12 +1056,9 @@ async fn chrome_styles(target: &CdpTarget, selector: &str) -> Result<CssStyles, 
         .ok_or_else(|| not_found(selector))?
         .to_string();
     let read = chrome_read(target, &object).await;
-    let release = json!({"objectId": object});
-    let _ = target
-        .send_raw_command("Runtime.releaseObject", release)
-        .await;
+    target.queue_raw_command("Runtime.releaseObject", json!({"objectId": object}));
     for method in ["CSS.disable", "DOM.disable"] {
-        let _ = target.send_raw_command(method, json!({})).await;
+        target.queue_raw_command(method, json!({}));
     }
     read
 }
@@ -1861,7 +1858,7 @@ mod tests {
     #[tokio::test]
     async fn chrome_reads_the_element_styles() {
         use crate::handler::cdp_domains::tests::{
-            call, fire_events_after, mock_handler, reply_text, spawn_recording_mock,
+            call, fire_events_after, mock_handler, received, reply_text, spawn_recording_mock,
         };
         let mock = spawn_recording_mock().await;
         css_page(mock);
@@ -1889,7 +1886,7 @@ mod tests {
             json!({"objectId": "o1"})
         );
         for method in ["CSS.disable", "DOM.disable", "Runtime.releaseObject"] {
-            assert_eq!(mock.commands_named(method).len(), 1, "{method}");
+            assert_eq!(received(mock, method, 1).await.len(), 1, "{method}");
         }
         // The page is asked for the longhands of what is declared (#318)
         let evaluated = mock.commands_named("Runtime.evaluate");

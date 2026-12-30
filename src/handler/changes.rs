@@ -97,7 +97,7 @@ impl Watch {
 
 /// The outline of the page of the tab `ids` address; `None` when the page
 /// does not answer within [`READ_LIMIT`]: a dialog or a debugger pause
-/// blocks it, or its tab closed.
+/// blocks it, or its tab closed, or is on its way to another page (Chrome).
 async fn read(handler: &McpHandler, browser: BrowserKind, ids: &TargetArgs) -> Option<Outline> {
     let value = match browser {
         BrowserKind::Chrome => chrome_read(handler, ids).await,
@@ -151,7 +151,7 @@ fn block(before: Option<&Outline>, after: Option<&Outline>) -> String {
         (Some(before), Some(after)) => (before, after),
         _ => {
             return format!(
-                "{HEAD}: not compared, the page does not answer (a dialog or a debugger pause blocks it, or its tab closed)."
+                "{HEAD}: not compared, the page does not answer (a dialog or a debugger pause blocks it, or its tab closed or is on its way to another page)."
             );
         }
     };

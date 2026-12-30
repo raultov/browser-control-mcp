@@ -105,10 +105,11 @@ impl SendCdpCommandTool {
                 }
                 Ok(CallToolResult::text_content(vec![text.into()]))
             }
-            Err(e) => Err(CallToolError::from_message(format!(
-                "Failed to execute CDP command '{}': {}",
-                tool.method, e
-            ))),
+            Err(e) => {
+                let failure = format!("Failed to execute CDP command '{}'", tool.method);
+                let error = crate::handler::cdp_failure(&failure, &e);
+                Err(CallToolError::from_message(error))
+            }
         }
     }
 }

@@ -1,12 +1,15 @@
 use crate::handler::McpHandler;
 use crate::handler::cdp_domains::cdp_target::CdpTarget;
 use crate::handler::cdp_domains::frame_scope::enter_frame;
+use crate::handler::cdp_domains::page::leaving;
+use crate::handler::frames::{FrameTables, unknown_frame};
 use rust_mcp_sdk::{
     macros,
     schema::{CallToolError, CallToolRequestParams, CallToolResult},
 };
 use serde_json::{Value, json};
 use std::time::Duration;
+use tokio::sync::Mutex;
 
 #[macros::mcp_tool(
     name = "wait_for",
@@ -106,9 +109,9 @@ pub(crate) struct Checks {
 
 /// One outcome from the check of the page and, when the selector is in a
 /// frame of another origin, the selector's state from the frame's check.
-pub(crate) async fn checked<F: Future<Output = Result<Value, CheckError>>>(
-    page: F,
-    frame: Option<F>,
+pub(crate) async fn checked(
+    page: impl Future<Output = Result<Value, CheckError>>,
+    frame: Option<impl Future<Output = Result<Value, CheckError>>>,
 ) -> Result<Value, CheckError> {
     let mut outcome = page.await?;
     if let Some(frame) = frame {
@@ -176,7 +179,7 @@ impl WaitForTool {
     /// The JavaScript of one check (shared by every browser), or why the
     /// selector names no element (a frame alone).
     pub(crate) fn checks(&self) -> Result<Checks, CallToolError> {
-        use crate::util::js::{WaitConditions, wait_check};
+        use crate::util::js::{WaitConditions, frame_mark, wait_check};
         let selector = self.selector.as_deref();
         let inside = selector.and_then(crate::handler::frames::in_frame);
         if let (Some(inside), Some(selector)) = (&inside, selector) {
@@ -197,9 +200,12 @@ impl WaitForTool {
             state,
             url: None,
         };
+        // Marked by each check: the frame may show its next page by then, whose
+        // elements the selector named no more (it timed out with them shown).
+        let marked = |number| format!("({}, {})", frame_mark(number), wait_check(&frame));
         Ok(Checks {
             page: wait_check(&page),
-            frame: inside.map(|inside| (inside.frame, wait_check(&frame))),
+            frame: inside.map(|inside| (inside.frame, marked(inside.frame))),
         })
     }
 
@@ -243,22 +249,62 @@ impl WaitForTool {
         let checks = args.checks()?;
         let session = handler.session(args.instance_id.clone()).await?;
         let target = session.target(args.tab_id.clone()).await?;
-        let framed = match &checks.frame {
-            Some((number, expression)) => {
-                let frame = enter_frame(target.clone(), &session.frames, *number).await?;
-                Some((frame, expression))
-            }
-            None => None,
-        };
+        let entered = Mutex::new(None);
         let waiting = args.poll(|| {
-            let frame = framed.as_ref().map(|(frame, e)| check(frame, e));
+            let inside = checks.frame.as_ref();
+            let frame = inside.map(|frame| check_in(&target, &session.frames, frame, &entered));
             checked(check(&target, &checks.page), frame)
         });
-        target
-            .race_interruptions("wait_for", waiting)
-            .await
-            .unwrap_or_else(|stopped| Err(CallToolError::from_message(stopped.during("wait_for"))))
+        let waited = target.race_interruptions("wait_for", waiting).await;
+        let waited = waited
+            .unwrap_or_else(|stopped| Err(CallToolError::from_message(stopped.during("wait_for"))));
+        // As text: the error type is not `Send` across the await below.
+        let error = match waited.map_err(|e| e.to_string()) {
+            Ok(reply) => return Ok(reply),
+            Err(error) => error,
+        };
+        let frames = match &checks.frame {
+            Some((number, _)) => ids_of(&target, &session.frames, *number),
+            None => Vec::new(),
+        };
+        let error = target.explained(error, &frames).await;
+        Err(CallToolError::from_message(error))
     }
+}
+
+/// The ids of frame `number` of the page of `target` and of those it is in.
+fn ids_of(target: &CdpTarget, tables: &FrameTables, number: usize) -> Vec<String> {
+    let chain = |tab| tables.read(tab, |table| table.chain(number));
+    let chain = target.tab_target_id().and_then(chain).and_then(Result::ok);
+    chain.into_iter().flatten().map(|frame| frame.key).collect()
+}
+
+/// One check in a frame of another origin (its number, and the expression),
+/// which is `entered` at the first, and again after one it did not answer: its
+/// next page may be in another process. One the page does not have ends the
+/// wait; one on its way to a page has not come yet.
+async fn check_in(
+    target: &CdpTarget,
+    tables: &FrameTables,
+    (number, expression): &(usize, String),
+    entered: &Mutex<Option<CdpTarget>>,
+) -> Result<Value, CheckError> {
+    let mut entered = entered.lock().await;
+    let frame = match entered.take() {
+        Some(frame) => frame,
+        None => {
+            let frame = enter_frame(target.clone(), tables, *number).await;
+            frame.map_err(|error| match error.to_string() {
+                why if why == unknown_frame(*number).to_string() => CheckError::Stop(error),
+                why => CheckError::Retry(why),
+            })?
+        }
+    };
+    let outcome = check(&frame, expression).await;
+    if !matches!(&outcome, Err(CheckError::Retry(why)) if !leaving::tells(why)) {
+        *entered = Some(frame);
+    }
+    outcome
 }
 
 /// One check on Chrome: a failed command is retried (a navigation
@@ -441,6 +487,9 @@ mod tests {
         assert_eq!(number, 1);
         let in_frame = literals("null", "\"f1e5\"", "null");
         assert!(frame.contains(&in_frame), "{frame}");
+        // Marked as frame 1, as its next page is not
+        let mark = crate::util::js::frame_mark(1);
+        assert!(frame.starts_with(&format!("({mark}, (")), "{frame}");
         // And the outcome is the page's with the frame's selector
         let page = json!({"href": "http://a/top", "text": true, "url": true});
         let inside = json!({"href": "http://b/child", "selector": false, "matches": 2});
@@ -462,6 +511,48 @@ mod tests {
         assert!(plain.page.contains(&whole), "{}", plain.page);
         // And a frame alone names no element
         assert!(tool(json!({"selector": "f1"})).checks().is_err());
+    }
+
+    /// #442: a wait in a frame of another origin whose page is replaced goes on
+    /// in the next one, entered again: the handle on the page left answers
+    /// nothing. A frame the page does not have ends it at once.
+    #[tokio::test]
+    async fn a_wait_follows_its_frame_to_the_next_page() {
+        use crate::handler::cdp_domains::frame_scope::tests::{page_with_a_frame, with_frame_one};
+        use crate::handler::cdp_domains::tests::call;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        // Given the frame f1, whose page is replaced after the first check
+        let mock = page_with_a_frame().await;
+        let asked = AtomicUsize::new(0);
+        mock.respond_with("Runtime.callFunctionOn", move |params| {
+            let code = params["functionDeclaration"].as_str().unwrap_or_default();
+            if !code.contains("const text = ") {
+                return json!({"result": {"result": {"type": "number", "value": 1}}});
+            }
+            let gone = json!({"code": -32000, "message": "Cannot find context with specified id"});
+            match asked.fetch_add(1, Ordering::SeqCst) {
+                0 => json!({"result": {"result": {"type": "object", "value": {"href": "http://b/", "selector": false}}}}),
+                1 => json!({ "error": gone }),
+                _ => json!({"result": {"result": {"type": "object", "value": {"href": "http://b/2", "selector": true}}}}),
+            }
+        });
+        let handler = with_frame_one(mock).await;
+        // When an element of the next page is waited for
+        let wait = |selector: &str| json!({"selector": selector, "timeout_ms": 5000});
+        let waited = WaitForTool::handle(call("wait_for", wait("f1 >>> #done")), &handler);
+        let waited = text(&waited.await.unwrap());
+        // Then it is found, the frame entered twice
+        assert!(
+            waited.contains("for \"f1 >>> #done\" to be visible"),
+            "{waited}"
+        );
+        assert_eq!(mock.commands_named("DOM.describeNode").len(), 2);
+        // And one in a frame that is not there is refused
+        let started = std::time::Instant::now();
+        let refused = WaitForTool::handle(call("wait_for", wait("f9 >>> #done")), &handler);
+        let refused = refused.await.unwrap_err().to_string();
+        assert!(refused.starts_with("Frame f9 is not known"), "{refused}");
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 
     /// ISSUE-2: the conditions appear after a few checks: the reply says

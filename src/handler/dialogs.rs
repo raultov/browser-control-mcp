@@ -16,12 +16,12 @@ const QUOTED_CHARS: usize = 200;
 pub(crate) const NO_DIALOG: &str = "No JavaScript dialog is open on this tab.";
 
 /// The CDP error code under which a command interrupted by a dialog or a
-/// debugger pause is reported (outside the codes Chrome uses), so its
-/// message is shown as is.
+/// debugger pause is reported, or not sent as the tab is on its way to another
+/// page (outside the codes Chrome uses), so its message is shown as is.
 pub(crate) const INTERRUPTED_ERROR_CODE: i64 = -32_098;
 
 /// Whether a CDP command failed because the page opened a dialog or paused
-/// in the debugger.
+/// in the debugger, or its tab is on its way to another.
 pub(crate) fn interrupted(error: &cdp_browser_lite::CdpError) -> bool {
     matches!(error, cdp_browser_lite::CdpError::ProtocolError { code, .. } if *code == INTERRUPTED_ERROR_CODE)
 }
@@ -139,6 +139,9 @@ pub(crate) struct DialogState {
     /// Whether the page crashed (Chrome's `Inspector.targetCrashed`) and no
     /// page of the tab committed since (ISSUE-102).
     pub(crate) crashed: bool,
+    /// Where the tab goes, while it is on its way to another page (Chrome:
+    /// Firefox answers for the page shown meanwhile).
+    pub(crate) leaves: Option<crate::handler::cdp_domains::page::leaving::Leaving>,
 }
 
 impl DialogState {

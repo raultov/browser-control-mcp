@@ -11,12 +11,15 @@
 //! would go.
 
 use crate::handler::cdp_domains::cdp_target::{Attached, CdpTarget};
-use crate::handler::frames::{FrameReader, FrameTables, Route};
+use crate::handler::cdp_domains::page::leaving::{self, Leaving};
+use crate::handler::dialogs::DialogState;
+use crate::handler::frames::{FrameReader, FrameTables, Route, TabFrames, unknown_frame};
 use crate::util::js::NATIVE;
 use cdp_browser_lite::{CdpError, CdpResult, EventFilter, Tab, WsResponse};
 use rust_mcp_sdk::schema::CallToolError;
 use serde_json::{Value, json};
 use std::sync::Arc;
+use tokio::sync::Mutex;
 
 /// Where the script of a frame runs on Chrome.
 #[derive(Clone)]
@@ -28,6 +31,9 @@ pub(crate) struct FrameScope {
     /// The frame target attached for this scope (or its parent's), detached
     /// once the last clone is dropped.
     _attached: Option<Arc<Attached>>,
+    /// Whether the page of that target is on its way to another; `None` in the
+    /// tab's session, which whoever asks the frame looks at first.
+    page: Option<Arc<Mutex<DialogState>>>,
 }
 
 /// A frame of another origin in the process of the page that holds it.
@@ -46,13 +52,40 @@ impl FrameScope {
             session: tab,
             in_process: None,
             _attached: None,
+            page: None,
         }
+    }
+
+    /// A frame with a target of its own, `attached`, whose page is `page`.
+    fn own(attached: Attached, page: Option<Arc<Mutex<DialogState>>>) -> Self {
+        Self {
+            session: attached.session().clone(),
+            in_process: None,
+            _attached: Some(Arc::new(attached)),
+            page,
+        }
+    }
+
+    /// Whether the frame is on its way to another page, when it has a target of
+    /// its own.
+    async fn leaving(&self) -> Option<Leaving> {
+        self.page.as_ref()?.lock().await.leaves.clone()
+    }
+
+    /// [`CdpTarget::page_first`] in the frame's own session.
+    async fn page_first(&self, method: &str) -> CdpResult<()> {
+        let Some(page) = &self.page else {
+            return Ok(());
+        };
+        let own = CdpTarget::tab(self.session.clone()).guarding(page.clone());
+        own.page_first(method).await
     }
 
     /// `Runtime.evaluate` with `params` in the frame: on its document
     /// object when it has one (`expression`, `returnByValue` and
     /// `awaitPromise` are kept; the answer has the same shape).
     async fn evaluate(&self, params: Value) -> CdpResult<WsResponse> {
+        self.page_first("Runtime.evaluate").await?;
         let Some(InProcess { document, .. }) = &self.in_process else {
             return self
                 .session
@@ -73,6 +106,7 @@ impl FrameScope {
 
     /// Another command, on the frame's session.
     async fn send(&self, method: &str, params: Value) -> CdpResult<WsResponse> {
+        self.page_first(method).await?;
         self.session.send_raw_command(method, params).await
     }
 
@@ -276,20 +310,23 @@ fn iframe_gone() -> CallToolError {
 /// How Chrome reaches the frames of a tab's page.
 pub(crate) struct ChromeFrames {
     page: FrameScope,
+    /// The tab, which knows whether its frames are on their way to a page.
+    target: CdpTarget,
     /// The documents captured for the outlines, by session: the frames of a
     /// process share a snapshot, and an outline is made of all of them.
-    captured: tokio::sync::Mutex<std::collections::HashMap<String, Documents>>,
+    captured: Mutex<std::collections::HashMap<String, Documents>>,
 }
 
 /// The documents of one process.
 type Documents = Arc<Vec<Captured>>;
 
 impl ChromeFrames {
-    /// The frames of the page of `tab`.
-    pub(crate) fn of(tab: Tab) -> Self {
+    /// The frames of the page of `target`, whose session is `tab`.
+    fn of(target: &CdpTarget, tab: Tab) -> Self {
         Self {
             page: FrameScope::page(tab),
-            captured: tokio::sync::Mutex::default(),
+            target: target.clone(),
+            captured: Mutex::default(),
         }
     }
 
@@ -374,11 +411,11 @@ impl FrameReader for ChromeFrames {
                 }
             }
         };
-        // As text across the release: the tool error type is not `Send`.
-        let outcome = outcome.map_err(|e| e.to_string());
         let release = json!({"objectGroup": group});
-        let _ = scope.send("Runtime.releaseObjectGroup", release).await;
-        outcome.map_err(CallToolError::from_message)
+        let _ = scope
+            .session
+            .send_raw_command_no_reply("Runtime.releaseObjectGroup", release);
+        outcome
     }
 
     /// The `<iframe>`'s frame id (its key), from its node: an in-process
@@ -432,12 +469,12 @@ impl FrameReader for ChromeFrames {
         let attached = Attached::to(&frame_id, &self.page.session)
             .await
             .map_err(failure)?;
-        let frame = FrameScope {
-            session: attached.session().clone(),
-            in_process: None,
-            _attached: Some(Arc::new(attached)),
-        };
-        Ok((frame, frame_id))
+        let page = self.target.page_of_frame(&frame_id).await;
+        Ok((FrameScope::own(attached, page), frame_id))
+    }
+
+    async fn unread(&self, frame: &FrameScope) -> Option<String> {
+        frame.leaving().await.map(|leaving| leaving.note())
     }
 }
 
@@ -451,7 +488,7 @@ pub(crate) struct FrameRoute {
     /// Where each frame's content shows in the document holding it, in the
     /// order of `levels`, measured at the first mouse event (after the tool
     /// scrolled its element into view).
-    placed: tokio::sync::Mutex<Option<Vec<Placement>>>,
+    placed: Mutex<Option<Vec<Placement>>>,
     /// Set once mouse input is known to reach the frame ([`Self::reach`]).
     reached: std::sync::atomic::AtomicBool,
 }
@@ -516,7 +553,7 @@ impl FrameRoute {
         Self {
             scope: route.frame,
             levels,
-            placed: tokio::sync::Mutex::default(),
+            placed: Mutex::default(),
             reached: std::sync::atomic::AtomicBool::default(),
         }
     }
@@ -598,6 +635,15 @@ impl FrameRoute {
         in_the_frame(domain).then(|| self.scope.session.on_domain(domain))
     }
 
+    /// The session a command that acts at no point of the page goes to: the
+    /// frame's for script, else that of `tab`.
+    pub(crate) fn session_of<'a>(&'a self, tab: &'a Tab, method: &str) -> &'a Tab {
+        match in_the_frame(method) {
+            true => &self.scope.session,
+            false => tab,
+        }
+    }
+
     /// Sends `method` for a target entered into the frame: script commands
     /// to the frame, mouse events to `tab` at the frame's point in the page,
     /// anything else (keys, page commands) to `tab`.
@@ -636,7 +682,7 @@ fn in_the_frame(name: &str) -> bool {
 /// the frame tables (`None` for the browser connection, which has no tab).
 pub(crate) fn frames_of(target: &CdpTarget) -> Option<(ChromeFrames, String)> {
     let tab = target.page_tab()?;
-    let frames = ChromeFrames::of(tab.clone());
+    let frames = ChromeFrames::of(target, tab.clone());
     Some((frames, tab.target_id().to_string()))
 }
 
@@ -651,21 +697,40 @@ pub(crate) async fn enter_frame(
             "Frames are reached through a tab: open one first.",
         ));
     };
-    let frames = ChromeFrames::of(tab.clone());
-    let tab_frames = crate::handler::frames::TabFrames {
+    let frames = ChromeFrames::of(&target, tab.clone());
+    let tab_frames = TabFrames {
         reader: &frames,
         tables,
         tab: tab.target_id(),
     };
-    let entering = tab_frames.enter(number);
+    let entering = entered(&tab_frames, number);
     let call = format!("the look for frame f{number}");
     let route = target.reading(&call, entering).await?;
     Ok(target.in_frame(FrameRoute::new(route, &frames.page)))
 }
 
+/// Enters frame `number`, and once more when its page was replaced meanwhile:
+/// the one that comes may be in another process, where the session the frame
+/// was reached in does not go.
+async fn entered(
+    frames: &TabFrames<'_, ChromeFrames>,
+    number: usize,
+) -> Result<Route<FrameScope>, CallToolError> {
+    // As text: the error type is not `Send` across the await below.
+    let error = match frames.enter(number).await.map_err(|e| e.to_string()) {
+        Ok(route) => return Ok(route),
+        Err(error) => error,
+    };
+    if leaving::tells(&error) || error == unknown_frame(number).to_string() {
+        return Err(CallToolError::from_message(error));
+    }
+    frames.enter(number).await
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use crate::handler::cdp_domains::tests::received;
     use crate::handler::frames::FrameReader;
 
     /// ISSUE-64 (Chrome): the snippets read through the frames (outline,
@@ -685,7 +750,8 @@ mod tests {
             cdp_browser_lite::BrowserClient::connect(&address, std::time::Duration::from_secs(2))
                 .await
                 .unwrap();
-        let reader = ChromeFrames::of(browser.attach("T-tab-1").await.unwrap());
+        let tab = browser.attach("T-tab-1").await.unwrap();
+        let reader = ChromeFrames::of(&CdpTarget::tab(tab.clone()), tab);
         // When a snippet is read in the page
         let value = reader.evaluate(None, "SNIPPET").await.unwrap();
         // Then it was evaluated by value, without awaiting a promise
@@ -775,7 +841,8 @@ mod tests {
             cdp_browser_lite::BrowserClient::connect(&address, std::time::Duration::from_secs(2))
                 .await
                 .unwrap();
-        let reader = ChromeFrames::of(browser.attach("T-tab-1").await.unwrap());
+        let tab = browser.attach("T-tab-1").await.unwrap();
+        let reader = ChromeFrames::of(&CdpTarget::tab(tab.clone()), tab);
         (reader, mock)
     }
 
@@ -833,7 +900,8 @@ mod tests {
         ] {
             assert!(declaration.contains(part), "{part}: {declaration}");
         }
-        assert_eq!(mock.commands_named("Runtime.releaseObjectGroup").len(), 1);
+        let released = received(mock, "Runtime.releaseObjectGroup", 1).await;
+        assert_eq!(released.len(), 1);
         assert!(mock.commands_named("DOM.describeNode").is_empty());
     }
 
@@ -916,7 +984,7 @@ mod tests {
 
     /// A Chrome page whose iframe `e2` (at (100, 200)) shows the in-process
     /// frame `FRAME1`, whose document object is `DOC`.
-    async fn page_with_a_frame()
+    pub(crate) async fn page_with_a_frame()
     -> &'static cdp_browser_lite::test_support::mock_devtools::MockDevTools {
         let mock = crate::handler::cdp_domains::tests::spawn_recording_mock().await;
         mock.respond_with("Runtime.evaluate", |params| {
@@ -971,7 +1039,7 @@ mod tests {
 
     /// A handler on the mock's page whose tab knows `FRAME1`, shown by its
     /// iframe `e2`, as frame f1.
-    async fn with_frame_one(
+    pub(crate) async fn with_frame_one(
         mock: &'static cdp_browser_lite::test_support::mock_devtools::MockDevTools,
     ) -> crate::handler::McpHandler {
         let handler = crate::handler::cdp_domains::tests::mock_handler(mock.http_port);
@@ -1025,6 +1093,32 @@ mod tests {
         ];
         assert_eq!(events, expected);
         assert_eq!(seen.load(Ordering::SeqCst), 2);
+    }
+
+    /// #442: a call that acts in a frame of another origin on its way to a page
+    /// is refused naming that one, and the frame is asked nothing; the page
+    /// around it answers.
+    #[tokio::test]
+    async fn a_frame_on_its_way_refuses_what_acts_in_it() {
+        // Given the out-of-process frame f1, whose server does not answer
+        let mock = page_with_an_out_of_process_frame(Default::default()).await;
+        let handler = with_frame_one(mock).await;
+        let session = handler.session(None).await.unwrap();
+        let page = session.target(None).await.unwrap();
+        let state = session.debugger_state(None).unwrap();
+        let tab = page.page_tab().unwrap().clone();
+        let frame = state.lock().await.register_frame("FRAME1", tab);
+        frame.page.lock().await.leaves = Some(Leaving::silent("http://pay.test/"));
+        mock.clear_commands();
+        // When a call enters it
+        let entered = crate::handler::resolve_target_at(&handler, None, None, Some("f1e5"));
+        let error = entered.await.unwrap_err().to_string();
+        // Then it is refused, and only the page was asked, for its iframe
+        assert!(error.contains("on its way to http://pay.test/"), "{error}");
+        let asked = mock.commands_named("Runtime.evaluate");
+        assert_eq!(asked.len(), 1, "{asked:?}");
+        let page = page.page_tab().unwrap().session_id().to_string();
+        assert_eq!(asked[0].session_id, Some(page));
     }
 
     /// `get_css_styles` in an out-of-process frame: its `CSS` commands go to

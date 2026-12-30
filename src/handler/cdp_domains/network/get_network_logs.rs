@@ -662,6 +662,23 @@ pub(crate) fn still_loading_note(count: usize) -> Option<String> {
     })
 }
 
+/// Why a request has no response body on Chrome while its page is on its way to
+/// another: Chrome holds the question (#442).
+const LEFT_BODY: &str = "Chrome gives no response body of a page on its way to another, and keeps none of it once that comes";
+
+/// Whether Chrome gives the response bodies of the requests made in `session`
+/// (`None`: the tab's of `target`): it does not while the page there is on its
+/// way to another. Asked once: each request would wait again.
+async fn gives_bodies(target: &CdpTarget, session: Option<&str>) -> bool {
+    let page = match session {
+        None => Some(target.clone()),
+        Some(session) => target.frame_in(session).await,
+    };
+    let Some(page) = page else { return true };
+    let answers = tokio::time::timeout(BODY_WAIT, page.page_answers(None)).await;
+    matches!(answers, Ok(Ok(())))
+}
+
 /// `Network.getResponseBody` for the requests [`wants_body`] picks (bodies
 /// are only kept in the returned copy), on the session of the frame that
 /// made it when it was a frame of another origin; how many are still
@@ -672,8 +689,17 @@ async fn fetch_bodies(
     current: &HashSet<String>,
 ) -> usize {
     let loading = still_loading(requests, current);
+    let mut gives: HashMap<Option<String>, bool> = HashMap::new();
     for (req_id, req) in requests.iter_mut() {
         if !wants_body(req_id, req, current) {
+            continue;
+        }
+        if !gives.contains_key(&req.session) {
+            let given = gives_bodies(target, req.session.as_deref()).await;
+            gives.insert(req.session.clone(), given);
+        }
+        if gives.get(&req.session) == Some(&false) {
+            req.response_body_omitted = Some(LEFT_BODY.to_string());
             continue;
         }
         let params = json!({"requestId": req_id});
@@ -957,6 +983,28 @@ mod tests {
         let body = |id: &str| requests[id].response_body.as_deref();
         assert_eq!(body("none"), Some("\u{65e5}\u{672c}"));
         assert_eq!(body("given"), Some(read));
+    }
+
+    /// #442: the bodies of a tab on its way to another page are not asked for,
+    /// one by one, but said to be missing, and why.
+    #[tokio::test]
+    async fn bodies_of_a_tab_on_its_way_say_why_they_are_missing() {
+        use crate::handler::cdp_domains::page::leaving::Leaving;
+        use crate::handler::cdp_domains::tests::{mock_handler, spawn_recording_mock};
+        let mock = spawn_recording_mock().await;
+        let handler = mock_handler(mock.http_port);
+        let session = handler.session(None).await.unwrap();
+        let target = session.target(None).await.unwrap();
+        let state = session.dialog_state(None).unwrap();
+        state.lock().await.leaves = Some(Leaving::silent("http://b.test/slow"));
+        let ids = ["a", "b"].map(str::to_string);
+        let requests = ids.clone().map(|id| (id, answered(json!({}), None)));
+        let mut requests = HashMap::from(requests);
+        fetch_bodies(&target, &mut requests, &HashSet::from(ids)).await;
+        for request in requests.values() {
+            assert_eq!(request.response_body_omitted.as_deref(), Some(LEFT_BODY));
+        }
+        assert!(mock.commands_named("Network.getResponseBody").is_empty());
     }
 
     /// ISSUE-36: the body of a request made by a frame of another origin

@@ -504,9 +504,7 @@ async fn resolve_elements(
         }
     }
     let release = json!({ "objectGroup": group });
-    let _ = target
-        .send_raw_command("Runtime.releaseObjectGroup", release)
-        .await;
+    target.queue_raw_command("Runtime.releaseObjectGroup", release);
 }
 
 /// The page function `get_issues` runs on an element (`this`), numbering

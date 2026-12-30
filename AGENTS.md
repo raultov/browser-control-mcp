@@ -148,6 +148,15 @@ implementation uses its own protocol.
   it queues (`CdpTarget::queue_raw_command`), or the page keeps it. A tool
   that changes the page for a moment adds its cell to
   `tests/differential/dialog_matrix.py` in the same commit.
+- **A page being left answers nothing (Chrome).** From when a tab, or a
+  frame of another origin, leaves for a server until that answers, Chrome
+  holds what is asked of the page and runs it in the page that comes (#442).
+  So `CdpTarget` asks first whether the page answers (`page_answers`), for the
+  commands that `page/leaving.rs` says are held: a tool sends its own through
+  a `CdpTarget`, never to the `Tab`, with `put` for what the tab's next page
+  has too and for what it puts back, and `queue_raw_command` for a release. A
+  tool adds its cell to `tests/differential/held_matrix.py` in the same
+  commit.
 - **A clear removes what it returned.** Whatever the filters, the next
   `get_network_logs` lists what the one before a `clear` listed, less
   what the `clear` returned (#337: a socket's close returned with

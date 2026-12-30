@@ -81,28 +81,34 @@ async fn send_all(target: &CdpTarget, commands: &[(&str, Value)]) -> Result<(), 
     Ok(())
 }
 
-/// Sends each command, whatever the others do (putting the tab back): the
-/// methods that failed. On a page that cannot answer (`blocked`) they are
+/// Puts the tab back with each of `commands`, whatever the others do: the
+/// methods Chrome refused. On a page that cannot answer (`blocked`) they are
 /// queued instead, and Chrome runs them once it answers again.
-async fn send_each(target: &CdpTarget, commands: &[(&str, Value)], blocked: bool) -> Vec<String> {
-    let mut failed = Vec::new();
+async fn put_back(target: &CdpTarget, commands: &[(&str, Value)], blocked: bool) -> Vec<String> {
+    let mut refused = Vec::new();
     for (method, params) in commands {
         if blocked {
             target.queue_raw_command(method, params.clone());
-        } else if send(target, method, params.clone()).await.is_err() {
-            failed.push(method.to_string());
+        } else if !target.put(method, params.clone()).await {
+            refused.push(method.to_string());
         }
     }
-    failed
+    refused
 }
 
-/// What blocks the page now, if anything: an open dialog, or a pause in
-/// the debugger. Commands to the page wait for it, so the report stops.
+/// What blocks the page now, if anything: an open dialog, a pause in the
+/// debugger, or its tab being on its way to another page, which is waited for
+/// as any call does (#442). Commands to the page wait for it, so the report
+/// stops.
 async fn blocker(target: &CdpTarget, dialog: &Mutex<DialogState>) -> Option<String> {
     if let Some(open) = dialog.lock().await.open.clone() {
         return Some(open.blocking());
     }
-    target.is_paused().await.then(|| PAUSED.to_string())
+    if target.is_paused().await {
+        return Some(PAUSED.to_string());
+    }
+    let answers = target.page_answers(None).await;
+    answers.err().map(|leaving| leaving.unsent("the report"))
 }
 
 /// Why the report stopped on a page paused in the debugger.
@@ -149,7 +155,9 @@ async fn navigation(
     let load = Box::pin(load_and_wait(target, &states.network, url));
     let loaded = unless_stopped(target, ("lighthouse_report", states.local), load).await;
     // As text: the tool's error is not `Send`.
-    loaded.map_err(|e| e.to_string())
+    let outcome = loaded.map_err(|e| e.to_string())?;
+    let shown = LighthouseReportTool::check_shown(url, &outcome);
+    shown.map(|()| outcome).map_err(|e| e.to_string())
 }
 
 /// Runs `during` while Chrome traces the page: its output and the raw
@@ -302,16 +310,16 @@ async fn run(
     back.push(("Network.setCacheDisabled", json!({"cacheDisabled": false})));
     if let Some(why) = blocker(target, &states.dialog).await {
         back.extend(before.viewport_commands());
-        send_each(target, &back, true).await;
+        put_back(target, &back, true).await;
         let why = recorded.err().unwrap_or(why);
-        return Err(format!("{why} {PUT_BACK_LATER}"));
+        return Err(format!("{}. {PUT_BACK_LATER}", why.trim_end_matches('.')));
     }
-    let mut failed = send_each(target, &back, false).await;
+    let mut failed = put_back(target, &back, false).await;
     let found = match recorded {
         Ok(recorded) => examine(args, target, states, recorded).await,
         Err(why) => Err(why),
     };
-    failed.extend(send_each(target, &before.viewport_commands(), false).await);
+    failed.extend(put_back(target, &before.viewport_commands(), false).await);
     with_restore_note(found, &failed)
 }
 
@@ -373,6 +381,8 @@ impl LighthouseReportTool {
             log: session.log_state(tab())?,
             local: handler.flags.local,
         };
+        // The report leaves the page anyway, and emulates its device first.
+        target.stay().await;
         let found = run(&args, &target, &states, &url).await;
         found
             .map(|found| args.report("Chrome", found))
@@ -383,8 +393,9 @@ impl LighthouseReportTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::handler::cdp_domains::page::leaving::Leaving;
     use crate::handler::cdp_domains::tests::{
-        call, fire_after, mock_handler, reply_text, spawn_recording_mock,
+        call, committed_url, fire_after, mock_handler, received, reply_text, spawn_recording_mock,
     };
 
     /// The id of the main frame in the trace fixture.
@@ -630,6 +641,41 @@ mod tests {
         let sent = mock.commands_named("Page.navigate");
         assert_eq!(sent.len(), 3, "{sent:?}");
         assert_eq!(sent[2].params["url"], "about:blank");
+    }
+
+    /// #442: a page whose server does not answer has no report (it was one of
+    /// the blank page the load starts from), and what the tab emulated is left
+    /// with Chrome, for the page that comes: refused, it was lost.
+    #[tokio::test]
+    async fn a_server_that_does_not_answer_is_named() {
+        // Given a tab the report's load leaves on its way
+        let mock = spawn_recording_mock().await;
+        let handler = mock_handler(mock.http_port);
+        let session = handler.session(None).await.unwrap();
+        session.target(None).await.unwrap();
+        mock.respond_with("Page.navigate", |_| json!({"frameId": "F"}));
+        committed_url(mock, "about:blank");
+        let state = session.dialog_state(None).unwrap();
+        tokio::spawn(async move {
+            let silent = Leaving::silent("http://a.test/");
+            for (count, leaves) in [(1, None), (2, Some(silent))] {
+                let sent = received(mock, "Page.navigate", count).await;
+                state.lock().await.leaves = leaves;
+                let on = sent.last().and_then(|sent| sent.session_id.as_deref());
+                mock.emit("Page.navigatedWithinDocument", json!({"frameId": "F"}), on);
+            }
+        });
+        // When the report runs
+        let args = json!({"url": "http://a.test/", "categories": ["seo"]});
+        let error = LighthouseReportTool::handle(call("lighthouse_report", args), &handler)
+            .await
+            .unwrap_err()
+            .to_string();
+        // Then it says so, and the tab gets its emulation back
+        let named = "Navigation failed: the server had not answered after 30 s, so there is no page to report on (http://a.test/)";
+        assert_eq!(error, format!("{named}. {PUT_BACK_LATER}"));
+        received(mock, "Emulation.clearDeviceMetricsOverride", 1).await;
+        received(mock, "Emulation.setTouchEmulationEnabled", 1).await;
     }
 
     /// LH-CDP-03: a dialog the load opens stops the report at once, naming

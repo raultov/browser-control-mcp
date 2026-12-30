@@ -275,17 +275,10 @@ async fn set_files(
         .map(str::to_string)
         .ok_or_else(|| CallToolError::from_message("The file input disappeared."))?;
     let set = json!({"files": files, "objectId": object});
-    // Kept as text across the release: a tool error is not `Send`.
-    let outcome = target
-        .send_raw_command("DOM.setFileInputFiles", set)
-        .await
-        .map(|_| ())
-        .map_err(|e| crate::handler::cdp_failure("CDP Error", &e));
-    let release = json!({"objectId": object});
-    let _ = target
-        .send_raw_command("Runtime.releaseObject", release)
-        .await;
-    outcome.map_err(CallToolError::from_message)
+    let outcome = target.send_raw_command("DOM.setFileInputFiles", set).await;
+    target.queue_raw_command("Runtime.releaseObject", json!({"objectId": object}));
+    let failed = |e| CallToolError::from_message(crate::handler::cdp_failure("CDP Error", &e));
+    outcome.map(|_| ()).map_err(failed)
 }
 
 #[cfg(test)]
@@ -501,6 +494,8 @@ mod tests {
         let set = &mock.commands_named("DOM.setFileInputFiles")[0].params;
         let files = [resolved(&manifest())];
         assert_eq!(set, &json!({"files": files, "objectId": "o1"}));
-        assert_eq!(mock.commands_named("Runtime.releaseObject").len(), 1);
+        let release = "Runtime.releaseObject";
+        let released = crate::handler::cdp_domains::tests::received(mock, release, 1).await;
+        assert_eq!(released.len(), 1);
     }
 }

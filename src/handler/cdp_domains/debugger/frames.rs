@@ -11,6 +11,7 @@
 
 use crate::handler::cdp_domains::cdp_target::CdpTarget;
 use crate::handler::debugging::resolve_script_url;
+use crate::handler::dialogs::DialogState;
 use crate::handler::{DebuggerState, ScriptInfo};
 use cdp_browser_lite::{CdpResult, Tab, WsResponse};
 use serde_json::{Value, json};
@@ -55,8 +56,18 @@ pub(crate) struct DebuggedFrame {
     pub(crate) target_id: String,
     /// The session the server attached to it.
     pub(crate) tab: Tab,
+    /// Whether it is on its way to another page (`page::leaving`; nothing else
+    /// of a tab's state is kept of a frame).
+    pub(crate) page: Arc<Mutex<DialogState>>,
     /// Whether its thread is stopped in the debugger.
     stopped: Stopped,
+}
+
+impl DebuggedFrame {
+    /// Where its commands go.
+    pub(crate) fn target(&self) -> CdpTarget {
+        CdpTarget::tab(self.tab.clone()).guarding(self.page.clone())
+    }
 }
 
 /// Whether the thread of a frame is stopped in the debugger, from its
@@ -207,30 +218,28 @@ pub(crate) async fn paused_with_events(
 }
 
 impl DebuggerState {
-    /// Registers the frame of `target_id`, attached as `tab`; its number.
-    pub(crate) fn register_frame(&mut self, target_id: &str, tab: Tab) -> u32 {
+    /// Registers the frame of `target_id`, attached as `tab`.
+    pub(crate) fn register_frame(&mut self, target_id: &str, tab: Tab) -> DebuggedFrame {
         self.frame_count += 1;
         let frame = DebuggedFrame {
             number: self.frame_count,
             target_id: target_id.to_string(),
             tab,
+            page: Arc::default(),
             stopped: Stopped::No,
         };
         let session = frame.tab.session_id().to_string();
-        self.frames.insert(session, frame);
-        self.frame_count
+        self.frames.insert(session, frame.clone());
+        frame
     }
 
     /// Forgets the frame of `target_id` (detached): its scripts, its
-    /// breakpoint ids, and a pause in it.
-    pub(crate) fn forget_frame_target(&mut self, target_id: &str) {
-        let gone: Vec<(String, u32)> = self
-            .frames
-            .iter()
-            .filter(|(_, frame)| frame.target_id == target_id)
-            .map(|(session, frame)| (session.clone(), frame.number))
-            .collect();
-        for (session, number) in gone {
+    /// breakpoint ids, and a pause in it. Gives what it was known by.
+    pub(crate) fn forget_frame_target(&mut self, target_id: &str) -> Vec<DebuggedFrame> {
+        let mut gone = self.debugged_frames();
+        gone.retain(|frame| frame.target_id == target_id);
+        for frame in &gone {
+            let (session, number) = (frame.tab.session_id().to_string(), frame.number);
             self.frames.remove(&session);
             self.scripts
                 .retain(|id, _| split_script_id(id).0 != Some(number));
@@ -244,6 +253,7 @@ impl DebuggerState {
                 self.clear_pause();
             }
         }
+        gone
     }
 
     /// Notes what `event` of the frame attached as `session` says of its
@@ -292,7 +302,7 @@ impl DebuggerState {
                 .frames
                 .values()
                 .find(|frame| frame.number == number)
-                .map(|frame| (CdpTarget::tab(frame.tab.clone()), raw.to_string())),
+                .map(|frame| (frame.target(), raw.to_string())),
         }
     }
 
@@ -301,7 +311,7 @@ impl DebuggerState {
         self.paused_frame
             .as_ref()
             .and_then(|session| self.frames.get(session))
-            .map_or_else(|| target.clone(), |frame| CdpTarget::tab(frame.tab.clone()))
+            .map_or_else(|| target.clone(), DebuggedFrame::target)
     }
 }
 
@@ -424,7 +434,8 @@ mod tests {
             .unwrap()
             .debugger_state(None)
             .unwrap();
-        assert_eq!(state.lock().await.register_frame("T-frame", frame), 1);
+        let frame = state.lock().await.register_frame("T-frame", frame);
+        assert_eq!(frame.number, 1);
         (mock, handler, session)
     }
 

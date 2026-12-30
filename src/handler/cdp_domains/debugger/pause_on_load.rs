@@ -84,10 +84,7 @@ async fn install_script(
         identifier.map(str::to_string),
     );
     if let Some(identifier) = previous {
-        let params = json!({ "identifier": identifier });
-        let _ = target
-            .send_raw_command("Page.removeScriptToEvaluateOnNewDocument", params)
-            .await;
+        super::resume::remove_pause_script(target, Some(identifier)).await;
     }
     super::sync_pauses(target, state).await;
     Ok(())

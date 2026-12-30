@@ -12,10 +12,11 @@ pub(crate) mod scoring;
 pub(crate) mod speed_index;
 pub(crate) mod trace;
 
+use crate::backend::BackendError;
 use crate::handler::audit::AuditPageTool;
 use crate::handler::cdp_domains::log::LogState;
 use crate::handler::cdp_domains::page::emulate::NetworkThrottling;
-use crate::handler::navigation::NavigationOutcome;
+use crate::handler::navigation::{LOAD_TIMEOUT, NavigationOutcome};
 use rust_mcp_sdk::{
     macros,
     schema::{CallToolError, CallToolResult},
@@ -354,6 +355,23 @@ impl LighthouseReportTool {
             )));
         }
         Ok(url)
+    }
+
+    /// Fails the load of `url` that left the tab on the blank page it starts
+    /// from, as the server had not answered by then: the report was of that
+    /// page, scores and all (#442).
+    pub(crate) fn check_shown(url: &str, outcome: &NavigationOutcome) -> Result<(), BackendError> {
+        let blank = |url: &str| url == "about:blank";
+        if blank(url) || !blank(&outcome.url) {
+            return Ok(());
+        }
+        let waited = LOAD_TIMEOUT.as_secs();
+        Err(BackendError::Navigation {
+            reason: format!(
+                "the server had not answered after {waited} s, so there is no page to report on"
+            ),
+            url: url.to_string(),
+        })
     }
 
     /// The conditions of the reply: the device's, with the throttling only

@@ -1,5 +1,6 @@
 use crate::handler::McpHandler;
 use crate::handler::cdp_domains::cdp_target::CdpTarget;
+use crate::handler::cdp_domains::page::navigate;
 use rust_mcp_sdk::{
     macros,
     schema::{CallToolError, CallToolRequestParams, CallToolResult},
@@ -315,8 +316,7 @@ impl CookiesTool {
         let target =
             crate::handler::resolve_target(handler, args.instance_id.clone(), args.tab_id.clone())
                 .await?;
-        let page = crate::handler::snippet_value(&target, "location.href").await?;
-        let url = args.url_or(page.as_str().unwrap_or_default());
+        let url = args.url_or(&page_url(&target).await?);
         let stored = chrome_cookies(&target, &args, &url);
         match args.action {
             CookieAction::Get => Ok(args.listed(&stored.await?, &url)),
@@ -332,6 +332,22 @@ impl CookiesTool {
             }
         }
     }
+}
+
+/// The URL of the page of `target`; the one the browser tells while the tab is
+/// on its way to another page, as the page does not answer.
+async fn page_url(target: &CdpTarget) -> Result<String, CallToolError> {
+    // As text: the error type is not `Send` across the await below.
+    let page = crate::handler::snippet_value(target, "location.href").await;
+    let error = match page.map_err(|e| e.to_string()) {
+        Ok(page) => return Ok(page.as_str().unwrap_or_default().to_string()),
+        Err(error) => error,
+    };
+    let shown = match target.leaving().await {
+        Some(_) => navigate::committed_url(target).await,
+        None => None,
+    };
+    shown.ok_or_else(|| CallToolError::from_message(error))
 }
 
 /// `Network.deleteCookies`' params for `cookie`: without its partition

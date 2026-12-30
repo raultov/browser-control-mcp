@@ -1,5 +1,6 @@
 use crate::handler::DebuggerState;
 use crate::handler::cdp_domains::debugger::with_script_url;
+use crate::handler::cdp_domains::page::leaving::{self, Leaving};
 use crate::handler::debugging::{PauseLocation, Paused};
 use crate::handler::dialogs::{Asked, DialogState, OpenDialog, unless_blocked};
 use crate::handler::interruption::Interruption;
@@ -10,6 +11,7 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;
+use tokio::time::Instant;
 use tokio_stream::{Stream, StreamExt};
 
 /// Where a call's CDP commands go: a tab's session, or the browser
@@ -24,7 +26,9 @@ pub(crate) struct CdpTarget {
     /// `frame_scope`).
     frame: Option<Arc<super::frame_scope::FrameRoute>>,
     /// The tab's dialog, kept from Chrome's events: a command the page
-    /// must answer is not sent while one is open ([`Self::guarding`]).
+    /// must answer is not sent while one is open ([`Self::guarding`]), nor
+    /// one Chrome holds while the tab is on its way to another page
+    /// ([`Self::page_answers`]).
     dialog: Option<Arc<Mutex<DialogState>>>,
 }
 
@@ -104,6 +108,147 @@ impl CdpTarget {
     /// The dialog open on the tab, when the target guards against one.
     async fn open_dialog(&self) -> Option<OpenDialog> {
         self.dialog.as_ref()?.lock().await.open.clone()
+    }
+
+    /// Where the tab goes, when it is on its way to another page.
+    pub(crate) async fn leaving(&self) -> Option<Leaving> {
+        self.dialog.as_ref()?.lock().await.leaves.clone()
+    }
+
+    /// Waits for the page to answer, when the tab is on its way to another
+    /// ([`leaving`]): the one that comes, or the one shown when none does. For
+    /// as long as a call does ([`Leaving::until`]), or until `limit`; then
+    /// where the tab goes, and nothing may be asked of the page.
+    pub(crate) async fn page_answers(&self, limit: Option<Instant>) -> Result<(), Leaving> {
+        let mut limit = limit;
+        // Again when it has gone on to another meanwhile.
+        while let Some(leaving) = self.leaving().await {
+            let until = *limit.get_or_insert_with(|| leaving.until());
+            if Instant::now() >= until {
+                self.asked(&leaving, false).await;
+                return Err(leaving);
+            }
+            let answered = tokio::select! {
+                biased;
+                answered = self.answers_by(until) => answered,
+                () = self.over(&leaving) => continue,
+            };
+            // A frame of another process says nothing of the tab's.
+            if answered && self.frame.is_some() {
+                return Ok(());
+            }
+            if answered {
+                self.asked(&leaving, true).await;
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the page answers a question that asks nothing by `until`.
+    async fn answers_by(&self, until: Instant) -> bool {
+        let nothing = serde_json::json!({"expression": leaving::ASK});
+        let ask = self.routed("Runtime.evaluate", nothing);
+        let answer = tokio::time::timeout_at(until, ask).await;
+        !matches!(
+            answer,
+            Err(_) | Ok(Err(cdp_browser_lite::CdpError::Timeout { .. }))
+        )
+    }
+
+    /// Waits until the tab is on the way `leaving` tells no more, as its events
+    /// tell: Chrome answers nothing in the session of a frame that is gone.
+    async fn over(&self, leaving: &Leaving) {
+        while self.leaving().await.is_some_and(|now| now.is(leaving)) {
+            tokio::time::sleep(LEFT_POLL).await;
+        }
+    }
+
+    /// [`Self::page_answers`] before `method`, if Chrome holds that: the error of
+    /// one that is not sent.
+    pub(crate) async fn page_first(&self, method: &str) -> CdpResult<()> {
+        if !leaving::holds(method) {
+            return Ok(());
+        }
+        // On the heap, as it asks a page of a frame through this again.
+        let answers = Box::pin(self.page_answers(None)).await;
+        let stopped = format!("the call stopped before {method}, which");
+        answers.map_err(|leaving| unsent(leaving.unsent(&stopped)))
+    }
+
+    /// What is known of the page of the tab's frame of another origin
+    /// `frame_id`, when the server watches it.
+    pub(crate) async fn page_of_frame(&self, frame_id: &str) -> Option<Arc<Mutex<DialogState>>> {
+        let frames = self.debugger.as_ref()?.lock().await.debugged_frames();
+        let frame = frames.into_iter().find(|frame| frame.target_id == frame_id);
+        frame.map(|frame| frame.page)
+    }
+
+    /// The tab's frame of another origin the server watches in `session`.
+    pub(crate) async fn frame_in(&self, session: &str) -> Option<Self> {
+        let frames = self.debugger.as_ref()?.lock().await.debugged_frames();
+        let frame = frames
+            .iter()
+            .find(|frame| frame.tab.session_id() == session);
+        frame.map(|frame| frame.target())
+    }
+
+    /// Keeps whether a page answered on a tab that was `leaving`: it is then on
+    /// its way no more, though no event told.
+    async fn asked(&self, leaving: &Leaving, answered: bool) {
+        let Some(state) = &self.dialog else { return };
+        let mut state = state.lock().await;
+        let Some(now) = state.leaves.as_mut().filter(|now| now.is(leaving)) else {
+            return;
+        };
+        match answered {
+            true => state.leaves = None,
+            false => now.unanswered(),
+        }
+    }
+
+    /// Runs `work`, which asks the page something, unless the tab is on its way
+    /// to another for `patience` meanwhile: Chrome may hold what it asked.
+    pub(crate) async fn unless_left<T>(
+        &self,
+        patience: Duration,
+        work: impl Future<Output = T>,
+    ) -> Result<T, Leaving> {
+        let left = async {
+            loop {
+                match self.leaving().await {
+                    Some(leaving) if leaving.elapsed() >= patience => return leaving,
+                    _ => tokio::time::sleep(LEFT_POLL).await,
+                }
+            }
+        };
+        unless(left, work).await
+    }
+
+    /// `error`, of a call the page did not answer in time, with what explains
+    /// it when the tab, or one of `frames` (ids of frames of another origin in
+    /// its page), is on its way to another page.
+    pub(crate) async fn explained(&self, error: String, frames: &[String]) -> String {
+        let mut leaving = self.leaving().await;
+        for frame in frames {
+            if leaving.is_none()
+                && let Some(page) = self.page_of_frame(frame).await
+            {
+                leaving = page.lock().await.leaves.clone();
+            }
+        }
+        match leaving {
+            Some(leaving) => leaving.explaining(error),
+            None => error,
+        }
+    }
+
+    /// Stops the tab's way to another page, for a call that has it leave
+    /// anyway: the page it shows then answers what the call sets first.
+    pub(crate) async fn stay(&self) {
+        if self.leaving().await.is_some() {
+            let stop = self.send_raw_command("Page.stopLoading", serde_json::json!({}));
+            let _ = stop.await;
+        }
     }
 
     /// The target acting in a frame of another origin of its tab: script
@@ -201,36 +346,68 @@ impl CdpTarget {
     }
 
     /// Writes `method` without waiting for its reply, for a page that
-    /// cannot answer now (a dialog or a debugger pause blocks it): Chrome
-    /// runs it once the page answers again. No reply slot is kept, so a page
+    /// cannot answer now (a dialog or a debugger pause blocks it, or its tab
+    /// is on its way to another), or may not by when Chrome gets it: Chrome
+    /// runs it once a page answers again. No reply slot is kept, so a page
     /// that stays blocked leaks nothing (cdp-lite 0.3.2). Best effort: a
     /// closed connection has nothing to put back.
     pub(crate) fn queue_raw_command(&self, method: &str, params: serde_json::Value) {
-        let _ = match &self.connection {
-            Connection::Client(c) => c.send_raw_command_no_reply(method, params),
-            Connection::Tab(t) => t.send_raw_command_no_reply(method, params),
+        let _ = match (&self.connection, &self.frame) {
+            (Connection::Client(c), _) => c.send_raw_command_no_reply(method, params),
+            (Connection::Tab(t), None) => t.send_raw_command_no_reply(method, params),
+            (Connection::Tab(t), Some(frame)) => {
+                let session = frame.session_of(t, method);
+                session.send_raw_command_no_reply(method, params)
+            }
         };
     }
 
+    /// Sends what a call leaves for the tab's next pages too, or puts back,
+    /// whose answer nobody reads. It is waited for, as what comes next may
+    /// need it, unless a dialog blocks the page or the tab is on its way to
+    /// another: Chrome then keeps it until a page answers. Whether it is done,
+    /// or kept: `false` when Chrome refused it.
+    pub(crate) async fn put(&self, method: &str, params: serde_json::Value) -> bool {
+        if self.leaving().await.is_none() {
+            match self.send_raw_command(method, params.clone()).await {
+                Ok(_) => return true,
+                Err(error) if !crate::handler::dialogs::interrupted(&error) => return false,
+                Err(_) => {}
+            }
+        }
+        self.queue_raw_command(method, params);
+        true
+    }
+
+    /// Sends a command to the session it is for: the tab's, or that of the
+    /// frame the call acts in.
+    async fn routed<P: Serialize>(&self, method: &str, params: P) -> CdpResult<WsResponse> {
+        match (&self.connection, &self.frame) {
+            (Connection::Client(c), _) => c.send_raw_command(method, params).await,
+            (Connection::Tab(t), None) => t.send_raw_command(method, params).await,
+            (Connection::Tab(t), Some(frame)) => {
+                frame.send(t, method, serde_json::to_value(params)?).await
+            }
+        }
+    }
+
     /// Sends a command, or says what interrupted it (see `send_raw_command`),
-    /// for input actions whose effect happened anyway.
+    /// for input actions whose effect happened anyway. One Chrome would hold,
+    /// as the tab is on its way to another page, goes once a page answers, or
+    /// is refused, unsent ([`Self::page_answers`]).
     pub(crate) async fn send_interruptible<P: Serialize>(
         &self,
         method: &str,
         params: P,
     ) -> Result<CdpResult<WsResponse>, Interruption> {
-        let send = async {
+        // On the heap: what waits for it below holds it several times over, and
+        // so did the call of every tool, once per command it sends.
+        let send = Box::pin(async {
             if is_input(method) {
                 crate::handler::stay_local::acts().await;
             }
-            match (&self.connection, &self.frame) {
-                (Connection::Client(c), _) => c.send_raw_command(method, params).await,
-                (Connection::Tab(t), None) => t.send_raw_command(method, params).await,
-                (Connection::Tab(t), Some(frame)) => {
-                    frame.send(t, method, serde_json::to_value(params)?).await
-                }
-            }
-        };
+            self.routed(method, params).await
+        });
         if !needs_the_page(method) {
             return Ok(send.await);
         }
@@ -239,6 +416,10 @@ impl CdpTarget {
         if let Some(open) = self.open_dialog().await {
             return Ok(Err(interrupted_error(&Interruption::Dialog(open), method)));
         }
+        let send = async {
+            self.page_first(method).await?;
+            send.await
+        };
         self.raced_guarding(method, send, events).await
     }
 
@@ -258,7 +439,8 @@ impl CdpTarget {
     /// itself and not through this target (the frames' reads, `frame_scope`),
     /// failing as a command sent here does: at once, naming what blocks the
     /// page. A dialog that opened meanwhile was waited for until the command
-    /// timeout, up to three times (30 s).
+    /// timeout, up to three times (30 s). A tab on its way to another page is
+    /// waited for once.
     pub(crate) async fn reading<T>(
         &self,
         call: &str,
@@ -269,6 +451,14 @@ impl CdpTarget {
         if let Some(open) = self.open_dialog().await {
             return Err(CallToolError::from_message(open.opened_during(call)));
         }
+        let work = Box::pin(work);
+        let work = async {
+            let unread = |leaving: Leaving| CallToolError::from_message(leaving.unsent(call));
+            Box::pin(self.page_answers(None)).await.map_err(unread)?;
+            self.unless_left(leaving::WAIT, work)
+                .await
+                .map_err(unread)?
+        };
         let outcome = self.raced_guarding(call, work, events).await;
         outcome.unwrap_or_else(|stopped| Err(CallToolError::from_message(stopped.during(call))))
     }
@@ -328,11 +518,8 @@ impl CdpTarget {
             }
             std::future::pending().await
         };
-        tokio::select! {
-            biased;
-            outcome = self.raced(call, work, events) => outcome,
-            open = told_late => Err(Interruption::Dialog(open)),
-        }
+        let raced = unless(told_late, self.raced(call, work, events)).await;
+        raced.unwrap_or_else(|open| Err(Interruption::Dialog(open)))
     }
 
     /// `stopped` once the tab has it: a pause with its script's URL, and a
@@ -574,14 +761,36 @@ async fn unless_interrupted<T>(
     }
 }
 
+/// What `work` gives, unless `stopped` is done first.
+async fn unless<T, S>(
+    stopped: impl Future<Output = S>,
+    work: impl Future<Output = T>,
+) -> Result<T, S> {
+    tokio::select! {
+        biased;
+        done = work => Ok(done),
+        why = stopped => Err(why),
+    }
+}
+
+/// How often a tab is asked whether it left while a call reads its page, or
+/// has got there.
+const LEFT_POLL: Duration = Duration::from_millis(50);
+
 /// The error of CDP `method`, which `interruption` left unfinished, or unsent:
 /// a dialog open by then opened since the tool started, which one open before
 /// refuses, and what the tool did may be why (#438: `set_offline` was answered
 /// as if the dialog had been open before it, and nothing done).
 fn interrupted_error(interruption: &Interruption, method: &str) -> cdp_browser_lite::CdpError {
+    unsent(interruption.during(method))
+}
+
+/// The error of a command the page cannot answer now, which `message` says
+/// whole.
+fn unsent(message: String) -> cdp_browser_lite::CdpError {
     cdp_browser_lite::CdpError::ProtocolError {
         code: crate::handler::dialogs::INTERRUPTED_ERROR_CODE,
-        message: interruption.during(method),
+        message,
     }
 }
 

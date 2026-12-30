@@ -85,8 +85,6 @@ fn metrics_of(vitals: &Value) -> LoadMetrics {
     metrics
 }
 
-/// Loads `url` from `about:blank` in the device's viewport, the cache
-/// bypassed, and reads what the report needs.
 /// What the page's checks found, when the report scores them, the refs of
 /// their elements numbered as `refs` says.
 async fn checks(
@@ -102,8 +100,9 @@ async fn checks(
     Ok(Some(found))
 }
 
-/// With `local` (`--local`), a load redirected to an address that is not
-/// local fails (#105).
+/// Loads `url` from `about:blank` in the device's viewport, the cache
+/// bypassed, and reads what the report needs. With `local` (`--local`), a load
+/// redirected to an address that is not local fails (#105).
 async fn examine(
     args: &LighthouseReportTool,
     (tab, refs): (
@@ -117,6 +116,7 @@ async fn examine(
     let since = crate::handler::lighthouse::now_ms();
     let navigation = page::navigate(&tab.tab, url, local);
     let mut outcome = super::tools::unless_auth(tab, navigation).await?;
+    LighthouseReportTool::check_shown(url, &outcome)?;
     outcome.status = super::tools::document_status(tab, &outcome).await;
     tokio::time::sleep(SETTLE).await;
     let page = checks(args, tab, refs).await?;

@@ -192,9 +192,9 @@ pub(crate) async fn to_frames(
     frames: &[crate::handler::cdp_domains::debugger::frames::DebuggedFrame],
     commands: &[(&'static str, Value)],
 ) {
-    for frame in frames {
+    for frame in frames.iter().map(|frame| frame.target()) {
         for (method, params) in commands {
-            let _ = frame.tab.send_raw_command(method, params.clone()).await;
+            frame.put(method, params.clone()).await;
         }
     }
 }

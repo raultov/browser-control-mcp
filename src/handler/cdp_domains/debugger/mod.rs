@@ -496,11 +496,11 @@ pub(crate) async fn sync_pauses(target: &CdpTarget, state: &Arc<Mutex<DebuggerSt
         let state = state.lock().await;
         (pause_settings(&state), state.debugged_frames())
     };
-    let sessions = std::iter::once(target.clone())
-        .chain(frames.into_iter().map(|frame| CdpTarget::tab(frame.tab)));
+    let frames = frames.iter().map(|frame| frame.target());
+    let sessions = std::iter::once(target.clone()).chain(frames);
     for session in sessions {
         for (method, params) in &settings {
-            let _ = session.send_raw_command(method, params.clone()).await;
+            session.put(method, params.clone()).await;
         }
     }
 }

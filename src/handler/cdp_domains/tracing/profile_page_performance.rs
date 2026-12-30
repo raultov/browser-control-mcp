@@ -467,9 +467,7 @@ async fn record(
 
 async fn set_cache_disabled(target: &Target, disabled: bool) {
     let params = json!({ "cacheDisabled": disabled });
-    let _ = target
-        .send_raw_command("Network.setCacheDisabled", params)
-        .await;
+    target.put("Network.setCacheDisabled", params).await;
 }
 
 /// Reads a CDP IO stream to the end, then closes it.

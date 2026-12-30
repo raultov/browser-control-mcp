@@ -50,6 +50,14 @@ pub(crate) const EVAL_MAX_WAIT_MS: u64 = 30_000;
 /// it, and the next wait asks again.
 pub(crate) const WAIT_STEP: Duration = Duration::from_secs(5);
 
+/// How [`unfinished`] starts.
+const NO_RESULT: &str = "no result after ";
+
+/// Whether `error` is [`unfinished`]'s.
+pub(crate) fn is_unfinished(error: &str) -> bool {
+    error.starts_with(NO_RESULT)
+}
+
 /// Why an evaluation has no value after `waited`: its promise had not
 /// settled, or a script still ran. It said "a promise that never
 /// settles" when the promise only took longer (a loop of a few hundred
@@ -64,7 +72,7 @@ pub(crate) fn unfinished(waited: Duration) -> String {
         }
     };
     format!(
-        "no result after {}: the code had not finished (the promise it returned had not settled, or a script still ran), and what it started may go on in the page. To get its value, {advice}.",
+        "{NO_RESULT}{}: the code had not finished (the promise it returned had not settled, or a script still ran), and what it started may go on in the page. To get its value, {advice}.",
         crate::handler::arguments::duration_text(waited)
     )
 }

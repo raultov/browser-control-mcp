@@ -636,24 +636,27 @@ fn unanswered(
 }
 
 /// Why the page of the tab `ids` address does not answer, when the server
-/// knows: a JavaScript dialog is open on it, it crashed, or it is paused
-/// in the debugger. `None` when it knows nothing of the kind (a script
-/// that keeps the page busy looks the same from here).
+/// knows: a JavaScript dialog is open on it, it crashed, it is paused in the
+/// debugger, or its tab is on its way to another. `None` when it knows nothing
+/// of the kind (a script that keeps the page busy looks the same from here).
 async fn tab_blocker(
     handler: &McpHandler,
     browser: BrowserKind,
     ids: &TargetArgs,
 ) -> Option<String> {
     let (_, _, page) = tab_states(handler, browser, ids).await?;
-    let (open, crashed) = {
+    let (open, crashed, leaves) = {
         let state = page.dialog.lock().await;
-        (state.open.clone(), state.crashed)
+        (state.open.clone(), state.crashed, state.leaves.clone())
     };
     if let Some(dialog) = open {
         return Some(dialog.blocking());
     }
     if crashed {
         return Some(crate::handler::interruption::PAGE_CRASHED.to_string());
+    }
+    if let Some(leaving) = leaves {
+        return Some(leaving.note());
     }
     let paused = paused_at(handler, browser, ids).await?;
     Some(debugging::paused_note(paused.0.as_ref()))
@@ -1335,9 +1338,10 @@ async fn unwatched(
     result
 }
 
-/// How the page reacted to the action (its note), and what interrupted it
-/// while it settled, if anything: also a dialog that opened before the
-/// watch listened, unless `reply` tells it.
+/// How the page reacted to the action (its note: where the tab goes, when it
+/// is on its way to another page), and what interrupted it while it settled,
+/// if anything: also a dialog that opened before the watch listened, unless
+/// `reply` tells it.
 async fn reaction(
     handler: &McpHandler,
     before: &NetworkBefore,
@@ -1347,10 +1351,7 @@ async fn reaction(
     Option<String>,
     Option<crate::handler::interruption::Interruption>,
 ) {
-    // Bounded even if the page stops answering mid-way (a navigation).
-    let limit = settle::MAX + std::time::Duration::from_secs(1);
     let watched = settle::settle(page, &before.network, &before.known);
-    let watched = tokio::time::timeout(limit, watched);
     match unless_blocked(handler, before, page, watched).await {
         Ok(reaction) => {
             // The watch reads the page from the server, which a paused page
@@ -1361,7 +1362,11 @@ async fn reaction(
                 return (None, Some(paused));
             }
             let opened = before.page.dialog_since().await;
-            let note = reaction.ok().flatten().and_then(|r| r.note());
+            let left = before.page.dialog.lock().await.leaves.clone();
+            let note = match left {
+                Some(leaving) => Some(leaving.note()),
+                None => reaction.and_then(|r| r.note()),
+            };
             (note, opened.and_then(|dialog| untold(dialog, reply)))
         }
         // A tab that closed is noted with the tabs closed (ISSUE-90).

@@ -101,7 +101,7 @@ pub(crate) async fn start(target: &CdpTarget) -> Result<Recording, String> {
 /// Sends [`STOP`], ignoring failures (each undoes one start command).
 async fn stop(target: &CdpTarget) {
     for method in STOP {
-        let _ = target.send_raw_command(method, json!({})).await;
+        target.put(method, json!({})).await;
     }
 }
 

@@ -1,9 +1,11 @@
-use crate::handler::{McpHandler, Place, extract_from_value, places_of};
+use crate::handler::cdp_domains::cdp_target::CdpTarget;
+use crate::handler::{McpHandler, Place, ScriptInfo, extract_from_value, places_of};
 use rust_mcp_sdk::{
     macros,
     schema::{CallToolError, CallToolRequestParams, CallToolResult},
 };
 use serde_json::json;
+use std::collections::HashSet;
 
 #[macros::mcp_tool(
     name = "search_scripts",
@@ -19,6 +21,10 @@ pub struct SearchScriptsTool {
     /// Text to find. '' returns the script count, '@source' the first 1000 characters of each script, 'debug' their lengths and errors.
     pub query: String,
 }
+
+/// A script by its id, and where it is read: the session it is in, and Chrome's
+/// id of it there.
+type Loaded = ((CdpTarget, String), String, ScriptInfo);
 
 impl SearchScriptsTool {
     pub async fn handle(
@@ -38,8 +44,11 @@ impl SearchScriptsTool {
         }
 
         let target = session.target(args.tab_id.clone()).await?;
+        // Those of the page that comes, when the tab is on its way to one; of
+        // the page it shows, which the debugger still tells, if none does.
+        let left = target.page_answers(None).await.err();
         // Each script is read in its session: the tab's, or its frame's.
-        let scripts: Vec<_> = {
+        let scripts: Vec<Loaded> = {
             let state = debugger_state.lock().await;
             let scripts = state.scripts.clone().into_iter();
             scripts
@@ -47,7 +56,22 @@ impl SearchScriptsTool {
                 .collect()
         };
         let mut report = SearchReport::default();
-        let mut known = std::collections::HashSet::new();
+        let known = args.read(scripts, &mut report).await;
+        if !matches!(args.query.as_str(), "debug" | "@source")
+            && let Ok(page) = crate::handler::snippet_value(&target, INLINE_SCRIPTS).await
+        {
+            report.add_released_inline(&args.query, &page, |text| known.contains(text));
+        }
+        let mut text = report.text(&args.query);
+        if let Some(leaving) = left {
+            text.push_str(&format!("\n[Note] {}", leaving.note()));
+        }
+        Ok(CallToolResult::text_content(vec![text.into()]))
+    }
+
+    /// Searches `scripts` into `report`; the sources read.
+    async fn read(&self, scripts: Vec<Loaded>, report: &mut SearchReport) -> HashSet<String> {
+        let mut known = HashSet::new();
         for ((on, raw), script_id, script) in scripts {
             let reply = on
                 .send_raw_command("Debugger.getScriptSource", json!({"scriptId": raw}))
@@ -56,21 +80,12 @@ impl SearchScriptsTool {
                 Ok(reply) => {
                     let source = extract_from_value(&reply.result, "scriptSource");
                     let read = (script_id.as_str(), &script, source);
-                    if let Some(source) = report.add_read(&args.query, read, &reply.result) {
-                        known.insert(source);
-                    }
+                    known.extend(report.add_read(&self.query, read, &reply.result));
                 }
                 Err(e) => report.add_error(&script_id, format!("{:?}", e)),
             }
         }
-        if !matches!(args.query.as_str(), "debug" | "@source")
-            && let Ok(page) = crate::handler::snippet_value(&target, INLINE_SCRIPTS).await
-        {
-            report.add_released_inline(&args.query, &page, |text| known.contains(text));
-        }
-        Ok(CallToolResult::text_content(vec![
-            report.text(&args.query).into(),
-        ]))
+        known
     }
 }
 
@@ -639,6 +654,25 @@ mod tests {
                 .contains("reload the page"),
             "{released}"
         );
+    }
+
+    /// #442: on a tab on its way to a page that does not come, the scripts of
+    /// the page it still shows are searched, and the reply says so.
+    #[tokio::test]
+    async fn a_tab_on_its_way_says_whose_scripts_are_searched() {
+        use crate::handler::cdp_domains::page::leaving::Leaving;
+        use crate::handler::cdp_domains::tests::{call, reply_text, spawn_recording_mock};
+        let mock = spawn_recording_mock().await;
+        let handler = crate::handler::cdp_domains::tests::mock_handler(mock.http_port);
+        let session = handler.session(None).await.unwrap();
+        session.target(None).await.unwrap();
+        let state = session.dialog_state(None).unwrap();
+        state.lock().await.leaves = Some(Leaving::silent("http://b.test/slow"));
+        let search = call("search_scripts", json!({"query": "needle"}));
+        let reply = SearchScriptsTool::handle(search, &handler).await.unwrap();
+        let text = reply_text(&reply);
+        let note = "\n[Note] The tab is on its way to http://b.test/slow, which has not answered";
+        assert!(text.contains(note), "{text}");
     }
 
     #[tokio::test]

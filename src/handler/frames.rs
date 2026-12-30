@@ -13,7 +13,7 @@
 
 use crate::util::outline::{FIND_LIMITS, Limits, SNAPSHOT_LIMITS};
 use rust_mcp_sdk::schema::CallToolError;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::sync::RwLock;
 
 /// Most frames remembered per tab (oldest forgotten first; their refs then
@@ -328,6 +328,11 @@ pub(crate) trait FrameReader {
         self.evaluate(frame, expression).await
     }
 
+    /// Why `frame`, reached, gave no outline, when the browser knows.
+    async fn unread(&self, _frame: &Self::Frame) -> Option<String> {
+        None
+    }
+
     /// The frame shown by the `<iframe>` whose ref is `owner` in `parent`'s
     /// document, and its key; with `scroll`, the `<iframe>` is first
     /// scrolled into view there.
@@ -589,7 +594,8 @@ impl<R: FrameReader> TabFrames<'_, R> {
     }
 
     /// Reads the frame `next` is about, within `bounds`: its number, the
-    /// frame, and its outline; `None` when it cannot be reached.
+    /// frame, and its outline, or why it gave none; `None` when it cannot be
+    /// reached.
     async fn read(
         &self,
         next: &Pending<R::Frame>,
@@ -612,7 +618,13 @@ impl<R: FrameReader> TabFrames<'_, R> {
             crate::util::js::frame_mark(number),
             crate::util::outline::snapshot(None, bounds.depth, bounds.limits, refs.floor())
         );
-        let child = self.reader.outline(Some(&frame), &expression).await.ok()?;
+        let child = match self.reader.outline(Some(&frame), &expression).await.ok() {
+            Some(child) => child,
+            None => {
+                let why = self.reader.unread(&frame).await?;
+                json!({"text": format!("- text: (another origin, not readable: {why})")})
+            }
+        };
         refs.saw(&child);
         Some((number, frame, child))
     }
@@ -763,6 +775,8 @@ mod tests {
         calls: std::sync::Mutex<Vec<String>>,
         floors: std::sync::Mutex<Vec<u64>>,
         options: std::sync::Mutex<Vec<usize>>,
+        /// The frame that gives no outline.
+        silent: Option<&'static str>,
     }
 
     fn outcome(text: &str, foreign: &[&str]) -> Value {
@@ -795,6 +809,9 @@ mod tests {
                 let searched = expression.contains("[ref=f3e1]");
                 return Ok(serde_json::json!({"searched": searched}));
             }
+            if self.silent == Some(frame) {
+                return Err(CallToolError::from_message("not run"));
+            }
             if !expression.contains("outline(") {
                 return Ok(Value::Null);
             }
@@ -812,6 +829,10 @@ mod tests {
             };
             outcome["refs"] = serde_json::json!(floor + 7);
             Ok(outcome)
+        }
+
+        async fn unread(&self, frame: &String) -> Option<String> {
+            (frame == "pay").then(|| "The frame is on its way to http://pay/.".into())
         }
 
         async fn child(
@@ -855,6 +876,7 @@ mod tests {
             calls: std::sync::Mutex::default(),
             floors: std::sync::Mutex::default(),
             options: std::sync::Mutex::default(),
+            silent: None,
         }
     }
 
@@ -910,6 +932,26 @@ mod tests {
         let chain = tables.with("tab", |t| t.chain(2)).unwrap();
         let keys: Vec<&str> = chain.iter().map(|e| e.key.as_str()).collect();
         assert_eq!(keys, ["K-inner", "K-pay"]);
+    }
+
+    /// #442: a frame that gives no outline, as it is on its way to another
+    /// page, says so in its place, and has its number to be waited for in; one
+    /// that gives no reason stays "not readable".
+    #[tokio::test]
+    async fn a_frame_that_gives_no_outline_says_why() {
+        let read = async |silent| {
+            let (mut reader, tables) = (reader(), FrameTables::default());
+            reader.silent = Some(silent);
+            let page = outcome(PAGE, &["e2", "e4"]);
+            let done = of(&reader, &tables)
+                .with_frames((0, None), page, bounds(None, 50_000))
+                .await;
+            done["text"].as_str().unwrap().to_string()
+        };
+        let pay = "  - iframe \"Pay\" [ref=e2] [frame=f1]\n    - text: (another origin, not readable: The frame is on its way to http://pay/.)\n  - iframe [ref=e4] [frame=f2]\n    - link \"Ad\"";
+        assert!(read("pay").await.contains(pay));
+        let ad = "  - iframe [ref=e4]\n    - text: (another origin: not readable)\n";
+        assert!(read("ad").await.contains(ad));
     }
 
     /// ISSUE-27: a snapshot depth stops at the frames below it, and a

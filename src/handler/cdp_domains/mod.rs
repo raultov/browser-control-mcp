@@ -172,13 +172,25 @@ pub(crate) mod tests {
         command: &str,
         seen: usize,
     ) -> Option<Option<String>> {
+        let sent = received(mock, command, seen + 1).await;
+        sent.get(seen).map(|sent| sent.session_id.clone())
+    }
+
+    /// The commands `method` the mock received, once they are `count` or 2.5 s
+    /// passed: one whose reply the server does not wait for comes after the
+    /// call that sent it.
+    pub(crate) async fn received(
+        mock: &cdp_browser_lite::test_support::mock_devtools::MockDevTools,
+        method: &str,
+        count: usize,
+    ) -> Vec<cdp_browser_lite::test_support::mock_devtools::RecordedCommand> {
         for _ in 0..500 {
-            if let Some(cmd) = mock.commands_named(command).get(seen) {
-                return Some(cmd.session_id.clone());
+            if mock.commands_named(method).len() >= count {
+                break;
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        None
+        mock.commands_named(method)
     }
 
     /// Makes the mock's current history entry `url` (the committed URL).
@@ -391,8 +403,10 @@ pub(crate) async fn enable_tab_domains(
     debugger_state: &Arc<Mutex<crate::handler::DebuggerState>>,
 ) {
     for cmd in [
-        "Runtime.enable",
+        // First: Chrome answers no command of a popup that waits for its
+        // server, but tells by this one that it does (`page::leaving`).
         "Page.enable",
+        "Runtime.enable",
         "Network.enable",
         "Log.enable",
         "Performance.enable",
