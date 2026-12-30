@@ -694,8 +694,8 @@ LOAD_WAIT, LOAD_SLACK = 30000, 2000
 
 def unless_given_up(cell):
     """The outcome of `cell`, run again when Firefox gave up on a server that
-    says nothing (`NS_ERROR_ABORT`): 2 of some 160 waits, whose cause is not
-    known, did not last the 30 s."""
+    says nothing (`NS_ERROR_ABORT`): it cuts a connection without traffic 5 s
+    after the machine's network changes, as another program's containers do."""
     for _ in range(3):
         ok, detail = cell()
         if ok or "NS_ERROR_ABORT" not in detail:

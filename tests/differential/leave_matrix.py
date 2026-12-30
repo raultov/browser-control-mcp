@@ -273,6 +273,8 @@ def main():
                 count += 1
                 try:
                     wrong = run_local(server, base, cell, page)
+                    if "NS_ERROR_ABORT" in wrong:  # the machine's network changed: navigation_matrix.py
+                        wrong = run_local(server, base, cell, page)
                 except Exception as error:  # a cell that cannot run is a failure
                     wrong = str(error)[:220]
                 failures += bool(wrong)
