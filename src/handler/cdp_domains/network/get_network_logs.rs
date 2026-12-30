@@ -1380,6 +1380,36 @@ mod tests {
         assert_eq!(listed(json!({})).await, ["late", "old", "ws-1 closed"]);
     }
 
+    /// #436 (Chrome): so are the frames of a socket that was open before the
+    /// server attached to the browser, of which Chrome tells no more than its
+    /// frames.
+    #[tokio::test]
+    async fn an_earlier_pages_frames_of_an_unseen_socket_are_not_the_current_ones() {
+        let state = std::sync::Arc::new(tokio::sync::Mutex::new(Default::default()));
+        let frame = |text: &str| {
+            let (url, text) = ("ws://a/".to_string(), text.to_string());
+            crate::handler::WebSocketFrame::new(url, text, false, 1.0)
+        };
+        {
+            // Given a frame of such a socket, and one of the page shown since
+            let mut st: tokio::sync::MutexGuard<'_, crate::handler::NetworkState> =
+                state.lock().await;
+            st.push_ws_frame("unseen".into(), frame("old"));
+            st.close_open_ws_connections("the page navigated away");
+            st.push_ws_frame("unseen too".into(), frame("new"));
+        }
+        // When the frames of the current navigation are listed, Then it is one
+        let listed = async |args: serde_json::Value| {
+            let args: GetNetworkLogsTool = serde_json::from_value(args).unwrap();
+            let snapshot = args.collect(&state).await;
+            let frames = snapshot.frames.values().flatten();
+            frames.map(|f| f.payload_data.clone()).collect::<Vec<_>>()
+        };
+        let current = json!({"current_navigation_only": true, "include_details": true});
+        assert_eq!(listed(current).await, ["new"]);
+        assert_eq!(listed(json!({"include_details": true})).await.len(), 2);
+    }
+
     /// #211 (Chrome): a request of the tab's service worker says so.
     #[test]
     fn service_worker_requests_say_so() {

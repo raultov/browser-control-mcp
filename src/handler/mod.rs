@@ -1115,9 +1115,12 @@ impl NetworkState {
     /// The tab shows another page: the WebSocket connections known and their
     /// frames are an earlier page's, but those `own` says are its own. A
     /// service worker's open one goes on: only its frames so far are (#436).
+    /// So are those of a connection Chrome tells by its frames alone, open
+    /// before the server attached to the browser.
     pub(crate) fn note_earlier_ws_connections(&mut self, own: impl Fn(&str) -> bool) {
-        let earlier: Vec<String> = self.ws_connections.keys_oldest_first().cloned().collect();
-        for id in earlier.iter().filter(|id| !own(id)) {
+        let told = self.ws_connections.keys().chain(self.ws_frames.keys());
+        let earlier: Vec<String> = told.filter(|id| !own(id)).cloned().collect();
+        for id in &earlier {
             if let Some(connection) = self.ws_connections.get_mut(id) {
                 connection.earlier_page |= connection.ended() || !connection.of_service_worker;
             }
