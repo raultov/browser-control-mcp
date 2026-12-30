@@ -825,6 +825,8 @@ def opens_as_navigate(server, site, way):
     server.call("close_tab", tab)
     server.call("close_tab", {})
     detail = "%d ms: %s; navigate, %d ms: %s" % (reply.ms, reply.short(220), said.ms, said.short(220))
+    if page == "never-loads" and min(reply.ms, said.ms) < LOAD_WAIT:
+        return False, "Firefox cut its image (NS_ERROR_ABORT): " + detail
     if reply.is_error != said.is_error or reply.ms > said.ms + ONWARD_LIMIT:
         return False, detail
     if said.is_error:
@@ -1319,7 +1321,7 @@ def main():
                   for cell in ONWARD if args.browser == "chrome" or cell not in UNTOLD})
     cells.update({"hurry/" + by: lambda by=by: hurries(server, site, by) for by in HURRY})
     cells.update({"hurry/" + what: lambda what=what: hurries_onto(server, site, what) for what in ONTO})
-    cells.update({"opened/" + way: lambda way=way: opens_as_navigate(server, site, way)
+    cells.update({"opened/" + way: lambda way=way: unless_given_up(lambda: opens_as_navigate(server, site, way))
                   for page in OPENED for way in (page, page + "/behind") if way != "never-loads/behind"})
     cells.update({"frames/" + cell: lambda cell=cell: moves_a_frame(server, site, cell) for cell in MOVED})
     cells.update({"frames/" + how: lambda how=how: moves_within_a_frame(server, site, how) for how in WITHIN})
