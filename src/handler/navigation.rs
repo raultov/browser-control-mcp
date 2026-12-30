@@ -53,14 +53,31 @@ pub(crate) fn left_local_error(landed: &str, blanked: bool) -> crate::backend::B
     }
 }
 
+/// Where a tab is, whose page went on to an address that is not local.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum WentOn {
+    /// On about:blank: it was sent back.
+    SentBack,
+    /// There still, as far as is known: sending it back failed.
+    Stays,
+    /// There until another call has loaded its page.
+    Leaving,
+}
+
 /// What a call on tab `tab` is told of its page, which went on to an address
 /// that is not local after the reply of the call that loaded it (#432,
-/// `stay_local`), saying whether the tab is now on about:blank (`blanked`).
-pub(crate) fn went_on(tab: &str, blanked: bool) -> String {
-    let now = if blanked {
-        "it was sent back to about:blank (get_network_logs lists where it went)"
-    } else {
-        "sending it back to about:blank failed, so it may still show that page (close it with close_tab)"
+/// `stay_local`), and where the tab is `now`.
+pub(crate) fn went_on(tab: &str, now: WentOn) -> String {
+    let now = match now {
+        WentOn::SentBack => {
+            "it was sent back to about:blank (get_network_logs lists where it went)"
+        }
+        WentOn::Stays => {
+            "sending it back to about:blank failed, so it may still show that page (close it with close_tab)"
+        }
+        WentOn::Leaving => {
+            "another call is loading a page in the tab, so call again once it has answered"
+        }
     };
     format!(
         "The page of {tab} went on to an address that is not local, and this server runs with --local (localhost, 127.0.0.1, 192.168.x.x or *.local only): {now}."

@@ -318,6 +318,8 @@ pub(crate) async fn fill_with(
     let prepared = prepared.map_err(|blocked| nothing_typed(&blocked, selector))?;
     // A statement of its own: the tool error type is not `Send`.
     let start = fill_start(&prepared, selector)?;
+    // The field was focused and emptied, or an option was picked.
+    crate::handler::stay_local::acts().await;
     let (click, prefix, keys, multiline) = match start {
         FillStart::Type {
             click,
@@ -1058,6 +1060,27 @@ mod tests {
             );
             assert!(text.contains("\"dialog\": {"), "{text}");
             assert_eq!(*page.steps.borrow(), ["prepare", "dispatch"]);
+        }
+    }
+
+    /// #432: a field readied (focused, emptied) or an option picked by script
+    /// acts on the page as input does (what `--local` checks of it ends): a
+    /// handler of the page may go to another. A field or an option that is not
+    /// there does not.
+    #[tokio::test]
+    async fn a_field_touched_by_script_acts_on_the_page() {
+        for (status, acts) in [
+            ("ready", true),
+            ("chosen", true),
+            ("no_option", false),
+            ("missing", false),
+        ] {
+            let page = Blocking {
+                prepared: json!({"status": status}),
+                ..Blocking::default()
+            };
+            let acted = crate::handler::stay_local::acted(filled(&page, "#s"));
+            assert_eq!(acted.await, acts, "{status}");
         }
     }
 

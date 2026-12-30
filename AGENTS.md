@@ -245,7 +245,9 @@ implementation uses its own protocol.
   (`handler/stay_local.rs`). It asks and does not watch: a task that sent
   the tab back would cancel the agent's next navigation. A tool that loads a
   page joins `LOADS` there, and one that leads the page as a person does
-  joins `is_input`; a way a page may go on adds its cell to `local/` of
+  joins `is_input`, and calls `stay_local::acts` as it does it (`Input.*`
+  and `input.performActions` do): one that failed before led nowhere. A way
+  a page may go on adds its cell to `local/` of
   `tests/differential/navigation_matrix.py`, all in the same commit.
 - **Firefox `get_issues` is under observation.** Firefox has no issues
   feed: the tool reads its security and deprecation console messages as

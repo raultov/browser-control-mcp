@@ -303,22 +303,23 @@ async fn connect_and_create(
 
 /// What the tab `tab_id`, new and blank, shows once `url` is loaded in it,
 /// with [`open_url`] unless it is [`BLANK`], or why it is not, as text: the
-/// error type is not `Send`. The tab is followed from then on, also when its
-/// page failed to load: it stays open.
+/// error type is not `Send`. The tab is followed as it loads and from then on,
+/// also when its page failed to load: it stays open.
 async fn opened(
     session: &crate::handler::BrowserSession,
     tab_id: &str,
     url: &str,
     local: bool,
 ) -> Result<NavigationOutcome, String> {
-    let opened = match deferred_navigation(url) {
-        Some(url) => open_url(session, tab_id, url, local)
-            .await
-            .map_err(|e| e.to_string()),
-        None => Ok(NavigationOutcome::at(BLANK)),
+    let load = async {
+        match deferred_navigation(url) {
+            Some(url) => open_url(session, tab_id, url, local)
+                .await
+                .map_err(|e| e.to_string()),
+            None => Ok(NavigationOutcome::at(BLANK)),
+        }
     };
-    session.follow(Some(tab_id)).await;
-    opened
+    session.followed(Some(tab_id)).opening(load).await
 }
 
 impl OpenTabTool {

@@ -4,6 +4,7 @@ use crate::handler::cdp_domains::tracing::TracingState;
 use crate::handler::cdp_domains::webmcp::{WebmcpAvailability, WebmcpState};
 use crate::handler::dialogs::DialogState;
 use crate::handler::isolation::Contexts;
+use crate::handler::stay_local::Followed;
 use crate::handler::{CustomState, DebuggerState, NetworkState};
 use cdp_browser_lite::Tab;
 use std::collections::{HashMap, HashSet};
@@ -48,7 +49,7 @@ pub(crate) struct TabEntry {
     /// forgotten with the tab.
     pub(crate) webauthn_state: Arc<Mutex<crate::handler::cdp_domains::webauthn::WebauthnState>>,
     /// Whether `--local` keeps the tab off pages that are not local.
-    pub(crate) followed: crate::handler::stay_local::Followed,
+    pub(crate) followed: Followed,
     pub(crate) listeners: Option<ListenerHandles>,
     /// Whether the tab's domains are enabled: `tab_lifecycle::register`
     /// sets it, and waits for it when another registration does it.
@@ -306,7 +307,11 @@ impl TabRegistry {
             loaded_before_connection: web && self.was_open(tab.target_id()),
             ..NetworkState::default()
         };
-        let entry = TabEntry::new(tab, info, network, webmcp_st);
+        let started = self.was_open(tab.target_id()) && !self.start_tab_taken;
+        let mut entry = TabEntry::new(tab, info, network, webmcp_st);
+        if started {
+            entry.followed = Followed::from_start(&entry.url);
+        }
 
         self.tabs.insert(tab_id.clone(), entry);
         if self.active_tab_id.is_none() {
@@ -486,6 +491,38 @@ mod tests {
         registry.remove_tab("tab-1");
         // Then tab-4 becomes active
         assert_eq!(registry.active_tab_id.as_deref(), Some("tab-4"));
+    }
+
+    /// #432: the tab a browser starts with is followed (`--local`), its page
+    /// being nobody's choice; not one a page opens, one the user's own profile
+    /// opens elsewhere, nor those of a browser that lived on.
+    #[tokio::test]
+    async fn the_tab_a_browser_starts_with_is_followed() {
+        let port = crate::handler::cdp_domains::tests::spawn_mock_chrome_server().await;
+        let address = format!("127.0.0.1:{port}");
+        let timeout = std::time::Duration::from_secs(5);
+        let browser = cdp_browser_lite::BrowserClient::connect(&address, timeout)
+            .await
+            .unwrap();
+        for (open, url, lived_on, followed) in [
+            (true, "about:blank", false, true),
+            (true, "chrome://newtab/", false, true),
+            (true, "http://remote.test/", false, false),
+            (true, "about:blank", true, false),
+            (false, "about:blank", false, false),
+        ] {
+            // Given a page, open or not when the browser was connected to
+            let tab = browser.new_tab(url).await.unwrap();
+            let before = open.then(|| tab.target_id().to_string());
+            let mut registry = TabRegistry::new(16);
+            registry.set_preexisting(before.into_iter().collect(), Vec::new());
+            registry.start_tab_taken = lived_on;
+            // When it is registered, Then it is followed as the case says
+            let info = NewTab::new(None, url);
+            let id = registry.register_tab(tab, info, false).unwrap();
+            let on = registry.tabs[&id].followed.is_on().await;
+            assert_eq!(on, followed, "{url}, {open}, {lived_on}");
+        }
     }
 
     /// A page registered as a tab (by `open_tab`) needs no announcement:

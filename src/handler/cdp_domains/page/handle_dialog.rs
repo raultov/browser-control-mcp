@@ -57,7 +57,7 @@ impl HandleDialogTool {
         let left = match dialogs::leaving(args.accept, dialog.as_ref()) {
             true => {
                 let left = left(&target, events, handler.flags.local).await?;
-                session.follow(tab_id.as_deref()).await;
+                session.followed(tab_id.as_deref()).begin().await;
                 Some(left)
             }
             false => None,

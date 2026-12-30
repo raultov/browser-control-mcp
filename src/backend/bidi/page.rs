@@ -116,29 +116,43 @@ pub(crate) async fn navigate(
     url: &str,
     local: bool,
 ) -> Result<NavigationOutcome, BackendError> {
-    let loaded = unless_prompt(tab, NAVIGATE, Box::pin(load(tab, url)));
-    stay_local_after(tab, local, loaded.await.flatten()).await
+    let loading = Box::pin(load(tab, url));
+    let loaded = async { unless_prompt(tab, NAVIGATE, loading).await.flatten() };
+    stay_local_after(tab, local, loaded).await
 }
 
 /// The command [`navigate`] sends.
 const NAVIGATE: &str = "browsingContext.navigate";
 
-/// `navigated`, the outcome of a navigation (a URL, a history move, a
-/// reload), once [`stay_local`] checked where the tab ended, also when it
-/// failed: a page that is not local opening a prompt while loading (a
-/// redirect's target) failed it quoting the prompt, and `handle_dialog`
-/// then let the page load (#117). Then the prompt is dismissed and the tab
-/// sent back to about:blank, and the error is the `--local` one.
+/// The outcome of `navigating` (a URL, a history move, a reload), once
+/// [`stay_local`] checked where the tab ended, also when it failed: a page
+/// that is not local opening a prompt while loading (a redirect's target)
+/// failed it quoting the prompt, and `handle_dialog` then let the page load
+/// (#117). Then the prompt is dismissed and the tab sent back to about:blank,
+/// and the error is the `--local` one. A navigation that took the tab nowhere
+/// (its page asks before it is left, the URL is a download) keeps its own
+/// outcome, and the tab the page a click led it to, as on Chrome (#432).
 pub(crate) async fn stay_local_after(
     tab: &Tab,
     local: bool,
-    navigated: Result<NavigationOutcome, BackendError>,
+    navigating: impl Future<Output = Result<NavigationOutcome, BackendError>>,
 ) -> Result<NavigationOutcome, BackendError> {
-    let landed = match &navigated {
-        Ok(outcome) => outcome.url.clone(),
-        Err(_) if local => landed(tab).await,
-        Err(_) => return navigated,
+    if !local {
+        return navigating.await;
+    }
+    let before = landed(tab).await;
+    let navigated = navigating.await;
+    let (landed, nowhere) = match &navigated {
+        // One that has not loaded yet has a note.
+        Ok(outcome) => {
+            let nowhere = outcome.document.is_none() && outcome.notes.is_empty();
+            (outcome.url.clone(), nowhere)
+        }
+        Err(_) => (landed(tab).await, true),
     };
+    if nowhere && landed == before {
+        return navigated;
+    }
     if navigated.is_err() && crate::handler::navigation::left_local(local, &landed) {
         dismiss_prompt(tab).await;
     }
@@ -986,6 +1000,7 @@ pub(crate) async fn set_files(
         .ok_or_else(|| BackendError::InvalidArgument("The file input disappeared.".into()))?;
     let params =
         json!({"context": tab.context_id(), "element": {"sharedId": shared}, "files": files});
+    crate::handler::stay_local::acts().await;
     command(tab, "input.setFiles", params).await.map(|_| ())
 }
 
@@ -1199,6 +1214,7 @@ async fn perform_then(
 ) -> Result<Option<Interruption>, BackendError> {
     let context = tab.context_id();
     let method = "input.performActions";
+    crate::handler::stay_local::acts().await;
     let sent = tab.send_raw_command(method, json!({"context": context, "actions": actions}));
     let performed = match race_prompt(tab, sent).await {
         Ok(reply) => reply.map(|_| None).map_err(|e| protocol_error(method, &e)),
@@ -1387,6 +1403,28 @@ pub(crate) async fn screenshot(tab: &Tab, req: &ShotRequest<'_>) -> Result<Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #432: the files of an upload act on the page (what `--local` checks of
+    /// it ends), unless the input is gone.
+    #[tokio::test]
+    async fn setting_files_acts_on_the_page() {
+        use crate::backend::bidi::test_support as ts;
+        let mock = bidi_browser_lite::test_support::MockFirefox::start(false);
+        let mock = mock.await.unwrap();
+        let session = ts::started(&mock).await.firefox(None).await.unwrap();
+        let (_, tab) = session.tab(None).await.unwrap();
+        for (found, acts) in [
+            (json!({"type": "node", "sharedId": "f.1"}), true),
+            (json!({"type": "null"}), false),
+        ] {
+            let found = ts::evaluate_success(found);
+            mock.bidi()
+                .respond_with("script.evaluate", move |_| found.clone());
+            let setting = set_files(&tab.tab, "#f", vec!["/tmp/a".into()]);
+            let acted = crate::handler::stay_local::acted(setting).await;
+            assert_eq!(acted, acts);
+        }
+    }
 
     /// tests/differential/leave_matrix.py (Firefox): a link's navigation
     /// meets a `beforeunload` as the click releases the input state: the

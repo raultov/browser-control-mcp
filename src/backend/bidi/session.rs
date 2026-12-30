@@ -600,8 +600,18 @@ impl FirefoxSession {
         }
         let browser = Arc::new(self.ensure().await?);
         self.start(&browser).await?;
+        self.follow_start_tabs().await;
         *slot = Some(browser.clone());
         Ok((browser, true))
+    }
+
+    /// Has the tabs the browser starts with followed (`--local`). Not those of
+    /// a new session after a lost connection: input actions may have led them.
+    async fn follow_start_tabs(&self) {
+        let tabs = read(&self.tabs).tabs.values().cloned().collect::<Vec<_>>();
+        for tab in tabs {
+            tab.followed.begin().await;
+        }
     }
 
     /// Launches the browser, or attaches to it. One launched without its

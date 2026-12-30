@@ -6,14 +6,17 @@
 //! next calls read the page it went to. So each call on a tab they loaded a
 //! page in asks the browser where the tab is, before it runs and after: a page
 //! that is not local is sent back to about:blank, and the reply says so. What a
-//! call read of it meanwhile is not given.
+//! call read of it meanwhile is not given. The tab a browser starts with is
+//! asked so too.
 //!
 //! The tab is asked, not watched: a task that sent it back on its own would
-//! cancel the navigation the agent starts next.
+//! cancel the navigation the agent starts next. Nor does a call send it back
+//! while another is loading a page in it: it fails instead.
 //!
-//! An input action may lead anywhere (a link, a form): from it until the next
-//! page a call loads, the tab is not followed. Nor are the tabs a page opens,
-//! nor those of a browser the server attached to, which a person may use.
+//! An input action may lead anywhere (a link, a form): from the moment it acts
+//! on the page ([`acts`]) until the next page a call loads, the tab is not
+//! followed. Nor are the tabs a page opens, nor those of a browser the server
+//! attached to, which a person may use.
 
 use crate::backend::BrowserKind;
 use crate::backend::bidi::debugger::{Replacing, blank_unblocked};
@@ -22,14 +25,15 @@ use crate::backend::bidi::session::FirefoxSession;
 use crate::handler::cdp_domains::cdp_target::CdpTarget;
 use crate::handler::cdp_domains::page::navigate;
 use crate::handler::dialogs::DialogState;
+use crate::handler::navigation::{self, WentOn};
 use crate::handler::registry::{INPUT_TOOLS, ToolFuture};
-use crate::handler::{BrowserSession, McpHandler, TargetArgs, navigation};
+use crate::handler::{BrowserSession, McpHandler, TargetArgs};
 use crate::util::sync::read;
 use rust_mcp_sdk::schema::{CallToolError, CallToolResult, ContentBlock, TextContent};
 use serde_json::value::{RawValue, to_raw_value};
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OwnedRwLockReadGuard, RwLock};
 
 /// The tools that load a page in the tab they address, and check where it
 /// ends. `open_tab` and `handle_dialog` have the tab followed themselves.
@@ -44,27 +48,60 @@ fn is_input(name: &str) -> bool {
     INPUT_TOOLS.contains(&name) || name == "upload_file"
 }
 
-/// Whether a call loaded the page a tab shows, and no input action came since.
-/// The lock is held while the tab is asked and sent back: of the calls sent at
-/// once, one does it.
+/// Whether a tab is followed: from the page a call loads in it, or the one the
+/// browser starts with, until an input action acts on it.
 #[derive(Clone, Default)]
-pub(crate) struct Followed(Arc<Mutex<bool>>);
+pub(crate) struct Followed {
+    /// Held while the tab is asked and sent back: of the calls sent at once,
+    /// one does it.
+    on: Arc<Mutex<bool>>,
+    /// Held to read by each call that is loading a page in the tab.
+    loads: Arc<RwLock<()>>,
+}
 
 impl Followed {
-    /// A call loaded the page the tab shows.
-    async fn begin(&self) {
-        *self.0.lock().await = true;
+    /// That of a tab a browser starts with, at `url`: followed, unless that is
+    /// not local (the user's own profile opens the pages they chose).
+    pub(crate) fn from_start(url: &str) -> Self {
+        let on = !navigation::left_local(true, url);
+        Self {
+            on: Arc::new(Mutex::new(on)),
+            ..Default::default()
+        }
     }
 
-    /// What comes next is a call's doing; whether the tab was followed.
-    async fn end(&self) -> bool {
-        std::mem::take(&mut *self.0.lock().await)
+    /// A call loaded the page the tab shows.
+    pub(crate) async fn begin(&self) {
+        *self.on.lock().await = true;
+    }
+
+    /// Runs `load`, which loads a page in the blank tab a call opened.
+    pub(crate) async fn opening<T>(&self, load: impl Future<Output = T>) -> T {
+        self.begin().await;
+        let loading = self.loads.read().await;
+        let loaded = load.await;
+        drop(loading);
+        self.begin().await;
+        loaded
     }
 
     /// Whether the tab is followed.
     #[cfg(test)]
     pub(crate) async fn is_on(&self) -> bool {
-        *self.0.lock().await
+        *self.on.lock().await
+    }
+}
+
+tokio::task_local! {
+    /// Whether the tab the running call of an input tool addresses is followed.
+    static ACTED_ON: Followed;
+}
+
+/// The running call of an input tool acts on the page: where that leads is not
+/// checked, as when a person does it. Nothing in a call of any other tool.
+pub(crate) async fn acts() {
+    if let Ok(followed) = ACTED_ON.try_with(Clone::clone) {
+        *followed.on.lock().await = false;
     }
 }
 
@@ -74,28 +111,32 @@ enum Page {
     Firefox(Arc<FirefoxSession>, bidi_browser_lite::Tab),
 }
 
+/// Whether `run`, a step of an input tool, acts on the page ([`acts`]).
+#[cfg(test)]
+pub(crate) async fn acted<T>(run: impl Future<Output = T>) -> bool {
+    let followed = Followed::from_start("about:blank");
+    ACTED_ON.scope(followed.clone(), run).await;
+    !followed.is_on().await
+}
+
 impl BrowserSession {
-    /// Has the tab `tab_id` (`None`: the active one) followed: a call loaded
-    /// the page it shows.
-    pub(crate) async fn follow(&self, tab_id: Option<&str>) {
+    /// Whether the tab `tab_id` (`None`: the active one) is followed; that of
+    /// no tab once it closed.
+    pub(crate) fn followed(&self, tab_id: Option<&str>) -> Followed {
         let id = self.tab_id_of(tab_id);
         let followed = id.and_then(|id| {
             let tabs = read(&self.tabs);
             tabs.tabs.get(&id).map(|entry| entry.followed.clone())
         });
-        if let Some(followed) = followed {
-            followed.begin().await;
-        }
+        followed.unwrap_or_default()
     }
 }
 
 impl FirefoxSession {
-    /// Has the tab `tab_id` followed: a call loaded the page it shows.
-    pub(crate) async fn follow(&self, tab_id: &str) {
+    /// Whether the tab `tab_id` is followed; that of no tab once it closed.
+    pub(crate) fn followed(&self, tab_id: &str) -> Followed {
         let entry = read(&self.tabs).get(Some(tab_id));
-        if let Ok((_, tab)) = entry {
-            tab.followed.begin().await;
-        }
+        entry.map(|(_, tab)| tab.followed).unwrap_or_default()
     }
 }
 
@@ -141,31 +182,51 @@ impl Addressed {
     }
 
     /// Whether the tab is on a page that is not local, in a browser the server
-    /// launched. A page that asks before it is left (`beforeunload`) is on
-    /// the tab still, though Chrome's history gives the one it goes to.
-    async fn is_away(&self) -> bool {
+    /// launched. `None` when that is not known: a page that asks before it is
+    /// left (`beforeunload`) is on the tab still, though Chrome's history gives
+    /// the one it goes to.
+    async fn is_away(&self) -> Option<bool> {
         let attached = match &self.page {
             Page::Chrome(session, _) => session.chrome_manager.lock().await.is_attached().await,
             Page::Firefox(session, _) => session.is_attached().await,
         };
+        if attached {
+            return Some(false);
+        }
         let dialog = self.dialog.lock().await.open.clone();
-        if attached || dialog.is_some_and(|dialog| dialog.kind == "beforeunload") {
-            return false;
+        if dialog.is_some_and(|dialog| dialog.kind == "beforeunload") {
+            return None;
         }
         let url = match &self.page {
             Page::Chrome(_, target) => navigate::committed_url(target).await,
             Page::Firefox(_, tab) => page::url_now(tab).await,
         };
-        url.is_some_and(|url| navigation::left_local(true, &url))
+        url.map(|url| navigation::left_local(true, &url))
+    }
+
+    /// A call loads another page in the tab while the answer lives. What the
+    /// tab shows from now on is its doing, so the tab is followed, but on a page
+    /// that is not local where an input action led it.
+    async fn left(&self) -> OwnedRwLockReadGuard<()> {
+        let mut on = self.followed.on.lock().await;
+        if !*on {
+            *on = self.is_away().await == Some(false);
+        }
+        self.followed.loads.clone().read_owned().await
     }
 
     /// Sends the tab back to about:blank when it is followed and on a page
     /// that is not local: what to say of it, an error when the tab may still
-    /// be there.
+    /// be there. One that another call is loading a page in stays: that would
+    /// cancel the load.
     async fn sent_back(&self) -> Option<Result<String, String>> {
-        let followed = self.followed.0.lock().await;
-        if !*followed || !self.is_away().await {
+        let on = self.followed.on.lock().await;
+        if !*on || self.is_away().await != Some(true) {
             return None;
+        }
+        let said = |now| navigation::went_on(&self.id, now);
+        if self.followed.loads.try_write().is_err() {
+            return Some(Err(said(WentOn::Leaving)));
         }
         let blanked = match &self.page {
             Page::Chrome(_, target) => navigate::blank(target).await,
@@ -178,8 +239,10 @@ impl Addressed {
                 blank_unblocked(session, on).await
             }
         };
-        let said = navigation::went_on(&self.id, blanked);
-        Some(if blanked { Ok(said) } else { Err(said) })
+        Some(match blanked {
+            true => Ok(said(WentOn::SentBack)),
+            false => Err(said(WentOn::Stays)),
+        })
     }
 }
 
@@ -206,26 +269,32 @@ pub(crate) async fn following(
         _ => Ok(None),
     };
     let told = told.map_err(CallToolError::from_message)?;
-    let outcome = match before {
-        before if LOADS.contains(&name) => loading(before, find, call).await,
-        Some(tab) => reading(&tab, name, call).await,
-        None => return call.await,
+    let outcome = match LOADS.contains(&name) {
+        true => loading(before, find, call).await,
+        false => reading(before, find, name, call).await,
     };
     noted(outcome, told).map_err(CallToolError::from_message)
 }
 
-/// The outcome of `call`, of the tool `name` on `tab`. An input action may
-/// lead anywhere; another tool is not to read a page that is not local.
+/// The outcome of `call`, of the tool `name` on the tab `before`, or on the one
+/// `find` gives once the call launched the browser. It is not to read a page
+/// that is not local, unless it acts on the one it is given ([`acts`]): an
+/// input action may lead anywhere.
 async fn reading(
-    tab: &Addressed,
+    before: Option<Addressed>,
+    find: impl Fn(Option<&str>) -> Option<Addressed>,
     name: &str,
     call: ToolFuture<'_>,
 ) -> Result<CallToolResult, String> {
-    if is_input(name) {
-        tab.followed.end().await;
-    }
+    let outcome = match &before {
+        Some(tab) if is_input(name) => ACTED_ON.scope(tab.followed.clone(), call).await,
+        _ => call.await,
+    };
     // The error as text: the tool error type is not `Send`.
-    let outcome = call.await.map_err(|e| e.to_string());
+    let outcome = outcome.map_err(|e| e.to_string());
+    let Some(tab) = before.or_else(|| find(None)) else {
+        return outcome;
+    };
     match tab.sent_back().await {
         Some(Ok(said) | Err(said)) => Err(format!(
             "{said} {name} ran meanwhile: its answer is left out, as it may be of that page."
@@ -236,18 +305,20 @@ async fn reading(
 
 /// The outcome of `call`, which loads a page in the tab `before` and checks
 /// itself where it ends: the tab is followed from then on. One that failed may
-/// have left it where an input action led. `find` gives the tab of an id, or
-/// the one the call addresses.
+/// have left it where an input action led. The calls sent with it read nothing
+/// of a page the tab went on to ([`Addressed::left`]). `find` gives the tab of
+/// an id, or the one the call addresses.
 async fn loading(
     before: Option<Addressed>,
     find: impl Fn(Option<&str>) -> Option<Addressed>,
     call: ToolFuture<'_>,
 ) -> Result<CallToolResult, String> {
-    let followed = match &before {
-        Some(tab) => tab.followed.end().await,
-        None => false,
+    let left = match &before {
+        Some(tab) => Some(tab.left().await),
+        None => None,
     };
     let outcome = call.await.map_err(|e| e.to_string());
+    drop(left);
     let tab = match before {
         // Another may be the active one by now. Gone, it was of a browser that
         // ended, and the page is in a tab of the one the call launched.
@@ -255,7 +326,7 @@ async fn loading(
         None => find(None),
     };
     let Some(tab) = tab else { return outcome };
-    if outcome.is_ok() || followed || !tab.is_away().await {
+    if outcome.is_ok() || tab.is_away().await == Some(false) {
         tab.followed.begin().await;
     }
     match tab.sent_back().await {
@@ -456,10 +527,11 @@ mod tests {
         }
 
         /// Calls the tool `name`, during which the tab goes to `url` unless
-        /// `None`: it answers with the URL it met.
+        /// `None`: it answers with the URL it met. An input tool acts on it.
         async fn call(&self, name: &str, url: Option<&str>) -> Result<String, String> {
             let run = async {
                 let met = json!({"value": self.url()}).to_string();
+                acts().await;
                 if let Some(url) = url {
                     self.move_to(url);
                 }
@@ -562,6 +634,129 @@ mod tests {
         }
     }
 
+    /// #432: an input call that fails before it acts on the page (a key that
+    /// does not exist, an element that is not there) leads it nowhere: the tab
+    /// is followed still. One that acts ends that.
+    #[tokio::test]
+    async fn an_input_call_that_never_acts_leads_nowhere() {
+        for shown in [chrome(false).await, firefox(false).await] {
+            shown.call("navigate", Some(LOCAL)).await.unwrap();
+            let press = |key: &str| call("press_key", json!({"key": key}));
+            // When a key is refused, Then the tab is followed still
+            let refused = registry::call(&shown.handler, press("NoSuchKey")).await;
+            assert!(refused.is_err());
+            assert!(shown.tab().followed.is_on().await);
+            // When one is pressed, Then it is not
+            shown.reply("press_key", json!({"key": "a"})).await;
+            assert!(!shown.tab().followed.is_on().await);
+        }
+    }
+
+    /// #432: while a call loads another page in the tab, those sent with it
+    /// read nothing of the page the tab went on to, and do not send the tab
+    /// back, which would cancel the load.
+    #[tokio::test]
+    async fn a_page_another_call_leaves_is_neither_read_nor_sent_back() {
+        for shown in [chrome(false).await, firefox(false).await] {
+            // Given a page that went on, and a call that loads another
+            shown.call("navigate", Some(LOCAL)).await.unwrap();
+            shown.move_to(REMOTE);
+            let loads = async {
+                // When other calls run meanwhile
+                let call = |name| shown.call(name, None);
+                let told = tokio::join!(call("snapshot"), call("reload"), call("press_key"));
+                shown.move_to(LOCAL);
+                let told = format!("{told:?}");
+                Ok(CallToolResult::text_content(vec![told.into()]))
+            };
+            let on = ("navigate", &TargetArgs::default());
+            let loaded = following(&shown.handler, shown.browser, on, Box::pin(loads)).await;
+            // Then each says to call again, and the load ends as it does alone
+            let told = reply_text(&loaded.unwrap());
+            for said in ["Err(", "--local", "another call is loading"] {
+                assert_eq!(told.matches(said).count(), 3, "{told}");
+            }
+            assert_eq!(shown.blanked(), 0);
+            shown.call("snapshot", None).await.unwrap();
+        }
+    }
+
+    /// #432: a load given up because the page asks before it is left changes
+    /// nothing: where an input action led, the tab may stay.
+    #[tokio::test]
+    async fn a_load_the_page_holds_leaves_it_where_an_input_action_led() {
+        for shown in [chrome(false).await, firefox(false).await] {
+            // Given a page that is not local, where a click led
+            shown.call("navigate", Some(LOCAL)).await.unwrap();
+            shown.call("click_element", Some(REMOTE)).await.unwrap();
+            // When a call that leaves it meets its dialog, which is dismissed
+            let held = async {
+                shown.asks_before_it_is_left().await;
+                Err(CallToolError::from_message("asked"))
+            };
+            let on = ("navigate", &TargetArgs::default());
+            let held = following(&shown.handler, shown.browser, on, Box::pin(held)).await;
+            assert_eq!(held.unwrap_err().to_string(), "asked");
+            shown.tab().dialog.lock().await.open = None;
+            // Then the next call reads that page
+            let reply = shown.call("snapshot", None).await.unwrap();
+            assert_eq!(reply, json!({"value": REMOTE}).to_string());
+        }
+    }
+
+    /// #432: the tab a browser starts with is followed, its page being nobody's
+    /// choice, but not those of a new connection to one that lived on: input
+    /// actions may have led them.
+    #[tokio::test]
+    async fn the_tab_a_browser_starts_with_is_followed() {
+        // Given a Firefox just launched, Then its tab is followed
+        let shown = firefox(false).await;
+        assert!(shown.tab().followed.is_on().await);
+        // When the connection to it is lost, and made again
+        let Mock::Firefox(mock) = &shown.mock else {
+            unreachable!()
+        };
+        let session = shown.handler.firefox(None).await.unwrap();
+        session.spec.lock().await.firefox.firefox_port = Some(mock.bidi().port());
+        mock.bidi().drop_connections();
+        mock.bidi().release_session();
+        while session.connected() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        session.tab(None).await.unwrap();
+        // Then the one found there is not
+        assert!(!shown.tab().followed.is_on().await);
+    }
+
+    /// #432: the call that starts the browser is checked as any other, once it
+    /// has run.
+    #[tokio::test]
+    async fn the_call_that_starts_the_browser_is_checked_too() {
+        // Given a Chrome without a tab yet
+        let shown = chrome(false).await;
+        let session = shown.handler.session(None).await.unwrap();
+        let tab = crate::util::sync::write(&session.tabs).remove_tab("tab-1");
+        let tab = tab.unwrap().tab;
+        // When the call that finds its first one leads it to another page
+        let starts = async {
+            let mut tabs = crate::util::sync::write(&session.tabs);
+            tabs.set_preexisting(vec![tab.target_id().to_string()], Vec::new());
+            let blank = NewTab::new(None, "about:blank");
+            tabs.register_tab(tab.clone(), blank, false).unwrap();
+            shown.move_to(REMOTE);
+            Ok(CallToolResult::text_content(vec!["read".into()]))
+        };
+        let on = ("evaluate_js", &TargetArgs::default());
+        let reply = following(&shown.handler, shown.browser, on, Box::pin(starts)).await;
+        // Then its answer is not given, and the tab was sent back
+        let error = reply.unwrap_err().to_string();
+        assert!(
+            error.contains("--local") && !error.contains("read"),
+            "{error}"
+        );
+        assert_eq!(shown.url(), "about:blank");
+    }
+
     /// #432: a tab of a browser the server attached to is left where it is: a
     /// person may use it.
     #[tokio::test]
@@ -631,6 +826,7 @@ mod tests {
     async fn the_page_a_call_asked_for_is_followed() {
         for shown in [chrome(false).await, firefox(false).await] {
             // Given a tab an input action moved
+            shown.call("click_element", None).await.unwrap();
             assert!(!shown.tab().followed.is_on().await);
             // When the page it leaves for a call's asks first, and is let go
             shown.asks_before_it_is_left().await;

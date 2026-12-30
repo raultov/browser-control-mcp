@@ -220,6 +220,9 @@ impl CdpTarget {
         params: P,
     ) -> Result<CdpResult<WsResponse>, Interruption> {
         let send = async {
+            if is_input(method) {
+                crate::handler::stay_local::acts().await;
+            }
             match (&self.connection, &self.frame) {
                 (Connection::Client(c), _) => c.send_raw_command(method, params).await,
                 (Connection::Tab(t), None) => t.send_raw_command(method, params).await,
@@ -473,6 +476,11 @@ fn needs_the_page(method: &str) -> bool {
             .any(|domain| method.starts_with(domain))
 }
 
+/// Whether `method` acts on the page as a person does.
+fn is_input(method: &str) -> bool {
+    method.starts_with("Input.") || method == "DOM.setFileInputFiles"
+}
+
 /// How long a pause must last to interrupt a command: the debugger listener
 /// resumes the pauses a tab does not keep (a page's own `debugger;` while it
 /// has no breakpoint, see `debugger::start_debugger_listener`) within a
@@ -666,6 +674,27 @@ mod tests {
                 .await
                 .is_ok()
         );
+    }
+
+    /// #432: an input event and the files of an upload act on the page (what
+    /// `--local` checks of it ends), a script does not, nor what is refused as
+    /// a dialog is open.
+    #[tokio::test]
+    async fn input_acts_on_the_page_unless_refused() {
+        use crate::handler::cdp_domains::tests::{mock_handler, spawn_recording_mock};
+        use crate::handler::stay_local::acted;
+        let mock = spawn_recording_mock().await;
+        let handler = mock_handler(mock.http_port);
+        let session = handler.session(None).await.unwrap();
+        let target = session.target(None).await.unwrap();
+        let send = |method: &'static str| target.send_raw_command(method, json!({}));
+        assert!(acted(send("Input.dispatchKeyEvent")).await);
+        assert!(acted(send("DOM.setFileInputFiles")).await);
+        assert!(!acted(send("Runtime.evaluate")).await);
+        let alert = json!({"type": "alert", "message": "late"});
+        let dialog = session.dialog_state(None).unwrap();
+        dialog.lock().await.open = Some(OpenDialog::from_chrome(&alert));
+        assert!(!acted(send("Input.dispatchKeyEvent")).await);
     }
 
     /// The commands the browser process answers itself are the measured

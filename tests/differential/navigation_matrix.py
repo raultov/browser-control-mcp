@@ -44,7 +44,11 @@ onto a URL that gives no page it fails.
 `local/...`: with `--local`, a page that goes on before its `load` to one that is
 not local fails naming it, and the tab is sent back to about:blank. One that goes on
 later (`local/then-...`, #432) is left by the next call on the tab, which says so,
-also when the other page opens a dialog or pauses; where a click leads stays.
+also when the other page opens a dialog or pauses, when an input call failed
+meanwhile (`failed-input`) and in the tab a browser starts with (`start-...`); calls
+sent with one that loads another page (`at-once`) read nothing of it, nor stop the
+load. Where a click leads stays, also when a call does not leave it: the page asks
+before, or the URL is a 204 or a download (`click-held`...).
 `frames/...`: a move over the entry a link followed in a frame added (#427) is of
 the page, which stays, and is answered once the frame has loaded what its server
 gives it now, wherever the frame is and however late: Chrome took 30 s, and
@@ -93,11 +97,13 @@ import time
 import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import quote
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
-sys.path.insert(0, os.path.join(ROOT, "tests", "compare"))
+sys.path[:0] = [HERE, os.path.join(ROOT, "tests", "compare")]
 
+import pipelined_matrix  # noqa: E402
 from mcp_client import Server  # noqa: E402
 from siteserver import SITE, Site  # noqa: E402
 
@@ -221,10 +227,15 @@ def refused_url():
         return "http://127.0.0.1:%d/" % sock.getsockname()[1]
 
 
-def active_url(server):
+def active_tab(server, **ids):
+    """The active tab, as `list_tabs` gives it."""
+    tabs = body_of(server.call("list_tabs", ids))
+    return next(tab for tab in tabs["tabs"] if tab["tab_id"] == tabs["active_tab_id"])
+
+
+def active_url(server, **ids):
     """The URL `list_tabs` gives for the active tab."""
-    tabs = body_of(server.call("list_tabs"))
-    return next(tab["url"] for tab in tabs["tabs"] if tab["tab_id"] == tabs["active_tab_id"])
+    return active_tab(server, **ids)["url"]
 
 
 def run(server, site, steps):
@@ -607,18 +618,107 @@ THEN.update({
 })
 
 
-def routed(server, there="there"):
+def routed(server, there="there", **ids):
     """Has the active tab get the pages of REMOTE from here: `there`."""
-    server.call("mock_route", {"url_pattern": REMOTE + "/*", "body": "<!doctype html>" + there, "content_type": "text/html"})
+    page = {"body": "<!doctype html>" + there, "content_type": "text/html"}
+    server.call("mock_route", dict(ids, url_pattern=REMOTE + "/*", **page))
 
 
-def goes_there(server):
+def goes_there(server, **ids):
     """Whether the active tab gets to REMOTE, as `list_tabs` says it."""
     for _ in range(50):
-        if active_url(server) == REMOTE + "/there":
+        if active_url(server, **ids) == REMOTE + "/there":
             return True
         time.sleep(0.1)
     return False
+
+
+def next_leaves(server, **ids):
+    """Whether the active tab gets to REMOTE by itself, and the next call on it
+    leaves it on about:blank and says why."""
+    went, where = goes_there(server, **ids), dict(ids, expression="location.href")
+    after, last = server.call("evaluate_js", where), server.call("evaluate_js", where)
+    ok = went and "--local" in after.text and REMOTE not in after.text and body_of(last).get("value") == "about:blank"
+    return ok, "%s; then %s" % (after.short(300), last.short(80))
+
+
+def start_tab_left(server, site, how):
+    """The tab a browser starts with goes to REMOTE by a script, in another
+    instance too, or by a raw command to a URL that redirects there."""
+    ids = {"instance_id": "other"} if how == "instance" else {}
+    if ids:
+        server.call("open_instance", {"browser": server.browser, "label": "other"})
+    else:
+        server.call("restart_browser", {})
+    routed(server, **ids)
+    if how != "raw":
+        server.call("evaluate_js", dict(ids, expression="setTimeout(() => { location = '%s/there' }, 100); 1" % REMOTE))
+        ok, detail = next_leaves(server, **ids)
+        if ids:
+            server.call("close_instance", ids)
+        return ok, detail
+    url = site.url("/redirect?to=" + quote(REMOTE + "/there"))
+    if server.browser == "chrome":
+        reply = server.call("send_cdp_command", {"method": "Page.navigate", "params": {"url": url}})
+    else:
+        there = {"context": active_tab(server)["target_id"], "url": url, "wait": "none"}
+        reply = server.call("send_bidi_command", {"method": "browsingContext.navigate", "params": there})
+    if "--local" not in reply.text:
+        return next_leaves(server)
+    # It was there before the command was answered.
+    return active_url(server) == "about:blank", reply.short(300)
+
+
+def failed_input_leads_nowhere(server, site):
+    """A page goes to REMOTE by itself after input calls that failed."""
+    server.call("open_tab", {"url": site.url("/basic.html")})
+    routed(server)
+    server.call("evaluate_js", {"expression": "localStorage.onward = ''"})
+    server.call("navigate", {"url": site.url(page_at(html=onward_html("later", REMOTE + "/there")))})
+    failed = [server.call("press_key", {"key": "NoSuchKey"}), server.call("click_element", {"selector": "#none"})]
+    server.call("evaluate_js", {"expression": "localStorage.onward = 'yes'"})
+    ok, detail = next_leaves(server)
+    server.call("close_tab", {})
+    return ok and all(reply.is_error for reply in failed), detail
+
+
+def read_at_once(server, site):
+    """Calls sent with one that loads another page in a tab that went to
+    REMOTE: they read nothing of it, and the load ends as it does alone."""
+    server.call("open_tab", {"url": site.url("/basic.html")})
+    routed(server)
+    told_to_go_on(server, site, page_at(html=onward_html("later", REMOTE + "/there")), "navigate")
+    went, url = goes_there(server), site.url("/slow?ms=1500")
+    read = ("evaluate_js", {"expression": "location.href"})
+    loaded, *reads = pipelined_matrix.at_once(server, [("navigate", {"url": url}), read, read])
+    server.call("close_tab", {})
+    ok = went and not loaded.is_error and body_of(loaded)["url"] == url and not any(REMOTE in reply.text for reply in reads)
+    return ok, "; ".join(reply.short(160) for reply in (loaded, *reads))
+
+
+# How a `navigate` does not leave a page: what it goes to, and says.
+UNLEFT = {"held": ("/second.html", "beforeunload"), "no-content": ("/status/204", "ABORTED"), "download": ("/download", "is a download")}
+
+
+def stays_where_a_click_led(server, site, how):
+    """A page of REMOTE a click led to, and a `navigate` that does not leave it:
+    it asks before it is left, or the URL has no page. The call says so, and the
+    page stays."""
+    path, why = UNLEFT[how]
+    asks = "<script>onbeforeunload = event => event.preventDefault()</script>" if how == "held" else ""
+    server.call("open_tab", {"url": site.url(page_at(html="<a href='%s/there'>go</a>" % REMOTE))})
+    routed(server, asks + "<button>there</button>")
+    server.call("click_element", {"selector": "a"})
+    went = goes_there(server)
+    # A page may ask once a person acted on it.
+    server.call("click_element", {"selector": "button"})
+    unleft = server.call("navigate", {"url": site.url(path)})
+    if how == "held":
+        server.call("handle_dialog", {"accept": False})
+    after = server.call("evaluate_js", {"expression": "document.body.innerText"})
+    server.call("close_tab", {})
+    ok = went and unleft.is_error and why in unleft.text and body_of(after) == {"type": "string", "value": "there"}
+    return ok, "%s; then %s" % (unleft.short(300), after.short(300))
 
 
 def then_left(server, site, cell):
@@ -1215,11 +1315,16 @@ def main():
         run_cells(cells)
     finally:
         server.close()
-    server = Server(command + ["--local", "--tool-groups", "network"], timeout=120)
+    server = Server(command + ["--local", "--tool-groups", "network,raw"], timeout=120)
+    server.browser = args.browser
     try:
         cells = {"local/" + cell: lambda cell=cell: stays_local(server, site, cell) for cell in LOCAL}
         cells.update({"local/" + cell: lambda cell=cell: then_left(server, site, cell) for cell in THEN})
         cells["local/click"] = lambda: click_leads_there(server, site)
+        cells.update({"local/click-" + how: lambda how=how: stays_where_a_click_led(server, site, how) for how in UNLEFT})
+        cells["local/failed-input"] = lambda: failed_input_leads_nowhere(server, site)
+        cells["local/at-once"] = lambda: read_at_once(server, site)
+        cells.update({"local/start-" + how: lambda how=how: start_tab_left(server, site, how) for how in ("script", "raw", "instance")})
         run_cells(cells)
     finally:
         server.close()

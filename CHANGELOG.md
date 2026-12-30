@@ -23,9 +23,10 @@ from a copy of its code: entries describe the differences from that release.
   reply of the call that loaded it (from its `load` handler, a timer, a
   `<meta http-equiv="refresh">`, or an `evaluate_js` that sends it there) is left by
   the next call on its tab: the tab goes back to `about:blank`, and the reply says
-  so. Every tool read that page (#432). As before, where a click or another input
-  action leads is not checked, nor a tab that a page opens, nor, after the reply, a
-  browser attached to with `--port` or `--firefox-port`.
+  so. Every tool read that page (#432). The tab that a launched browser starts with
+  is checked so too. As before, where a click or another input action leads is not
+  checked, nor a tab that a page opens, nor, after the reply, a browser attached to
+  with `--port` or `--firefox-port`.
 
 ### Fixed
 
@@ -65,6 +66,10 @@ from a copy of its code: entries describe the differences from that release.
   the server never answers: they took 40 s (#431). A `history` move onto such a
   server names the page the tab is still at, not the one it waits for, and a page
   that stops loading and goes to one is answered after 1 s instead of 10 s.
+- With `--local` on Firefox, `navigate` and `reload` fail with their own reason when
+  they do not leave a page that is not local, where a click led: a page that asks
+  before it is left, a 204, a download. They said that the tab had ended on that
+  address, and sent it back to `about:blank` or failed to, after 10 s.
 - `navigate` on Firefox right after the reply about a page that goes on to another by
   script, onto a page that goes on too, answers with the page the tab ends on: it
   failed with `NS_BINDING_ABORTED`, though the page had been shown (#430).

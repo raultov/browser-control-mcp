@@ -151,7 +151,7 @@ async fn left(
     let wait = crate::handler::dialogs::leave_wait(on.local);
     let reached = left_to(on.tab, events, before, wait).await;
     arrived(session, on, reached.as_deref()).await?;
-    session.follow(on.id).await;
+    session.followed(on.id).begin().await;
     Ok((reached, wait))
 }
 
@@ -321,11 +321,9 @@ async fn traverse_history(
     super::init_script::set(&tab, script).await?;
     // The entry may be one a redirect left on a remote address.
     let local = handler.flags.local;
-    let traversal = async {
-        // A page that now asks for HTTP authentication fails it (#295).
-        let traversed = unless_auth(&tab, page::traverse(&tab.tab, step)).await;
-        page::stay_local_after(&tab.tab, local, traversed).await
-    };
+    // A page that now asks for HTTP authentication fails it (#295).
+    let traversal = unless_auth(&tab, page::traverse(&tab.tab, step));
+    let traversal = page::stay_local_after(&tab.tab, local, traversal);
     let on = Replacing {
         id: &id,
         tab: &tab.tab,
@@ -453,10 +451,8 @@ pub(crate) async fn reload(params: CallToolRequestParams, handler: &McpHandler) 
     super::init_script::set(&tab, script).await?;
     // The page's server may now redirect elsewhere.
     let local = handler.flags.local;
-    let reload = async {
-        let reloaded = unless_auth(&tab, page::reload(&tab.tab)).await;
-        page::stay_local_after(&tab.tab, local, reloaded).await
-    };
+    let reload = unless_auth(&tab, page::reload(&tab.tab));
+    let reload = page::stay_local_after(&tab.tab, local, reload);
     let on = Replacing {
         id: &id,
         tab: &tab.tab,
@@ -1465,9 +1461,9 @@ pub(crate) async fn open_tab(params: CallToolRequestParams, handler: &McpHandler
     if let Some(entry) = &entry {
         super::debugger::watch_session_tab(&session, &tab_id, entry).await;
     }
-    let opened = opened(&tab, entry.as_ref(), &url, handler.flags.local).await;
-    // Also when its page failed to load: the tab stays open.
-    session.follow(&tab_id).await;
+    // Followed also when its page fails to load: the tab stays open.
+    let load = opened(&tab, entry.as_ref(), &url, handler.flags.local);
+    let opened = session.followed(&tab_id).opening(load).await;
     let opened = opened.map_err(|e| {
         CallToolError::from_message(crate::handler::navigation::open_tab_navigation_failed(
             &e.to_string(),
@@ -2633,11 +2629,8 @@ mod tests {
     async fn local_mode_refuses_a_redirect_to_a_remote_address() {
         // Given a --local Firefox whose navigation to a local URL ends remote
         let mock = MockFirefox::start(false).await.unwrap();
-        mock.bidi().respond_with("browsingContext.getTree", |_| {
-            json!({"contexts": [{"context": "ctx-0", "url": "http://127.0.0.2:8/m.html", "children": null}]})
-        });
-        let mut handler = ts::handler(&mock);
-        handler.flags.local = true;
+        let loaded = json!({"navigation": "n1", "url": "http://127.0.0.2:8/m.html"});
+        let handler = taken_to("http://127.0.0.2:8/m.html", &mock, "about:blank", loaded);
         // When navigate runs
         let args = json!({"url": "http://127.0.0.1:8/redirect"});
         let error = navigate(call("navigate", args), &handler)
@@ -2663,20 +2656,9 @@ mod tests {
     async fn local_mode_refuses_history_and_reload_that_end_remote() {
         // Given a --local Firefox tab whose page is now remote
         let mock = MockFirefox::start(false).await.unwrap();
-        mock.bidi().respond_with(
-            "browsingContext.traverseHistory",
-            |_| json!({"type": "success", "result": {}}),
-        );
-        mock.bidi().respond_with(
-            "browsingContext.reload",
-            |_| json!({"navigation": "n2", "url": "http://127.0.0.2:8/m.html"}),
-        );
-        mock.bidi().respond_with("browsingContext.getTree", |_| {
-            json!({"contexts": [{"context": "ctx-0", "url": "http://127.0.0.2:8/m.html", "children": null}]})
-        });
+        let loaded = json!({"navigation": "n2", "url": "http://127.0.0.2:8/m.html"});
+        let handler = taken_to("http://127.0.0.2:8/m.html", &mock, "about:blank", loaded);
         page_with_point(&mock, json!(true));
-        let mut handler = ts::handler(&mock);
-        handler.flags.local = true;
         // When it goes back, then reloads
         let back = navigate(call("navigate", json!({"history": "back"})), &handler).await;
         let reloaded = reload(call("reload", json!({})), &handler).await;
@@ -2694,29 +2676,43 @@ mod tests {
         ts::stop(&handler).await;
     }
 
-    /// A --local Firefox whose navigations, history moves and reloads fail
-    /// (as a prompt the page opens while loading fails them) on a tab that
-    /// is then on `landed`; about:blank loads.
-    fn failing_on(mock: &MockFirefox, landed: &'static str) -> McpHandler {
-        let failed = || json!({"type": "error", "error": "unknown error", "message": "Error: X"});
+    /// A --local Firefox with a tab at `before`, which navigations, history
+    /// moves and reloads take to `landed`, answered `reply`; about:blank loads.
+    fn taken_to(
+        landed: &'static str,
+        mock: &MockFirefox,
+        before: &str,
+        reply: Value,
+    ) -> McpHandler {
+        let at = Arc::new(std::sync::Mutex::new(before.to_string()));
+        let now = at.clone();
+        let moves = move |params: &Value| {
+            let blank = params["url"] == "about:blank";
+            *at.lock().unwrap() = if blank { "about:blank" } else { landed }.to_string();
+            match blank {
+                true => json!({"navigation": "n2", "url": "about:blank"}),
+                false => reply.clone(),
+            }
+        };
         let bidi = mock.bidi();
-        bidi.respond_with(
-            "browsingContext.navigate",
-            move |params| match params["url"].as_str() {
-                Some("about:blank") => json!({"navigation": "n2", "url": "about:blank"}),
-                _ => failed(),
-            },
-        );
-        bidi.respond_with("browsingContext.traverseHistory", move |_| failed());
-        bidi.respond_with("browsingContext.reload", move |_| failed());
+        for method in ["navigate", "traverseHistory", "reload"] {
+            bidi.respond_with(&format!("browsingContext.{method}"), moves.clone());
+        }
         bidi.respond_with("browsingContext.handleUserPrompt", |_| json!({}));
-        bidi.respond_with(
-            "browsingContext.getTree",
-            move |_| json!({"contexts": [{"context": "ctx-0", "url": landed, "children": null}]}),
-        );
+        bidi.respond_with("browsingContext.getTree", move |_| {
+            let url = now.lock().unwrap().clone();
+            json!({"contexts": [{"context": "ctx-0", "url": url, "children": null}]})
+        });
         let mut handler = ts::handler(mock);
         handler.flags.local = true;
         handler
+    }
+
+    /// [`taken_to`], each failing (as a prompt the page opens while loading
+    /// fails them).
+    fn failing_on(mock: &MockFirefox, before: &str, landed: &'static str) -> McpHandler {
+        let failed = json!({"type": "error", "error": "unknown error", "message": "Error: X"});
+        taken_to(landed, mock, before, failed)
     }
 
     /// The `navigate` (to a URL, then back) and `reload` errors on `handler`.
@@ -2742,7 +2738,8 @@ mod tests {
     async fn local_mode_refuses_a_failed_navigation_that_ends_remote() {
         // Given a --local Firefox whose navigations fail on a remote page
         let mock = MockFirefox::start(false).await.unwrap();
-        let handler = failing_on(&mock, "http://127.0.0.2:8/alert.html");
+        let local = "http://127.0.0.1:8/page.html";
+        let handler = failing_on(&mock, local, "http://127.0.0.2:8/alert.html");
         // When navigate, history back and reload run
         for error in navigation_errors(&handler).await {
             // Then each fails naming --local and the remote origin
@@ -2771,24 +2768,32 @@ mod tests {
         ts::stop(&handler).await;
     }
 
-    /// NAV-08 (#117, Firefox): a failure on a local page keeps its error.
+    /// NAV-08 (#117, Firefox): a failure on a local page keeps its error, as
+    /// does one that takes the tab nowhere from a page that is not local, where
+    /// a click led it: a page that asks before it is left, a 204 (#432).
     #[tokio::test]
-    async fn local_mode_keeps_a_local_pages_failure() {
-        // Given a --local Firefox whose navigations fail on a local page
-        let mock = MockFirefox::start(false).await.unwrap();
-        let handler = failing_on(&mock, "http://127.0.0.1:8/alert.html");
-        // When navigate, history back and reload run
-        for error in navigation_errors(&handler).await {
-            // Then each fails with its own error
-            assert!(!error.contains("--local"), "{error}");
+    async fn local_mode_keeps_a_failure_that_does_not_end_remote() {
+        for (before, landed) in [
+            (
+                "http://127.0.0.1:8/page.html",
+                "http://127.0.0.1:8/alert.html",
+            ),
+            ("http://127.0.0.2:8/there", "http://127.0.0.2:8/there"),
+        ] {
+            // Given a --local Firefox whose navigations fail there
+            let mock = MockFirefox::start(false).await.unwrap();
+            let handler = failing_on(&mock, before, landed);
+            // When navigate, history back and reload run
+            for error in navigation_errors(&handler).await {
+                // Then each fails with its own error
+                assert!(!error.contains("--local"), "{landed}: {error}");
+            }
+            // And nothing was dismissed or blanked
+            assert_eq!(mock.bidi().count("browsingContext.handleUserPrompt"), 0);
+            let navigated = mock.bidi().commands_named("browsingContext.navigate");
+            assert_eq!(navigated.len(), 1, "{landed}");
+            ts::stop(&handler).await;
         }
-        // And nothing was dismissed or blanked
-        assert_eq!(mock.bidi().count("browsingContext.handleUserPrompt"), 0);
-        assert_eq!(
-            mock.bidi().commands_named("browsingContext.navigate").len(),
-            1
-        );
-        ts::stop(&handler).await;
     }
 
     /// Firefox's reply to a navigation to an unknown host (Firefox 157).
@@ -4247,7 +4252,8 @@ mod tests {
         // Given a --local tab with a beforeunload open, whose navigation
         // commits on a remote address
         let mock = std::sync::Arc::new(MockFirefox::start(false).await.unwrap());
-        let handler = failing_on(&mock, "http://127.0.0.1:8/leaving.html");
+        let leaving = "http://127.0.0.1:8/leaving.html";
+        let handler = failing_on(&mock, leaving, leaving);
         let session = handler.firefox(None).await.unwrap();
         session.browser().await.unwrap();
         let (_, tab) = session.tab(None).await.unwrap();
