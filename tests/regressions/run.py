@@ -95,6 +95,9 @@ CHANGED_BY_DESIGN = {
     371: "before its script loads, Firefox pauses at the exact column given or never, and takes no breakpoint without "
          "one (documented: the README, the reply and the error say so), and the script wants a pause for column 0 of "
          "an indented line",
+    434: "Firefox gives a throttled transfer each second's bytes at once and sends uploads in whole pieces of 32 768 "
+         "bytes, so those of slow-3g and fast-3g go faster than the profile's rate (documented in docs/BEHAVIOUR.md; "
+         "4g goes at its rate, tests/differential/emulate_matrix.py), and the script wants a fast-3g one at its rate",
     257: "a revoked Proxy cannot be returned: Chrome reads its `then` as `await` does and Firefox's serialiser "
          "fails on it, so the call fails with that TypeError (documented; tests/differential/value_matrix.py "
          "skips that cell, saying why, and checks one inside an object, an array, a Map and a Set)",
