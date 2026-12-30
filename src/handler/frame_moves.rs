@@ -33,6 +33,8 @@ pub(crate) struct FrameTold {
 pub(crate) enum Does {
     /// It starts to go to the page at this URL.
     Goes(String),
+    /// It goes to another by itself: one the move did not take is none of its.
+    Leaves,
     /// It shows it, loaded or not.
     Shows,
     /// It loads no more: it has loaded its page, or it got none and stays.
@@ -115,7 +117,7 @@ impl<E: FrameEvents> FrameMoves<E> {
             return;
         };
         match told.does {
-            Does::Goes(_) => going.leaves = true,
+            Does::Goes(_) | Does::Leaves => going.leaves = true,
             Does::Shows => (going.shown, going.leaves) = (true, false),
             Does::Stops => going.over = true,
         }

@@ -254,6 +254,7 @@ pub(crate) async fn traverse(
     let method = "browsingContext.traverseHistory";
     let moving = async {
         let deadline = Instant::now() + LOAD_TIMEOUT;
+        let before = url_now(tab).await;
         // Subscribed first: Firefox answers once the entry is committed.
         let mut documents = Documents::of(tab);
         let mut frames = frame_moves::from(tab);
@@ -263,7 +264,7 @@ pub(crate) async fn traverse(
             (reply.await, documents.moves(tab).await)
         };
         let (reply, page_moves) = frames.during(traversing).await;
-        let framed = !page_moves && frame_moves::keep_own(tab, &mut frames).await;
+        let framed = frame_moves::keep_own(tab, &mut frames, before.as_deref()).await;
         let moved = reply.is_ok();
         match reply {
             Ok(_) => {}
@@ -272,7 +273,7 @@ pub(crate) async fn traverse(
             }
             // Firefox looks 1 s for the tab to be at the entry: a slow server
             // has not answered by then, and a page that adds an entry as it
-            // loads (`pushState`) has left it.
+            // loads, or is moved to (`pushState`), has left it.
             Err(BidiError::ProtocolError { error, .. })
                 if error == "timeout" && (page_moves || framed) => {}
             Err(other) => return Err(protocol_error(method, &other)),

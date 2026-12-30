@@ -51,6 +51,9 @@ pub(super) struct Documents {
     shown: Option<Document>,
     /// How many documents were shown.
     commits: usize,
+    /// Whether the page told that it moved within itself (`pushState`, a
+    /// fragment, a history move over one).
+    within: bool,
     /// Whether the page shown started a navigation that asked for nothing
     /// yet: one to `about:blank` or a `blob:` never does.
     leaves: bool,
@@ -125,6 +128,7 @@ impl Documents {
             asked: VecDeque::new(),
             shown: None,
             commits: 0,
+            within: false,
             leaves: false,
             told: Instant::now(),
             started: None,
@@ -301,6 +305,7 @@ impl Documents {
                 }
             }
             "browsingContext.historyUpdated" | "browsingContext.fragmentNavigated" => {
+                self.within = true;
                 if let (Some(shown), Some(url)) = (self.shown.as_mut(), text("url")) {
                     shown.url = url;
                 }
@@ -444,11 +449,11 @@ impl Documents {
         now.is_some_and(|now| shown.is_some_and(|shown| shown.url != now))
     }
 
-    /// Whether the call moves `tab` to another page: the tab shows one since,
-    /// or asked for one.
+    /// Whether the call moves `tab`: to another page, which it shows since or
+    /// asked for, or within its own.
     pub(super) async fn moves(&mut self, tab: &Tab) -> bool {
         self.at(tab).await;
-        self.shown.is_some() || !self.asked.is_empty()
+        self.shown.is_some() || !self.asked.is_empty() || self.within
     }
 
     /// The failure of the page the tab ended on, if it is one: Firefox tells

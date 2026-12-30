@@ -474,7 +474,20 @@ async fn arrived(
         return Ok((documents.finished(deadline).await, None));
     }
     let loaded = document_loaded(target, deadline).await;
-    Ok((loaded, frames.settled(deadline, by_its_events).await?))
+    let note = match frames.settled(deadline, by_its_events).await {
+        // The page moved: one the back-forward cache kept stops before it is
+        // shown, and may have given itself another URL by then.
+        Err(_) if !of_frames_only(target, frames) => None,
+        settled => settled?,
+    };
+    Ok((loaded, note))
+}
+
+/// Whether a history move of `target` took `frames` of the page alone, which
+/// stays: a Chrome that tells of none is taken to move the page.
+fn of_frames_only(target: &CdpTarget, frames: &FrameMoves<impl FrameEvents>) -> bool {
+    let page = target.tab_target_id();
+    frames.any() && !page.is_some_and(|page| frames.went(page))
 }
 
 /// The URL a tab is at while its server does not answer a history move, by
@@ -498,16 +511,15 @@ fn entry_at(history: &Value, step: HistoryStep) -> Result<&Value, CallToolError>
 /// Waits, until `deadline`, for a history move that Chrome answered to move
 /// the page of `target`, to another document or within its own; `false` when
 /// it did not. There is nothing to wait for when it takes frames of the page
-/// only: a Chrome that tells of none is taken to move the page. Fails when
-/// nothing moves; `before` is the tab's history before the move.
+/// only ([`of_frames_only`]). Fails when nothing moves; `before` is the tab's
+/// history before the move.
 async fn moved(
     target: &CdpTarget,
     before: &Value,
     (documents, frames): (&mut Documents, &mut FrameMoves<impl FrameEvents>),
     deadline: tokio::time::Instant,
 ) -> Result<bool, BackendError> {
-    let page = target.tab_target_id();
-    if frames.any() && !page.is_some_and(|page| frames.went(page)) {
+    if of_frames_only(target, frames) {
         return Ok(true);
     }
     tokio::select! {
@@ -1292,9 +1304,23 @@ pub(crate) mod tests {
     }
 
     /// A page the back-forward cache kept stops loading a moment before it is
-    /// shown (measured on Chrome 158): the move is to it.
+    /// shown, and may give itself another URL in between (`pushState` from its
+    /// `pageshow`; measured on Chrome 158): the move is to it.
     #[tokio::test]
     async fn a_kept_page_that_stops_before_it_is_shown_is_moved_to() {
+        let pushed = json!({"frameId": "T-page-1", "url": FRAMED, "navigationType": "historyApi"});
+        for before in [None, Some(("Page.navigatedWithinDocument", pushed))] {
+            let reply = back_to_a_kept_page(before.clone()).await;
+            // Then the reply is of the page kept
+            let body = body(&reply.unwrap());
+            assert_eq!(body["url"], FRAMED, "{before:?}: {body}");
+            assert!(body.get("notes").is_none(), "{before:?}: {body}");
+        }
+    }
+
+    /// What the tool says of a move to such a page, which tells `before` once
+    /// it has stopped and is not shown yet.
+    async fn back_to_a_kept_page(before: Option<Told>) -> Result<CallToolResult, CallToolError> {
         // Given such a move, after which the entry of the move is the current
         let mock = spawn_recording_mock().await;
         let (handler, _) = tab_with_a_frame(mock).await;
@@ -1312,18 +1338,15 @@ pub(crate) mod tests {
             };
             // It is shown once Chrome is asked where the tab is.
             let shown = json!({"frame": kept, "type": "BackForwardCacheRestore"});
-            mock.emit("Page.frameNavigated", shown, sent.session_id.as_deref());
+            let shown = ("Page.frameNavigated", shown);
+            for (event, params) in before.iter().cloned().chain([shown]) {
+                mock.emit(event, params, sent.session_id.as_deref());
+            }
             json!({"currentIndex": 0, "entries": [moved, asked]})
         });
         // When the tab goes back
         let back = json!({"history": "back"});
-        let reply = NavigateTool::handle(call("navigate", back), &handler)
-            .await
-            .unwrap();
-        // Then the reply is of the page kept
-        let body = body(&reply);
-        assert_eq!(body["url"], FRAMED, "{body}");
-        assert!(body.get("notes").is_none(), "{body}");
+        NavigateTool::handle(call("navigate", back), &handler).await
     }
 
     /// Has a frame, then the top frame `F1`, stop loading 300 ms after the

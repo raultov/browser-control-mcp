@@ -50,6 +50,9 @@ the page, which stays, and is answered once the frame has loaded what its server
 gives it now, wherever the frame is and however late: Chrome took 30 s, and
 Firefox failed when the server took over 1 s. When it gives no page (a 204, a
 download) nothing moves, and the call fails, as it does for the tab's own page.
+`frames/page-...`: a move of the page itself waits for no frame: neither those of a
+page the browser kept (its back-forward cache), nor one that its `popstate` handler
+adds, nor does it fail when the page adds an entry of its own at once.
 `opened/...`: `open_tab`, in front or behind, says of a page what `navigate` says:
 its URL and its notes (#437), or why it fails, at once when `navigate` does (#429:
 Chrome took 30 s for a page that opens a dialog as it loads), naming the tab.
@@ -485,6 +488,42 @@ def moves_a_frame(server, site, cell):
         detail = "forward: " + detail
     server.call("close_tab", {})
     return ok, detail
+
+
+# A move of the page itself: the page it goes back to, and the script that
+# leaves it an entry behind (none: the tab goes to another page).
+ADDS_A_FRAME = "<script>onpopstate = () => { const f = document.createElement('iframe'); f.src = '/slow?ms=60000'; document.body.append(f) }</script>"
+PUSHES_AS_SHOWN = "<script>onpageshow = event => { if (event.persisted) %s }</script>"
+OF_THE_PAGE = {
+    "kept": ("<iframe src='/kept.html'></iframe><iframe src='%s'></iframe>", None),
+    "kept-pushes": (PUSHES_AS_SHOWN % "history.pushState({}, '', '/pushed')", None),
+    "kept-replaces": (PUSHES_AS_SHOWN % "history.replaceState({}, '', '/pushed')", None),
+    "kept-to-fragment": (PUSHES_AS_SHOWN % "location.hash = 'there'", None),
+    "push": (ADDS_A_FRAME, "history.pushState({}, '', '/pushed')"),
+    "state": (ADDS_A_FRAME, "history.pushState({}, '')"),
+    "fragment": (ADDS_A_FRAME, "location.hash = 'there'"),
+    "trap": ("<script>onpopstate = () => history.pushState({}, '', '/pushed')</script>", "history.pushState({}, '', '/pushed')"),
+}
+
+
+def moves_the_page(server, site, how):
+    """Runs `how` of OF_THE_PAGE in a new tab, then goes back: the reply is of
+    the page, at once, and says nothing of its frames."""
+    html, leaves = OF_THE_PAGE[how]
+    html = html.replace("%s", site.other_origin("/kept.html"))
+    server.call("open_tab", {"url": site.url("/kept.html?" + urllib.parse.urlencode({"html": html}))})
+    server.call("evaluate_js", {"expression": "window.same = 1; %s; 1" % (leaves or "")})
+    if not leaves:
+        server.call("navigate", {"url": site.url("/second.html")})
+    reply = server.call("navigate", {"history": "back"}, timeout=60)
+    same, href = body_of(server.call("evaluate_js", {"expression": "[window.same, location.href]"}))["value"]
+    server.call("close_tab", {})
+    detail = "%d ms, the same page: %s, at %s: %s" % (reply.ms, same, href[-60:], reply.short(200))
+    if reply.is_error:
+        return False, detail
+    body = body_of(reply)
+    named = body["url"] == href and body.get("status") == 200 and not body.get("notes")
+    return named and same == 1 and reply.ms <= ONWARD_LIMIT, detail
 
 
 def moves_within_a_frame(server, site, how):
@@ -1117,6 +1156,7 @@ def main():
                   for page in OPENED for way in (page, page + "/behind") if way != "never-loads/behind"})
     cells.update({"frames/" + cell: lambda cell=cell: moves_a_frame(server, site, cell) for cell in MOVED})
     cells.update({"frames/" + how: lambda how=how: moves_within_a_frame(server, site, how) for how in WITHIN})
+    cells.update({"frames/page-" + how: lambda how=how: moves_the_page(server, site, how) for how in OF_THE_PAGE})
     try:
         run_cells(cells)
     finally:

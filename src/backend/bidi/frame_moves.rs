@@ -5,6 +5,12 @@
 //! updated: the frame gets to its page all the same once its server answers,
 //! and stays when that gives none (a 204, a download). A frame is a browsing
 //! context of its own, whose events tell where it goes.
+//!
+//! A move takes the page or a frame of it, not both. Frames go as well when it
+//! takes the page: those of one Firefox kept (its back-forward cache) come back
+//! with it and tell nothing more, and one moved within itself may add some (its
+//! `popstate` handler). Firefox tells of the page first (measured on Firefox
+//! 162), so a frame that goes after it is none of the move's.
 
 use super::documents::ABORTED;
 use super::page::{command, lists_context, whether_loaded};
@@ -20,15 +26,37 @@ use tokio_stream::StreamExt;
 pub(super) fn from(tab: &Tab) -> FrameMoves<impl FrameEvents + use<>> {
     let page = tab.context_id().to_string();
     let events = tab.client().on_module("");
-    FrameMoves::told_by(events.filter_map(move |event| told(&event.ok()?, &page)))
+    let mut page_moves = false;
+    FrameMoves::told_by(events.filter_map(move |event| {
+        let event = event.ok()?;
+        page_moves |= moves(&event, &page);
+        told(&event, &page, page_moves)
+    }))
 }
 
-/// What `event` tells of a frame, not of the page of the context `page`.
-fn told(event: &WsResponse, page: &str) -> Option<FrameTold> {
+/// Whether `event` tells that the page of the context `page` moves: to
+/// another, or within itself.
+fn moves(event: &WsResponse, page: &str) -> bool {
+    let of_page = event.params.as_ref().is_some_and(|p| p["context"] == page);
+    let tells = [
+        "browsingContext.navigationStarted",
+        "browsingContext.historyUpdated",
+        "browsingContext.fragmentNavigated",
+    ];
+    of_page
+        && tells
+            .iter()
+            .any(|told| event.method.as_deref() == Some(told))
+}
+
+/// What `event` tells of a frame, not of the page of the context `page`,
+/// which told by then that it moves or not (`page_moves`).
+fn told(event: &WsResponse, page: &str, page_moves: bool) -> Option<FrameTold> {
     let params = event.params.as_ref()?;
     let text = |key: &str| params.get(key).and_then(Value::as_str);
     let frame = text("context").filter(|frame| *frame != page)?.to_string();
     let does = match event.method.as_deref()? {
+        "browsingContext.navigationStarted" if page_moves => Does::Leaves,
         "browsingContext.navigationStarted" => Does::Goes(text("url")?.to_string()),
         "browsingContext.navigationCommitted" => Does::Shows,
         "browsingContext.load"
@@ -43,13 +71,22 @@ fn told(event: &WsResponse, page: &str) -> Option<FrameTold> {
     Some(FrameTold { frame, does })
 }
 
-/// Leaves of `frames` those of `tab`; whether one went.
-pub(super) async fn keep_own<E: FrameEvents>(tab: &Tab, frames: &mut FrameMoves<E>) -> bool {
+/// Leaves of `frames` those the move of `tab`, at the URL `before` until then,
+/// took; whether one went. None did when it took the fragment of the page's URL
+/// away: Firefox does not tell that the page moved.
+pub(super) async fn keep_own<E: FrameEvents>(
+    tab: &Tab,
+    frames: &mut FrameMoves<E>,
+    before: Option<&str>,
+) -> bool {
     if frames.any() {
         let root = json!({"root": tab.context_id()});
         let tree = command(tab, "browsingContext.getTree", root).await;
         let tree = tree.unwrap_or_default();
-        frames.retain(|frame| lists_context(&tree, frame));
+        let now = tree.pointer("/contexts/0/url").and_then(Value::as_str);
+        let there = before.and_then(|before| before.split_once('#'));
+        let page_moved = there.is_some_and(|(page, _)| now == Some(page));
+        frames.retain(|frame| !page_moved && lists_context(&tree, frame));
     }
     frames.any()
 }
@@ -125,22 +162,27 @@ mod tests {
             let frame = "ctx-f".to_string();
             let expected = does.map(|does| FrameTold { frame, does });
             let event = event(&told_of);
-            assert_eq!(told(&event, "ctx-0"), expected, "{told_of:?}");
+            assert_eq!(told(&event, "ctx-0", false), expected, "{told_of:?}");
             // And the page of the tab is no frame
-            assert_eq!(told(&event, "ctx-f"), None);
+            assert_eq!(told(&event, "ctx-f", false), None);
         }
     }
 
-    /// A Firefox that answers a history move with `answer`, whose tab holds
-    /// the frame `ctx-f`; each says that it has loaded, the frame the third
-    /// time it is asked.
-    async fn firefox_answering(answer: Value) -> MockFirefox {
+    /// A Firefox that answers a history move with `answer`, whose tab, at the
+    /// URL `before` until then, holds the frame `ctx-f`; each says that it has
+    /// loaded, the frame the third time it is asked.
+    async fn firefox_answering(answer: Value, before: &'static str) -> MockFirefox {
         let mock = MockFirefox::start(false).await.unwrap();
         let bidi = mock.bidi();
-        bidi.respond_with("browsingContext.traverseHistory", move |_| answer.clone());
-        bidi.respond_with("browsingContext.getTree", |_| {
+        let (moves, moved) = tokio::sync::watch::channel(false);
+        bidi.respond_with("browsingContext.traverseHistory", move |_| {
+            moves.send_replace(true);
+            answer.clone()
+        });
+        bidi.respond_with("browsingContext.getTree", move |_| {
+            let url = if *moved.borrow() { PAGE } else { before };
             let frame = json!({"context": "ctx-f", "url": FRAMED, "children": []});
-            json!({"contexts": [{"context": "ctx-0", "url": PAGE, "children": [frame]}]})
+            json!({"contexts": [{"context": "ctx-0", "url": url, "children": [frame]}]})
         });
         let asked = std::sync::atomic::AtomicUsize::new(0);
         bidi.respond_with("script.evaluate", move |params| {
@@ -225,7 +267,7 @@ mod tests {
             (&gives_up, elsewhere(), vec![], "History was not updated"),
         ] {
             // Given a Firefox that answers so, and what becomes of its frame
-            let mock = firefox_answering(answer.clone()).await;
+            let mock = firefox_answering(answer.clone(), PAGE).await;
             // When the tab moves back
             let waits = !later.is_empty();
             let (said, waited) = back(&mock, told.clone(), later.clone()).await;
@@ -237,6 +279,43 @@ mod tests {
                 waited >= at_least && waited < Duration::from_secs(3),
                 "{waited:?}"
             );
+        }
+    }
+
+    /// #427 (Firefox): a frame that goes once the page itself has is not one
+    /// the move takes: a page Firefox kept comes back with its frames, and one
+    /// moved within itself may add one (its `popstate` handler). Firefox tells
+    /// of the page first, but when the move takes a fragment away: the URL
+    /// alone says so. The call waited for such a frame, up to 30 s. One that
+    /// went before the page gave itself another URL is waited for.
+    #[tokio::test]
+    async fn a_frame_that_goes_after_the_page_is_not_waited_for() {
+        let of_page = |event: &str| {
+            let page = json!({"context": "ctx-0", "url": PAGE});
+            of_frame(&format!("browsingContext.{event}"), page)
+        };
+        let of_frame = |event: &str| of_frame(&format!("browsingContext.{event}"), json!({}));
+        let goes = || of_frame("navigationStarted");
+        let shown = vec![of_frame("navigationCommitted"), of_frame("load")];
+        for (before, told, later) in [
+            (PAGE, vec![of_page("navigationStarted"), goes()], vec![]),
+            (PAGE, vec![of_page("historyUpdated"), goes()], vec![]),
+            (PAGE, vec![of_page("fragmentNavigated"), goes()], vec![]),
+            ("http://127.0.0.1:8/page#there", vec![goes()], vec![]),
+            (PAGE, vec![goes(), of_page("historyUpdated")], shown),
+        ] {
+            // Given a move that Firefox tells so
+            let done = json!({"type": "success", "result": {}});
+            let mock = firefox_answering(done, before).await;
+            // When the tab moves back
+            let (said, waited) = back(&mock, told.clone(), later.clone()).await;
+            // Then the frame is waited for if it is the one the move takes
+            assert!(said.contains(&format!("Went back to {PAGE}.")), "{said}");
+            assert!(!said.contains("notes"), "{told:?}: {said}");
+            let least = if later.is_empty() { 0 } else { 300 };
+            let least = Duration::from_millis(least);
+            assert!(waited >= least, "{told:?}: {waited:?}");
+            assert!(waited < Duration::from_secs(3), "{told:?}: {waited:?}");
         }
     }
 }

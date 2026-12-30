@@ -2231,8 +2231,9 @@ mod tests {
     /// Firefox: a history move is over once the tab is at a page or its load
     /// failed, though Firefox answers after 1 s that the history was not
     /// updated: its server had not answered by then, or the page has added an
-    /// entry of its own as it loads (`pushState`). When the tab asked for no
-    /// page it failed, as Firefox says.
+    /// entry of its own as it loads, or as it is moved within itself
+    /// (`pushState`). When the tab asked for no page it failed, as Firefox
+    /// says.
     #[tokio::test]
     async fn a_move_firefox_gives_up_on_ends_with_its_page() {
         let [_, back, _] = ways_to_load();
@@ -2260,6 +2261,11 @@ mod tests {
                 page[..1].to_vec(),
                 vec![("browsingContext.downloadWillBegin", saved)],
                 "Navigation failed: the URL is a download",
+            ),
+            (
+                vec![moves_itself()],
+                vec![],
+                "Went back to http://127.0.0.1:8/moved.",
             ),
             (vec![], vec![], "History was not updated"),
         ] {

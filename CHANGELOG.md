@@ -37,6 +37,9 @@ from a copy of its code: entries describe the differences from that release.
 - `navigate` with `history` onto an entry whose server gives no page now (a 204, a
   download) fails on Chrome, as on Firefox: it answered after 30 s that it went
   there, with the tab where it was.
+- `navigate` with `history` on Firefox answers with the page when it adds an entry
+  at once as it is moved to (`pushState` in its `popstate` or `pageshow` handler):
+  it failed with "History was not updated for index", though the tab had moved.
 - On Firefox a form that a local page sends to an `http` site is sent, by a click
   or as the page loads. Firefox asked a person first, in a window no tool can
   answer: the click, and each input after it, failed after 10 s, and `navigate`
