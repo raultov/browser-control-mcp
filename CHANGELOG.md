@@ -10,6 +10,13 @@ from a copy of its code: entries describe the differences from that release.
 
 ## [Unreleased]
 
+## [1.21.2] - 2026-12-30
+
+Fixes only. On Chrome, a tool called while its tab waits for a slow server waits for
+that page once and acts on it, or fails naming it, and leaves nothing to run later. A
+launched Chrome loads its pages while the desktop's keyring is locked. On Firefox,
+the tools that scroll to an element work on a page that snaps.
+
 ### Fixed
 
 - A Chrome launched on a fresh profile loads its pages while the desktop's keyring
@@ -40,6 +47,8 @@ from a copy of its code: entries describe the differences from that release.
   `drag` dropped beside its target and said that it was done, `click_element`
   clicked another place now and then, `scroll` gave a position the page left at
   once, and `capture_screenshot` left the page scrolled.
+- The README's comparison table says that network throttling works on both browsers:
+  it said on Chrome only (#441).
 
 ## [1.21.1] - 2026-12-30
 
