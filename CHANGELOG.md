@@ -46,6 +46,9 @@ from a copy of its code: entries describe the differences from that release.
   the server never answers: they took 40 s (#431). A `history` move onto such a
   server names the page the tab is still at, not the one it waits for, and a page
   that stops loading and goes to one is answered after 1 s instead of 10 s.
+- `navigate` on Firefox right after the reply about a page that goes on to another by
+  script, onto a page that goes on too, answers with the page the tab ends on: it
+  failed with `NS_BINDING_ABORTED`, though the page had been shown (#430).
 
 ## [1.21.0] - 2026-12-29
 

@@ -104,9 +104,11 @@ class Handler(SimpleHTTPRequestHandler):
         if path == "/kept.html":
             return self.send_body(200, "<!doctype html><title>Kept</title><h1>Kept page</h1>")
         if path == "/page":
-            # The page `html` gives, answered with `status` after `ms`.
+            # The page `html` gives, answered with `status` after `ms`; the
+            # connection closes after it with `close`.
             time.sleep(int(query.get("ms", "0")) / 1000)
-            return self.send_body(int(query.get("status", "200")), "<!doctype html>" + query.get("html", ""))
+            headers = [("Connection", "close")] if "close" in query else []
+            return self.send_body(int(query.get("status", "200")), "<!doctype html>" + query.get("html", ""), headers=headers)
         if path == "/hangup":
             # No answer: the connection closes.
             self.close_connection = True

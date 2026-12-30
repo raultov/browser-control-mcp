@@ -1,0 +1,9 @@
+<!doctype html>
+<title>Onward</title>
+<h1>Goes on</h1>
+<script>
+  // To the page its query names: `now` as it loads, `load` from its `load` handler.
+  const to = new URLSearchParams(location.search);
+  if (to.has("now")) location.replace(to.get("now"));
+  if (to.has("load")) addEventListener("load", () => location.replace(to.get("load")));
+</script>

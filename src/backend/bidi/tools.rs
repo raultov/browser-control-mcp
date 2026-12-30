@@ -2169,6 +2169,36 @@ mod tests {
         }
     }
 
+    /// #430 (Firefox): a call sent while the page before goes on to another is
+    /// answered as given up once the page it loads goes on to one too, by a
+    /// script: that page was shown, and the reply is of the other. One that
+    /// shows no page (a 204) failed.
+    #[tokio::test]
+    async fn a_page_given_up_for_another_is_followed() {
+        let given_up = "Navigation failed: NS_BINDING_ABORTED (http://127.0.0.1:8/first)";
+        let other = "Navigated to http://127.0.0.1:8/second.";
+        let page = shown_then(&[]);
+        let mut unanswered = page[0].1.clone();
+        unanswered["errorText"] = json!("NS_BINDING_ABORTED");
+        let goes_on = [&page[..], &ts::document_of("n2", ("r2", OTHER_PAGE), 200)];
+        let goes_on = [&goes_on.concat()[..], &[ts::load_of(OTHER_PAGE)]].concat();
+        let no_page = vec![page[0].clone(), ("network.fetchError", unanswered)];
+        for (told, expected) in [(goes_on, other), (no_page, given_up)] {
+            // Given a Firefox that answers so, and tells the tab's pages
+            let [by, ..] = ways_to_load();
+            let mock = MockFirefox::start(false).await.unwrap();
+            mock.bidi().respond_with(by.1, |_| {
+                json!({"type": "error", "error": "unknown error", "message": "Error: NS_BINDING_ABORTED"})
+            });
+            page_with_point(&mock, json!(true));
+            // When the page is loaded
+            let reply = told_loading(&mock, by, told).await;
+            // Then the reply is of the page the tab ends on, if it shows one
+            let said = reply.as_ref().map_or_else(ToString::to_string, ts::text);
+            assert!(said.starts_with(expected), "{said}");
+        }
+    }
+
     /// Tells `events` 100 ms after `mock` gets `command`.
     async fn tell_later(mock: &MockFirefox, command: &str, events: Vec<(&str, Value)>) {
         ts::tell_during(mock, command, vec![]).await;

@@ -38,7 +38,9 @@ browser refuses) is answered as it stops, one that gives itself another URL as i
 loads (`pushState`, a fragment) once it has loaded, one whose server answers late
 once it did, and one that opens a dialog at once, naming it.
 `hurry/...`: a call sent right after the reply about such a page, onto one that
-fails to load, fails too, and at once.
+fails to load, fails too, and at once; onto one that goes on as well, it names the
+page the tab ends on (#430: Firefox gives the first up, and the call failed), and
+onto a URL that gives no page it fails.
 `local/...`: with `--local`, a page that goes on before its `load` to one that is
 not local fails naming it, and the tab is sent back to about:blank.
 `frames/...`: a move over the entry a link followed in a frame added (#427) is of
@@ -86,7 +88,7 @@ ROOT = os.path.dirname(os.path.dirname(HERE))
 sys.path.insert(0, os.path.join(ROOT, "tests", "compare"))
 
 from mcp_client import Server  # noqa: E402
-from siteserver import Site  # noqa: E402
+from siteserver import SITE, Site  # noqa: E402
 
 PUSH = {"evaluate_js": "history.pushState({}, '', '#pushed'); 1"}
 
@@ -569,10 +571,10 @@ SILENCES = {
 LOAD_WAIT, LOAD_SLACK = 30000, 2000
 
 
-def despite_the_network(cell):
+def unless_given_up(cell):
     """The outcome of `cell`, run again when Firefox gave up on a server that
-    says nothing: it does as the machine's network changes (a container that
-    starts), whatever the call."""
+    says nothing (`NS_ERROR_ABORT`): 2 of some 160 waits, whose cause is not
+    known, did not last the 30 s."""
     for _ in range(3):
         ok, detail = cell()
         if ok or "NS_ERROR_ABORT" not in detail:
@@ -687,6 +689,45 @@ def hurries(server, site, by):
             wrong.append("round %d, %d ms: %s" % (turn, reply.ms, reply.short(90)))
         server.call("close_tab", {})
     return not wrong, "%d of %d: %s" % (len(wrong), HURRY_ROUNDS, "; ".join(wrong[:2]))
+
+
+GOES_ON = page_at(html="<script>location.replace('/status/404')</script>")
+# Firefox tells no request of a file.
+FILE = "file://" + SITE
+# What is navigated to, and the page and the HTTP status the reply is of; None
+# for a URL that gives no page.
+ONTO = {
+    "onward": (GOES_ON, ("/status/404", 404)),
+    "redirect": ("/redirect?" + urllib.parse.urlencode({"to": GOES_ON}), ("/status/404", 404)),
+    "file": (FILE + "/onward.html?now=second.html", (FILE + "/second.html", None)),
+    "no-content": ("/status/204", None),
+}
+ONTO_ROUNDS = 40
+
+
+def hurries_onto(server, site, what):
+    """The rounds of `navigate` onto a URL of ONTO, right after a page that
+    goes on from its `load` handler, with a wrong reply."""
+    def at(path):
+        return path if path.startswith("file:") else site.url(path)
+    onto, ends_on = ONTO[what]
+    # With its connection closed, as Firefox gives the call up in some 30 of
+    # the rounds then, and in one at most with it kept.
+    first = page_at(html="<body onload=\"location.replace('/second.html')\">first", close=1)
+    first = FILE + "/onward.html?load=basic.html" if what == "file" else first
+    wrong = []
+    server.call("open_tab", {"url": "about:blank"})
+    for turn in range(ONTO_ROUNDS):
+        server.call("navigate", {"url": at(first)})
+        reply = server.call("navigate", {"url": at(onto)}, timeout=60)
+        if ends_on is None:
+            ok = reply.is_error and "Navigation failed:" in reply.text
+        else:
+            ok = not reply.is_error and (body_of(reply)["url"], body_of(reply).get("status")) == (at(ends_on[0]), ends_on[1])
+        if not ok or reply.ms > ONWARD_LIMIT:
+            wrong.append("round %d, %d ms: %s" % (turn, reply.ms, reply.short(90)))
+    server.call("close_tab", {})
+    return not wrong, "%d of %d: %s" % (len(wrong), ONTO_ROUNDS, "; ".join(wrong[:2]))
 
 
 # ---- proxy: behind one that asks for credentials ----
@@ -989,6 +1030,7 @@ def main():
     cells.update({"onward/" + cell: lambda cell=cell: goes_on(server, site, cell)
                   for cell in ONWARD if args.browser == "chrome" or cell not in UNTOLD})
     cells.update({"hurry/" + by: lambda by=by: hurries(server, site, by) for by in HURRY})
+    cells.update({"hurry/" + what: lambda what=what: hurries_onto(server, site, what) for what in ONTO})
     cells.update({"opened/" + way: lambda way=way: opens_as_navigate(server, site, way)
                   for page in OPENED for way in (page, page + "/behind") if way != "never-loads/behind"})
     cells.update({"frames/" + cell: lambda cell=cell: moves_a_frame(server, site, cell) for cell in MOVED})
@@ -1008,7 +1050,7 @@ def main():
                    if not (args.visible and way.startswith("print"))})
     finally:
         server.close()
-    run_cells(at_once({"silent/" + way: lambda way=way: despite_the_network(lambda: waits_for_it(command, way, args.browser)) for way in SILENCES
+    run_cells(at_once({"silent/" + way: lambda way=way: unless_given_up(lambda: waits_for_it(command, way, args.browser)) for way in SILENCES
                        if args.only in (None, "silent", "silent/" + way)}))
     proxy = ThreadingHTTPServer(("127.0.0.1", 0), Proxy)
     proxy.handle_error = lambda *_: None  # a browser that hangs up

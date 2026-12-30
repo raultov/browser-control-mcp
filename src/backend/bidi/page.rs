@@ -184,7 +184,7 @@ pub(crate) async fn landed(tab: &Tab) -> String {
 async fn load(tab: &Tab, url: &str) -> Result<NavigationOutcome, BackendError> {
     let deadline = Instant::now() + LOAD_TIMEOUT;
     // Subscribed first: the document commits before Firefox answers.
-    let mut documents = Documents::of(tab);
+    let mut documents = Documents::loading(tab, url);
     let reply = documents.during(tab.navigate(url, ReadinessState::Complete));
     let reply = reply.await;
     let answer = documents.answer(tab, reply).await;

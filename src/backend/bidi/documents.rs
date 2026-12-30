@@ -15,6 +15,7 @@ use super::pump::is_document;
 use crate::backend::error::BackendError;
 use crate::handler::navigation::NavigationOutcome;
 use crate::handler::page_wait::holds_before;
+use crate::util::url::without_userinfo;
 use bidi_browser_lite::{BidiError, BidiResult, EventFilter, Tab, WsResponse};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
@@ -41,6 +42,10 @@ pub(super) const ABORTED: &str = "NS_BINDING_ABORTED";
 /// the command that loads one: Firefox answers it after the commit.
 pub(super) struct Documents {
     events: EventFilter,
+    /// The URL the call asks for, [`as_asked`].
+    wanted: Option<String>,
+    /// Whether the tab showed the page at [`Self::wanted`].
+    showed: bool,
     /// The requests of documents, the latest last.
     asked: VecDeque<Asked>,
     shown: Option<Document>,
@@ -103,9 +108,20 @@ impl Documents {
         Self::told_by(tab.events())
     }
 
+    /// Of `tab`, for a call that loads `url`.
+    pub(super) fn loading(tab: &Tab, url: &str) -> Self {
+        let wanted = Some(as_asked(url));
+        Self {
+            wanted,
+            ..Self::of(tab)
+        }
+    }
+
     fn told_by(events: EventFilter) -> Self {
         Self {
             events,
+            wanted: None,
+            showed: false,
             asked: VecDeque::new(),
             shown: None,
             commits: 0,
@@ -126,23 +142,28 @@ impl Documents {
     /// `reply`: nothing once it outlasts the command timeout, as the
     /// navigation goes on. One failed by a link of an application
     /// ([`to_an_application`]) is answered, with nothing, when the page that
-    /// went there [`Self::stays`].
+    /// went there [`Self::stays`]. So is one given up ([`ABORTED`]) once the
+    /// tab showed its page, which is followed as any other: Firefox 162 gives
+    /// up a page that goes on to another by script when the call came as the
+    /// page before was going on to one (#430). A URL that gives no page (a
+    /// 204) is given up with none shown.
     pub(super) async fn answer(
         &mut self,
         tab: &Tab,
         reply: BidiResult<WsResponse>,
     ) -> BidiResult<Option<Value>> {
-        match reply {
-            Ok(reply) => Ok(Some(reply.result.unwrap_or_else(|| json!({})))),
-            Err(BidiError::Timeout { .. }) => Ok(None),
-            Err(failure) => {
-                let stays = to_an_application(&failure) && {
-                    self.at(tab).await;
-                    self.stays()
-                };
-                stays.then(|| Some(json!({}))).ok_or(failure)
-            }
+        let failure = match reply {
+            Ok(reply) => return Ok(Some(reply.result.unwrap_or_else(|| json!({})))),
+            Err(BidiError::Timeout { .. }) => return Ok(None),
+            Err(failure) => failure,
+        };
+        let left = to_an_application(&failure);
+        if !left && !failure.to_string().ends_with(ABORTED) {
+            return Err(failure);
         }
+        self.at(tab).await;
+        let followed = if left { self.stays() } else { self.showed };
+        followed.then(|| Some(json!({}))).ok_or(failure)
     }
 
     /// Whether the tab stays on a page of the call, whose navigation failed
@@ -262,8 +283,10 @@ impl Documents {
             }
             "browsingContext.navigationCommitted" => {
                 let (navigation, url) = (text("navigation"), text("url").unwrap_or_default());
+                let request = self.request_of(navigation.as_deref(), &url);
+                self.showed |= self.is_wanted(request.as_deref(), &url);
                 self.shown = Some(Document {
-                    request: self.request_of(navigation.as_deref(), &url),
+                    request,
                     navigation,
                     url,
                     loaded: false,
@@ -284,6 +307,16 @@ impl Documents {
             }
             _ => {}
         }
+    }
+
+    /// Whether the page at `url`, which comes from `request`, is the one the
+    /// call asks for, or where that one redirects. A `file:` page tells no
+    /// request.
+    fn is_wanted(&self, request: Option<&str>, url: &str) -> bool {
+        let hops = self.asked.iter();
+        let hops = hops.filter(|asked| Some(&*asked.request) == request);
+        let mut urls = hops.map(|asked| &*asked.url).chain([url]);
+        urls.any(|url| self.wanted == Some(as_asked(url)))
     }
 
     /// Notes the request `params` tell when it is one of a document.
@@ -487,6 +520,11 @@ impl Documents {
             ..Default::default()
         }
     }
+}
+
+/// `url` as the request of its document names it.
+fn as_asked(url: &str) -> String {
+    without_userinfo(url.split('#').next().unwrap_or(url))
 }
 
 /// The id of the request `params` tell of.
@@ -907,6 +945,40 @@ mod tests {
                 stacktrace: None,
             };
             assert_eq!(to_an_application(&failure), so, "{code}");
+        }
+    }
+
+    /// #430 (Firefox): the page of a call is known to have been shown though
+    /// the tab is on another by then, under the navigation the call gave it or
+    /// the next one, by its URL or the one that redirected there, with its
+    /// request told or not (`file:`); not the page the one before was going on
+    /// to, shown under the call's navigation, nor one given up with no page (a
+    /// 204).
+    #[tokio::test]
+    async fn the_page_of_a_call_shown_and_left_is_known() {
+        let hop = "http://user:secret@a/hop#there";
+        let before = [commits("n1", "http://a/before"), starts("n2", FIRST)];
+        let shown_since = [&before[..], &[commits("n2", FIRST), starts("n3", SECOND)]].concat();
+        let asked = [asks_document("n1", "r1", FIRST)];
+        let redirected = [asks_document("n1", "r1", "http://a/hop"), asked[0].clone()];
+        let given_up = [ends("r1", ABORTED), commits("n1", "http://a/before")];
+        for (told, requested, showed) in [
+            ([&asked[..], &shown_since].concat(), FIRST, true),
+            ([&redirected[..], &shown_since].concat(), hop, true),
+            (shown_since.clone(), FIRST, true),
+            ([&asked[..], &shown_since].concat(), SECOND, false),
+            ([&asked[..], &before].concat(), FIRST, false),
+            ([&asked[..], &given_up].concat(), FIRST, false),
+            (vec![], FIRST, false),
+        ] {
+            // Given a call that asks for a page, of a tab that told so
+            let (mut documents, tell) = listening(64);
+            documents.wanted = Some(as_asked(requested));
+            // When what the tab told is read
+            tell(told);
+            documents.read().await;
+            // Then whether it showed the page is known
+            assert_eq!(documents.showed, showed, "{requested}");
         }
     }
 
