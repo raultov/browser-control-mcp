@@ -557,7 +557,7 @@ To debug JavaScript, add `--tool-groups debug` (see [Tool groups](#tool-groups))
   an empty body is reported the same way on both browsers). A URL the
   browser downloads fails with `Navigation failed: the URL is a
   download...`; the file is still saved (see `list_downloads`). `open_tab` answers `{tab_id, target_id, url, label}` with the
-  final URL. A network error (unknown host, refused connection...) fails with
+  final URL, and the same `notes`. A network error (unknown host, refused connection...) fails with
   `Navigation failed: <browser's code> (<url>)`, e.g.
   `net::ERR_NAME_NOT_RESOLVED` on Chrome and `NS_ERROR_UNKNOWN_HOST` on
   Firefox; from `open_tab` the error names the tab, which stays open.

@@ -22,6 +22,7 @@ server only when a sentence of the README is broken too (see the README's
 
 ## open_tab
 
+- it says of the page what `navigate` says (`navigation_matrix.py` `opened/`: 10 kinds of page, in front and behind, on Chrome 158 and Firefox 162): the `notes` of one that had not loaded after 30 s, or that the server answered with an error (#437: there were none), and why it fails, at once and naming the tab, which stays open: a dialog the page opens as it loads (#429: on Chrome that took 30 s, and was answered as if the page had opened), or a download (on Firefox answered as a tab on `about:blank`)
 - `isolated: true` (#384) opens the tab in a context of its own: Chrome's `Target.createBrowserContext`, Firefox's `browser.createUserContext` (what its interface calls a container). Cookies, `localStorage`, `sessionStorage`, IndexedDB, the Cache API, the HTTP cache, service workers and `BroadcastChannel` are its own, against the normal tabs and other isolated ones (`isolation_matrix.py`, Chrome 158 and Firefox 162)
 - 20 loads of a local page one after another, each with nothing kept from another: an isolated tab each (`open_tab`, `close_tab`) took 2.2 s on Chrome 158 and 3.1 s on Firefox 162, an instance each (`open_instance`, `open_tab`, `close_instance`) 6.8 s and 40.5 s (headless, Linux)
 - the pages it opens, also with `noopener`, are in its context, which goes when the last of them closes. One past the tab limit, which no tool can close, keeps it until the server leaves the browser

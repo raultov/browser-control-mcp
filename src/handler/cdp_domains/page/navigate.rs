@@ -129,39 +129,20 @@ impl NavigateTool {
         super::init_script::set(&session, args.tab_id.as_ref(), &target, script).await?;
         let network = session.network_state(args.tab_id.clone())?;
         let navigation = async {
-            Ok::<_, CallToolError>(match destination {
-                Destination::Url(url) => {
-                    (load_and_wait(&target, &network, url).await?, "Navigated to")
-                }
-                Destination::History(step) => (
-                    traverse_and_wait(&target, &network, step).await?,
-                    step.went(),
-                ),
-            })
-        };
-        // A page paused in the debugger (or showing a dialog) while it
-        // loads never fires `load`: the call ends saying so, as on Firefox.
-        // Bound first: the call's error is not Send, so it must not live
-        // across the await of `interrupted`.
-        let raced = match target.race_interruptions("navigate", navigation).await {
-            Ok(navigated) => Ok(navigated?),
-            Err(stopped) => Err(stopped),
-        };
-        let (outcome, went) = match raced {
-            Ok(navigated) => navigated,
-            Err(stopped) => {
-                let local = handler.flags.local;
-                return Err(interrupted(&target, local, &stopped, "navigate").await);
+            match &destination {
+                Destination::Url(url) => load_and_wait(&target, &network, url).await,
+                Destination::History(step) => traverse_and_wait(&target, &network, *step).await,
             }
         };
-        // A redirect may have taken the tab to a remote address, or a history
-        // entry be one a redirect left there. Checked once the race is over:
-        // a dialog the page opens while the tab is sent back to about:blank
-        // must not end the call before that is done.
-        stay_local(&target, handler.flags.local, &outcome.url).await?;
+        let call = ("navigate", handler.flags.local);
+        let outcome = unless_stopped(&target, call, Box::pin(navigation)).await?;
         let state = session.init_script_state(args.tab_id.clone())?;
         let outcome = outcome.noting(state.lock().await.note(script));
         let tab_id = session.tab_id_of(args.tab_id.as_deref());
+        let went = match destination {
+            Destination::Url(_) => "Navigated to",
+            Destination::History(step) => step.went(),
+        };
         Ok(outcome.reply(&format!("{went} {}.", outcome.url), tab_id.as_deref()))
     }
 
@@ -215,17 +196,32 @@ impl NavigateTool {
     }
 }
 
-/// Navigates `target` to `url` and waits for its `load` ([`load_and_wait`]).
-/// With `local` (the server runs with `--local`), a navigation that ends,
-/// after redirects, on an address that is not local fails and the tab is
-/// sent back to about:blank ([`crate::handler::navigation::LEFT_LOCAL`]).
-pub(crate) async fn navigate_and_wait(
+/// What `navigation` ends with, one of `target` that the tool `call` waits
+/// for. A page paused in the debugger (or showing a dialog) while it loads
+/// never fires `load`: the call ends saying so, as on Firefox ([`interrupted`];
+/// #429: `open_tab` waited 30 s, and answered as if the page had opened). With
+/// `local` (the server runs with `--local`), one that ends on an address that
+/// is not local fails ([`stay_local`]): a redirect may have taken the tab
+/// there, or a history entry be one a redirect left. `navigation` is boxed:
+/// each function it goes through would hold it, and the tools that load a page
+/// outgrew a thread's stack.
+pub(crate) async fn unless_stopped(
     target: &CdpTarget,
-    network: &Mutex<NetworkState>,
-    url: &str,
-    local: bool,
+    (call, local): (&str, bool),
+    navigation: std::pin::Pin<Box<impl Future<Output = Result<NavigationOutcome, CallToolError>>>>,
 ) -> Result<NavigationOutcome, CallToolError> {
-    let outcome = load_and_wait(target, network, url).await?;
+    // Bound first: the call's error is not Send, so it must not live across
+    // the await of `interrupted`.
+    let raced = match target.race_interruptions(call, navigation).await {
+        Ok(navigated) => Ok(navigated?),
+        Err(stopped) => Err(stopped),
+    };
+    let outcome = match raced {
+        Ok(outcome) => outcome,
+        Err(stopped) => return Err(interrupted(target, local, &stopped, call).await),
+    };
+    // Checked once the race is over: a dialog the page opens while the tab is
+    // sent back to about:blank must not end the call before that is done.
     stay_local(target, local, &outcome.url).await?;
     Ok(outcome)
 }

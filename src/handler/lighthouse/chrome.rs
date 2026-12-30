@@ -9,7 +9,7 @@ use crate::handler::McpHandler;
 use crate::handler::cdp_domains::cdp_target::CdpTarget;
 use crate::handler::cdp_domains::log::LogState;
 use crate::handler::cdp_domains::page::emulate::Emulation;
-use crate::handler::cdp_domains::page::navigate::{interrupted, load_and_wait, stay_local};
+use crate::handler::cdp_domains::page::navigate::{load_and_wait, unless_stopped};
 use crate::handler::cdp_domains::tracing::profile_page_performance as profile;
 use crate::handler::cdp_domains::tracing::{TracingState, coverage};
 use crate::handler::dialogs::DialogState;
@@ -146,24 +146,10 @@ async fn navigation(
     states: &States<'_>,
     url: &str,
 ) -> Result<NavigationOutcome, String> {
-    let work = load_and_wait(target, &states.network, url);
-    // As text: the tool's error is not `Send` across the awaits below.
-    let raced = match target.race_interruptions("lighthouse_report", work).await {
-        Ok(loaded) => Ok(loaded.map_err(|e| e.to_string())),
-        Err(stopped) => Err(stopped),
-    };
-    let outcome = match raced {
-        Ok(loaded) => loaded?,
-        Err(stopped) => {
-            let error = interrupted(target, states.local, &stopped, "lighthouse_report").await;
-            return Err(error.to_string());
-        }
-    };
-    // Checked once the race is over, as navigate does.
-    stay_local(target, states.local, &outcome.url)
-        .await
-        .map_err(|e| e.to_string())?;
-    Ok(outcome)
+    let load = Box::pin(load_and_wait(target, &states.network, url));
+    let loaded = unless_stopped(target, ("lighthouse_report", states.local), load).await;
+    // As text: the tool's error is not `Send`.
+    loaded.map_err(|e| e.to_string())
 }
 
 /// Runs `during` while Chrome traces the page: its output and the raw

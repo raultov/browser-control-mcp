@@ -369,6 +369,14 @@ pub(crate) struct NavigationOutcome {
 }
 
 impl NavigationOutcome {
+    /// That of a tab at `url`, where it loaded nothing.
+    pub(crate) fn at(url: &str) -> Self {
+        Self {
+            url: url.to_string(),
+            ..Self::default()
+        }
+    }
+
     /// The outcome with the document's HTTP `status`; an error status (400
     /// and up) is also a note, since the page is then the server's error.
     pub(crate) fn with_status(mut self, status: Option<i64>) -> Self {
@@ -459,6 +467,7 @@ fn host_and_port(url: &str, parsed: bool) -> bool {
 /// navigation `open_tab` started: the tab was
 /// created and stays open, so the agent can inspect or close it.
 pub(crate) fn open_tab_navigation_failed(message: &str, tab_id: &str) -> String {
+    let message = message.strip_suffix('.').unwrap_or(message);
     format!("{message}. The tab stays open as {tab_id} (close it with close_tab).")
 }
 

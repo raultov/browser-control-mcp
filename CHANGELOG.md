@@ -35,6 +35,13 @@ from a copy of its code: entries describe the differences from that release.
   Chrome: it answered "Page reloaded." after 10 s without reloading, and headless a
   click on a page that prints (`window.print()`) failed after 10 s, both for the
   same reason.
+- `open_tab` on Chrome with a page that opens a dialog as it loads fails at once,
+  naming the dialog and the tab, which stays open, as on Firefox: it answered after
+  30 s as if the page had opened (#429).
+- `open_tab` has the `notes` that `navigate` gives of a page: it said nothing of one
+  that had not loaded after 30 s, or that the server answered with an error (#437).
+- `open_tab` on Firefox with a URL that is a download fails, as `navigate` does and
+  as on Chrome: it answered with a tab on `about:blank`.
 
 ## [1.21.0] - 2026-12-29
 

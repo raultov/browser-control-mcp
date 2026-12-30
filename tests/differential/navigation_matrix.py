@@ -46,6 +46,9 @@ the page, which stays, and is answered once the frame has loaded what its server
 gives it now, wherever the frame is and however late: Chrome took 30 s, and
 Firefox failed when the server took over 1 s. When it gives no page (a 204, a
 download) nothing moves, and the call fails, as it does for the tab's own page.
+`opened/...`: `open_tab`, in front or behind, says of a page what `navigate` says:
+its URL and its notes (#437), or why it fails, at once when `navigate` does (#429:
+Chrome took 30 s for a page that opens a dialog as it loads), naming the tab.
 `unasked/...`: what a browser asks a person before it goes on, in a window no tool
 can answer, is not asked (#428, on Firefox): a form a local page sends to an `http`
 site is sent, a reload sends again the form its page answered, and headless a page
@@ -500,6 +503,47 @@ def stays_local(server, site, cell):
     return ok, "at %s: %s" % (href, reply.short(160))
 
 
+# ---- opened: what open_tab says of a page, against navigate ----
+
+OPENED = {
+    "page": page_at(html="there"),
+    "error": "/status/404",
+    "no-content": "/status/204",
+    "download": "/download",
+    "login": "/auth",
+    "hangup": "/hangup",
+    "goes-on": page_at(html="<script>location = '/second.html'</script>"),
+    "dialog": page_at(html="<script>alert('hello')</script>"),
+    "dialog-on-load": page_at(html="<script>addEventListener('load', () => alert('hello'))</script>"),
+    "never-loads": page_at(html="<img src='/slow?ms=60000'>"),
+}
+
+
+def opens_as_navigate(server, site, way):
+    """Opens a page of OPENED, behind the tab in front when `way` says so."""
+    page, _, behind = way.partition("/")
+    url = site.url(OPENED[page])
+    # The tool's own name, and how each error ends.
+    text = lambda reply: re.sub(r"\brunning (navigate|open_tab),", "running it,", reply.text).rstrip(".\n")
+    server.call("open_tab", {"url": "about:blank"})
+    said = server.call("navigate", {"url": url}, timeout=60)
+    server.call("handle_dialog", {"accept": True})
+    reply = server.call("open_tab", {"url": url, "background": bool(behind)}, timeout=60)
+    tab = re.search(r"\btab-\d+\b", reply.text)
+    tab = {"tab_id": tab.group(0)} if tab else {}
+    server.call("handle_dialog", dict(tab, accept=True))
+    server.call("close_tab", tab)
+    server.call("close_tab", {})
+    detail = "%d ms: %s; navigate, %d ms: %s" % (reply.ms, reply.short(220), said.ms, said.short(220))
+    if reply.is_error != said.is_error or reply.ms > said.ms + ONWARD_LIMIT:
+        return False, detail
+    if said.is_error:
+        ends = ". The tab stays open as %s (close it with close_tab)" % tab.get("tab_id")
+        return text(reply) == text(said) + ends, detail
+    got, wanted = body_of(reply), body_of(said)
+    return all(got.get(key) == wanted.get(key) for key in ("url", "notes")), detail
+
+
 # ---- unasked: what a browser asks a person, in a window no tool answers ----
 
 FORM = "<form method=%s action='%s'><input name=q value=1><button>Send</button></form>"
@@ -862,6 +906,8 @@ def main():
     cells.update({"onward/" + cell: lambda cell=cell: goes_on(server, site, cell)
                   for cell in ONWARD if args.browser == "chrome" or cell not in UNTOLD})
     cells.update({"hurry/" + by: lambda by=by: hurries(server, site, by) for by in HURRY})
+    cells.update({"opened/" + way: lambda way=way: opens_as_navigate(server, site, way)
+                  for page in OPENED for way in (page, page + "/behind") if way != "never-loads/behind"})
     cells.update({"frames/" + cell: lambda cell=cell: moves_a_frame(server, site, cell) for cell in MOVED})
     cells.update({"frames/" + how: lambda how=how: moves_within_a_frame(server, site, how) for how in WITHIN})
     try:

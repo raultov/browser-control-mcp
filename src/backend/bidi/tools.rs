@@ -283,18 +283,27 @@ pub(crate) async fn navigate(params: CallToolRequestParams, handler: &McpHandler
         local,
     };
     let outcome = unless_paused_replacing(&session, on, "navigate", navigation).await?;
-    // A page that is shown is no download, though it may start one.
-    if outcome.document.is_none() && became_download(&tab, &outcome, &url).await {
-        return Err(BackendError::Navigation {
-            reason: crate::handler::navigation::DOWNLOAD.to_string(),
-            url,
-        }
-        .into());
-    }
-    let status = document_status(&tab, &outcome).await;
-    let outcome = outcome.with_status(status);
+    let outcome = with_page(&tab, outcome, &url).await?;
     let outcome = outcome.noting(tab.init_script.lock().await.note(script));
     Ok(outcome.reply(&format!("Navigated to {}.", outcome.url), Some(&id)))
+}
+
+/// `outcome`, of a navigation of `tab` to `url`, with the HTTP status of its
+/// page. A URL Firefox downloads has none, and fails: a page that is shown is
+/// no download, though it may start one.
+async fn with_page(
+    tab: &super::session::FirefoxTab,
+    outcome: NavigationOutcome,
+    url: &str,
+) -> Result<NavigationOutcome, BackendError> {
+    if outcome.document.is_none() && became_download(tab, &outcome, url).await {
+        return Err(BackendError::Navigation {
+            reason: crate::handler::navigation::DOWNLOAD.to_string(),
+            url: url.to_string(),
+        });
+    }
+    let status = document_status(tab, &outcome).await;
+    Ok(outcome.with_status(status))
 }
 
 /// `navigate` with `history`: one entry back or forward, reported like a
@@ -1446,28 +1455,27 @@ pub(crate) async fn open_tab(params: CallToolRequestParams, handler: &McpHandler
     if let Some(entry) = &entry {
         super::debugger::watch_session_tab(&session, &tab_id, entry).await;
     }
-    let url = match url.as_str() {
-        "about:blank" => url,
+    let opened = match url.as_str() {
+        "about:blank" => NavigationOutcome::at(&url),
         _ => {
             let navigation = page::navigate(&tab, &url, handler.flags.local);
             let loaded = match &entry {
-                Some(entry) => unless_auth(entry, navigation).await,
+                Some(entry) => match unless_auth(entry, navigation).await {
+                    Ok(outcome) => with_page(entry, outcome, &url).await,
+                    failed => failed,
+                },
                 None => navigation.await,
             };
-            loaded
-                .map_err(|e| {
-                    CallToolError::from_message(
-                        crate::handler::navigation::open_tab_navigation_failed(
-                            &e.to_string(),
-                            &tab_id,
-                        ),
-                    )
-                })?
-                .url
+            loaded.map_err(|e| {
+                CallToolError::from_message(crate::handler::navigation::open_tab_navigation_failed(
+                    &e.to_string(),
+                    &tab_id,
+                ))
+            })?
         }
     };
     let active = read(&session.tabs).active.as_deref() == Some(tab_id.as_str());
-    let reply = args.reply((&tab_id, tab.context_id()), &url, active);
+    let reply = args.reply((&tab_id, tab.context_id()), &opened, active);
     Ok(text(reply.to_string()))
 }
 
@@ -2721,6 +2729,55 @@ mod tests {
         let navigated = mock.bidi().commands_named("browsingContext.navigate");
         assert_eq!(navigated[0].params["wait"], "complete");
         ts::stop(&handler).await;
+    }
+
+    /// Tells `events` of the tab that goes to a URL next, whichever it is.
+    async fn tell_where_it_goes(mock: &MockFirefox, events: Vec<(&str, Value)>) {
+        let bidi = mock.bidi();
+        let navigates = bidi.wait_for_command("browsingContext.navigate", ts::WAIT);
+        let context = navigates.await.unwrap().params["context"].clone();
+        for (event, mut params) in events {
+            params["context"] = context.clone();
+            bidi.emit(event, params);
+        }
+    }
+
+    /// #437 (Firefox): `open_tab` says of the page what `navigate` does: it
+    /// notes that the server answered an error, and fails for a URL Firefox
+    /// downloads, which it answered as a tab opened on a blank page.
+    #[tokio::test]
+    async fn open_tab_says_of_the_page_what_navigate_does() {
+        let url = "http://127.0.0.1:8/page";
+        let page = ts::document_of("n1", ("r1", url), 404);
+        let saved = json!({"context": "ctx-0", "navigation": "n1", "url": url});
+        let saved = ("browsingContext.downloadWillBegin", saved);
+        let noted = "\"notes\":[\"the server answered HTTP 404\"]";
+        let download = crate::handler::navigation::DOWNLOAD;
+        let failed = format!("Navigation failed: {download} ({url}). The tab stays open as tab-");
+        for (told, at, expected) in [
+            ([&page[..], &[ts::load_of(url)]].concat(), url, noted),
+            (vec![page[0].clone(), saved], "about:blank", &failed),
+        ] {
+            // Given a Firefox that tells so of the page of a new tab
+            let mock = MockFirefox::start(false).await.unwrap();
+            let bidi = mock.bidi();
+            bidi.respond_with(
+                "browsingContext.navigate",
+                move |_| json!({"navigation": "n1", "url": url}),
+            );
+            bidi.respond_with("browsingContext.getTree", move |params| {
+                let context = params["root"].as_str().unwrap_or("ctx-0");
+                json!({"contexts": [{"context": context, "url": at, "children": null}]})
+            });
+            let handler = ts::handler(&mock);
+            // When open_tab opens it
+            let opening = open_tab(call("open_tab", json!({"url": url})), &handler);
+            let (reply, ()) = tokio::join!(opening, tell_where_it_goes(&mock, told));
+            // Then it says so
+            let said = reply.as_ref().map_or_else(ToString::to_string, ts::text);
+            assert!(said.contains(expected), "{said}");
+            ts::stop(&handler).await;
+        }
     }
 
     /// #180: open_tab takes the session's untouched blank start tab, with

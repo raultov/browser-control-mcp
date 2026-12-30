@@ -1,5 +1,7 @@
 use super::browser_context;
 use crate::handler::McpHandler;
+use crate::handler::cdp_domains::page::navigate::{load_and_wait, unless_stopped};
+use crate::handler::navigation::{NavigationOutcome, open_tab_navigation_failed};
 use rust_mcp_sdk::{
     macros,
     schema::{CallToolError, CallToolRequestParams, CallToolResult},
@@ -118,32 +120,23 @@ async fn blank_tab(
 /// session: the target-discovery listener may have registered this page
 /// first, with its own session, and still be enabling its domains (the
 /// navigation enables Network on it first, so the page's first requests
-/// are recorded). Waits for `load` like `navigate`; a network error (or,
-/// with `local`, a redirect to an address that is not local) fails, naming
-/// the tab that stays open.
+/// are recorded). Waits for `load` like `navigate`, and fails as it does,
+/// naming the tab that stays open.
 async fn open_url(
     session: &crate::handler::BrowserSession,
     tab_id: &str,
     url: &str,
     local: bool,
-) -> Result<String, CallToolError> {
+) -> Result<NavigationOutcome, CallToolError> {
     let registered = session.target(Some(tab_id.to_string())).await?;
     let network = session.network_state(Some(tab_id.to_string()))?;
-    let outcome = crate::handler::cdp_domains::page::navigate::navigate_and_wait(
-        &registered,
-        &network,
-        url,
-        local,
-    )
-    .await
-    .map_err(|e| {
-        CallToolError::from_message(crate::handler::navigation::open_tab_navigation_failed(
-            &e.to_string(),
-            tab_id,
-        ))
+    let load = Box::pin(load_and_wait(&registered, &network, url));
+    let opened = unless_stopped(&registered, ("open_tab", local), load).await;
+    let opened = opened.map_err(|e| {
+        CallToolError::from_message(open_tab_navigation_failed(&e.to_string(), tab_id))
     })?;
     drop_creation_page(&registered, tab_id).await;
-    Ok(outcome.url)
+    Ok(opened)
 }
 
 /// Drops the blank page the tab was created with from its history (#112:
@@ -349,16 +342,16 @@ impl OpenTabTool {
                 .await
                 .map_err(CallToolError::from_message)?;
         }
-        let url = match deferred_navigation(&url) {
+        let opened = match deferred_navigation(&url) {
             Some(url) => open_url(&session, &tab_id, url, handler.flags.local).await?,
-            None => url,
+            None => NavigationOutcome::at(BLANK),
         };
         let active = crate::util::sync::read(&session.tabs)
             .active_tab_id
             .as_deref()
             == Some(&tab_id);
         Ok(CallToolResult::text_content(vec![
-            args.reply((&tab_id, &target_id), &url, active)
+            args.reply((&tab_id, &target_id), &opened, active)
                 .to_string()
                 .into(),
         ]))
@@ -366,16 +359,25 @@ impl OpenTabTool {
 }
 
 impl OpenTabTool {
-    /// The reply, both browsers: the tab's ids (`(tab id, target id)`),
-    /// its URL and label, and with `background` whether it is the active
+    /// The reply, both browsers: the tab's ids (`(tab id, target id)`), the
+    /// URL it `opened` on, with what `navigate` would note of that page
+    /// (#437), its label, and with `background` whether it is the active
     /// tab (it is when no tab was active to stay so).
-    pub(crate) fn reply(&self, tab: (&str, &str), url: &str, active: bool) -> serde_json::Value {
+    pub(crate) fn reply(
+        &self,
+        tab: (&str, &str),
+        opened: &NavigationOutcome,
+        active: bool,
+    ) -> serde_json::Value {
         let mut reply = serde_json::json!({
             "tab_id": tab.0,
             "target_id": tab.1,
-            "url": url,
+            "url": opened.url,
             "label": self.label,
         });
+        if !opened.notes.is_empty() {
+            reply["notes"] = serde_json::json!(opened.notes);
+        }
         if self.background == Some(true) {
             reply["active"] = serde_json::json!(active);
         }
@@ -551,7 +553,7 @@ mod tests {
         // When it navigates the tab to the URL
         let url = open_url(&session, &tab_id, "http://127.0.0.1:8/page", false).await;
         // Then the history before the URL was dropped, after it loaded
-        assert_eq!(url.unwrap(), "http://127.0.0.1:8/page");
+        assert_eq!(url.unwrap().url, "http://127.0.0.1:8/page");
         let names: Vec<String> = mock.commands().into_iter().map(|c| c.method).collect();
         let navigated = names.iter().position(|m| m == "Page.navigate");
         let reset = names
@@ -588,7 +590,7 @@ mod tests {
         // When open_tab navigates the tab to the URL
         let url = open_url(&session, &tab_id, "http://127.0.0.1:8/page", false).await;
         // Then the history is not reset
-        assert_eq!(url.unwrap(), "http://127.0.0.1:8/page?step=2");
+        assert_eq!(url.unwrap().url, "http://127.0.0.1:8/page?step=2");
         assert!(
             mock.commands_named("Page.resetNavigationHistory")
                 .is_empty()
@@ -632,8 +634,8 @@ mod tests {
             background,
             isolated: None,
         };
-        let reply =
-            |background, active| args(background).reply(("tab-2", "T2"), "about:blank", active);
+        let blank = NavigationOutcome::at(BLANK);
+        let reply = |background, active| args(background).reply(("tab-2", "T2"), &blank, active);
         assert_eq!(reply(Some(true), false)["active"], false);
         assert_eq!(reply(Some(true), true)["active"], true);
         assert!(reply(None, true).get("active").is_none());
@@ -641,6 +643,58 @@ mod tests {
             reply(Some(false), true),
             serde_json::json!({"tab_id": "tab-2", "target_id": "T2", "url": "about:blank", "label": null})
         );
+    }
+
+    /// #437: `open_tab` says of the page what `navigate` notes, here that the
+    /// server answered an error (one that had not loaded after 30 s, too).
+    #[tokio::test]
+    async fn open_tab_notes_what_navigate_does() {
+        use crate::handler::cdp_domains::tests::{committed_url, spawn_recording_mock};
+        // Given a tab whose page tells that the server answered a 404
+        let url = "http://127.0.0.1:8/page";
+        let mock = spawn_recording_mock().await;
+        committed_url(mock, url);
+        let (_handler, session, _browser, tab_id) = loading_tab(mock).await;
+        mock.respond_with("Runtime.evaluate", move |_| {
+            serde_json::json!({"result": {"result": {"type": "object", "value": [url, 404]}}})
+        });
+        // When open_tab opens it
+        let opened = open_url(&session, &tab_id, url, false).await.unwrap();
+        // Then the reply notes it
+        let args: OpenTabTool = serde_json::from_value(serde_json::json!({})).unwrap();
+        let reply = args.reply((&tab_id, "T-page-1"), &opened, true);
+        let notes = serde_json::json!(["the server answered HTTP 404"]);
+        assert_eq!(reply["notes"], notes, "{reply}");
+        assert_eq!(reply["url"], url);
+    }
+
+    /// #429: a page that opens a dialog as it loads fails `open_tab` at once,
+    /// naming the dialog and the tab that stays open: it waited 30 s for the
+    /// load, then answered as if the page had opened.
+    #[tokio::test]
+    async fn a_dialog_as_the_page_loads_fails_open_tab_at_once() {
+        use crate::handler::cdp_domains::tests::{landed, spawn_recording_mock};
+        // Given a tab whose page alerts before its `load`
+        let url = "http://127.0.0.1:8/page";
+        let mock = spawn_recording_mock().await;
+        let alert = serde_json::json!({"url": url, "message": "hello", "type": "alert"});
+        let events = vec![
+            landed("L1", url).remove(0),
+            ("Page.javascriptDialogOpening", alert),
+        ];
+        let (_handler, session, _browser, tab_id) = tab_told(mock, events).await;
+        // When open_tab opens it
+        let opening = open_url(&session, &tab_id, url, false);
+        let wait = std::time::Duration::from_secs(5);
+        let opened = tokio::time::timeout(wait, opening).await.unwrap();
+        // Then it fails, naming both
+        let error = opened.unwrap_err().to_string();
+        assert!(
+            error.contains("alert dialog (\"hello\") while running open_tab"),
+            "{error}"
+        );
+        let tab = format!("to close it. The tab stays open as {tab_id} (close it with close_tab).");
+        assert!(error.ends_with(&tab), "{error}");
     }
 
     /// NAV-04: open_tab to an unreachable host fails and names the tab.
