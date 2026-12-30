@@ -1,6 +1,7 @@
 //! Small, protocol-neutral helpers shared by the tools and both backends.
 
 pub mod bounded;
+pub mod charset;
 pub mod headers;
 pub mod js;
 pub mod json;

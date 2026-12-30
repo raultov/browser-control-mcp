@@ -44,6 +44,7 @@ use crate::handler::chrome_instance::{
 use crate::handler::interruption::{Blockable, Interruption};
 use crate::handler::navigation::{LoginAnswer, NavigationOutcome, document_response};
 use crate::handler::{McpHandler, NetworkRequest, TargetArgs, parse_args};
+use crate::util::charset;
 use crate::util::js::FillMode;
 use crate::util::sync::{read, write};
 use bidi_browser_lite::Tab;
@@ -1399,9 +1400,16 @@ async fn fetch_bodies(
             request.request_post_data_encoding = encoding.flatten();
         }
         if get_network_logs::body_wanted(request) {
-            let (body, encoding) = get_data(tab, id, "response").await.unzip();
+            // As received: an encoded body's is not that of its bytes.
+            let size = request.body_size.filter(|_| !request.came_encoded());
+            let content_type = request.response_header("content-type").unwrap_or_default();
+            let (body, encoding) = match get_data(tab, id, "response").await {
+                Some((read, None)) => (Some(charset::firefox_text(read, content_type, size)), None),
+                Some((read, encoding)) => (Some(charset::firefox_base64(read, size)), encoding),
+                None => (None, None),
+            };
             request.response_body = body;
-            request.response_body_encoding = encoding.flatten();
+            request.response_body_encoding = encoding;
         }
     }
     loading
@@ -5003,6 +5011,51 @@ mod tests {
             ts::text(&reply)
         );
         assert!(!ts::text(&reply).contains("response_body_encoding"));
+    }
+
+    /// #435 (Firefox): a text body is given in the charset of its response, and
+    /// one of another type as the base64 of its bytes: Firefox answers what is
+    /// not UTF-8 with a character for each byte, and calls base64 the text of
+    /// what is.
+    #[tokio::test]
+    async fn bodies_are_read_in_their_charset() {
+        let mojibake = json!({"type": "string", "value": "\u{93}\u{fa}\u{96}{\u{8c}\u{ea}"});
+        let text = json!({"type": "base64", "value": "\u{65e5}\u{672c}"});
+        for (content_type, answered, body, encoding) in [
+            (
+                "text/plain; charset=Shift_JIS",
+                mojibake,
+                "\u{65e5}\u{672c}\u{8a9e}",
+                json!(null),
+            ),
+            ("application/x-ndjson", text, "5pel5pys", json!("base64")),
+        ] {
+            // Given a Firefox that kept the body of a response so
+            let mock = MockFirefox::start(false).await.unwrap();
+            mock.bidi().respond_with(
+                "network.getData",
+                move |_| json!({"bytes": answered.clone()}),
+            );
+            let handler = ts::handler(&mock);
+            let session = handler.firefox(None).await.unwrap();
+            let (_, tab) = session.tab(None).await.unwrap();
+            {
+                let mut network = tab.network.lock().await;
+                let request = json!({"request": "R", "url": "http://a/x", "method": "GET", "headers": [], "bodySize": 0});
+                let headers = json!([{"name": "Content-Type", "value": {"type": "string", "value": content_type}}]);
+                let answer = json!({"request": request, "response": {"status": 200, "headers": headers, "bodySize": 6}});
+                let sent = json!({"request": request});
+                super::super::pump::on_network("network.beforeRequestSent", &sent, &mut network);
+                super::super::pump::on_network("network.responseCompleted", &answer, &mut network);
+            }
+            // When the request is asked for
+            let args = call("get_network_logs", json!({"request_id": "R"}));
+            let one = ts::json_of(&network_logs(args, &handler).await.unwrap());
+            // Then its body is what the server sent
+            assert_eq!(one["response_body"], body, "{one}");
+            assert_eq!(one["response_body_encoding"], encoding, "{one}");
+            ts::stop(&handler).await;
+        }
     }
 
     /// AUD-OB-14 (Firefox): a response still loading (only

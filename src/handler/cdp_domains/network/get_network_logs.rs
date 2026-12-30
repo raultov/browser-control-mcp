@@ -1,5 +1,6 @@
 use crate::handler::cdp_domains::cdp_target::CdpTarget;
 use crate::handler::{McpHandler, NetworkRequest, WebSocketFrame, WsCleared, WsConnection};
+use crate::util::{charset, json::str_field};
 use rust_mcp_sdk::{
     macros,
     schema::{CallToolError, CallToolRequestParams, CallToolResult},
@@ -695,11 +696,11 @@ async fn fetch_bodies(
         if let Ok(Ok(reply)) = reply
             && let Some(result) = reply.result.as_ref()
         {
-            req.response_body = result
-                .get("body")
-                .and_then(|b| b.as_str())
-                .map(str::to_string);
+            let body = str_field(result, "body").map(str::to_string);
             let base64 = result.get("base64Encoded").and_then(|b| b.as_bool()) == Some(true);
+            let content_type = req.response_header("content-type").unwrap_or_default();
+            let text = |read| charset::chrome_text(read, content_type, req.received.decoded);
+            req.response_body = if base64 { body } else { body.map(text) };
             req.response_body_encoding = base64.then(|| "base64".to_string());
         }
     }
@@ -923,6 +924,39 @@ mod tests {
         assert_eq!(request.response_body_encoding.as_deref(), Some("base64"));
         let row = serde_json::to_value(request).unwrap();
         assert_eq!(row["response_body_encoding"], "base64");
+    }
+
+    /// #435 (Chrome): the UTF-8 body of a response that gives no charset is
+    /// given as such: Chrome reads it as windows-1252.
+    #[tokio::test]
+    async fn a_body_without_a_charset_is_read_as_utf_8() {
+        use crate::handler::cdp_domains::tests::{mock_handler, spawn_recording_mock};
+        // Given a response of 6 bytes, and one that gives its charset
+        let mock = spawn_recording_mock().await;
+        let read = "\u{e6}\u{2014}\u{a5}\u{e6}\u{153}\u{ac}";
+        mock.respond_with(
+            "Network.getResponseBody",
+            move |_| json!({"result": {"body": read, "base64Encoded": false}}),
+        );
+        let handler = mock_handler(mock.http_port);
+        let session = handler.session(None).await.unwrap();
+        let target = session.target(None).await.unwrap();
+        let of = |content_type: &str| {
+            let mut request = answered(json!({"Content-Type": content_type}), None);
+            request.received.decoded = 6;
+            request
+        };
+        let mut requests = HashMap::from([
+            ("none".to_string(), of("text/plain")),
+            ("given".to_string(), of("text/plain; charset=windows-1252")),
+        ]);
+        let current = requests.keys().cloned().collect();
+        // When their bodies are asked for
+        fetch_bodies(&target, &mut requests, &current).await;
+        // Then the first is its UTF-8, the other what Chrome read
+        let body = |id: &str| requests[id].response_body.as_deref();
+        assert_eq!(body("none"), Some("\u{65e5}\u{672c}"));
+        assert_eq!(body("given"), Some(read));
     }
 
     /// ISSUE-36: the body of a request made by a frame of another origin

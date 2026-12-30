@@ -6,6 +6,7 @@ another origin, for frames and requests across origins.
 """
 
 import base64
+import gzip
 import json
 import os
 import struct
@@ -81,7 +82,8 @@ class Handler(SimpleHTTPRequestHandler):
     def send_body(self, status, body, content_type="text/html; charset=utf-8", headers=()):
         data = body.encode() if isinstance(body, str) else body
         self.send_response(status)
-        self.send_header("Content-Type", content_type)
+        if content_type:
+            self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(data)))
         for name, value in headers:
             self.send_header(name, value)
@@ -113,6 +115,11 @@ class Handler(SimpleHTTPRequestHandler):
             # No answer: the connection closes.
             self.close_connection = True
             return None
+        if path == "/raw":
+            # The bytes `hex` gives, of `type` (or of none), gzipped with `gzip`.
+            data, zipped = bytes.fromhex(query.get("hex", "")), "gzip" in query
+            headers = [("Content-Encoding", "gzip")] if zipped else []
+            return self.send_body(200, gzip.compress(data) if zipped else data, query.get("type"), headers=headers)
         if path == "/bytes":
             return self.send_body(200, b"x" * int(query.get("n", "0")), "text/plain")
         if path == "/chain":

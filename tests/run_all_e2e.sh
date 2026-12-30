@@ -60,7 +60,8 @@ status=$?
 # way a request ends must be listed once, saying how, and a redirected
 # request's final response without its hop's headers (outcome_matrix.py),
 # a request still listed must give its bodies by its id after the tab
-# navigated, or say why not (body_matrix.py),
+# navigated, or say why not, and a response's text in its charset
+# (body_matrix.py),
 # every kind of value evaluate_js returns must have the JSON form the page's
 # own JSON.stringify gives, or be described (value_matrix.py), and so must
 # what evaluate_on_call_frame returns in a paused frame (--paused),
@@ -160,7 +161,7 @@ checks=(
   "target_matrix.py --part 2/3:target matrix 2/3"
   "target_matrix.py --part 3/3:target matrix 3/3"
   "outcome_matrix.py:request outcomes"
-  "body_matrix.py:request bodies"
+  "body_matrix.py:request and response bodies"
   "value_matrix.py:evaluated values"
   "value_matrix.py --paused:values in a paused frame"
   "eval_navigation_matrix.py:navigation while evaluating"

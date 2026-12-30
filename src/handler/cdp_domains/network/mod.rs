@@ -187,10 +187,7 @@ fn on_data(st: &mut NetworkState, request_id: &str, params: &serde_json::Value) 
     let Some(length) = length.and_then(|l| l.trim().parse::<u64>().ok()) else {
         return;
     };
-    let encoded = req
-        .response_header("content-encoding")
-        .is_some_and(|e| !e.trim().eq_ignore_ascii_case("identity"));
-    let got = if encoded {
+    let got = if req.came_encoded() {
         req.received.encoded
     } else {
         req.received.decoded

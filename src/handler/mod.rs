@@ -489,6 +489,12 @@ impl NetworkRequest {
         value.as_str()
     }
 
+    /// Whether the response's body came encoded (`Content-Encoding`).
+    pub(crate) fn came_encoded(&self) -> bool {
+        self.response_header("content-encoding")
+            .is_some_and(|encoding| !encoding.trim().eq_ignore_ascii_case("identity"))
+    }
+
     /// Whether the response asks to be saved (`Content-Disposition:
     /// attachment`), so the browser downloads it instead of showing it.
     pub(crate) fn is_attachment(&self) -> bool {

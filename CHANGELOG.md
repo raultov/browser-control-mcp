@@ -59,6 +59,13 @@ from a copy of its code: entries describe the differences from that release.
   its effect may have happened: `set_offline`, and `emulate` with
   `network_throttling`, said that a dialog was open on the tab, to be closed first,
   when the page has a frame of another origin, though the tab was offline (#438).
+- `get_network_logs` gives a response's text in the charset of the response. On
+  Firefox every one but UTF-8 and Latin-1 read as mojibake (Shift_JIS,
+  windows-1251, UTF-16...), and on Chrome the UTF-8 of a `text/plain`, `text/csv`
+  or `text/css` that names no charset (#435).
+- On Firefox a response body whose type is not text (`application/x-ndjson`, or
+  none) is the base64 of its bytes, as `response_body_encoding` says: one in UTF-8
+  was given as text, called base64, or as the base64 of other bytes.
 
 ## [1.21.0] - 2026-12-29
 

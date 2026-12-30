@@ -61,6 +61,9 @@ async-trait = "0.1.92"
 base64 = "0.23.1"
 cdp-browser-lite = "0.4.8"
 bidi-browser-lite = "0.1.11"
+# The charsets of the web: Firefox reads a response body as UTF-8 or not at
+# all, and Chrome one without a charset as windows-1252 (#435).
+encoding_rs = "0.8.42"
 # Output files (save_pdf, record_video, profile_page_performance) are written
 # through a handle on their upload root, never by path again: a directory
 # swapped for a symlink after the check cannot redirect the write (#115).
