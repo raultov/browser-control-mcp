@@ -41,6 +41,11 @@ once it did, and one that opens a dialog at once, naming it.
 fails to load, fails too, and at once.
 `local/...`: with `--local`, a page that goes on before its `load` to one that is
 not local fails naming it, and the tab is sent back to about:blank.
+`frames/...`: a move over the entry a link followed in a frame added (#427) is of
+the page, which stays, and is answered once the frame has loaded what its server
+gives it now, wherever the frame is and however late: Chrome took 30 s, and
+Firefox failed when the server took over 1 s. When it gives no page (a 204, a
+download) nothing moves, and the call fails, as it does for the tab's own page.
 Whatever the way, `list_tabs` gives the URL the page is at (#375: Firefox
 announces no event for a move back from a `#fragment` to the page without
 one, and the list kept the URL the tab had left).
@@ -78,6 +83,20 @@ def to(path):
     return {"navigate": path}
 
 
+# Its WebSocket (refused) keeps a page out of the back-forward caches: a move
+# back asks its server for it again.
+NOT_KEPT = "<script>window.socket = new WebSocket('ws://' + location.host + '/no-socket')</script>"
+
+
+def page_at(**page):
+    return "/page?" + urllib.parse.urlencode(page)
+
+
+def turning(path, html=NOT_KEPT):
+    """The path of a page of `html` that gives what `path` does after TURN."""
+    return "/turning?" + urllib.parse.urlencode({"to": path, "html": html})
+
+
 BACK = {"navigate": {"history": "back"}}
 FORWARD = {"navigate": {"history": "forward"}}
 RELOAD = {"reload": {}}
@@ -98,6 +117,12 @@ NO_ENTRY = "no entry"
 # The status of a cell whose last step must fail as the navigation to the
 # refused port failed, naming its URL (a move or a reload onto it).
 FAILED_AGAIN = "failed again"
+# The status of a cell whose last step must fail at once, its entry giving no
+# page now, with the tab left where it was.
+NO_PAGE = "no page"
+# From now on /turning gives what its `to` says, or its page again.
+TURN = {"turn": "on"}
+TURN_BACK = {"turn": "off"}
 
 # Each way: the steps (the last one's reply is checked), and the status the
 # server gave the document the tab ends on.
@@ -133,6 +158,8 @@ WAYS = {
     "report-asking-auth": ([{"report": "/auth"}], AUTH),
     "reload-to-bearer": ([RENEW, to("/session"), EXPIRE_BEARER, RELOAD], 401),
     "back-to-bearer": ([RENEW, to("/session"), to("/second.html"), EXPIRE_BEARER, BACK], 401),
+    "back-to-no-content": ([TURN_BACK, to(turning("/status/204")), to("/second.html"), TURN, BACK], NO_PAGE),
+    "back-to-a-download": ([TURN_BACK, to(turning("/download")), to("/second.html"), TURN, BACK], NO_PAGE),
 }
 
 # A 401 asks for a login only with a challenge of a scheme the browsers
@@ -182,8 +209,8 @@ def run(server, site, steps):
     reply = None
     for number, step in enumerate(steps, 1):
         (tool, arg), = step.items()
-        if tool == "session":
-            urllib.request.urlopen(site.url("/session/" + arg), timeout=10).read()
+        if tool in ("session", "turn"):
+            urllib.request.urlopen(site.url("/%s/%s" % (tool, arg)), timeout=10).read()
             continue
         if tool == "refused":
             failed = server.call("navigate", {"url": refused_url()}, timeout=60)
@@ -221,6 +248,9 @@ def checked(reply, href, listed, status, browser):
     if status == FAILED_AGAIN:
         ok = reply.is_error and "Navigation failed:" in reply.text and "(http://127.0.0.1:" in reply.text
         return ok, reply.short(160)
+    if status == NO_PAGE:
+        ok = reply.is_error and "Navigation failed:" in reply.text and reply.ms <= ONWARD_LIMIT and href.endswith("/second.html")
+        return ok, "%d ms, at %s: %s" % (reply.ms, href[-40:], reply.short(160))
     if status == NO_ENTRY:
         ok = reply.is_error and "There is no previous page" in reply.text and "about:blank" not in href
         return ok, "%s; then at %s" % (reply.short(120), href[:80])
@@ -296,10 +326,6 @@ UNTOLD = ("application-back-200-to-404", "application-back-404-to-200")
 ONWARD_LIMIT = 5000
 
 
-def page_at(**page):
-    return "/page?" + urllib.parse.urlencode(page)
-
-
 def onward_html(how, other):
     """A page that goes on to `other` as `how` says."""
     first = other if how != "chain" else page_at(html="<script>location.replace('%s')</script>" % other)
@@ -357,6 +383,96 @@ def goes_on(server, site, cell):
     notes = "the server answered HTTP %d" % sent[named] in (body.get("notes") or [])
     ok = body.get("status") == sent[named] and notes == (sent[named] >= 400)
     return ok, "status %s, notes %s for %s; the site sent %d" % (body.get("status"), body.get("notes"), named[:40], sent[named])
+
+
+# ---- frames: an entry that a frame of the page added ----
+
+# A page of a frame that tells the tab's page once it has loaded.
+def telling(word, more=""):
+    return "<script>addEventListener('load', () => top.postMessage('%s', '*'))</script>%s" % (word, more)
+
+
+# Where the frame is: its window from the tab's page, and the site of the page
+# it goes back to and of the one it leaves (another process when they differ).
+FRAMES = {
+    "own": ("f.contentWindow", "url", "url"),
+    "other": ("f.contentWindow", "other_origin", "other_origin"),
+    "from-other": ("f.contentWindow", "url", "other_origin"),
+    "to-other": ("f.contentWindow", "other_origin", "url"),
+    "nested": ("f.contentWindow.frames[0]", "url", "url"),
+    "nested-other": ("f.contentWindow.frames[0]", "other_origin", "other_origin"),
+}
+# What the server gives the frame as the tab goes back, and what the frame has
+# told the tab's page by the reply.
+BACK_TO = {
+    "page": (page_at(html=telling("back")), ["back"]),
+    "late": (page_at(html=telling("back"), ms=LATE_MS), ["back"]),
+    "image": (page_at(html=telling("back", "<img src='/slow?ms=%d'>" % LATE_MS)), ["back"]),
+    "inline": (page_at(html="<script>location.replace('%s')</script>" % page_at(html=telling("other"))), ["other"]),
+    "stop": (page_at(html="<script>window.stop()</script><img src='/slow?ms=%d'>" % LATE_MS), []),
+    "hangup": ("/hangup", []),
+    "no-content": ("/status/204", None),
+    "download": ("/download", None),
+}
+MOVED = {"%s-%s" % (where, gives): (where, gives) for where in FRAMES for gives in BACK_TO}
+# How the frame moves within its page: that is answered at once too.
+WITHIN = {"push": "f.contentWindow.history.pushState({}, '', '/pushed')", "fragment": "f.contentWindow.location.hash = 'there'"}
+
+
+def page_of_a_frame(server, site, where, gives):
+    """Opens a page whose frame, `where` it says, was at one that `gives` what
+    BACK_TO says from now on, and followed a link to another."""
+    window, *origins = FRAMES[where]
+    first, second = (getattr(site, origin) for origin in origins)
+    urllib.request.urlopen(site.url("/turn/off"), timeout=10).read()
+    frame = first(turning(BACK_TO[gives][0], telling("first")))
+    if window.endswith("frames[0]"):
+        frame = first(page_at(html='<iframe src="%s"></iframe>' % frame.replace("&", "&amp;")))
+    page = page_at(html='<script>window.told = []; onmessage = event => told.push(event.data)</script><iframe id="f" src="%s"></iframe>'
+                   % frame.replace("&", "&amp;"))
+    server.call("open_tab", {"url": site.url(page)})
+    server.call("evaluate_js", {"expression": "new Promise(there => { addEventListener('message', event => event.data === 'second' && there(1));"
+                                " %s.location = '%s' })" % (window, second(page_at(html=telling("second"))))})
+    urllib.request.urlopen(site.url("/turn/on"), timeout=10).read()
+    return page
+
+
+def moved(server, site, page, step, told, least=0):
+    """Whether the history move `step` is answered as one of `page`, once its
+    frame has told it `told`; None when nothing is to move."""
+    server.call("evaluate_js", {"expression": "told.length = 0"})
+    reply = server.call("navigate", {"history": step}, timeout=60)
+    got = body_of(server.call("evaluate_js", {"expression": "told.join()"})).get("value")
+    detail = "%d ms, told %s: %s" % (reply.ms, got, reply.short(200))
+    if told is None:
+        return reply.is_error and "nothing moved" in reply.text and reply.ms <= ONWARD_LIMIT and not got, detail
+    if reply.is_error:
+        return False, detail
+    body = body_of(reply)
+    named = body["url"] == site.url(page) and body.get("status") == 200 and not body.get("notes")
+    return named and got == ",".join(told) and least <= reply.ms <= ONWARD_LIMIT, detail
+
+
+def moves_a_frame(server, site, cell):
+    """Runs `cell` of MOVED in a new tab: back, and forward when it went."""
+    where, gives = MOVED[cell]
+    told = BACK_TO[gives][1]
+    page = page_of_a_frame(server, site, where, gives)
+    ok, detail = moved(server, site, page, "back", told, LATE_MS if gives in ("late", "image") else 0)
+    if ok and told is not None and gives != "inline":
+        ok, detail = moved(server, site, page, "forward", ["second"])
+        detail = "forward: " + detail
+    server.call("close_tab", {})
+    return ok, detail
+
+
+def moves_within_a_frame(server, site, how):
+    """Runs `how` of WITHIN in a new tab, then goes back over it."""
+    page = page_of_a_frame(server, site, "own", "page")
+    server.call("evaluate_js", {"expression": WITHIN[how] + "; 1"})
+    outcome = moved(server, site, page, "back", [])
+    server.call("close_tab", {})
+    return outcome
 
 
 # ---- local: with --local, a page that goes on to one that is not local ----
@@ -705,6 +821,8 @@ def main():
     cells.update({"onward/" + cell: lambda cell=cell: goes_on(server, site, cell)
                   for cell in ONWARD if args.browser == "chrome" or cell not in UNTOLD})
     cells.update({"hurry/" + by: lambda by=by: hurries(server, site, by) for by in HURRY})
+    cells.update({"frames/" + cell: lambda cell=cell: moves_a_frame(server, site, cell) for cell in MOVED})
+    cells.update({"frames/" + how: lambda how=how: moves_within_a_frame(server, site, how) for how in WITHIN})
     try:
         run_cells(cells)
     finally:

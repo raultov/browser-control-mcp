@@ -168,13 +168,22 @@ impl CdpTarget {
         }
     }
 
-    /// The tab's CDP target id (`None` for the browser connection).
-    #[cfg(test)]
+    /// The tab's CDP target id, also the id of the frame of its page (`None`
+    /// for the browser connection).
     pub(crate) fn tab_target_id(&self) -> Option<&str> {
-        match &self.connection {
-            Connection::Tab(t) => Some(t.target_id()),
-            Connection::Client(_) => None,
-        }
+        self.page_tab().map(Tab::target_id)
+    }
+
+    /// The sessions of the tab: its own, and those of its watched frames of
+    /// another origin.
+    pub(crate) async fn sessions(&self) -> Vec<String> {
+        let frames = match &self.debugger {
+            Some(state) => state.lock().await.debugged_frames(),
+            None => Vec::new(),
+        };
+        let tabs = self.page_tab().into_iter();
+        let tabs = tabs.chain(frames.iter().map(|frame| &frame.tab));
+        tabs.map(|tab| tab.session_id().to_string()).collect()
     }
 
     /// Sends a command. A JavaScript dialog the page opens meanwhile, or a
@@ -370,6 +379,15 @@ impl CdpTarget {
             })
         };
         Box::pin(tab.client().on_domain("Target").filter(ours))
+    }
+
+    /// The events of `domain` of every session of the browser connection, the
+    /// tab's and any other's: each says its own.
+    pub(crate) fn on_domain_of_all(&self, domain: &'static str) -> EventFilter {
+        match &self.connection {
+            Connection::Client(client) => client.on_domain(domain),
+            Connection::Tab(tab) => tab.client().on_domain(domain),
+        }
     }
 
     /// The events of `domain`, from where its commands go: in a frame of

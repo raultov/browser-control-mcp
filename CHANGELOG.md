@@ -17,6 +17,17 @@ from a copy of its code: entries describe the differences from that release.
   and its format. It is what the automated tester works from, for anyone who
   wants to help by reporting.
 
+### Fixed
+
+- `navigate` with `history` over an entry that a frame of the page added (a link
+  followed in an `<iframe>`) answers once the frame has loaded its page. On Chrome
+  it took 30 s, with the note that the page had not loaded, and on Firefox it
+  failed with "History was not updated for index" when the frame's server took
+  more than 1 s, though the frame got to its page (#427).
+- `navigate` with `history` onto an entry whose server gives no page now (a 204, a
+  download) fails on Chrome, as on Firefox: it answered after 30 s that it went
+  there, with the tab where it was.
+
 ## [1.21.0] - 2026-12-29
 
 Fixes only, most of them in what `navigate`, `reload` and `history` moves answer:

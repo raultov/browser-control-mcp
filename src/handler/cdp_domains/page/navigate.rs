@@ -1,7 +1,9 @@
 use super::documents::Documents;
+use super::frame_moves;
 use crate::backend::BackendError;
 use crate::handler::NetworkState;
 use crate::handler::cdp_domains::cdp_target::CdpTarget;
+use crate::handler::frame_moves::{FrameEvents, FrameMoves};
 use crate::handler::interruption::Interruption;
 use crate::handler::navigation::{
     DOWNLOAD, LOAD_TIMEOUT, NavigationOutcome, document_response, load_before, told_status,
@@ -431,8 +433,9 @@ async fn moved_within_document(events: &mut cdp_browser_lite::EventFilter, frame
 /// Moves `target` one entry `step` in its history and waits (at most
 /// [`LOAD_TIMEOUT`]) for the entry's document to be committed, then for the
 /// one the tab ends on to load, as a URL's ([`Documents::finished`]). An
-/// entry of the same document (`pushState`, a fragment) commits none, but
-/// `navigatedWithinDocument`: it is asked whether it has loaded.
+/// entry of the same document (`pushState`, a fragment) commits none: it is
+/// asked whether it has loaded, and so is the page an entry a frame added
+/// leaves as it is, once the frame has loaded its own ([`frame_moves`]).
 async fn traverse_and_wait(
     target: &CdpTarget,
     network: &Mutex<NetworkState>,
@@ -441,26 +444,80 @@ async fn traverse_and_wait(
     let refused = |e| CallToolError::from_message(crate::handler::cdp_failure("CDP Error", &e));
     let history = once_active(target, "Page.getNavigationHistory", json!({})).await;
     let history = history.map_err(refused)?.result.unwrap_or_default();
-    let index = history["currentIndex"].as_i64().unwrap_or_default() + step.delta();
-    let entry = usize::try_from(index)
-        .ok()
-        .filter(|&index| !is_creation_page(&history, index))
-        .and_then(|index| history["entries"].get(index))
-        .ok_or_else(|| CallToolError::from_message(step.missing()))?;
-    let url = entry["url"].as_str().unwrap_or_default().to_string();
-    // Subscribed first: the commit can come before the reply is read.
+    let entry = entry_at(&history, step)?;
+    // Subscribed first: what the move does can come before its reply is read.
     let mut documents = Documents::of(target);
+    let mut frames = frame_moves::of(target).await;
     let deadline = tokio::time::Instant::now() + LOAD_TIMEOUT;
     let move_to = json!({"entryId": entry["id"]});
-    let moved = once_active(target, "Page.navigateToHistoryEntry", move_to).await;
-    moved.map_err(refused)?;
-    let loaded = documents.moved(deadline).await
-        && match documents.shows_another() {
-            true => documents.finished(deadline).await,
-            false => document_loaded(target, deadline).await,
-        };
-    let outcome = documents.outcome(target, (&url, json!({})), loaded).await;
-    with_status(target, outcome, network).await
+    let moving = once_active(target, "Page.navigateToHistoryEntry", move_to);
+    frames.during(moving).await.map_err(refused)?;
+    let mut loaded = moved(target, &history, (&mut documents, &mut frames), deadline).await?;
+    let mut frame_note = None;
+    if documents.shows_another() {
+        loaded = documents.finished(deadline).await;
+    } else if loaded {
+        loaded = document_loaded(target, deadline).await;
+        frame_note = frames.settled(deadline, by_its_events).await?;
+    }
+    let requested = entry["url"].as_str().unwrap_or_default();
+    let outcome = documents.outcome(target, (requested, json!({})), loaded);
+    with_status(target, outcome.await.noting(frame_note), network).await
+}
+
+/// The entry of `history` one `step` away, or why there is none.
+fn entry_at(history: &Value, step: HistoryStep) -> Result<&Value, CallToolError> {
+    let index = history["currentIndex"].as_i64().unwrap_or_default() + step.delta();
+    usize::try_from(index)
+        .ok()
+        .filter(|&index| !is_creation_page(history, index))
+        .and_then(|index| history["entries"].get(index))
+        .ok_or_else(|| CallToolError::from_message(step.missing()))
+}
+
+/// Waits, until `deadline`, for a history move that Chrome answered to move
+/// the page of `target`, to another document or within its own; `false` when
+/// it did not. There is nothing to wait for when it takes frames of the page
+/// only: a Chrome that tells of none is taken to move the page. Fails when
+/// nothing moves; `before` is the tab's history before the move.
+async fn moved(
+    target: &CdpTarget,
+    before: &Value,
+    (documents, frames): (&mut Documents, &mut FrameMoves<impl FrameEvents>),
+    deadline: tokio::time::Instant,
+) -> Result<bool, BackendError> {
+    let page = target.tab_target_id();
+    if frames.any() && !page.is_some_and(|page| frames.went(page)) {
+        return Ok(true);
+    }
+    tokio::select! {
+        biased;
+        moved = documents.moved(deadline) => Ok(moved),
+        stayed = stays(target, before, frames.settled(deadline, by_its_events)) => Err(stayed),
+    }
+}
+
+/// How a frame is known to have loaded: Chrome tells it, none is asked.
+async fn by_its_events(_frame: String) {
+    std::future::pending().await
+}
+
+/// The failure of a move of the page of `target`, once `settled` says that it
+/// stopped with no other shown and the tab is at the entry it was in `before`,
+/// its history then: a page the back-forward cache kept stops a moment before
+/// it is shown. Never ends otherwise.
+async fn stays(
+    target: &CdpTarget,
+    before: &Value,
+    settled: impl Future<Output = Result<Option<String>, BackendError>>,
+) -> BackendError {
+    if let Err(stayed) = settled.await
+        && let Some(now) = history_of(target).await
+        && current_entry(&now)["id"] == current_entry(before)["id"]
+    {
+        return stayed;
+    }
+    std::future::pending().await
 }
 
 /// What Chrome answers a reload or a command on the tab's history while the
@@ -694,14 +751,22 @@ fn login_header(status: i64) -> Option<&'static str> {
 /// The URL of the current history entry (the committed document, after
 /// redirects), read without running script in the page.
 pub(super) async fn committed_url(target: &CdpTarget) -> Option<String> {
-    let reply = target
-        .send_raw_command("Page.getNavigationHistory", json!({}))
-        .await
-        .ok()?
-        .result?;
-    let index = reply.get("currentIndex")?.as_u64()?;
-    let entry = reply.get("entries")?.get(usize::try_from(index).ok()?)?;
-    entry.get("url")?.as_str().map(str::to_string)
+    let history = history_of(target).await?;
+    current_entry(&history)["url"].as_str().map(str::to_string)
+}
+
+/// The history of the tab of `target` (`Page.getNavigationHistory`), which
+/// Chrome's browser process tells whatever the page does.
+async fn history_of(target: &CdpTarget) -> Option<Value> {
+    let ask = target.send_raw_command("Page.getNavigationHistory", json!({}));
+    ask.await.ok()?.result
+}
+
+/// The current entry of `history`, `null` when it has none.
+fn current_entry(history: &Value) -> &Value {
+    let index = history["currentIndex"].as_u64();
+    let index = index.and_then(|index| usize::try_from(index).ok());
+    &history["entries"][index.unwrap_or(usize::MAX)]
 }
 
 /// The message asking the agent to get the user's consent before a seeded
@@ -1075,6 +1140,170 @@ pub(crate) mod tests {
         // Then it fails with Chrome's error, within the wait
         assert!(error.contains("Not attached to an active page"), "{error}");
         assert!(start.elapsed() < std::time::Duration::from_secs(3));
+    }
+
+    /// A tab (`T-page-1`) whose two entries are at `PAGE`, on the second, and
+    /// a frame of another origin of it, `T-frame`: the frame's session.
+    async fn tab_with_a_frame(
+        mock: &'static cdp_browser_lite::test_support::mock_devtools::MockDevTools,
+    ) -> (McpHandler, String) {
+        use crate::handler::cdp_domains::tests::register_tab_on;
+        entries_of(mock, 1, [PAGE, PAGE]);
+        let handler = mock_handler(mock.http_port);
+        let session = handler.session(None).await.unwrap();
+        register_tab_on(&session, mock.http_port).await;
+        let frame = register_frame_on(&session, mock).await;
+        (handler, frame)
+    }
+
+    /// Registers `T-frame`, of another origin, in the active tab; its session.
+    async fn register_frame_on(
+        session: &BrowserSession,
+        mock: &cdp_browser_lite::test_support::mock_devtools::MockDevTools,
+    ) -> String {
+        let address = format!("127.0.0.1:{}", mock.http_port);
+        let limit = std::time::Duration::from_secs(2);
+        let browser = cdp_browser_lite::BrowserClient::connect(&address, limit).await;
+        let frame = browser.unwrap().attach("T-frame").await.unwrap();
+        let state = session.debugger_state(None).unwrap();
+        let id = frame.session_id().to_string();
+        state.lock().await.register_frame("T-frame", frame);
+        id
+    }
+
+    /// An event of the mock: its method and its params.
+    type Told = (&'static str, Value);
+
+    const PAGE: &str = "http://127.0.0.1:8/page";
+    /// Where the frame goes back to.
+    const FRAMED: &str = "http://127.0.0.1:8/framed";
+
+    /// The `Page.frameStartedNavigating` of a history move that takes `frame`
+    /// to another page.
+    fn taken(frame: &str) -> Value {
+        json!({"frameId": frame, "url": FRAMED, "loaderId": "L9", "navigationType": "historyDifferentDocument"})
+    }
+
+    /// Has the mock tell `taken` in the session of the tab, or in `within`,
+    /// before it answers a history move, and `then` 300 ms after it. It sends
+    /// what a responder tells after its answer: the move is refused once, as
+    /// while another page commits, and answered when it is sent again.
+    fn moves_telling(
+        mock: &'static cdp_browser_lite::test_support::mock_devtools::MockDevTools,
+        within: Option<String>,
+        (taken, then): (Value, Vec<Told>),
+    ) {
+        let refused = inactive_page(1);
+        mock.respond_with("Page.navigateToHistoryEntry", move |_| {
+            let sent = mock.commands_named("Page.navigateToHistoryEntry");
+            let tab = sent.last().and_then(|sent| sent.session_id.clone());
+            let session = within.clone().or(tab);
+            if let Some(refusal) = refused() {
+                let goes = "Page.frameStartedNavigating";
+                mock.emit(goes, taken.clone(), session.as_deref());
+                return refusal;
+            }
+            let then = then.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                for (event, params) in then {
+                    mock.emit(event, params, session.as_deref());
+                }
+            });
+            json!({})
+        });
+    }
+
+    /// #427: a move over the entry a link followed in a frame added is
+    /// answered once the frame has loaded its page. The tab's session tells of
+    /// a frame of the page's origin, one of its own of another's; the page,
+    /// which stays, tells nothing, and the call waited 30 s for it.
+    #[tokio::test]
+    async fn a_move_of_a_frame_is_answered_once_the_frame_has_loaded() {
+        for (frame, of_another_origin) in [("F2", false), ("T-frame", true)] {
+            // Given a move that takes a frame, which loads its page 300 ms later
+            let mock = spawn_recording_mock().await;
+            let (handler, session) = tab_with_a_frame(mock).await;
+            let shows = json!({"frame": {"id": frame, "parentId": "T-page-1", "loaderId": "L9", "url": FRAMED}});
+            let then = vec![
+                ("Page.frameNavigated", shows),
+                ("Page.frameStoppedLoading", json!({"frameId": frame})),
+            ];
+            let within = of_another_origin.then_some(session);
+            moves_telling(mock, within, (taken(frame), then));
+            // When the tab goes back
+            let start = std::time::Instant::now();
+            let back = json!({"history": "back"});
+            let reply = NavigateTool::handle(call("navigate", back), &handler)
+                .await
+                .unwrap();
+            // Then it is answered then, of the page, which had loaded
+            let waited = start.elapsed().as_millis();
+            assert!((300..2_000).contains(&waited), "{frame}: {waited} ms");
+            let body = body(&reply);
+            assert_eq!(body["url"], PAGE, "{body}");
+            assert!(body.get("notes").is_none(), "{body}");
+        }
+    }
+
+    /// #427: an entry whose server gives no page now (a 204, a download) moves
+    /// nothing, and the call fails naming its URL once the frame, or the tab
+    /// itself, stops: it said that it went back, after 30 s.
+    #[tokio::test]
+    async fn a_move_to_an_entry_without_a_page_fails() {
+        for frame in ["F2", "T-page-1"] {
+            // Given a move that takes a frame, or the tab, and shows nothing
+            let mock = spawn_recording_mock().await;
+            let (handler, _) = tab_with_a_frame(mock).await;
+            let then = vec![("Page.frameStoppedLoading", json!({"frameId": frame}))];
+            moves_telling(mock, None, (taken(frame), then));
+            // When the tab goes back
+            let start = std::time::Instant::now();
+            let back = json!({"history": "back"});
+            let error = NavigateTool::handle(call("navigate", back), &handler)
+                .await
+                .unwrap_err()
+                .to_string();
+            // Then it fails at once, saying so
+            assert!(start.elapsed().as_secs() < 3, "{frame}");
+            assert!(error.contains("nothing moved"), "{frame}: {error}");
+            assert!(error.ends_with(&format!("({FRAMED})")), "{frame}: {error}");
+        }
+    }
+
+    /// A page the back-forward cache kept stops loading a moment before it is
+    /// shown (measured on Chrome 158): the move is to it.
+    #[tokio::test]
+    async fn a_kept_page_that_stops_before_it_is_shown_is_moved_to() {
+        // Given such a move, after which the entry of the move is the current
+        let mock = spawn_recording_mock().await;
+        let (handler, _) = tab_with_a_frame(mock).await;
+        let kept = json!({"id": "T-page-1", "loaderId": "L0", "url": FRAMED});
+        let (moved, asked) = (
+            json!({"id": 7, "url": FRAMED}),
+            json!({"id": 8, "url": PAGE}),
+        );
+        let then = vec![("Page.frameStoppedLoading", json!({"frameId": "T-page-1"}))];
+        moves_telling(mock, None, (taken("T-page-1"), then));
+        mock.respond_with("Page.getNavigationHistory", move |_| {
+            let sent = mock.commands_named("Page.navigateToHistoryEntry");
+            let Some(sent) = sent.last() else {
+                return json!({"currentIndex": 1, "entries": [moved, asked]});
+            };
+            // It is shown once Chrome is asked where the tab is.
+            let shown = json!({"frame": kept, "type": "BackForwardCacheRestore"});
+            mock.emit("Page.frameNavigated", shown, sent.session_id.as_deref());
+            json!({"currentIndex": 0, "entries": [moved, asked]})
+        });
+        // When the tab goes back
+        let back = json!({"history": "back"});
+        let reply = NavigateTool::handle(call("navigate", back), &handler)
+            .await
+            .unwrap();
+        // Then the reply is of the page kept
+        let body = body(&reply);
+        assert_eq!(body["url"], FRAMED, "{body}");
+        assert!(body.get("notes").is_none(), "{body}");
     }
 
     /// Has a frame, then the top frame `F1`, stop loading 300 ms after the

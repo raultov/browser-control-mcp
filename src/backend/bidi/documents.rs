@@ -35,7 +35,7 @@ const NEXT_WAIT: Duration = Duration::from_secs(1);
 
 /// How a document fails that was given up: a 204, or one the page stopped or
 /// went on to another instead of.
-const ABORTED: &str = "NS_BINDING_ABORTED";
+pub(super) const ABORTED: &str = "NS_BINDING_ABORTED";
 
 /// The documents a tab commits from [`Documents::of`] on, which goes before
 /// the command that loads one: Firefox answers it after the commit.

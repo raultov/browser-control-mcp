@@ -1,6 +1,7 @@
 //! Page, runtime and input operations on one Firefox tab.
 
 use super::documents::Documents;
+use super::frame_moves;
 use super::protocol_error;
 use super::remote_value;
 use crate::backend::error::BackendError;
@@ -96,7 +97,7 @@ async fn opens_in(tab: &Tab, params: &Value) -> bool {
 }
 
 /// Whether a `browsingContext.getTree` result lists `context`, at any depth.
-fn lists_context(tree: &Value, context: &str) -> bool {
+pub(super) fn lists_context(tree: &Value, context: &str) -> bool {
     tree.get("context").and_then(Value::as_str) == Some(context)
         || ["contexts", "children"]
             .iter()
@@ -225,7 +226,9 @@ async fn settled(
 /// What a page says of having loaded, in `reply` to
 /// [`crate::util::js::LOADED`]: nothing when it is gone. One a script keeps
 /// busy for longer than a command may take has not yet.
-fn whether_loaded(reply: Result<bidi_browser_lite::WsResponse, BidiError>) -> Option<Value> {
+pub(super) fn whether_loaded(
+    reply: Result<bidi_browser_lite::WsResponse, BidiError>,
+) -> Option<Value> {
     match reply {
         Ok(reply) => outcome(&reply.result.unwrap_or_default()).ok(),
         Err(BidiError::Timeout { .. }) => Some(json!(false)),
@@ -241,7 +244,9 @@ async fn not_loaded(tab: &Tab, mut documents: Documents, requested: &str) -> Nav
 }
 
 /// `browsingContext.traverseHistory` one entry `step`, then waits (within
-/// [`LOAD_TIMEOUT`]) for the document to finish loading ([`settled`]).
+/// [`LOAD_TIMEOUT`]) for the document to finish loading ([`settled`]), or for
+/// the frame whose entry it is, which leaves the page as it is
+/// ([`frame_moves`]).
 pub(crate) async fn traverse(
     tab: &Tab,
     step: HistoryStep,
@@ -251,9 +256,16 @@ pub(crate) async fn traverse(
         let deadline = Instant::now() + LOAD_TIMEOUT;
         // Subscribed first: Firefox answers once the entry is committed.
         let mut documents = Documents::of(tab);
+        let mut frames = frame_moves::from(tab);
         let params = json!({"context": tab.context_id(), "delta": step.delta()});
-        let traverse = documents.during(tab.send_raw_command(method, params));
-        match traverse.await {
+        let traversing = async {
+            let reply = documents.during(tab.send_raw_command(method, params));
+            (reply.await, documents.moves(tab).await)
+        };
+        let (reply, page_moves) = frames.during(traversing).await;
+        let framed = !page_moves && frame_moves::keep_own(tab, &mut frames).await;
+        let moved = reply.is_ok();
+        match reply {
             Ok(_) => {}
             Err(BidiError::ProtocolError { error, .. }) if error == "no such history entry" => {
                 return Err(BackendError::InvalidArgument(step.missing()));
@@ -262,10 +274,20 @@ pub(crate) async fn traverse(
             // has not answered by then, and a page that adds an entry as it
             // loads (`pushState`) has left it.
             Err(BidiError::ProtocolError { error, .. })
-                if error == "timeout" && documents.moves(tab).await => {}
+                if error == "timeout" && (page_moves || framed) => {}
             Err(other) => return Err(protocol_error(method, &other)),
         }
-        settled(tab, documents, deadline, ("", None)).await
+        let loads = |frame| frame_moves::loads(tab, frame, deadline);
+        let frame_note = match framed {
+            true => match frames.settled(deadline, loads).await {
+                // The history moved: a frame that got no page went by itself.
+                Err(_) if moved => None,
+                settled => settled?,
+            },
+            false => None,
+        };
+        let outcome = settled(tab, documents, deadline, ("", None)).await?;
+        Ok(outcome.noting(frame_note))
     };
     unless_prompt(tab, method, Box::pin(moving)).await?
 }

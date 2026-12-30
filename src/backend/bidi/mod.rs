@@ -9,6 +9,7 @@ pub(crate) mod css;
 pub(crate) mod debugger;
 mod documents;
 pub(crate) mod emulation;
+mod frame_moves;
 pub(crate) mod frame_value;
 pub(crate) mod frames;
 pub(crate) mod grip;

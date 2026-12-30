@@ -157,6 +157,16 @@ class Handler(SimpleHTTPRequestHandler):
             expired = path == "/session/expire"
             self.server.session_expired = query.get("scheme", "basic") if expired else None
             return self.send_body(200, "ok", "text/plain")
+        if path == "/turning":
+            # The page `html` gives, until /turn/on: then what `to`, another
+            # path of the site, gives, until /turn/off.
+            if getattr(self.server, "turned", False):
+                self.path = query["to"]
+                return self.do_GET()
+            return self.send_body(200, "<!doctype html>" + query.get("html", ""))
+        if path in ("/turn/on", "/turn/off"):
+            self.server.turned = path == "/turn/on"
+            return self.send_body(200, "ok", "text/plain")
         if path == "/download":
             return self.send_body(200, "a,b\n1,2\n", "text/csv", [("Content-Disposition", "attachment; filename=data.csv")])
         if path == "/data.csv":

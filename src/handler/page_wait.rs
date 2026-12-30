@@ -22,7 +22,7 @@ use tokio::time::Instant;
 const TICK_TIME: Duration = Duration::from_millis(100);
 
 /// How often [`holds_before`] asks the page again.
-const POLL: Duration = Duration::from_millis(20);
+pub(crate) const POLL: Duration = Duration::from_millis(20);
 
 /// What `snippet` gives, a run of one that waits for the page
 /// (`util::js::UNTIL`), while `run` evaluates a [`TICK`] there every

@@ -9,6 +9,7 @@ pub(crate) mod debugging;
 pub(crate) mod dialogs;
 pub(crate) mod downloads;
 pub(crate) mod evaluation;
+pub(crate) mod frame_moves;
 pub(crate) mod frames;
 pub(crate) mod front;
 pub(crate) mod idle;
