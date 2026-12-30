@@ -308,6 +308,7 @@ Values that cannot be handed over: An invalid `Date` has no JSON form (`"descrip
 - Firefox: a worker's `navigator.onLine` stays `true` (its requests fail)
 - Chrome still answers mocked routes and serves what its HTTP cache holds, as an offline browser does
 - Firefox fails every request, mocked ones too (it accepts the mocked response, then fails the request), and `set_offline` and `mock_route` say so when both are on
+- a page that opens a dialog on its `offline` or `online` event has the switch: on Chrome the call fails naming the dialog, as the page cannot say what it sees meanwhile, and says that its effect may have happened (#438: with a frame of another origin, which takes the switch after the page, it said that the dialog was open on the tab, to be closed first, and so did `emulate` with `network_throttling` and a `change` handler of `navigator.connection`); Firefox answers before the dialog opens. `dialog_matrix.py` `change-*`
 
 ## get_performance_metrics
 
@@ -720,6 +721,9 @@ drag's timer fires after the drag answered, and that cell is skipped);
 an element's capture whose page opens a dialog as it is scrolled, in any of 8
 ways, must answer within 2 s and leave the page where it was once the dialog
 is closed (16 cells, #423; 1.20.3 failed 14 on Chrome);
+`set_offline` and `emulate` on a page that opens one for what they change must
+not deny the change, with a frame of another origin (6 cells, #438; 1.21.0
+failed 3 on Chrome);
 and each dialog of a chain (an alert, a confirm and a prompt, or three
 alerts of one text, one opened as the last closes) must be named by the
 `handle_dialog` that closes it, with a call between them and without (6

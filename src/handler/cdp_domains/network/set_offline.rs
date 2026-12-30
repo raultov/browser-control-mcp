@@ -100,6 +100,30 @@ mod tests {
         assert!(text.contains("\"navigator_online\": false"), "{text}");
     }
 
+    /// #438 (Chrome): a page that opens a dialog as its tab goes offline fails
+    /// the call saying that the switch may have been set, which it was: not
+    /// that a dialog was open before it, to be closed first.
+    #[tokio::test]
+    async fn a_dialog_the_switch_opened_does_not_deny_it() {
+        use crate::handler::dialogs::OpenDialog;
+        // Given a page that opens an alert on its `offline` event
+        let mock = spawn_recording_mock().await;
+        let handler = mock_handler(mock.http_port);
+        let session = handler.session(None).await.unwrap();
+        session.target(None).await.unwrap();
+        let alert = OpenDialog::from_chrome(&json!({"type": "alert", "message": "no network"}));
+        let (state, opened) = (session.dialog_state(None).unwrap(), alert.clone());
+        mock.respond_with("Network.emulateNetworkConditions", move |_| {
+            state.try_lock().unwrap().open = Some(opened.clone());
+            json!({"result": {}})
+        });
+        // When it is taken offline
+        let args = call("set_offline", json!({"offline": true}));
+        let error = SetOfflineTool::handle(args, &handler).await.unwrap_err();
+        // Then the error names the dialog, and says that it may have been
+        assert_eq!(error.to_string(), alert.opened_during("Runtime.evaluate"));
+    }
+
     /// #231 (Chrome): the offline switch goes with the tab's network
     /// throttling in one command: going offline and back keeps the
     /// throttling `emulate` set, and the tab is kept offline for `emulate`.

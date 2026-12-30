@@ -41,6 +41,13 @@ command waits for the page: snapshot, find_in_snapshot and a selector in a
 frame of another origin waited 10 to 30 s, the last then saying that the
 frame was not known); Firefox answers the read while the dialog is open.
 
+A tool that changes what the page sees (`set_offline`, `emulate`), and then asks
+the page, must not deny the change when the page opens a dialog for it: it
+succeeds, or fails naming the dialog and saying that its effect may have
+happened, which the page must see once the dialog is closed. With a frame of
+another origin, which takes the change after the page, set_offline on Chrome
+said that a dialog was open on the tab, to be closed first (#438).
+
 A page that opens a dialog as capture_screenshot scrolls to an element, however
 it notices, must be where it was once the dialog is closed, and the capture
 answer at once: Chrome runs nothing of the page meanwhile, and it stayed at the
@@ -182,6 +189,27 @@ READS = {
 # on: 1.20.2 waited 10 s for its next one in 1 of 4 on Chrome.
 READ_ROUNDS = {"read-screenshot": 8}
 
+# Each change: the script of a page that opens a dialog for it, what goes before
+# it, the tool and its arguments, and what the page sees then.
+CHANGING = """<!doctype html><html><head><link rel=icon href=data:,></head><body>
+<iframe src="http://localhost:%d/page.html"></iframe><script>let armed = false;
+const seen = () => { if (armed) { armed = false; alert('seen') } };
+const media = query => matchMedia(query).addEventListener('change', seen); %s</script></body></html>"""
+CHANGES = {
+    "change-offline": ("addEventListener('offline', seen)", None, "set_offline", {"offline": True}, "!navigator.onLine"),
+    "change-online": ("addEventListener('online', seen)", ("set_offline", {"offline": True}), "set_offline",
+                      {"offline": False}, "navigator.onLine"),
+    "change-viewport": ("addEventListener('resize', seen)", None, "emulate", {"width": 500, "height": 400},
+                        "innerWidth === 500"),
+    "change-scheme": ("media('(prefers-color-scheme: dark)')", None, "emulate", {"color_scheme": "dark"},
+                      "matchMedia('(prefers-color-scheme: dark)').matches"),
+    "change-media": ("media('print')", None, "emulate", {"media": "print"}, "matchMedia('print').matches"),
+    # Chrome only: Firefox has no `navigator.connection`.
+    "change-network": ("navigator.connection?.addEventListener('change', seen)", None, "emulate",
+                       {"network_throttling": "slow-3g"}, "(navigator.connection?.rtt ?? 1) > 0"),
+}
+CHANGE_ROUNDS = 5
+
 # A page that opens a dialog as its element, inside a box that scrolls too, is
 # scrolled to: `scrolled` does once the element is in view.
 SCROLLING = """<!doctype html><html %s><head><link rel=icon href=data:,></head><body style="margin: 0">
@@ -228,6 +256,8 @@ def serve():
             way, _, direction = self.path.strip("/").partition(":")
             if way in SCROLLS:
                 body = (SCROLLING % (direction and "dir=" + direction, SCROLLS[way])).encode()
+            if way in CHANGES:
+                body = (CHANGING % (self.server.server_port, CHANGES[way][0])).encode()
             self.send_response(200)
             self.send_header("Content-Type", "text/html")
             self.send_header("Content-Length", str(len(body)))
@@ -331,6 +361,26 @@ def run_read(server, base, browser, cell):
         server.call("close_tab", {"tab_id": tab})
 
 
+def run_change(server, base, cell):
+    """Whether the change `cell` holds, and its reply does not deny it."""
+    _, first, tool, args, holds = CHANGES[cell]
+    tab = tab_of(server.call("open_tab", {"url": base + "/" + cell}))
+    try:
+        time.sleep(0.2)
+        if first:
+            server.call(first[0], dict(first[1], tab_id=tab))
+        evaluate(server, tab, "armed = true")
+        reply = server.call(tool, dict(args, tab_id=tab), timeout=30)
+        time.sleep(0.1)
+        closed = server.call("handle_dialog", {"tab_id": tab, "accept": True})
+        done = evaluate(server, tab, holds)
+        told = not reply.is_error or '"seen"' in reply.text and "may have happened" in reply.text
+        return told and done is True and reply.ms < LIMIT_MS, "%d ms, error %s: %s; dialog closed: %s; then the page sees it: %s" % (
+            reply.ms, reply.is_error, reply.short(200), not closed.is_error, done)
+    finally:
+        server.call("close_tab", {"tab_id": tab})
+
+
 def capture_from(server, base, cell, place):
     """Captures the element of the page `cell`, scrolled to `place`, and closes
     the dialogs it opened: the reply, where the page was and is, and how many."""
@@ -383,7 +433,7 @@ def main():
     parser.add_argument("--visible", action="store_true")
     args = parser.parse_args()
 
-    command = [args.bin, "--browser", args.browser, "--tool-groups", "perf"] + ([] if args.visible else ["--headless"])
+    command = [args.bin, "--browser", args.browser, "--tool-groups", "perf,network,emulation"] + ([] if args.visible else ["--headless"])
     httpd = serve()
     base = "http://127.0.0.1:%d" % httpd.server_port
     server = Server(command, timeout=120)
@@ -426,6 +476,19 @@ def main():
                 rounds -= 1
                 try:
                     ok, detail = run_read(server, base, args.browser, cell)
+                except Exception as error:  # a cell that cannot run is a failure
+                    ok, detail = False, str(error)[:220]
+            failures += not ok
+            print("%s %-30s %s" % ("PASS" if ok else "FAIL", cell, "" if ok else detail), flush=True)
+        for cell in CHANGES:
+            if args.only and args.only not in (cell, "change"):
+                continue
+            count += 1
+            ok, detail, rounds = True, "", CHANGE_ROUNDS
+            while ok and rounds:
+                rounds -= 1
+                try:
+                    ok, detail = run_change(server, base, cell)
                 except Exception as error:  # a cell that cannot run is a failure
                     ok, detail = False, str(error)[:220]
             failures += not ok

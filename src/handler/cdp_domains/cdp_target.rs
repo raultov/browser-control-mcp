@@ -234,7 +234,7 @@ impl CdpTarget {
         // Listening first: a dialog that opens from here on is an event.
         let events = self.interruptions().await;
         if let Some(open) = self.open_dialog().await {
-            return Ok(Err(blocked_error(&open)));
+            return Ok(Err(interrupted_error(&Interruption::Dialog(open), method)));
         }
         self.raced_guarding(method, send, events).await
     }
@@ -264,7 +264,7 @@ impl CdpTarget {
         // Listening first: a dialog that opens from here on is an event.
         let events = self.interruptions().await;
         if let Some(open) = self.open_dialog().await {
-            return Err(CallToolError::from_message(open.blocking()));
+            return Err(CallToolError::from_message(open.opened_during(call)));
         }
         let outcome = self.raced_guarding(call, work, events).await;
         outcome.unwrap_or_else(|stopped| Err(CallToolError::from_message(stopped.during(call))))
@@ -566,16 +566,10 @@ async fn unless_interrupted<T>(
     }
 }
 
-/// The error of a command not sent because `open` already blocks the page:
-/// what a tool answers when a dialog is open as it starts.
-fn blocked_error(open: &OpenDialog) -> cdp_browser_lite::CdpError {
-    cdp_browser_lite::CdpError::ProtocolError {
-        code: crate::handler::dialogs::INTERRUPTED_ERROR_CODE,
-        message: open.blocking(),
-    }
-}
-
-/// The error of CDP `method`, which `interruption` left unfinished.
+/// The error of CDP `method`, which `interruption` left unfinished, or unsent:
+/// a dialog open by then opened since the tool started, which one open before
+/// refuses, and what the tool did may be why (#438: `set_offline` was answered
+/// as if the dialog had been open before it, and nothing done).
 fn interrupted_error(interruption: &Interruption, method: &str) -> cdp_browser_lite::CdpError {
     cdp_browser_lite::CdpError::ProtocolError {
         code: crate::handler::dialogs::INTERRUPTED_ERROR_CODE,
@@ -647,17 +641,16 @@ mod tests {
         let evaluated = evaluated.await;
         let history = target.send_raw_command("Page.getNavigationHistory", json!({}));
         let history = history.await;
-        // Then the first two are refused naming the dialog, and were not sent
-        for refused in [key, evaluated.unwrap()] {
+        // Then the first two are refused naming the dialog, which opened since
+        // the tool started (#438), and were not sent
+        for (refused, method) in [
+            (key, "Input.dispatchKeyEvent"),
+            (evaluated.unwrap(), "Runtime.evaluate"),
+        ] {
             let error = refused.unwrap_err();
             assert!(crate::handler::dialogs::interrupted(&error));
             let text = crate::handler::cdp_failure("CDP Error", &error);
-            assert!(
-                text.starts_with(
-                    "A JavaScript alert dialog is open on this tab (\"late\") and blocks the page."
-                ),
-                "{text}"
-            );
+            assert_eq!(text, OpenDialog::from_chrome(&alert).opened_during(method));
         }
         assert!(mock.commands_named("Input.dispatchKeyEvent").is_empty());
         assert!(mock.commands_named("Runtime.evaluate").is_empty());
@@ -965,7 +958,9 @@ mod tests {
         let outcome = tokio::time::timeout(Duration::from_secs(2), run).await;
         let error = outcome.expect("refused at once").unwrap_err().to_string();
         assert!(
-            error.starts_with("A JavaScript confirm dialog is open"),
+            error.starts_with(
+                "The page opened a JavaScript confirm dialog (\"late\") while running snapshot"
+            ),
             "{error}"
         );
     }
@@ -1000,7 +995,10 @@ mod tests {
         let next = target.send_raw_command("Page.captureScreenshot", json!({}));
         let next = next.await.unwrap_err().to_string();
         // Then its next one names the dialog, and was not sent
-        assert!(next.contains("alert dialog is open on this tab"), "{next}");
+        assert!(
+            next.contains("alert dialog (\"late\") while running"),
+            "{next}"
+        );
         assert!(mock.commands_named("Page.captureScreenshot").is_empty());
     }
 

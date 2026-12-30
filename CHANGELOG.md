@@ -55,6 +55,10 @@ from a copy of its code: entries describe the differences from that release.
 - On Chrome the WebSocket of the tab's service worker stays open in
   `get_network_logs` when the tab goes to another page of the site: it was listed
   `closed: the page navigated away`, though it goes on.
+- On Chrome a tool stopped by a dialog that the page opened since it started says that
+  its effect may have happened: `set_offline`, and `emulate` with
+  `network_throttling`, said that a dialog was open on the tab, to be closed first,
+  when the page has a frame of another origin, though the tab was offline (#438).
 
 ## [1.21.0] - 2026-12-29
 
