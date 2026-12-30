@@ -112,7 +112,7 @@ server only when a sentence of the README is broken too (see the README's
 - the text and the URL are the page's whatever the `selector`: only a selector inside a frame of another origin (`f1e5`, `f1 >>> css`) is looked for in that frame (#365: the whole check ran there, so the tab's text and URL timed out, and the frame's, which `text` does not cover, were taken for them). `wait_text_matrix.py`: 9 combinations, in a frame of another port and of another host, by ref and by CSS, on Chrome 158 and Firefox 162; 1.14.0 failed all on both
 - a dialog or debugger pause ends the wait at once, as does the tab closing (on Firefox also the instance closing)
 - a `selector` is checked by its first match, as the input tools act on it: a timeout on one that matches several elements, the first without a visible box, says so, and `state` given with a `text` and no `selector` points to `text_gone` (both measured on both browsers)
-- a selector inside a frame of another origin follows the frame to its next page, as after a click on a payment frame's button: each check marks the frame's document as the one the selector names, and on Chrome the frame is entered again when a check gets no answer, as its next page may be in another process, in the page's own when it is of the page's site. Up to 1.21.1 only the document shown as the wait began had the mark, so an element of the next one was not found, on both browsers, though a call made after the timeout found it (`held_matrix.py` `new/frame-followed...`: 5 cells, of which 3 failed there on Chrome and all on Firefox)
+- a selector inside a frame of another origin follows the frame to its next page, as after a click on a payment frame's button: each check marks the frame's document as the one the selector names, and on Chrome the frame is entered again when a check gets no answer, as its next page may be in another process, in the page's own when it is of the page's site. A frame that the page has had none of for 1 s ends the wait. Up to 1.21.1 only the document shown as the wait began had the mark, so an element of the next one was not found, on both browsers, though a call made after the timeout found it (`held_matrix.py` `new/frame-followed...`: 7 cells, of which 5 failed there on Chrome and all on Firefox)
 
 ## get_css_styles
 
@@ -243,6 +243,7 @@ server only when a sentence of the README is broken too (see the README's
 - code that navigates the page (or closes its tab) while it awaits fails saying so as the new document commits (a page `history.back()` restores from Firefox's back-forward cache commits none: as the tab shows it), the navigation going on, and runs once (measured on both browsers with a reload, an assignment to `location.href`, a form's `submit()`, GET and POST, and `history.back()`, with and without `timeout_ms`; a frame's navigation or a `pushState` meanwhile is not one)
 - Chrome stops a script after 8 s, Firefox cannot (a looping tab is closed with `close_tab`)
 - on Chrome, code for a tab on its way to another page waits for that page, for `timeout_ms` when it is given (10 s from when the tab left when not), and is not run when it does not come (see "A page that cannot answer")
+- on Chrome, the value of code that itself sends the tab to a server is there at once, but for an object: that is read once the server answers, for as long as the code may take, and only its description is left when a page came. When none did (a download, a 204) it is read as any other
 
 Values that cannot be handed over: An invalid `Date` has no JSON form (`"description": "Invalid Date"` on Chrome; Firefox cannot hand one over, returned or thrown: the call fails saying so, and to return it as text or as a number). A revoked `Proxy`, which throws on any use, cannot be returned on either browser: Chrome reads its `then` as `await` does, and Firefox's serialiser fails on it, so the call fails with that `TypeError` (Firefox's says the value could not be handed over); inside a returned object or array, `JSON.stringify` throws on it, and the value is described with what it threw.
 
@@ -363,7 +364,7 @@ Values that cannot be handed over: An invalid `Date` has no JSON form (`"descrip
 - a cold load of `url` (default: the tab's page, loaded again) from `about:blank` in Lighthouse's conditions: `device: "mobile"` (default: 412×823 at 1.75×, touch, CPU 4× slower, Slow 4G) or `"desktop"` (1350×940, no throttling), the cache bypassed, the user agent left alone, the tab's own emulation put back afterwards and the cache re-enabled (a note names any override Chrome refused to put back)
 - `scores` 0-100 for `performance`, `accessibility`, `seo` and `best_practices` (`categories` narrows them) with Lighthouse's formula: its log-normal curves for FCP, LCP, TBT, CLS and Speed Index (from the trace's screenshots) with weights 10/25/30/25/10, and its audit weights for the `audit_page` checks plus `http-status-code` (1 for `viewport` and `mixed-content`, which it does not score, and 3 for `duplicate-id`, which flags any duplicate id; `document-title` and `image-alt` count in two categories; a check that did not apply is left out)
 - `metrics` gives each value, score and the points it costs, `failed` each failing check with `points_lost` per category (costliest first) and its elements with snapshot refs, then `passed` and `not_applicable` ids, `insights` as `profile_page_performance` gives them (with the load's unused JS/CSS and forced reflows on Chrome), and notes
-- a page whose server has not answered after 30 s has no report: the call fails naming it, on both browsers. Up to 1.21.1 it gave the scores of `about:blank`, where the load starts (#442). On Chrome what the tab emulated is then set again in the page that comes, and a report asked for on a tab that waits for another server starts at once, where it took 10 s more (`held_matrix.py`, `new/report-late` and `new/stays-report`)
+- a page whose server has not answered after 30 s has no report: the call fails naming it, on both browsers. Up to 1.21.1 it gave the scores of `about:blank`, where the load starts (#442), as it did on Firefox for a URL the browser saves, which fails saying so now. On Chrome what the tab emulated is then set again in the page that comes, and a report asked for on a tab that waits for another server starts at once, where it took 10 s more (`held_matrix.py`, `new/report-late` and `new/stays-report`)
 - Chrome: about 5-15 s
 - Firefox: viewport and device pixel ratio only (no throttling, touch or trace; the tab's own `network_throttling` stays on, and `conditions` and a note name it), FCP and LCP from the Web Performance APIs, `performance` `null` with a note
 
@@ -753,8 +754,8 @@ one, within 4 s (47 cells on Chrome, 37 on Firefox; 1.20.2 failed 26 and 2,
 `held_matrix.py`: each tool on a tab, or in a frame of another origin, that has
 waited for a server for over 10 s must answer within 2 s, naming it or doing
 without the page, and leave nothing to run in the page that comes; one called as
-the tab leaves must wait for that page once, and act on it (94 cells on Chrome, 92
-on Firefox; 1.21.1 failed 78 and 8, #442), and
+the tab leaves must wait for that page once, and act on it (103 cells on Chrome, 101
+on Firefox; 1.21.1 failed 83 and 11, #442), and
 `front_matrix.py`: a link, a form, `window.open` and `focus()` that show
 another tab, a new one or one already open, by a click, by a key, in a tab in
 the background and before a dialog, must leave the active tab active and in
@@ -1055,14 +1056,16 @@ is answered: it acts on the page that comes, as it did with a fast server. It
 waits up to 10 s from when the tab left, once for the whole call, and 250 ms on a
 tab that left before; then what needs the page is refused, unsent, naming the URL,
 since when it has not answered, and what to do: `wait_for`, or `reload` or
-`navigate`, which end the way at once. `press_key` without a `selector`,
-`capture_screenshot` of the viewport, `save_pdf`, `cookies`, `search_scripts`,
-`get_performance_metrics` and the logs do without it, on the page still shown;
-those that wait for the page say where the tab goes. `get_network_logs` gives no
-response body then, and says why. What sets how the tab pauses (`set_breakpoint`,
-`pause_on_exceptions`) is left with Chrome, and holds in the page that comes,
-though not for what that runs as it loads. Not covered: a command that Chrome gets
-within some 5 ms of the start of the navigation, which waits its 10 s.
+`navigate`, which end the way at once (a `history` move past the end does not, and
+an `init_script` that does not compile says that it did). `press_key` without a
+`selector`, `capture_screenshot` of the viewport, `save_pdf`, `cookies`,
+`search_scripts`, `get_performance_metrics` and the logs do without it, on the page
+still shown; those that wait for the page say where the tab goes.
+`get_network_logs` gives no response body then, and says why. What sets how the tab
+pauses (`set_breakpoint`, `pause_on_exceptions`) is left with Chrome, and holds in
+the page that comes, though not for what that runs as it loads. Not covered: a
+command that Chrome gets within some 5 ms of the start of the navigation, which
+waits its 10 s.
 
 A frame of another origin with a process of its own does the same for its own
 server, as a payment's does for its bank, while the page around it answers:
@@ -1070,10 +1073,10 @@ server, as a payment's does for its bank, while the page around it answers:
 is refused, as above; `snapshot` gives the page, says in the frame's place where it
 goes, and `wait_for` waits for its next page. Past the first 50 such frames of a
 tab the server does not know it, and each command waits its 10 s.
-`held_matrix.py`: 38 calls on tabs that have waited for long, 22 on frames, and 34
-cases of tabs and frames that have just left (94 cells on Chrome 158, 92 on Firefox
-162; 1.21.1 failed 78, 6 of them only as the `web_storage` it had given up ran in
-the page that came, and 8).
+`held_matrix.py`: 38 calls on tabs that have waited for long, 22 on frames, and 43
+cases of tabs and frames that have just left (103 cells on Chrome 158, 101 on
+Firefox 162; 1.21.1 failed 83, 6 of them only as the `web_storage` it had given up
+ran in the page that came, and 11).
 
 A call that fails because the browser did not answer a command in time
 (`Command <method> timed out after 10s`, on either protocol) adds what

@@ -115,9 +115,9 @@ async fn examine(
     page::navigate(&tab.tab, "about:blank", local).await?;
     let since = crate::handler::lighthouse::now_ms();
     let navigation = page::navigate(&tab.tab, url, local);
-    let mut outcome = super::tools::unless_auth(tab, navigation).await?;
+    let outcome = super::tools::unless_auth(tab, navigation).await?;
+    let outcome = super::tools::with_page(tab, outcome, url).await?;
     LighthouseReportTool::check_shown(url, &outcome)?;
-    outcome.status = super::tools::document_status(tab, &outcome).await;
     tokio::time::sleep(SETTLE).await;
     let page = checks(args, tab, refs).await?;
     let mut findings = args.findings(outcome, page, (&tab.log, since)).await;

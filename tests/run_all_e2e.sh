@@ -156,8 +156,8 @@ status=$?
 # line each.
 # Each check launches browsers of its own and mostly waits for them, so
 # E2E_JOBS of them (4) run at once; those that measure how long a reply
-# takes run alone, and all of them do when shown, as windows take each
-# other's focus.
+# takes run alone, or with others that only wait for a server, and all of them
+# do when shown, as windows take each other's focus.
 checks=(
   "fuzz_tla.py:top-level await"
   "ws_matrix.py:WebSocket closes"
@@ -210,7 +210,11 @@ timed=(
   "background_matrix.py:input on a background tab"
   "dialog_matrix.py:input opening a dialog"
   "waits_matrix.py:pages that settle no wait"
-  "held_matrix.py:tabs on their way to a page"
+)
+waiting=(
+  "held_matrix.py --only new/:tabs just gone to a page"
+  "held_matrix.py --only old/:tabs on their way to a page"
+  "held_matrix.py --only frame/:frames on their way to a page"
 )
 visible=()
 jobs="${E2E_JOBS:-4}"
@@ -223,6 +227,7 @@ differential() {
 }
 differential "$jobs" "${checks[@]}"
 differential 1 "${timed[@]}"
+differential "$jobs" "${waiting[@]}"
 
 echo
 echo "Summary:"

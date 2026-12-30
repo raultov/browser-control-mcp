@@ -125,9 +125,11 @@ impl NavigateTool {
             args.import_cookies(handler, &session).await?;
         }
         let target = session.target_to_load(args.tab_id.clone()).await?;
-        // The call leaves the page anyway, and asks it for things first.
-        target.stay().await;
         let script = args.init_script.as_deref();
+        // A move past the end stops nothing, and sets no script.
+        if let (Some(_), Destination::History(step)) = (script, &destination) {
+            entry_of(&target, *step).await?;
+        }
         super::init_script::set(&session, args.tab_id.as_ref(), &target, script).await?;
         let network = session.network_state(args.tab_id.clone())?;
         let navigation = async {
@@ -373,6 +375,8 @@ pub(crate) async fn load_and_wait(
     network: &Mutex<NetworkState>,
     url: &str,
 ) -> Result<NavigationOutcome, CallToolError> {
+    // The page is left anyway, and asked for things first.
+    target.stay().await;
     // Subscribed first: `load` can fire before the reply is read.
     let mut documents = Documents::of(target);
     let deadline = tokio::time::Instant::now() + LOAD_TIMEOUT;
@@ -385,12 +389,7 @@ pub(crate) async fn load_and_wait(
             let outcome = documents.outcome(target, (url, json!({})), loaded);
             return with_status(target, outcome.await, network).await;
         }
-        Err(e) => {
-            return Err(CallToolError::from_message(crate::handler::cdp_failure(
-                "CDP Error",
-                &e,
-            )));
-        }
+        Err(e) => return Err(refused(e)),
     };
     shown_failure(&mut documents.events, &browser, network, url).await?;
     let loaded = match browser["loaderId"].as_str() {
@@ -439,10 +438,9 @@ async fn traverse_and_wait(
     network: &Mutex<NetworkState>,
     step: HistoryStep,
 ) -> Result<NavigationOutcome, CallToolError> {
-    let refused = |e| CallToolError::from_message(crate::handler::cdp_failure("CDP Error", &e));
-    let history = once_active(target, "Page.getNavigationHistory", json!({})).await;
-    let history = history.map_err(refused)?.result.unwrap_or_default();
-    let entry = entry_at(&history, step)?;
+    let (history, entry) = entry_of(target, step).await?;
+    // The page is left anyway, and asked for things first.
+    target.stay().await;
     // Subscribed first: what the move does can come before its reply is read.
     let mut documents = Documents::of(target);
     let mut frames = frame_moves::of(target).await;
@@ -499,6 +497,20 @@ fn of_frames_only(target: &CdpTarget, frames: &FrameMoves<impl FrameEvents>) -> 
 fn still_at(before: &Value, awaited: String) -> String {
     let there = current_entry(before)["url"].as_str();
     there.map_or(awaited, str::to_string)
+}
+
+/// The tool error of a command Chrome refused.
+fn refused(error: cdp_browser_lite::CdpError) -> CallToolError {
+    CallToolError::from_message(crate::handler::cdp_failure("CDP Error", &error))
+}
+
+/// The history of the tab of `target`, and its entry one `step` away, or why
+/// there is none.
+async fn entry_of(target: &CdpTarget, step: HistoryStep) -> Result<(Value, Value), CallToolError> {
+    let history = once_active(target, "Page.getNavigationHistory", json!({})).await;
+    let history = history.map_err(refused)?.result.unwrap_or_default();
+    let entry = entry_at(&history, step)?.clone();
+    Ok((history, entry))
 }
 
 /// The entry of `history` one `step` away, or why there is none.
@@ -914,6 +926,7 @@ pub(crate) mod tests {
         );
     }
 
+    use crate::handler::cdp_domains::page::leaving::Leaving;
     use crate::handler::navigation::DOWNLOAD;
 
     /// The JSON object after the first line of a reply.
@@ -1486,12 +1499,20 @@ pub(crate) mod tests {
         let mock = spawn_recording_mock().await;
         two_entry_history(mock, 1);
         let handler = mock_handler(mock.http_port);
-        let forward = json!({"history": "forward"});
-        let error = NavigateTool::handle(call("navigate", forward), &handler)
-            .await
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("no next page"), "{error}");
+        let session = handler.session(None).await.unwrap();
+        session.target(None).await.unwrap();
+        let state = session.dialog_state(None).unwrap();
+        state.lock().await.leaves = Some(Leaving::silent("http://b.test/slow"));
+        for forward in [
+            json!({"history": "forward"}),
+            json!({"history": "forward", "init_script": "a()"}),
+        ] {
+            let error = NavigateTool::handle(call("navigate", forward), &handler)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("no next page"), "{error}");
+        }
         for args in [
             json!({}),
             json!({"url": "http://127.0.0.1:8/x", "history": "back"}),
@@ -1507,6 +1528,10 @@ pub(crate) mod tests {
                 .is_empty()
         );
         assert!(mock.commands_named("Page.navigate").is_empty());
+        // Nor is a tab on its way to another page stopped, or a script set (#442)
+        for method in ["Page.stopLoading", "Runtime.compileScript"] {
+            assert!(mock.commands_named(method).is_empty(), "{method}");
+        }
     }
 
     /// NAV-01 / NAV-02: navigate waits for `load` and answers the final URL

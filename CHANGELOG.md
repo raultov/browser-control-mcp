@@ -29,8 +29,9 @@ from a copy of its code: entries describe the differences from that release.
   may: `snapshot` took 20 s, and gives the page around it now, saying where the frame
   goes; `set_breakpoint` and `pause_on_exceptions` took 30 s, and answer at once.
 - `lighthouse_report` of a page whose server has not answered after 30 s fails
-  saying so, on both browsers: it gave the scores of `about:blank`, where the load
-  starts.
+  saying so, on both browsers, and so does a URL that Firefox saves: they gave the
+  scores of `about:blank`, where the load starts. On Firefox its notes tell of an
+  HTTP error status, as on Chrome.
 - `wait_for` with a selector inside a frame of another origin follows the frame to
   its next page, on both browsers: after a click that took it there, it timed out
   though the element was shown.

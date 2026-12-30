@@ -381,8 +381,6 @@ impl LighthouseReportTool {
             log: session.log_state(tab())?,
             local: handler.flags.local,
         };
-        // The report leaves the page anyway, and emulates its device first.
-        target.stay().await;
         let found = run(&args, &target, &states, &url).await;
         found
             .map(|found| args.report("Chrome", found))

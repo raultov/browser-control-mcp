@@ -6,6 +6,7 @@
 
 use crate::handler::BrowserSession;
 use crate::handler::cdp_domains::cdp_target::CdpTarget;
+use crate::handler::cdp_domains::page::leaving;
 use crate::handler::init_script::{self, InitScript, NOT_SET};
 use cdp_browser_lite::CdpError;
 use rust_mcp_sdk::schema::CallToolError;
@@ -16,6 +17,9 @@ use tokio::sync::Mutex;
 /// What names the tab's own target in [`InitScript::ids`]; a frame's is
 /// its target id.
 const TAB: &str = "tab";
+
+/// The command that takes a script back.
+const REMOVE: &str = "Page.removeScriptToEvaluateOnNewDocument";
 
 /// The refusal on a tab whose page crashed.
 const CRASHED: &str = "The tab's page crashed (its renderer process is gone): call reload, or navigate, without init_script to load it again first.";
@@ -41,10 +45,17 @@ pub(crate) async fn set(
     let debugger = session.debugger_state(tab_id.cloned())?;
     // Nor does it run one on a tab on its way to another page, which the call
     // it is for ends.
-    target.stay().await;
+    let stopped = target.stay().await;
+    let told = |error: CallToolError| match &stopped {
+        // (unless it has set off again since)
+        Some(way) if !leaving::tells(&error.to_string()) => {
+            CallToolError::from_message(format!("{error} {}", way.given_up()))
+        }
+        _ => error,
+    };
     let source = init_script::asked(argument);
     if let Some(source) = source {
-        check(target, source).await?;
+        check(target, source).await.map_err(told)?;
     }
     // Held until it is set everywhere: of calls sent at once one script is
     // left, and a frame attaching meanwhile gets it after.
@@ -52,15 +63,27 @@ pub(crate) async fn set(
     let failed = source.map_or(init_script::NOT_REMOVED, |_| NOT_SET);
     replace_in(target, TAB, &mut script.ids, source)
         .await
-        .map_err(|e| CallToolError::from_message(crate::handler::cdp_failure(failed, &e)))?;
+        .map_err(|e| CallToolError::from_message(crate::handler::cdp_failure(failed, &e)))
+        .map_err(told)?;
     script.source = source.map(str::to_string);
     let frames = debugger.lock().await.debugged_frames();
     for frame in frames {
-        // Best effort: the frame may be going away.
         let (tab, id) = (frame.target(), &frame.target_id);
-        let _ = replace_in(&tab, id, &mut script.ids, source).await;
+        match source {
+            // Best effort: the frame may be going away.
+            Some(_) => drop(replace_in(&tab, id, &mut script.ids, source).await),
+            None => take_back(&tab, script.ids.remove(id)).await,
+        }
     }
     Ok(())
+}
+
+/// Has `target` run the script `id`, if any, no more. Left with Chrome where a
+/// page is on its way: refused, the script ran there for ever.
+async fn take_back(target: &CdpTarget, id: Option<String>) {
+    if let Some(id) = id {
+        target.put(REMOVE, json!({"identifier": id})).await;
+    }
 }
 
 /// Has the frame of another origin `target_id` (its session `frame`) run
@@ -111,15 +134,13 @@ async fn replace_in(
         let id = added.result.unwrap_or_default()["identifier"].take();
         ids.extend(id.as_str().map(|id| (key.to_string(), id.to_string())));
     }
-    if let Some(id) = before {
+    if source.is_some() {
+        take_back(target, before).await;
+    } else if let Some(id) = before {
         let remove: Value = json!({"identifier": id});
-        let method = "Page.removeScriptToEvaluateOnNewDocument";
-        let removed = target.send_raw_command(method, remove).await;
-        // Best effort for one replaced: Chrome has just answered.
-        if source.is_none() {
-            removed.map(drop).or_else(unless_gone)?;
-            ids.remove(key);
-        }
+        let removed = target.send_raw_command(REMOVE, remove).await;
+        removed.map(drop).or_else(unless_gone)?;
+        ids.remove(key);
     }
     Ok(())
 }
@@ -139,15 +160,16 @@ fn unless_gone(error: CdpError) -> Result<(), CdpError> {
 mod tests {
     use super::*;
     use crate::handler::McpHandler;
+    use crate::handler::cdp_domains::page::leaving::Leaving;
     use crate::handler::cdp_domains::page::{navigate::NavigateTool, reload::ReloadTool};
     use crate::handler::cdp_domains::tests::{
-        call, fire_load_after, mock_handler, reply_text, spawn_recording_mock,
+        call, fire_events_after, fire_load_after, mock_handler, received, register_tab_on,
+        reply_text, spawn_recording_mock,
     };
     use cdp_browser_lite::test_support::mock_devtools::MockDevTools;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     const ADD: &str = "Page.addScriptToEvaluateOnNewDocument";
-    const REMOVE: &str = "Page.removeScriptToEvaluateOnNewDocument";
 
     /// A Chrome that loads pages and names the scripts it is given S1, S2…
     async fn chrome() -> (&'static MockDevTools, McpHandler) {
@@ -286,5 +308,56 @@ mod tests {
         let error = load(tab, "reload", Some("c()")).await.unwrap_err();
         assert!(error.contains("without init_script"), "{error}");
         assert_eq!(sent(mock), []);
+    }
+
+    /// #442: a script is taken back too in a frame on its way to a page, left
+    /// with Chrome: refused, it ran there from then on.
+    #[tokio::test]
+    async fn a_script_is_taken_back_in_a_frame_on_its_way() {
+        // Given a tab with a script, and a frame of another origin that has it
+        // and waits for a server
+        let (mock, handler) = chrome().await;
+        let tab = (mock, &handler);
+        let session = handler.session(None).await.unwrap();
+        register_tab_on(&session, mock.http_port).await;
+        load(tab, "navigate", Some("a()")).await.unwrap();
+        let page = session.target(None).await.unwrap();
+        let debugger = session.debugger_state(None).unwrap();
+        let own = page.page_tab().unwrap().clone();
+        let frame = debugger.lock().await.register_frame("FRAME1", own);
+        frame.page.lock().await.leaves = Some(Leaving::silent("http://pay.test/"));
+        let state = session.init_script_state(None).unwrap();
+        let kept = ("FRAME1".to_string(), "F1".to_string());
+        state.lock().await.ids.extend([kept]);
+        // When it is taken back
+        load(tab, "navigate", Some("")).await.unwrap();
+        // Then it is in both
+        let removed = received(mock, REMOVE, 2).await;
+        let removed: Vec<&Value> = removed.iter().map(|c| &c.params["identifier"]).collect();
+        assert_eq!(removed, ["S1", "F1"]);
+        assert!(state.lock().await.ids.is_empty());
+    }
+
+    /// #442: a call that fails once it stopped the tab on its way to a page says
+    /// so; one that did not answer a moment before is asked again by then.
+    #[tokio::test]
+    async fn a_call_that_fails_says_where_the_tab_no_longer_goes() {
+        let (mock, handler) = chrome().await;
+        let session = handler.session(None).await.unwrap();
+        let page = session.target(None).await.unwrap();
+        let state = session.dialog_state(None).unwrap();
+        state.lock().await.leaves = Some(Leaving::silent("http://b.test/slow"));
+        mock.respond_with(
+            "Runtime.compileScript",
+            |_| json!({"exceptionDetails": {"text": "SyntaxError"}}),
+        );
+        let stopped = json!({"frameId": page.tab_target_id()});
+        let stopped = vec![("Page.frameStoppedLoading", stopped)];
+        fire_events_after(mock, "Page.stopLoading", stopped);
+        let args = json!({"init_script": "("});
+        let error = ReloadTool::handle(call("reload", args), &handler).await;
+        let error = error.unwrap_err().to_string();
+        let way = "The call stopped the tab on its way to http://b.test/slow: it stays on the page it shows.";
+        assert_eq!(error, format!("{NOT_SET}: SyntaxError {way}"));
     }
 }

@@ -157,6 +157,14 @@ impl Await {
             Self::For(limit) => Some(limit <= evaluation::EVAL_WAIT),
         }
     }
+
+    /// How long the value is read for once its code sent the tab to a server.
+    fn patience(self) -> Duration {
+        match self {
+            Self::For(limit) => limit.min(leaving::WAIT),
+            Self::Never | Self::State => leaving::WAIT,
+        }
+    }
 }
 
 /// An evaluation command (`Runtime.evaluate`,
@@ -204,10 +212,10 @@ pub(crate) async fn evaluate_remote(
     request: Request<'_>,
     thrown: impl Fn(&Value) -> String,
 ) -> Result<Evaluation, String> {
-    let unawaited = request.awaiting == Await::State;
+    let awaiting = request.awaiting;
     let group = object_group::unique(GROUP);
     let outcome = match sent(target, request, &group).await {
-        Ok(result) => read_outcome(target, result, &thrown, unawaited).await,
+        Ok(result) => read_outcome(target, result, &thrown, awaiting).await,
         Err(Failure::Blocked(text)) => return Err(text),
         Err(Failure::Said(text)) => Err(text),
     };
@@ -308,26 +316,33 @@ fn evaluation_failure(error: &cdp_browser_lite::CdpError, elapsed: Duration) -> 
     }
 }
 
-/// The evaluation of a reply, or its exception as an error; an `unawaited`
-/// promise stands for its value.
+/// The evaluation of a reply, or its exception as an error; a promise read from
+/// its state (`awaiting`) stands for its value.
 async fn read_outcome(
     target: &CdpTarget,
     mut result: Value,
     thrown: &impl Fn(&Value) -> String,
-    unawaited: bool,
+    awaiting: Await,
 ) -> Result<Evaluation, String> {
     if let Some(details) = result.get("exceptionDetails") {
         return Err(thrown(details));
     }
     let mut remote = result["result"].take();
-    if unawaited && remote["subtype"] == "promise" {
+    if awaiting == Await::State && remote["subtype"] == "promise" {
         remote = settled(target, &remote).await?;
     }
     let remote = &remote;
     let text = |key: &str| remote.get(key).and_then(Value::as_str);
     let (kind, subtype) = (text("type").unwrap_or("object"), text("subtype"));
     let read = match (text("objectId"), evaluation::cdp_reading(remote)) {
-        (Some(id), Reading::Page) => read_in_page(target, id, subtype).await,
+        (Some(id), Reading::Page) => {
+            let read = read_in_page(target, id, subtype);
+            // The code may have sent the tab to another page: the object is
+            // gone once that comes, but not when the server answers with none (a
+            // download, a 204), which a call waits for as for a page.
+            let read = target.unless_left(awaiting.patience(), read).await;
+            read.unwrap_or_default()
+        }
         _ => None,
     };
     let read = read.and_then(|read| evaluation::from_read(kind, subtype, &read));
@@ -373,8 +388,7 @@ async fn settled(target: &CdpTarget, promise: &Value) -> Result<Value, String> {
 
 /// What [`evaluation::READ`] answers for the remote object `object_id` of
 /// Chrome's `subtype` (one string, however deep the value), or `None` when
-/// it could not run: the code may have sent the tab to another page, and the
-/// object is gone by when Chrome asks one again.
+/// it could not run.
 async fn read_in_page(
     target: &CdpTarget,
     object_id: &str,
@@ -387,8 +401,7 @@ async fn read_in_page(
         "returnByValue": true,
     });
     let read = target.send_raw_command("Runtime.callFunctionOn", params);
-    let read = target.unless_left(leaving::LEAST, read).await;
-    let reply = read.ok()?.ok()?.result?;
+    let reply = read.await.ok()?.result?;
     if reply.get("exceptionDetails").is_some() {
         return None;
     }

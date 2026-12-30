@@ -180,6 +180,11 @@ impl Leaving {
         self.silent = Some(Instant::now());
     }
 
+    /// Has the next question asked, though one just got no answer.
+    pub(crate) fn may_answer(&mut self) {
+        self.silent = None;
+    }
+
     /// Where it goes, and since when.
     fn told(&self) -> String {
         let way = self.shown.on_its_way();
@@ -200,6 +205,12 @@ impl Leaving {
     /// What explains a call that went without the page, or stopped waiting.
     pub(crate) fn note(&self) -> String {
         format!("{}. {}", self.told(), self.shown.advice())
+    }
+
+    /// What a call that stopped it on its way says when it then fails.
+    pub(crate) fn given_up(&self) -> String {
+        let url = crate::util::text::capped(&self.url, URL_CHARS);
+        format!("The call stopped the tab on its way to {url}: it stays on the page it shows.")
     }
 
     /// `error` with [`Self::note`], unless it says so already.
@@ -506,6 +517,24 @@ pub(crate) mod tests {
         tab.send("CSS.enable").await.unwrap();
         assert_eq!(tab.sent(), ["Runtime.evaluate", "DOM.enable", "CSS.enable"]);
         assert_eq!(tab.state.lock().await.leaves, None);
+    }
+
+    /// #442: a call that asks over and over, as `wait_for` does, asks again
+    /// once a while passed since a question got no answer: that it asked in
+    /// between silences the page no longer.
+    #[tokio::test]
+    async fn a_page_that_did_not_answer_is_asked_again() {
+        let tab = Held::new().await;
+        tab.leaves().await;
+        assert!(tab.send("DOM.enable").await.is_err());
+        // It answers from now on, and no event tells
+        tab.held.store(false, Ordering::SeqCst);
+        let started = Instant::now();
+        while tab.send("DOM.enable").await.is_err() {
+            assert!(started.elapsed() < 2 * SILENCE, "it was asked no more");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(started.elapsed() > SILENCE / 2);
     }
 
     /// #442: so do its events, though nothing answers: Chrome answers no

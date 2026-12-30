@@ -328,7 +328,7 @@ pub(crate) trait FrameReader {
         self.evaluate(frame, expression).await
     }
 
-    /// Why `frame`, reached, gave no outline, when the browser knows.
+    /// Why `frame`, reached, gives nothing, when the browser knows.
     async fn unread(&self, _frame: &Self::Frame) -> Option<String> {
         None
     }
@@ -466,7 +466,11 @@ impl<R: FrameReader> TabFrames<'_, R> {
         let mut levels = Vec::new();
         for entry in chain.into_iter().rev() {
             let found = self.reader.child(parent.as_ref(), &entry.owner, true).await;
-            let (frame, key) = found.map_err(|_| unknown_frame(number))?;
+            // As text: the error type is not `Send` across the await below.
+            let (frame, key) = match found.map_err(|e| e.to_string()) {
+                Ok(found) => found,
+                Err(error) => return Err(self.unreached(number, parent.as_ref(), error).await),
+            };
             if key != entry.key {
                 return Err(unknown_frame(number));
             }
@@ -477,6 +481,24 @@ impl<R: FrameReader> TabFrames<'_, R> {
         let mark = crate::util::js::frame_mark(number);
         self.reader.evaluate(Some(&frame), &mark).await?;
         Ok(Route { frame, levels })
+    }
+
+    /// The error of frame `number`, which `parent` did not give, failing with
+    /// `error`: not known, unless `parent` gives nothing now, and says why.
+    async fn unreached(
+        &self,
+        number: usize,
+        parent: Option<&R::Frame>,
+        error: String,
+    ) -> CallToolError {
+        let told = match parent {
+            Some(parent) => self.reader.unread(parent).await,
+            None => None,
+        };
+        match told {
+            Some(_) => CallToolError::from_message(error),
+            None => unknown_frame(number),
+        }
     }
 
     /// `snapshot`'s outline (the snippet's value, see `util::outline`) of
@@ -775,7 +797,7 @@ mod tests {
         calls: std::sync::Mutex<Vec<String>>,
         floors: std::sync::Mutex<Vec<u64>>,
         options: std::sync::Mutex<Vec<usize>>,
-        /// The frame that gives no outline.
+        /// The frame that gives nothing.
         silent: Option<&'static str>,
     }
 
@@ -846,6 +868,9 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(format!("child {parent} {owner} {scroll}"));
+            if self.silent == Some(parent) {
+                return Err(CallToolError::from_message("not run"));
+            }
             match (parent, owner) {
                 ("page", "e2") => Ok(("pay".into(), "K-pay".into())),
                 ("page", "e4") => Ok(("ad".into(), "K-ad".into())),
@@ -952,6 +977,24 @@ mod tests {
         assert!(read("pay").await.contains(pay));
         let ad = "  - iframe [ref=e4]\n    - text: (another origin: not readable)\n";
         assert!(read("ad").await.contains(ad));
+    }
+
+    /// #442: nor is a frame inside it said to be unknown, as one its page no
+    /// longer has: what acts in it says why it was not reached.
+    #[tokio::test]
+    async fn a_frame_in_one_that_gives_nothing_is_not_unknown() {
+        let (mut reader, tables) = (reader(), FrameTables::default());
+        of(&reader, &tables).snapshot(None, None).await.unwrap();
+        let entered = async |reader: &FakeReader| {
+            let route = of(reader, &tables).enter(2).await;
+            route.map(|route| route.frame).map_err(|e| e.to_string())
+        };
+        assert_eq!(entered(&reader).await, Ok("inner".to_string()));
+        reader.silent = Some("pay");
+        assert_eq!(entered(&reader).await, Err("not run".to_string()));
+        reader.silent = Some("page");
+        let unknown = unknown_frame(2).to_string();
+        assert_eq!(entered(&reader).await, Err(unknown));
     }
 
     /// ISSUE-27: a snapshot depth stops at the frames below it, and a

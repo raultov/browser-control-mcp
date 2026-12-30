@@ -16,8 +16,10 @@ call left behind may run in it.
 later. A call waits for the page that comes (Chrome), as long as it may, and
 acts on it when it does; so does a tab that opens at such a server. What a
 debugger tool sets meanwhile is that page's too. A server that answers with no
-page (a download, a 204) leaves the tab where it was. `navigate`, `reload` and
-`lighthouse_report` go on at once; a page that does not come has no report.
+page (a download, a 204) leaves the tab where it was, and keeps the value of the
+code that asked for it. `navigate`, `reload` and `lighthouse_report` go on at
+once, and stop nothing when they fail, or say so; a page that does not come has no
+report.
 
 `frame`: so for a frame of another origin in the page, which waits for a server
 of its own, as one that pays does: what acts in it is refused, or waits, as in a
@@ -78,7 +80,7 @@ class Site(BaseHTTPRequestHandler):
     """`/first`, at once; `/held`, once `answer` is set; `/never`; `/later?N`,
     after N seconds; so `/none?N` and `/file?N`, which are no page; `/framed`
     and `/near`, with a frame of another origin, in a process of its own and, as
-    its site is the page's, in that of the page."""
+    its site is the page's, in that of the page; `/outer`, whose frame has one."""
 
     answer = threading.Event()
     near = 0
@@ -95,10 +97,12 @@ class Site(BaseHTTPRequestHandler):
         elif query and path != "/first":
             time.sleep(float(query))
         page = PAGE.format(path)
-        frames = {"/framed": "localhost:%d" % self.server.server_port, "/near": "127.0.0.1:%d" % Site.near}
+        own = self.server.server_port
+        frames = {"/framed": "localhost:%d/first" % own, "/near": "127.0.0.1:%d/first" % Site.near,
+                  "/outer": "localhost:%d/holder" % own, "/holder": "a.localhost:%d/first" % own}
         if path in frames:
             page = page.replace("3000px", "600px").replace("Shop", "Outer")
-            page += "<iframe src='http://%s/first#/never' style='width: 600px; height: 300px'></iframe>" % frames[path]
+            page += "<iframe src='http://%s#/never' style='width: 600px; height: 300px'></iframe>" % frames[path]
         else:
             page += FRAME
         page = page.encode()
@@ -419,6 +423,13 @@ def frame_once(running, site):
         raise Check("snapshot says %s" % said.short(500))
 
 
+def frame_nested(running, site):
+    """So a tool that acts in a frame of that frame, which is not unknown."""
+    on = Framed(running, site, "/never", "/outer")
+    on.leave()
+    waits_once(on, "click_element", selector="f2 >>> #buy")
+
+
 def frame_click(running, site):
     """A click that sends the frame there answers at once, and so do the tools
     that set what its next page has too."""
@@ -489,32 +500,60 @@ def new_click(running, site):
         raise Check("does not name the server: %s" % said.short(300))
 
 
-def new_code(value):
-    """Code that sends the tab to the server itself answers at once."""
+def new_code(value, path="/never", **args):
+    """Code that sends the tab to the server itself answers at once. An object
+    is read after the code, once the server answers: Chrome has it no more when
+    a page came, and none is waited for longer than the code may take."""
     def run(running, site):
-        on = On(running, site, "/never")
-        said, took = on.call("evaluate_js", expression="location.href = '/never'; (%s)" % json.dumps(value))
-        if said.is_error or took > 1.5:
+        on = On(running, site, path)
+        said, took = on.call("evaluate_js", expression="location.href = '%s'; (%s)" % (path, json.dumps(value)), **args)
+        if said.is_error or took > 1.5 + float(path.partition("?")[2] or 0):
             raise Check("took %.1f s: %s" % (took, said.short(300)))
-        # An object is read after the code, and Chrome no more by then.
-        if not isinstance(value, dict) or running.browser == "firefox":
-            expect("its value", body(said.text)["value"], value)
+        kept = not isinstance(value, dict) or path != "/never" or running.browser == "firefox"
+        expect("its value", body(said.text)["value"], value if kept else None)
     return run
 
 
-def new_stays(tool, code="location.pathname", value="/first", **args):
-    """A tool that has the tab stay, or go elsewhere, does so at once, and the
-    page shown then answers."""
+def new_stays(tool, code="location.pathname", value="/first", before=None, **args):
+    """A tool that has the tab stay, or go elsewhere, does so at once, also right
+    after another gave up, and the page shown then answers."""
     def run(running, site):
         on = On(running, site, "/never", page="/first?1")
         running.call("navigate", tab_id=on.tab, url=site + "/first?2")
         on.leave()
         time.sleep(0.3)
+        if before:
+            on.call(before)
         said, took = on.call(tool, **{key: site + arg if key == "url" else arg for key, arg in args.items()})
         if said.is_error or took > 3:
             raise Check("%s took %.1f s: %s" % (tool, took, said.short(300)))
         expect("the page shown then", on.now(code), value)
     return run
+
+
+def new_fails(tool, says, stops, **args):
+    """A call that fails before it takes the tab elsewhere leaves it on its way,
+    or says that it no longer is."""
+    def run(running, site):
+        on = On(running, site, "/later?2")
+        on.leave()
+        time.sleep(0.3)
+        said, took = on.call(tool, **args)
+        if not said.is_error or says not in said.text or took > 1.5:
+            raise Check("took %.1f s: %s" % (took, said.short(300)))
+        stopped = stops and running.browser == "chrome"
+        expect("it says that it stopped the tab", "stopped the tab on its way to %s/later?2" % site in said.text, stopped)
+        time.sleep(max(0, on.left + 2.5 - time.time()))
+        expect("the page shown then", on.now(), "/first" if stopped else "/later")
+    return run
+
+
+def new_no_report(running, site):
+    """A URL the browser saves has no report, and is not said to be late."""
+    on = On(running, site, "/first")
+    said, took = on.call("lighthouse_report", url=site + "/file?1", categories=["seo"])
+    if not said.is_error or "download" not in said.text or took > 3:
+        raise Check("took %.1f s: %s" % (took, said.short(300)))
 
 
 def new_late_report(running, site):
@@ -568,6 +607,8 @@ def new_pauses(tool, **args):
     return run
 
 
+# Where a frame goes that is then in the page's process, or in one of its own.
+HOME, AWAY = (lambda site: site), (lambda site: site.replace("127.0.0.1", "a.localhost"))
 NEW = {
     "given-up": new_given_up,
     "evaluate_js": new_waits("evaluate_js", {"expression": "document.title"}, "/later"),
@@ -582,27 +623,36 @@ NEW = {
     "once-popup": new_popup,
     "click": new_click,
     "code": new_code(7),
-    "code-object": new_code({"a": 1}),
+    "code-object": new_code({"a": 1}, timeout_ms=1000),
+    "code-object-204": new_code({"a": 1}, "/none?2"),
+    "code-object-download": new_code({"a": 1}, "/file?1"),
     "stays-reload": new_stays("reload", "location.search", "?2"),
     "stays-reload-script": new_stays("reload", "window.ran", 5, init_script="window.ran = 5"),
     "stays-navigate": new_stays("navigate", url="/first"),
     "stays-navigate-script": new_stays("navigate", "window.ran", 5, url="/first", init_script="window.ran = 5"),
     "stays-back": new_stays("navigate", "location.search", "?1", history="back"),
+    "stays-refused": new_stays("reload", "window.ran", 5, before="snapshot", init_script="window.ran = 5"),
     "stays-report": new_stays("lighthouse_report", url="/first", categories=["seo"]),
+    "fails-script": new_fails("reload", "SyntaxError", True, init_script="let ="),
+    "fails-history": new_fails("navigate", "no next page", False, history="forward"),
+    "report-download": new_no_report,
     "report-late": new_late_report,
     "no-page-204": new_no_page("/none?2"),
     "no-page-download": new_no_page("/file?2"),
     "pauses-breakpoint": new_pauses("set_breakpoint", url="/later?2", **FINDME),
     "pauses-exceptions": new_pauses("pause_on_exceptions", state="all"),
     "frame-once": frame_once,
+    "frame-nested": frame_nested,
     "frame-click": frame_click,
     "frame-waits": frame_waits(),
-    "frame-waits-home": frame_waits(lambda site: site),
+    "frame-waits-home": frame_waits(HOME),
     "frame-followed": frame_followed("/later?0"),
     "frame-followed-late": frame_followed("/later?11"),
     "frame-followed-near": frame_followed("/later?1", "/near", lambda site: "http://127.0.0.1:%d" % Site.near),
-    "frame-followed-home": frame_followed("/later?1", host=lambda site: site),
-    "frame-followed-away": frame_followed("/later?1", host=lambda site: site.replace("127.0.0.1", "a.localhost")),
+    "frame-followed-home": frame_followed("/later?1", host=HOME),
+    "frame-followed-away": frame_followed("/later?1", host=AWAY),
+    "frame-followed-late-home": frame_followed("/later?11", host=HOME),
+    "frame-followed-late-away": frame_followed("/later?11", host=AWAY),
 }
 
 

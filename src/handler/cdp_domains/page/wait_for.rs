@@ -10,6 +10,7 @@ use rust_mcp_sdk::{
 use serde_json::{Value, json};
 use std::time::Duration;
 use tokio::sync::Mutex;
+use tokio::time::Instant;
 
 #[macros::mcp_tool(
     name = "wait_for",
@@ -249,7 +250,7 @@ impl WaitForTool {
         let checks = args.checks()?;
         let session = handler.session(args.instance_id.clone()).await?;
         let target = session.target(args.tab_id.clone()).await?;
-        let entered = Mutex::new(None);
+        let entered = Mutex::default();
         let waiting = args.poll(|| {
             let inside = checks.frame.as_ref();
             let frame = inside.map(|frame| check_in(&target, &session.frames, frame, &entered));
@@ -279,6 +280,37 @@ fn ids_of(target: &CdpTarget, tables: &FrameTables, number: usize) -> Vec<String
     chain.into_iter().flatten().map(|frame| frame.key).collect()
 }
 
+/// How long the frame of a wait may be missing from the page before it is gone:
+/// Chrome has none for a moment, as its next page comes in another process.
+const SWAP: Duration = Duration::from_secs(1);
+
+/// The frame of another origin a wait looks in, from one check to the next.
+#[derive(Default)]
+struct Entered {
+    /// Where its commands go, until it does not answer one.
+    frame: Option<CdpTarget>,
+    /// Since when the page has none.
+    missing: Option<Instant>,
+}
+
+impl Entered {
+    /// What `error`, of frame `number` not entered now, does to the wait: it
+    /// ends when a snapshot gave no such number (it is not `known`), or the page
+    /// has had none for [`SWAP`]. One on its way to a page is not missing.
+    fn not_entered(&mut self, (number, known): (usize, bool), error: CallToolError) -> CheckError {
+        let why = error.to_string();
+        if why != unknown_frame(number).to_string() {
+            self.missing = None;
+            return CheckError::Retry(why);
+        }
+        let since = *self.missing.get_or_insert_with(Instant::now);
+        match known && since.elapsed() < SWAP {
+            true => CheckError::Retry(why),
+            false => CheckError::Stop(error),
+        }
+    }
+}
+
 /// One check in a frame of another origin (its number, and the expression),
 /// which is `entered` at the first, and again after one it did not answer: its
 /// next page may be in another process. One the page does not have ends the
@@ -287,22 +319,21 @@ async fn check_in(
     target: &CdpTarget,
     tables: &FrameTables,
     (number, expression): &(usize, String),
-    entered: &Mutex<Option<CdpTarget>>,
+    entered: &Mutex<Entered>,
 ) -> Result<Value, CheckError> {
     let mut entered = entered.lock().await;
-    let frame = match entered.take() {
+    let frame = match entered.frame.take() {
         Some(frame) => frame,
         None => {
             let frame = enter_frame(target.clone(), tables, *number).await;
-            frame.map_err(|error| match error.to_string() {
-                why if why == unknown_frame(*number).to_string() => CheckError::Stop(error),
-                why => CheckError::Retry(why),
-            })?
+            let known = !ids_of(target, tables, *number).is_empty();
+            frame.map_err(|error| entered.not_entered((*number, known), error))?
         }
     };
+    entered.missing = None;
     let outcome = check(&frame, expression).await;
     if !matches!(&outcome, Err(CheckError::Retry(why)) if !leaving::tells(why)) {
-        *entered = Some(frame);
+        entered.frame = Some(frame);
     }
     outcome
 }
@@ -515,7 +546,8 @@ mod tests {
 
     /// #442: a wait in a frame of another origin whose page is replaced goes on
     /// in the next one, entered again: the handle on the page left answers
-    /// nothing. A frame the page does not have ends it at once.
+    /// nothing. The page may have no such frame for a moment meanwhile; one it
+    /// never had ends the wait at once.
     #[tokio::test]
     async fn a_wait_follows_its_frame_to_the_next_page() {
         use crate::handler::cdp_domains::frame_scope::tests::{page_with_a_frame, with_frame_one};
@@ -536,23 +568,58 @@ mod tests {
                 _ => json!({"result": {"result": {"type": "object", "value": {"href": "http://b/2", "selector": true}}}}),
             }
         });
+        // which has none in between
+        let looked = AtomicUsize::new(0);
+        mock.respond_with("DOM.describeNode", move |_| {
+            match looked.fetch_add(1, Ordering::SeqCst) {
+                1 => json!({"error": {"code": -32000, "message": "No node found"}}),
+                _ => {
+                    json!({"node": {"frameId": "FRAME1", "contentDocument": {"backendNodeId": 7}}})
+                }
+            }
+        });
         let handler = with_frame_one(mock).await;
         // When an element of the next page is waited for
         let wait = |selector: &str| json!({"selector": selector, "timeout_ms": 5000});
         let waited = WaitForTool::handle(call("wait_for", wait("f1 >>> #done")), &handler);
         let waited = text(&waited.await.unwrap());
-        // Then it is found, the frame entered twice
+        // Then it is found, the frame looked for until it is there again
         assert!(
             waited.contains("for \"f1 >>> #done\" to be visible"),
             "{waited}"
         );
-        assert_eq!(mock.commands_named("DOM.describeNode").len(), 2);
+        assert_eq!(mock.commands_named("DOM.describeNode").len(), 3);
         // And one in a frame that is not there is refused
         let started = std::time::Instant::now();
         let refused = WaitForTool::handle(call("wait_for", wait("f9 >>> #done")), &handler);
         let refused = refused.await.unwrap_err().to_string();
         assert!(refused.starts_with("Frame f9 is not known"), "{refused}");
         assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    /// #442: a frame is gone once the page has had none for a while, not while
+    /// it is on its way to a page, which the wait may have found it on, nor in
+    /// the moment its next page comes in another process.
+    #[tokio::test(start_paused = true)]
+    async fn a_frame_missing_for_a_moment_does_not_end_the_wait() {
+        let mut entered = Entered::default();
+        let mut ends = |known: bool, error: CallToolError| {
+            let error = entered.not_entered((1, known), error);
+            matches!(error, CheckError::Stop(_))
+        };
+        let waits = || CallToolError::from_message("The frame is on its way to http://b/");
+        // One no snapshot gave ends the wait at once
+        assert!(ends(false, unknown_frame(1)));
+        // One on its way for long, then missing, does not
+        assert!(!ends(true, waits()));
+        tokio::time::advance(3 * SWAP).await;
+        assert!(!ends(true, waits()));
+        assert!(!ends(true, unknown_frame(1)));
+        tokio::time::advance(SWAP / 2).await;
+        assert!(!ends(true, unknown_frame(1)));
+        // But for one still missing after a while
+        tokio::time::advance(SWAP / 2).await;
+        assert!(ends(true, unknown_frame(1)));
     }
 
     /// ISSUE-2: the conditions appear after a few checks: the reply says

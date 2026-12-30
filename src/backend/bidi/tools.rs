@@ -294,7 +294,7 @@ pub(crate) async fn navigate(params: CallToolRequestParams, handler: &McpHandler
 /// `outcome`, of a navigation of `tab` to `url`, with the HTTP status of its
 /// page. A URL Firefox downloads has none, and fails: a page that is shown is
 /// no download, though it may start one.
-async fn with_page(
+pub(super) async fn with_page(
     tab: &super::session::FirefoxTab,
     outcome: NavigationOutcome,
     url: &str,

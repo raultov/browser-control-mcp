@@ -120,12 +120,16 @@ impl CdpTarget {
     /// as long as a call does ([`Leaving::until`]), or until `limit`; then
     /// where the tab goes, and nothing may be asked of the page.
     pub(crate) async fn page_answers(&self, limit: Option<Instant>) -> Result<(), Leaving> {
-        let mut limit = limit;
+        let (mut limit, mut unanswered) = (limit, false);
         // Again when it has gone on to another meanwhile.
         while let Some(leaving) = self.leaving().await {
             let until = *limit.get_or_insert_with(|| leaving.until());
             if Instant::now() >= until {
-                self.asked(&leaving, false).await;
+                // Of a question asked: a call that asks over and over would
+                // else keep the page from being asked ever again.
+                if unanswered {
+                    self.asked(&leaving, false).await;
+                }
                 return Err(leaving);
             }
             let answered = tokio::select! {
@@ -137,6 +141,7 @@ impl CdpTarget {
             if answered && self.frame.is_some() {
                 return Ok(());
             }
+            unanswered = !answered;
             if answered {
                 self.asked(&leaving, true).await;
             }
@@ -243,12 +248,20 @@ impl CdpTarget {
     }
 
     /// Stops the tab's way to another page, for a call that has it leave
-    /// anyway: the page it shows then answers what the call sets first.
-    pub(crate) async fn stay(&self) {
-        if self.leaving().await.is_some() {
-            let stop = self.send_raw_command("Page.stopLoading", serde_json::json!({}));
-            let _ = stop.await;
+    /// anyway: the page it shows then answers what the call sets first. Where
+    /// it went, for one that fails after this; `None` when it stopped none, as
+    /// one that shows a dialog.
+    pub(crate) async fn stay(&self) -> Option<Leaving> {
+        let leaving = self.leaving().await?;
+        let stop = self.send_raw_command("Page.stopLoading", serde_json::json!({}));
+        stop.await.ok()?;
+        // Its events may come later, and a question of before stands no more.
+        if let Some(state) = &self.dialog
+            && let Some(now) = &mut state.lock().await.leaves
+        {
+            now.may_answer();
         }
+        Some(leaving)
     }
 
     /// The target acting in a frame of another origin of its tab: script
