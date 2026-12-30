@@ -17,6 +17,16 @@ from a copy of its code: entries describe the differences from that release.
   and its format. The automated tester works from it, and so can anyone who
   wants to help by reporting.
 
+### Changed
+
+- With `--local`, a page that goes on to an address that is not local after the
+  reply of the call that loaded it (from its `load` handler, a timer, a
+  `<meta http-equiv="refresh">`, or an `evaluate_js` that sends it there) is left by
+  the next call on its tab: the tab goes back to `about:blank`, and the reply says
+  so. Every tool read that page (#432). As before, where a click or another input
+  action leads is not checked, nor a tab that a page opens, nor, after the reply, a
+  browser attached to with `--port` or `--firefox-port`.
+
 ### Fixed
 
 - `navigate` with `history` over an entry that a frame of the page added (a link

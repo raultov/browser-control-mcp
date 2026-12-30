@@ -1091,11 +1091,23 @@ that is missing or has no text.
   script). The browser follows a redirect before the server sees it, so
   that request was already sent.
   `lighthouse_report` without `url` refuses a current page that is not
-  local before loading it. The raw tools and the `enable_proxy_auth`
-  pre-warm page are checked only before they start; the reloads of
-  `profile_page_performance` and `pause_on_load` are not checked.
-  JavaScript running in the page can still navigate anywhere, and the
-  page's own requests (images, scripts, `fetch`) are not restricted.
+  local before loading it.
+  The page one of those calls loaded may go on to such an address after the
+  reply (a script, a `<meta http-equiv="refresh">`). The next call on that
+  tab, of a tool that takes a `tab_id`, sends the tab back to `about:blank`
+  first and says so; if the page goes on while the call runs, the call fails
+  and its answer is left out. `navigate`, `lighthouse_report` and `close_tab`
+  just leave that page. Until that call the tab stays there, its page
+  running, and `list_tabs` gives its URL.
+  Not checked: where an input tool or `upload_file` leads the page (a link, a
+  form), and what the page does from then until one of those calls loads
+  another; the tabs a page opens; and, after the reply, a browser attached to
+  with `--port` or `--firefox-port`. The raw tools and the
+  `enable_proxy_auth` pre-warm page are checked before they start; where they
+  end, and where the reloads of `profile_page_performance` and
+  `pause_on_load` do, is checked as a page that goes on. The page's own
+  requests (images, scripts, `fetch`) are not restricted, nor is the one for
+  the page it goes on to.
 - Firefox: after a lost connection a launched Firefox gets a new session on
   the next tool call; an attached Firefox keeps its orphan session, so
   restart that Firefox.

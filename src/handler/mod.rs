@@ -26,6 +26,7 @@ pub(crate) mod routes;
 mod schema_compat;
 pub(crate) mod settle;
 pub(crate) mod shutdown;
+pub(crate) mod stay_local;
 
 pub(crate) use registry::group_enabled;
 

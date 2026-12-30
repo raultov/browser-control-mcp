@@ -102,6 +102,8 @@ pub(crate) struct FirefoxTab {
     pub(crate) emulation: Arc<Mutex<crate::handler::cdp_domains::page::emulate::Emulation>>,
     /// The script `navigate` or `reload` set for its new documents.
     pub(crate) init_script: Arc<Mutex<crate::handler::init_script::InitScript>>,
+    /// Whether `--local` keeps the tab off pages that are not local.
+    pub(crate) followed: crate::handler::stay_local::Followed,
 }
 
 impl FirefoxTab {
@@ -289,6 +291,7 @@ impl FirefoxTabs {
             geolocation: Default::default(),
             emulation: Default::default(),
             init_script: Default::default(),
+            followed: Default::default(),
         };
         self.tabs.insert(id.clone(), entry);
         if self.active.is_none() {
@@ -735,7 +738,7 @@ impl FirefoxSession {
             .contexts
             .learn_own(Some(super::user_context::OWN));
         let mut open = open_contexts(browser).await;
-        let launched = self.spec.lock().await.firefox.firefox_port.is_none();
+        let launched = !self.is_attached().await;
         for tab in browser
             .attach_to_all_tabs()
             .await
@@ -829,6 +832,12 @@ impl FirefoxSession {
         self.lagged.store(0, Ordering::Relaxed);
         // A relaunched browser may have another profile (#77).
         self.downloads.lock().await.reset();
+    }
+
+    /// Whether the session is attached to a Firefox it did not launch
+    /// (`--firefox-port`).
+    pub(crate) async fn is_attached(&self) -> bool {
+        self.spec.lock().await.firefox.firefox_port.is_some()
     }
 
     /// Whether `--idle-timeout` may stop the browser (#260): one this

@@ -734,7 +734,7 @@ const BLANK_TRIES: usize = 3;
 /// about:blank: each try first resumes the pause and dismisses the dialog
 /// (either would hold the navigation), and one that comes during the
 /// navigation ends that try. Whether it got there.
-async fn blank_unblocked(session: &FirefoxSession, on: Replacing<'_>) -> bool {
+pub(crate) async fn blank_unblocked(session: &FirefoxSession, on: Replacing<'_>) -> bool {
     use super::page;
     for _ in 0..BLANK_TRIES {
         resume_pause(session, on.id).await;

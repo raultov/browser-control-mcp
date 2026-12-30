@@ -138,7 +138,8 @@ pub(crate) async fn handle_dialog(
 }
 
 /// Where tab `on`, at URL `before`, ended once an accepted `beforeunload`
-/// let it go ([`left_to`], [`arrived`]), and the wait for it.
+/// let it go ([`left_to`], [`arrived`]), and the wait for it. The tab is
+/// followed from then on.
 async fn left(
     session: &FirefoxSession,
     on: Replacing<'_>,
@@ -150,6 +151,7 @@ async fn left(
     let wait = crate::handler::dialogs::leave_wait(on.local);
     let reached = left_to(on.tab, events, before, wait).await;
     arrived(session, on, reached.as_deref()).await?;
+    session.follow(on.id).await;
     Ok((reached, wait))
 }
 
@@ -1463,28 +1465,37 @@ pub(crate) async fn open_tab(params: CallToolRequestParams, handler: &McpHandler
     if let Some(entry) = &entry {
         super::debugger::watch_session_tab(&session, &tab_id, entry).await;
     }
-    let opened = match url.as_str() {
-        "about:blank" => NavigationOutcome::at(&url),
-        _ => {
-            let navigation = page::navigate(&tab, &url, handler.flags.local);
-            let loaded = match &entry {
-                Some(entry) => match unless_auth(entry, navigation).await {
-                    Ok(outcome) => with_page(entry, outcome, &url).await,
-                    failed => failed,
-                },
-                None => navigation.await,
-            };
-            loaded.map_err(|e| {
-                CallToolError::from_message(crate::handler::navigation::open_tab_navigation_failed(
-                    &e.to_string(),
-                    &tab_id,
-                ))
-            })?
-        }
-    };
+    let opened = opened(&tab, entry.as_ref(), &url, handler.flags.local).await;
+    // Also when its page failed to load: the tab stays open.
+    session.follow(&tab_id).await;
+    let opened = opened.map_err(|e| {
+        CallToolError::from_message(crate::handler::navigation::open_tab_navigation_failed(
+            &e.to_string(),
+            &tab_id,
+        ))
+    })?;
     let active = read(&session.tabs).active.as_deref() == Some(tab_id.as_str());
     let reply = args.reply((&tab_id, tab.context_id()), &opened, active);
     Ok(text(reply.to_string()))
+}
+
+/// What `tab`, new and blank, shows once `url` is loaded in it. `entry` is the
+/// session's, unless it closed already.
+async fn opened(
+    tab: &bidi_browser_lite::Tab,
+    entry: Option<&super::session::FirefoxTab>,
+    url: &str,
+    local: bool,
+) -> Result<NavigationOutcome, BackendError> {
+    if url == "about:blank" {
+        return Ok(NavigationOutcome::at(url));
+    }
+    let navigation = page::navigate(tab, url, local);
+    let Some(entry) = entry else {
+        return navigation.await;
+    };
+    let outcome = unless_auth(entry, navigation).await?;
+    with_page(entry, outcome, url).await
 }
 
 /// The blank tab `open_tab` loads `url` in, registered (its id and tab):

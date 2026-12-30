@@ -47,6 +47,8 @@ pub(crate) struct TabEntry {
     /// The virtual authenticator `virtual_authenticator` added (#349),
     /// forgotten with the tab.
     pub(crate) webauthn_state: Arc<Mutex<crate::handler::cdp_domains::webauthn::WebauthnState>>,
+    /// Whether `--local` keeps the tab off pages that are not local.
+    pub(crate) followed: crate::handler::stay_local::Followed,
     pub(crate) listeners: Option<ListenerHandles>,
     /// Whether the tab's domains are enabled: `tab_lifecycle::register`
     /// sets it, and waits for it when another registration does it.
@@ -73,6 +75,7 @@ impl TabEntry {
             emulation_state: Default::default(),
             init_script_state: Default::default(),
             webauthn_state: Default::default(),
+            followed: Default::default(),
             listeners: None,
             enabled: Default::default(),
         }

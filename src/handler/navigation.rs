@@ -53,6 +53,20 @@ pub(crate) fn left_local_error(landed: &str, blanked: bool) -> crate::backend::B
     }
 }
 
+/// What a call on tab `tab` is told of its page, which went on to an address
+/// that is not local after the reply of the call that loaded it (#432,
+/// `stay_local`), saying whether the tab is now on about:blank (`blanked`).
+pub(crate) fn went_on(tab: &str, blanked: bool) -> String {
+    let now = if blanked {
+        "it was sent back to about:blank (get_network_logs lists where it went)"
+    } else {
+        "sending it back to about:blank failed, so it may still show that page (close it with close_tab)"
+    };
+    format!(
+        "The page of {tab} went on to an address that is not local, and this server runs with --local (localhost, 127.0.0.1, 192.168.x.x or *.local only): {now}."
+    )
+}
+
 /// Why a navigation to a page behind HTTP authentication fails (401), from
 /// its `WWW-Authenticate` challenge when known, with how an agent logs in:
 /// Chrome failed with `net::ERR_INVALID_AUTH_CREDENTIALS`, and Firefox

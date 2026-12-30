@@ -9,6 +9,7 @@ use super::chrome_instance;
 use super::debugging::{self, Paused};
 use super::downloads::{ACTION_WAIT, DownloadState};
 use super::front::Showing;
+use super::stay_local;
 use super::{NetworkState, settle};
 use crate::backend::{BrowserKind, Capability};
 #[cfg(test)]
@@ -487,17 +488,20 @@ fn reached_instance(params: &CallToolRequestParams) -> Option<String> {
     let entry = table()
         .into_iter()
         .find(|entry| (entry.tool)().name == params.name)?;
-    let takes_one = (entry.tool)()
-        .input_schema
-        .properties
-        .is_some_and(|properties| properties.contains_key("instance_id"));
     let named = argument(params, "instance_id").and_then(|v| v.as_str().map(str::to_string));
-    takes_one.then(|| named.unwrap_or_else(|| "default".to_string()))
+    takes(&(entry.tool)(), "instance_id").then(|| named.unwrap_or_else(|| "default".to_string()))
+}
+
+/// Whether `tool` takes an `argument` of that name.
+fn takes(tool: &Tool, argument: &str) -> bool {
+    let properties = tool.input_schema.properties.as_ref();
+    properties.is_some_and(|properties| properties.contains_key(argument))
 }
 
 /// Runs the tool named in `params`: flag gate, then the target instance's
 /// capabilities (so a refused call sends nothing), then the implementation of
-/// that instance's browser.
+/// that instance's browser. With `--local`, a tool on a tab meets no page that
+/// is not local the tab went on to by itself ([`stay_local`]).
 async fn dispatch(
     handler: &McpHandler,
     params: CallToolRequestParams,
@@ -518,16 +522,34 @@ async fn dispatch(
             entry.gate.disabled_message(&params.name),
         ));
     }
-    check_arguments(&(entry.tool)(), handler.flags.allow_cookie_import, &params)?;
+    let tool = (entry.tool)();
+    check_arguments(&tool, handler.flags.allow_cookie_import, &params)?;
     let browser = target_browser(handler, &params);
     let needs = argument_needs(&params).chain(entry.needs.iter().copied());
     handler
         .capabilities(browser, target_args(&params).instance_id.as_deref())
         .require(&params.name, &needs.collect::<Vec<_>>())?;
-    if !INPUT_TOOLS.contains(&params.name.as_str()) {
-        return run(&entry, browser, params, handler).await;
+    let ids = target_args(&params);
+    let call = running(&entry, browser, params, handler);
+    if !handler.flags.local || !takes(&tool, "tab_id") {
+        return call.await;
     }
-    act(&entry, browser, params, handler).await
+    stay_local::following(handler, browser, (&tool.name, &ids), call).await
+}
+
+/// The call of the tool `entry` that `params` ask for ([`act`] for an input
+/// tool, else [`run`]), on the heap: an `act` takes 50 KB, and each frame that
+/// held one, or its copy, would leave less of a test thread's stack.
+fn running<'a>(
+    entry: &'a ToolEntry,
+    browser: BrowserKind,
+    params: CallToolRequestParams,
+    handler: &'a McpHandler,
+) -> ToolFuture<'a> {
+    match INPUT_TOOLS.contains(&params.name.as_str()) {
+        true => Box::pin(act(entry, browser, params, handler)),
+        false => Box::pin(run(entry, browser, params, handler)),
+    }
 }
 
 /// Runs an input tool (`entry`), holding the instance's mouse and keyboard

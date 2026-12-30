@@ -34,6 +34,8 @@ impl HandleDialogTool {
         let session = handler.session(args.instance_id.clone()).await?;
         let target = session.target_ignoring_dialogs(args.tab_id.clone()).await?;
         let state = session.dialog_state(args.tab_id.clone())?;
+        // Now: another call may make another tab the active one meanwhile.
+        let tab_id = session.tab_id_of(args.tab_id.as_deref());
         // Read first: closing it makes Chrome announce it closed.
         let asked = dialogs::Asked::read(&state).await;
         let dialog = asked.dialog.clone();
@@ -53,7 +55,11 @@ impl HandleDialogTool {
             return Err(refused(&e));
         }
         let left = match dialogs::leaving(args.accept, dialog.as_ref()) {
-            true => Some(left(&target, events, handler.flags.local).await?),
+            true => {
+                let left = left(&target, events, handler.flags.local).await?;
+                session.follow(tab_id.as_deref()).await;
+                Some(left)
+            }
             false => None,
         };
         let next = dialogs::opened_next(&state, Page::Chrome(target).answers()).await;

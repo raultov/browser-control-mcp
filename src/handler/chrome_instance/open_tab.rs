@@ -301,6 +301,26 @@ async fn connect_and_create(
     Ok((create_tab(session, label, url, opening).await?, behind))
 }
 
+/// What the tab `tab_id`, new and blank, shows once `url` is loaded in it,
+/// with [`open_url`] unless it is [`BLANK`], or why it is not, as text: the
+/// error type is not `Send`. The tab is followed from then on, also when its
+/// page failed to load: it stays open.
+async fn opened(
+    session: &crate::handler::BrowserSession,
+    tab_id: &str,
+    url: &str,
+    local: bool,
+) -> Result<NavigationOutcome, String> {
+    let opened = match deferred_navigation(url) {
+        Some(url) => open_url(session, tab_id, url, local)
+            .await
+            .map_err(|e| e.to_string()),
+        None => Ok(NavigationOutcome::at(BLANK)),
+    };
+    session.follow(Some(tab_id)).await;
+    opened
+}
+
 impl OpenTabTool {
     pub async fn handle(
         params: CallToolRequestParams,
@@ -342,10 +362,9 @@ impl OpenTabTool {
                 .await
                 .map_err(CallToolError::from_message)?;
         }
-        let opened = match deferred_navigation(&url) {
-            Some(url) => open_url(&session, &tab_id, url, handler.flags.local).await?,
-            None => NavigationOutcome::at(BLANK),
-        };
+        let opened = opened(&session, &tab_id, &url, handler.flags.local)
+            .await
+            .map_err(CallToolError::from_message)?;
         let active = crate::util::sync::read(&session.tabs)
             .active_tab_id
             .as_deref()

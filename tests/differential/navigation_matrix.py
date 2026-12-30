@@ -42,7 +42,9 @@ fails to load, fails too, and at once; onto one that goes on as well, it names t
 page the tab ends on (#430: Firefox gives the first up, and the call failed), and
 onto a URL that gives no page it fails.
 `local/...`: with `--local`, a page that goes on before its `load` to one that is
-not local fails naming it, and the tab is sent back to about:blank.
+not local fails naming it, and the tab is sent back to about:blank. One that goes on
+later (`local/then-...`, #432) is left by the next call on the tab, which says so,
+also when the other page opens a dialog or pauses; where a click leads stays.
 `frames/...`: a move over the entry a link followed in a frame added (#427) is of
 the page, which stays, and is answered once the frame has loaded what its server
 gives it now, wherever the frame is and however late: Chrome took 30 s, and
@@ -210,6 +212,12 @@ def refused_url():
         return "http://127.0.0.1:%d/" % sock.getsockname()[1]
 
 
+def active_url(server):
+    """The URL `list_tabs` gives for the active tab."""
+    tabs = body_of(server.call("list_tabs"))
+    return next(tab["url"] for tab in tabs["tabs"] if tab["tab_id"] == tabs["active_tab_id"])
+
+
 def run(server, site, steps):
     """Runs `steps` in a new tab; the last reply (the others must succeed),
     then the tab's `location.href` and the URL `list_tabs` gives for it."""
@@ -246,8 +254,7 @@ def run(server, site, steps):
         if reply.is_error and number < len(steps):
             raise RuntimeError("%s: %s" % (tool, reply.short(160)))
     href = body_of(server.call("evaluate_js", {"expression": "location.href"})).get("value") or ""
-    tabs = body_of(server.call("list_tabs"))
-    listed = next(tab["url"] for tab in tabs["tabs"] if tab["tab_id"] == tabs["active_tab_id"])
+    listed = active_url(server)
     server.call("close_tab", {})
     return reply, href, listed
 
@@ -343,7 +350,7 @@ ONWARD_LIMIT = 5000
 def onward_html(how, other):
     """A page that goes on to `other` as `how` says."""
     first = other if how != "chain" else page_at(html="<script>location.replace('%s')</script>" % other)
-    return (ONWARD_PAGE + GOES[how]).replace("OTHER", first)
+    return (ONWARD_PAGE + {**GOES, **LATER}[how]).replace("OTHER", first)
 
 
 def told_to_go_on(server, site, page, by):
@@ -496,13 +503,88 @@ def moves_within_a_frame(server, site, how):
 REMOTE = "http://remote.test"
 # Each cell: how the page goes on, and what loads it.
 LOCAL = {"%s-%s" % (how, by): (how, by) for how in ("inline", "timer", "form", "chain") for by in ("navigate", "reload", "back")}
+# How a page goes on once it has loaded: when the call that loaded it may have
+# answered, or some time later.
+LATER = {
+    **AT_LOAD,
+    "refresh": "<script>if (told()) document.write('<meta http-equiv=refresh content=\"0;url=OTHER\">')</script>",
+    "later": "<script>const asks = setInterval(() => { if (told()) { clearInterval(asks); go() } }, 100)</script>",
+}
+# Each cell: how the page goes on, what loads it, and the page it goes on to.
+THEN = {"then-%s-%s" % (how, by): (how, by, "there") for how in LATER for by in ("navigate", "reload", "back") if how != "later"}
+THEN.update({
+    "then-later": ("later", "navigate", "there"),
+    "then-open_tab": ("later", "open_tab", "there"),
+    "then-dialog": ("later", "navigate", "<script>alert('there')</script>"),
+    "then-pause": ("later", "navigate", "<script>debugger</script>there"),
+})
+
+
+def routed(server, there="there"):
+    """Has the active tab get the pages of REMOTE from here: `there`."""
+    server.call("mock_route", {"url_pattern": REMOTE + "/*", "body": "<!doctype html>" + there, "content_type": "text/html"})
+
+
+def goes_there(server):
+    """Whether the active tab gets to REMOTE, as `list_tabs` says it."""
+    for _ in range(50):
+        if active_url(server) == REMOTE + "/there":
+            return True
+        time.sleep(0.1)
+    return False
+
+
+def then_left(server, site, cell):
+    """Runs `cell` of THEN in a new tab of a server with --local: the next call
+    must leave the tab on about:blank and say why, unless the call that loaded
+    the page did. It finds it there, or fails when the tab went on as it ran
+    (Firefox gives no URL for a moment, as the tab changes its process)."""
+    how, by, there = THEN[cell]
+    page = page_at(html=onward_html(how, REMOTE + "/there"))
+    server.call("open_tab", {"url": site.url("/basic.html")})
+    if by == "open_tab":
+        server.call("evaluate_js", {"expression": "localStorage.onward = ''"})
+        reply = server.call("open_tab", {"url": site.url(page)})
+        routed(server, there)
+        server.call("evaluate_js", {"expression": "localStorage.onward = 'yes'"})
+    else:
+        routed(server, there)
+        # The page's own `debugger;` pauses where the debugger is on.
+        server.call("set_breakpoint", {"url": site.url("/none.js"), "line_number": 0})
+        reply = told_to_go_on(server, site, page, by)
+    said = "--local" in reply.text
+    left = said or goes_there(server)
+    where = {"expression": "location.href"}
+    after, last = server.call("evaluate_js", where), server.call("evaluate_js", where)
+    logs = server.call("get_network_logs", {"url_filter": REMOTE})
+    server.call("close_tab", {})
+    if by == "open_tab":
+        server.call("close_tab", {})
+    if after.is_error:
+        told = "--local" in after.text and "evaluate_js ran meanwhile" in after.text
+    else:
+        told = body_of(after).get("value") == "about:blank" and "--local" in str(body_of(after).get("notes"))
+    ok = (left and reply.is_error == said and told != said and REMOTE not in after.text
+          and body_of(last) == {"type": "string", "value": "about:blank"} and REMOTE + "/there" in logs.text)
+    return ok, "%s; then %s; then %s; %s" % (reply.short(160), after.short(300), last.short(80), logs.short(120))
+
+
+def click_leads_there(server, site):
+    """A click on a link leads to a page that is not local, and the tab stays."""
+    server.call("open_tab", {"url": site.url(page_at(html="<a href='%s/there'>go</a>" % REMOTE))})
+    routed(server)
+    server.call("click_element", {"selector": "a"})
+    went = goes_there(server)
+    after = server.call("evaluate_js", {"expression": "document.body.innerText"})
+    server.call("close_tab", {})
+    return went and body_of(after).get("value") == "there" and "--local" not in after.text, after.short(300)
 
 
 def stays_local(server, site, cell):
     """Runs `cell` of LOCAL in a new tab of a server with --local."""
     how, by = LOCAL[cell]
     server.call("open_tab", {"url": site.url("/basic.html")})
-    server.call("mock_route", {"url_pattern": REMOTE + "/*", "body": "<!doctype html>there", "content_type": "text/html"})
+    routed(server)
     reply = told_to_go_on(server, site, page_at(html=onward_html(how, REMOTE + "/there")), by)
     href = body_of(server.call("evaluate_js", {"expression": "location.href"})).get("value")
     server.call("close_tab", {})
@@ -651,7 +733,7 @@ def asks_nobody(server, site, way):
     """Runs `way` of UNASKED in a new tab."""
     html, then, shows, wanted = UNASKED[way]
     server.call("open_tab", {"url": "about:blank"})
-    server.call("mock_route", {"url_pattern": REMOTE + "/*", "body": "<!doctype html>there", "content_type": "text/html"})
+    routed(server)
     replies = [server.call("navigate", {"url": site.url(page_at(html=html))}, timeout=60)]
     if then:
         server.call("evaluate_js", {"expression": "window.before = 1"})
@@ -1041,7 +1123,10 @@ def main():
         server.close()
     server = Server(command + ["--local", "--tool-groups", "network"], timeout=120)
     try:
-        run_cells({"local/" + cell: lambda cell=cell: stays_local(server, site, cell) for cell in LOCAL})
+        cells = {"local/" + cell: lambda cell=cell: stays_local(server, site, cell) for cell in LOCAL}
+        cells.update({"local/" + cell: lambda cell=cell: then_left(server, site, cell) for cell in THEN})
+        cells["local/click"] = lambda: click_leads_there(server, site)
+        run_cells(cells)
     finally:
         server.close()
     server = Server(command + ["--tool-groups", "network"], timeout=120)

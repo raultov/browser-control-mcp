@@ -237,6 +237,14 @@ implementation uses its own protocol.
   to another page, which is then waited for (`Documents::finished`). A way
   of getting a document, or of leaving it, adds its cell to
   `tests/differential/navigation_matrix.py` in the same commit.
+- **`--local` holds between calls.** A page a call loaded may go on to one
+  that is not local after the reply (#432): with `--local` each call on the
+  tab asks where it is, before and after it runs, and sends it back
+  (`handler/stay_local.rs`). It asks and does not watch: a task that sent
+  the tab back would cancel the agent's next navigation. A tool that loads a
+  page joins `LOADS` there, and one that leads the page as a person does
+  joins `is_input`; a way a page may go on adds its cell to `local/` of
+  `tests/differential/navigation_matrix.py`, all in the same commit.
 - **Firefox `get_issues` is under observation.** Firefox has no issues
   feed: the tool reads its security and deprecation console messages as
   issues, in a buffer of its own next to the console's, and three issues

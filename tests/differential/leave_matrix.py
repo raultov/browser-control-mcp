@@ -98,7 +98,9 @@ LOCAL_CELLS = {
     "navigate-redirected": ([], "/leaving.html", ("navigate", {"url": "{base}/hop/{page}"}), True),
     "navigate-redirected-late": ([], "/leaving.html", ("navigate", {"url": "{base}/slow-hop/{page}"}), True),
     "reload-redirected": ([], "/once/{page}", ("reload", {}), True),
-    "history-back-remote": ([("evaluate_js", {"expression": "location.href = '%s/{page}'; 1" % REMOTE})],
+    # By a click: where a script goes is left by the next call (#432).
+    "history-back-remote": ([("evaluate_js", {"expression": "document.body.innerHTML = \"<a href='%s/{page}'>there</a>\"" % REMOTE}),
+                             ("click_element", {"selector": "a"})],
                             "/leaving.html", ("navigate", {"history": "back"}), True),
     "page-link-redirected": ([], "/leaving.html?{base}/hop/{page}", ("click_element", {"selector": "#go"}), True),
     "navigate-local": ([], "/leaving.html", ("navigate", {"url": "{base}/second.html"}), False),

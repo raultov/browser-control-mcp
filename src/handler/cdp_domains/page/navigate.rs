@@ -284,7 +284,7 @@ const BLANK_TRIES: usize = 3;
 /// the page starts during a try (a burst of alerts, a second `debugger;`)
 /// ends that try, and the next one closes it (#123: one failed blanking
 /// left the remote page readable).
-async fn blank(target: &CdpTarget) -> bool {
+pub(crate) async fn blank(target: &CdpTarget) -> bool {
     // It closes what blocks the page itself, then navigates at once: the
     // tab's state may still hold the dialog it dismissed.
     let target = &target.unguarded();
@@ -770,7 +770,7 @@ fn login_header(status: i64) -> Option<&'static str> {
 
 /// The URL of the current history entry (the committed document, after
 /// redirects), read without running script in the page.
-pub(super) async fn committed_url(target: &CdpTarget) -> Option<String> {
+pub(crate) async fn committed_url(target: &CdpTarget) -> Option<String> {
     let history = history_of(target).await?;
     current_entry(&history)["url"].as_str().map(str::to_string)
 }
