@@ -49,5 +49,5 @@ cookie = json.loads(call('evaluate_js', {'expression': 'document.cookie'}))['val
 print('document.cookie after set:', repr(cookie))
 print(call('cookies', {'action': 'get', 'show_values': True}).splitlines()[0])
 p.stdin.close()
-p.kill()
+p.wait(timeout=30)  # it closes its Firefox first; killed, it left it running
 sys.exit(0 if cookie == 'c1=new' else 1)
