@@ -10,6 +10,18 @@ from a copy of its code: entries describe the differences from that release.
 
 ## [Unreleased]
 
+## [1.21.1] - 2026-12-30
+
+Fixes, and one change for servers that run with `--local`: when a script takes a
+page to an address that is not local after the call that loaded it has answered,
+the next call on its tab leaves that page and says so.
+
+The fixes: `navigate`, `open_tab` and `history` moves that took 30 s or more over a
+frame, a dialog or a server that never answers, or that failed though the tab got
+to the page; on Firefox, the forms that a local page sends to an `http` site, which
+were never sent; and in `get_network_logs`, the text of responses in charsets other
+than UTF-8, and the WebSockets of pages the tab had left.
+
 ### Added
 
 - `docs/TESTER-BRIEF.md`, linked from the README ("Reporting issues"): what is
