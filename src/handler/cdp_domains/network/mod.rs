@@ -317,8 +317,9 @@ pub(crate) fn start_service_worker_network_listener(
 }
 
 /// [`process_frame_event`] for an event of the service worker's session
-/// `session`, its request marked as the worker's; nothing for the request
-/// `script` of the worker's own script.
+/// `session`, its request or WebSocket marked as the worker's; nothing for
+/// the request `script` of the worker's own script, whose id is that of the
+/// worker's target.
 async fn marked_event(
     event: WsResponse,
     state: Arc<Mutex<NetworkState>>,
@@ -333,10 +334,13 @@ async fn marked_event(
         return;
     }
     process_frame_event(event, Arc::clone(&state), session).await;
-    if let Some(id) = id
-        && let Some(request) = state.lock().await.find_request_mut(&id)
-    {
+    let Some(id) = id else { return };
+    let mut state = state.lock().await;
+    if let Some(request) = state.find_request_mut(&id) {
         request.target_type = Some(crate::handler::SERVICE_WORKER.to_string());
+    }
+    if let Some(worker) = script {
+        state.give_ws_connection_to_worker(&id, &worker);
     }
 }
 
@@ -726,6 +730,51 @@ mod tests {
         // And only the new one is the page's shown (#383)
         let earlier = |id: &str| st.ws_connections[id].earlier_page;
         assert_eq!(["ws-1", "ws-2", "ws-3"].map(earlier), [true, true, false]);
+    }
+
+    /// #436 (Chrome): the socket of the tab's service worker goes on under the
+    /// next page of its scope: a navigation does not close it, and its frames
+    /// since are the page's shown, those before an earlier page's.
+    #[tokio::test]
+    async fn a_service_workers_socket_outlives_the_page() {
+        // Given a service worker that opened a socket and sent a frame
+        let state = Arc::new(Mutex::new(NetworkState::default()));
+        let of_worker = async |method: &str, params: serde_json::Value| {
+            let worker = ("S".to_string(), Some("T-worker".to_string()));
+            marked_event(make_event(method, params), Arc::clone(&state), worker).await;
+        };
+        let sent = |text: &str| {
+            json!({"requestId": "ws-1", "timestamp": 1.0,
+                "response": {"payloadData": text, "opcode": 1, "mask": true}})
+        };
+        let created = json!({"requestId": "ws-1", "url": "ws://a/worker"});
+        of_worker("Network.webSocketCreated", created).await;
+        of_worker("Network.webSocketFrameSent", sent("before")).await;
+        // When the tab shows another page, and the worker sends again
+        let main = json!({"frame": {"id": "F1", "url": "http://a/next"}, "type": "Navigation"});
+        process_tab_event(&make_event("Page.frameNavigated", main.clone()), &state).await;
+        of_worker("Network.webSocketFrameSent", sent("since")).await;
+        // Then it is open, and only that frame is of the page shown
+        let listed = async |current: bool| {
+            let args = json!({"current_navigation_only": current});
+            let args: get_network_logs::GetNetworkLogsTool = serde_json::from_value(args).unwrap();
+            let logs = args.collect(&state).await;
+            let frames = logs.frames.values().flatten();
+            let frames: Vec<_> = frames.map(|f| f.payload_data.clone()).collect();
+            (frames, logs.closes.len())
+        };
+        assert_eq!(listed(true).await, (vec!["since".to_string()], 0));
+        let both = vec!["before".to_string(), "since".to_string()];
+        assert_eq!(listed(false).await, (both, 0));
+        // And its close is of the page shown when it comes, and of an earlier
+        // page's once the tab shows another
+        let closed = json!({"requestId": "ws-1", "timestamp": 2.0});
+        of_worker("Network.webSocketClosed", closed).await;
+        assert_eq!(listed(true).await.1, 1);
+        process_tab_event(&make_event("Page.frameNavigated", main), &state).await;
+        assert_eq!(listed(true).await, (vec![], 0));
+        let st = state.lock().await;
+        assert_eq!(st.ws_connections["ws-1"].close_reason, None);
     }
 
     /// AUD-OB-17: the headers Chrome only reports in the ExtraInfo events

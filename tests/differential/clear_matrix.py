@@ -9,9 +9,11 @@ it while frames of the other direction were left, so it was listed, and
 returned, again. Each cell runs one or more clearing calls with its
 filters on the same page: two navigations, scripts, a fetch, a socket
 the page closes after two echoes, one it leaves open and one open too on
-which nothing is said (only `include_details` lists it, #383); after each,
-the listing must be the one before it less what the clear returned, and
-what it returned must have been listed.
+which nothing is said (only `include_details` lists it, #383), and one of the
+page before; after each, the listing must be the one before it less what the
+clear returned, and what it returned must have been listed. One of the
+current navigation returns all of the page shown and nothing of the one
+before (#436: its socket was returned, and removed).
 
 Usage (from the repository root):
     python3 -I tests/differential/clear_matrix.py [--browser chrome|firefox]
@@ -38,7 +40,10 @@ from mcp_client import Server  # noqa: E402
 import ws_server  # noqa: E402
 
 ICON = "<link rel=icon href='data:,'>"
-FIRST = "<!doctype html><html><head>%s<script src=/first.js></script></head><body>first</body></html>" % ICON
+FIRST = """<!doctype html><html><head>%s<script src=/first.js></script></head><body>first<script>
+const old = new WebSocket('ws://127.0.0.1:WS/first');
+old.onopen = () => old.send('OLD-1');
+</script></body></html>""" % ICON
 PAGE = """<!doctype html><html><head>%s<script src=/a.js></script></head><body>page<script>
 fetch('/data.json').then(r => r.text());
 const one = new WebSocket('ws://127.0.0.1:WS/one');
@@ -78,6 +83,8 @@ CELLS = {
     "url-then-direction": [{"url_filter": "/one", "ws_direction_filter": "received"}, {"url_filter": "/one"}],
     "current-navigation": [{"current_navigation_only": True}],
     "current-navigation-then-all": [{"current_navigation_only": True}, {}],
+    "current-navigation-details": [{"current_navigation_only": True, "include_details": True}],
+    "current-navigation-sent": [{"current_navigation_only": True, "ws_direction_filter": "sent"}, {}],
     "request-id": [{"request_id": "DATA"}, {}],
     "details": [{"include_details": True}],
     "details-sent-then-all": [{"include_details": True, "ws_direction_filter": "sent"}, {}],
@@ -161,6 +168,26 @@ def listing(server, tab):
     return entries(reply.text) + quiet, reply.text
 
 
+def shows(server, tab, texts):
+    """Waits for the first page's log to have `texts`."""
+    for _ in range(50):
+        _, text = listing(server, tab)
+        if all(text.count(said) >= count for said, count in texts.items()):
+            return
+        time.sleep(0.1)
+    raise RuntimeError("the first page did not settle: %s" % text[-300:])
+
+
+def of_page_shown(server, tab, before, args):
+    """What a call of the current navigation with `args` is to return of
+    `before`."""
+    _, text = listing(server, tab)
+    first = {line.split(" ")[0] for line in text.splitlines() if "/first" in line}
+    details, way = args.get("include_details"), args.get("ws_direction_filter")
+    return Counter({key: count for key, count in before.items() if key[1] not in first
+                    and (key[0] != "quiet" or (details and not way)) and (key[0] != "frame" or way in (None, key[2]))})
+
+
 def settled(server, tab):
     """The tab's listing once the page is done: two sockets echoed, the
     first one closed, the third open, no request pending."""
@@ -171,7 +198,7 @@ def settled(server, tab):
         received = [key for key in found if key[0] == "frame" and key[2] == "received"]
         closed = [key for key in found if key[0] == "close"]
         quiet = [key for key in found if key[0] == "quiet"]
-        if len(received) >= 3 and closed and quiet and "pending" not in text:
+        if len(received) >= 4 and len(closed) >= 2 and quiet and "pending" not in text:
             time.sleep(0.3)
             again, _ = listing(server, tab)
             if again == found:
@@ -184,6 +211,7 @@ def run_cell(server, base, cell):
     opened = server.call("open_tab", {"url": base + "/first"})
     tab = re.search(r"tab-\d+", opened.text).group(0)
     try:
+        shows(server, tab, {"OLD-1": 2})
         server.call("navigate", {"url": base + "/page", "tab_id": tab})
         before = settled(server, tab)
         for step, filters in enumerate(CELLS[cell]):
@@ -194,6 +222,7 @@ def run_cell(server, base, cell):
                 if not data:
                     return False, "step %d: no request of /data.json listed" % step
                 args["request_id"] = data[0]
+            wanted = of_page_shown(server, tab, before, args) if "current_navigation_only" in args else None
             reply = server.call("get_network_logs", args)
             if reply.is_error:
                 return False, "step %d: %s" % (step, reply.short(160))
@@ -203,6 +232,9 @@ def run_cell(server, base, cell):
                 returned = detailed(reply.text)
             else:
                 returned = entries(reply.text)
+            if wanted not in (None, returned):
+                return False, "step %d: of the page before %s, not returned %s" % (
+                    step, sorted((returned - wanted).elements()), sorted((wanted - returned).elements()))
             after, _ = listing(server, tab)
             unlisted = returned - before
             if unlisted:

@@ -49,6 +49,12 @@ from a copy of its code: entries describe the differences from that release.
 - `navigate` on Firefox right after the reply about a page that goes on to another by
   script, onto a page that goes on too, answers with the page the tab ends on: it
   failed with `NS_BINDING_ABORTED`, though the page had been shown (#430).
+- `get_network_logs` with `current_navigation_only` leaves out the WebSocket frames
+  and closes of the pages before, and a `clear` with it keeps them: it returned, and
+  removed, those of every page (#436).
+- On Chrome the WebSocket of the tab's service worker stays open in
+  `get_network_logs` when the tab goes to another page of the site: it was listed
+  `closed: the page navigated away`, though it goes on.
 
 ## [1.21.0] - 2026-12-29
 

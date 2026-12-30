@@ -282,6 +282,9 @@ pub struct WebSocketFrame {
     /// When the browser sent or received it, by its own stamp (Unix time,
     /// ms; #383): the server may read a burst well after it happened.
     pub at: f64,
+    /// Whether the tab shows another page since (#436).
+    #[serde(skip)]
+    pub(crate) earlier_page: bool,
 }
 
 /// Most characters kept of a WebSocket payload: 500 frames of a connection
@@ -298,6 +301,7 @@ impl WebSocketFrame {
             payload_data: crate::util::text::capped(&payload, WS_PAYLOAD_MAX),
             is_sent,
             at: to_tenth(at),
+            earlier_page: false,
         }
     }
 }
@@ -337,6 +341,11 @@ pub struct WsConnection {
     /// Chrome detaches the frame before it reports the close (#167).
     #[serde(skip)]
     pub(crate) frames: Vec<String>,
+    /// On Chrome, whether the tab's service worker opened it: it goes on
+    /// under the next page of the worker's scope (#436). Its worker's target
+    /// is its only one in `frames`.
+    #[serde(skip)]
+    pub(crate) of_service_worker: bool,
     /// On Firefox, whether the connection was made for a close that named
     /// no socket, from an accepted handshake no socket claimed: a guess,
     /// moved when a socket opening late claims that handshake (#174).
@@ -1090,20 +1099,33 @@ impl NetworkState {
         let at = now_ms();
         self.note_earlier_ws_connections(|_| false);
         let open = self.ws_connections.values_mut();
-        for connection in open.filter(|c| c.closed_at.is_none()) {
+        for connection in open.filter(|c| c.earlier_page && c.closed_at.is_none()) {
             connection.close_at(at);
             connection.close_reason = Some(reason.to_string());
         }
     }
 
-    /// The tab shows another page: the WebSocket connections known are an
-    /// earlier page's, but those `own` says are its own.
+    /// The tab shows another page: the WebSocket connections known and their
+    /// frames are an earlier page's, but those `own` says are its own. A
+    /// service worker's open one goes on: only its frames so far are (#436).
     pub(crate) fn note_earlier_ws_connections(&mut self, own: impl Fn(&str) -> bool) {
         let earlier: Vec<String> = self.ws_connections.keys_oldest_first().cloned().collect();
         for id in earlier.iter().filter(|id| !own(id)) {
             if let Some(connection) = self.ws_connections.get_mut(id) {
-                connection.earlier_page = true;
+                connection.earlier_page |= connection.ended() || !connection.of_service_worker;
             }
+            for frame in self.ws_frames.get_mut(id).into_iter().flatten() {
+                frame.earlier_page = true;
+            }
+        }
+    }
+
+    /// Notes that the service worker whose Chrome target is `worker` opened
+    /// the WebSocket connection `id` (#436).
+    pub(crate) fn give_ws_connection_to_worker(&mut self, id: &str, worker: &str) {
+        self.place_ws_connection(id, &[worker.to_string()]);
+        if let Some(connection) = self.ws_connections.get_mut(id) {
+            connection.of_service_worker = true;
         }
     }
 
@@ -1128,6 +1150,8 @@ impl NetworkState {
             if connection.frames.iter().any(|f| f == frame) {
                 connection.close_at(at);
                 connection.close_reason = Some(reason.to_string());
+                // The tab left the pages the worker serves.
+                connection.earlier_page |= connection.of_service_worker;
             }
         }
     }
@@ -1164,6 +1188,7 @@ impl NetworkState {
         }
         if let Some(connection) = self.ws_connections.get_mut(&id) {
             frame.at = connection.frame_at(frame.at);
+            frame.earlier_page = connection.earlier_page;
         }
         if self.ws_frames.get_mut(&id).is_none() {
             self.ws_frames

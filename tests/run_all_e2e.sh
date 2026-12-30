@@ -50,7 +50,8 @@ status=$?
 # Differential checks on both browsers (launched, headless unless
 # E2E_VISIBLE=1): the browser's own `eval` is the oracle for what
 # evaluate_js answers with top-level await (fuzz_tla.py), every owner of a
-# WebSocket against every way it ends must give one close line, and its
+# WebSocket against every way it ends must give one close line, none among
+# the current navigation's once the tab left its page, and its
 # frames the times of the page's clock (ws_matrix.py), every per-tab feature (console, uncaught errors, also
 # from an imported script, thrown values, a burst of one error, a
 # rejection with reason null, messages while a page loads after a site change, requests, redirects, mocked and

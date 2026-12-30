@@ -71,7 +71,25 @@ struct Filters {
     ws_direction: String,
     ws_content: String,
     include_details: bool,
+    pages: Pages,
     request_id: Option<String>,
+}
+
+/// Of which pages of the tab the entries are.
+#[derive(Clone, Copy, PartialEq)]
+enum Pages {
+    /// Every one the log keeps.
+    Kept,
+    /// The one the tab shows (`current_navigation_only`).
+    Shown,
+}
+
+impl Pages {
+    /// Whether they are the ones of an entry, which is an `earlier` page's
+    /// than the one shown or not.
+    fn have(self, earlier: bool) -> bool {
+        self == Self::Kept || !earlier
+    }
 }
 
 impl Filters {
@@ -86,6 +104,10 @@ impl Filters {
             ws_direction: lower(&args.ws_direction_filter, "both"),
             ws_content: lower(&args.ws_content_filter, ""),
             include_details: args.include_details.unwrap_or(false),
+            pages: match args.current_navigation_only {
+                Some(true) => Pages::Shown,
+                _ => Pages::Kept,
+            },
             request_id: args.request_id.clone(),
         }
     }
@@ -111,6 +133,7 @@ impl Filters {
             _ => true,
         };
         direction_ok
+            && self.pages.have(frame.earlier_page)
             && self.url_matches(&frame.url)
             && (self.ws_content.is_empty()
                 || frame.payload_data.to_lowercase().contains(&self.ws_content))
@@ -119,7 +142,9 @@ impl Filters {
     /// Whether a connection's close is listed: it has no payload, so not
     /// when a payload is searched.
     fn close_matches(&self, connection: &WsConnection) -> bool {
-        self.ws_content.is_empty() && self.url_matches(&connection.url)
+        self.ws_content.is_empty()
+            && self.pages.have(connection.earlier_page)
+            && self.url_matches(&connection.url)
     }
 
     /// Whether an open connection without a frame is listed: the summary
@@ -171,8 +196,9 @@ impl NetworkSnapshot {
         args: &GetNetworkLogsTool,
         read: impl Future<Output = Result<serde_json::Value, E>>,
     ) -> Option<String> {
-        let mut listed = self.frames.keys().chain(self.closes.keys());
-        let timed = listed.any(|id| !self.is_earlier(id));
+        let frames = self.frames.values().flatten().map(|f| f.earlier_page);
+        let mut earlier = frames.chain(self.closes.values().map(|c| c.earlier_page));
+        let timed = earlier.any(|earlier| !earlier);
         if args.include_details.unwrap_or(false) || !timed {
             return None;
         }
@@ -183,16 +209,25 @@ impl NetworkSnapshot {
         unread.then(|| NO_PAGE_START.to_string())
     }
 
-    /// Whether the connection `id` is an earlier page's.
-    fn is_earlier(&self, id: &str) -> bool {
-        self.connections.get(id).is_some_and(|c| c.earlier_page)
+    /// The time from the start of the page shown to `at` (`+2.61s`); none
+    /// for what is an `earlier` page's.
+    fn since_start(&self, earlier: bool, at: f64) -> Option<String> {
+        let since = at - self.page_start.filter(|_| !earlier)?;
+        (since >= 0.0).then(|| format!("+{:.2}s", since / 1000.0))
     }
 
-    /// The time from the start of the page shown to `at`, for the
-    /// connection `id` (`+2.61s`); none for an earlier page's.
-    fn since_start(&self, id: &str, at: f64) -> Option<String> {
-        let since = at - self.page_start.filter(|_| !self.is_earlier(id))?;
-        (since >= 0.0).then(|| format!("+{:.2}s", since / 1000.0))
+    /// The summary's lines of the connection `id`: its frames, then its
+    /// close.
+    fn lines_of(&self, id: &str) -> Vec<String> {
+        let frames = self.frames.get(id).into_iter().flatten();
+        let mut lines: Vec<String> = frames
+            .map(|frame| frame_line(id, frame, self.since_start(frame.earlier_page, frame.at)))
+            .collect();
+        if let Some(close) = self.closes.get(id) {
+            let since = |at| self.since_start(close.earlier_page, at);
+            lines.push(close_line(id, close, close.closed_at.and_then(since)));
+        }
+        lines
     }
 
     /// The connections still open: those of the listed frames, and those
@@ -259,7 +294,7 @@ impl GetNetworkLogsTool {
     ) -> NetworkSnapshot {
         let filters = Filters::new(self);
         let mut st = network_state.lock().await;
-        let current_only = self.current_navigation_only.unwrap_or(false);
+        let current_only = filters.pages == Pages::Shown;
         let requests = if current_only {
             st.iter_current()
         } else {
@@ -439,13 +474,7 @@ fn summary(filters: &Filters, snapshot: &NetworkSnapshot, notes: &[String]) -> S
             .collect();
         connections.sort();
         connections.dedup();
-        for id in connections {
-            let since = |at| snapshot.since_start(id, at);
-            let frames = snapshot.frames.get(id).into_iter().flatten();
-            lines.extend(frames.map(|frame| frame_line(id, frame, since(frame.at))));
-            let close = snapshot.closes.get(id);
-            lines.extend(close.map(|c| close_line(id, c, c.closed_at.and_then(since))));
-        }
+        lines.extend(connections.iter().flat_map(|id| snapshot.lines_of(id)));
     }
     lines.extend(notes.iter().map(|note| format!("Note: {note}")));
     lines.join("\n")
@@ -1151,7 +1180,7 @@ mod tests {
         // Then the reply says so, without times
         let note = snapshot.read_page_start(&args, silent()).await;
         assert_eq!(note.as_deref(), Some(NO_PAGE_START));
-        assert_eq!(snapshot.since_start("ws-2", 12_606.0), None);
+        assert_eq!(snapshot.since_start(false, 12_606.0), None);
         // And nothing is asked for when no frame or the details are listed
         for args in [
             json!({"url_filter": "nowhere"}),
@@ -1282,6 +1311,39 @@ mod tests {
         let st = handler.default_session.network_state.lock().await;
         assert!(st.ws_connections.is_empty(), "{:?}", st.ws_connections);
         assert!(st.ws_frames.is_empty());
+    }
+
+    /// #436: with `current_navigation_only` no frame nor close of an earlier
+    /// page's socket is returned, nor removed by a `clear`.
+    #[tokio::test]
+    async fn an_earlier_pages_sockets_are_not_the_current_ones() {
+        // Given the sockets of two pages, the page shown with a quiet one too
+        let state = std::sync::Arc::new(tokio::sync::Mutex::new(Default::default()));
+        {
+            let mut st: tokio::sync::MutexGuard<'_, crate::handler::NetworkState> =
+                state.lock().await;
+            timed_sockets(&mut st);
+            st.insert_ws_connection("ws-3".into(), "ws://a/".into());
+            st.open_ws_connection("ws-3", 10_200.0);
+        }
+        let listed = async |args: serde_json::Value| {
+            let mut args: GetNetworkLogsTool = serde_json::from_value(args).unwrap();
+            args.include_details = Some(true);
+            let snapshot = args.collect(&state).await;
+            let frames = snapshot.frames.values().flatten();
+            let mut texts: Vec<_> = frames.map(|f| f.payload_data.clone()).collect();
+            texts.extend(snapshot.closes.keys().map(|id| format!("{id} closed")));
+            texts.extend(snapshot.quiet.keys().map(|id| format!("{id} open")));
+            texts.sort();
+            texts
+        };
+        // When the current navigation's are cleared, Then only those of the
+        // page shown are returned
+        let current = json!({"current_navigation_only": true, "clear": true});
+        assert_eq!(listed(current.clone()).await, ["one", "two", "ws-3 open"]);
+        assert!(listed(current).await.is_empty());
+        // And the earlier page's are left
+        assert_eq!(listed(json!({})).await, ["late", "old", "ws-1 closed"]);
     }
 
     /// #211 (Chrome): a request of the tab's service worker says so.

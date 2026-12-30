@@ -29,7 +29,7 @@ use crate::handler::cdp_domains::cdp_target::CdpTarget;
 use crate::handler::cdp_domains::debugger;
 use crate::handler::cdp_domains::event_pump::ListenerHandles;
 use crate::handler::cdp_domains::log::LogState;
-use crate::handler::cdp_domains::network::FRAME_GONE;
+use crate::handler::cdp_domains::network::{FRAME_GONE, NAVIGATED_AWAY};
 use crate::handler::init_script::InitScript;
 use crate::handler::routes::RouteState;
 use crate::handler::{DebuggerState, NetworkState};
@@ -227,20 +227,32 @@ async fn watch(session: Tab, mut events: cdp_browser_lite::EventFilter, sinks: F
                 frames.insert(auto, attached);
             }
             Some("Target.detachedFromTarget") => {
-                if let Some(attached) = frames.remove(&auto) {
-                    attached.detach(&sinks).await;
-                }
-                if let Some(target_id) = params["targetId"].as_str() {
-                    sinks.debugger.lock().await.forget_frame_target(target_id);
-                    sinks.routes.lock().await.frames.remove(target_id);
-                    sinks.init_script.lock().await.ids.remove(target_id);
-                    let mut network = sinks.network.lock().await;
-                    network.close_ws_connections_in(target_id, FRAME_GONE);
-                }
+                let attached = frames.remove(&auto);
+                detached(attached, params["targetId"].as_str(), &sinks).await;
                 sinks.frame_gone.notify_one();
             }
             _ => {}
         }
+    }
+}
+
+/// Forgets the target `target_id`, watched as `attached`, once it detached
+/// from the tab, and closes its sockets.
+async fn detached(attached: Option<Attached>, target_id: Option<&str>, sinks: &FrameSinks) {
+    let mut gone = FRAME_GONE;
+    if let Some(attached) = attached {
+        // The page left its scope: the worker may go on (#436).
+        if attached.kind == Watch::ServiceWorker {
+            gone = NAVIGATED_AWAY;
+        }
+        attached.detach(sinks).await;
+    }
+    if let Some(target_id) = target_id {
+        sinks.debugger.lock().await.forget_frame_target(target_id);
+        sinks.routes.lock().await.frames.remove(target_id);
+        sinks.init_script.lock().await.ids.remove(target_id);
+        let mut network = sinks.network.lock().await;
+        network.close_ws_connections_in(target_id, gone);
     }
 }
 
@@ -950,6 +962,33 @@ mod tests {
         // And its script's request is not listed
         let known = sinks.network.lock().await.known_ids();
         assert!(!known.contains("T-service_worker"), "{known:?}");
+    }
+
+    /// #436: the socket of the service worker is closed once the tab leaves
+    /// the worker, which nothing tells of from then on, and not before.
+    #[tokio::test]
+    async fn a_service_workers_socket_is_closed_as_the_tab_leaves_it() {
+        // Given a tab whose service worker has an open socket
+        let watched = watched_tab().await;
+        let worker = attached_service_worker(&watched).await;
+        let (mock, sinks) = (watched.mock, &watched.sinks);
+        let created = json!({"requestId": "WS1", "url": "ws://a/worker"});
+        mock.emit("Network.webSocketCreated", created, Some(&worker));
+        let reason = || {
+            let network = sinks.network.try_lock().ok()?;
+            let socket = network.ws_connections.get("WS1")?;
+            Some(socket.close_reason.clone())
+        };
+        eventually(|| reason().is_some()).await;
+        assert_eq!(reason(), Some(None));
+        // When its target detaches from the tab
+        let gone = json!({"sessionId": "AUTO-S", "targetId": "T-service_worker"});
+        let tab = Some(watched.tab.session_id());
+        mock.emit("Target.detachedFromTarget", gone, tab);
+        // Then its socket is closed, as the page navigated away
+        let left = || reason().flatten().as_deref() == Some(NAVIGATED_AWAY);
+        eventually(left).await;
+        assert!(left(), "{:?}", reason());
     }
 
     /// #199, #200: a frame of another origin pauses the requests the tab's

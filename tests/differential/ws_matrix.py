@@ -5,12 +5,17 @@ server and the page saw it end (eleven reports, #153-#178, were cells of
 this table nobody had tried).
 
 Owners: the tab's document, a same-origin iframe, a cross-origin iframe, a
-cross-origin iframe inside a same-origin one, a dedicated worker, a popup.
+cross-origin iframe inside a same-origin one, a dedicated worker, the
+service worker (on Chrome: Firefox lists nothing of its own), a popup.
 Causes: the page's `close()`, the server's close frame, the TCP connection
 dropped without one, a navigation within the owner's origin and to another
-one, a reload, the iframe removed, the worker terminated; and sockets that
+one, a reload, the iframe removed, the worker terminated, the tab navigated
+to another page of the site, or to another site (`tab-left`); and sockets that
 never open: the handshake refused (403), unanswered, or accepted then
 dropped. Two sockets to one URL, one of them closed, must give one line.
+Once the tab shows another page, `current_navigation_only` must list nothing
+of the socket (#436); but the service worker's goes on under another page of
+the site: it has no close line then, and only its frames since are listed.
 
 `times` (#383), for each owner: two frames sent 500 ms apart and a close,
 each noted by the page's own clock as it did it, must have those times in
@@ -31,8 +36,9 @@ worker's socket too (Chrome drops the worker's connection at once).
 
 Usage (from the repository root):
     python3 -I tests/differential/ws_matrix.py [--browser chrome|firefox]
-        [--bin target/debug/browser-control-mcp] [--only owner/cause]
-Exits 1 when a cell has no close line, or more than one, or a wrong time.
+        [--bin target/debug/browser-control-mcp] [--only owner[/cause]]
+Exits 1 when a cell has no close line, or more than one, a wrong time, or an
+entry of a page the tab left among the current ones.
 """
 
 import argparse
@@ -58,10 +64,11 @@ FRAME_CAUSES = ["close", "server-close", "tcp-cut", "nav-same-origin", "nav-othe
 OWNERS = {
     "document": ["close", "server-close", "tcp-cut", "nav-same-origin", "nav-other-origin", "reload",
                  "twin-closed", "times", "slow-navigation", "idle"] + NEVER_OPEN,
-    "iframe-same-origin": FRAME_CAUSES + ["times"] + NEVER_OPEN,
-    "iframe-cross-origin": FRAME_CAUSES + ["times"] + NEVER_OPEN,
-    "iframe-nested": ["close", "server-close", "removed", "times"],
-    "worker": ["close", "server-close", "tcp-cut", "terminated", "times"] + NEVER_OPEN,
+    "iframe-same-origin": FRAME_CAUSES + ["tab-navigated", "times"] + NEVER_OPEN,
+    "iframe-cross-origin": FRAME_CAUSES + ["tab-navigated", "times"] + NEVER_OPEN,
+    "iframe-nested": ["close", "server-close", "removed", "tab-navigated", "times"],
+    "worker": ["close", "server-close", "tcp-cut", "terminated", "tab-navigated", "times"] + NEVER_OPEN,
+    "service-worker": ["close", "server-close", "tcp-cut", "tab-navigated", "tab-left", "times"],
     "popup": ["close", "server-close", "tcp-cut", "nav-same-origin", "nav-other-origin", "times"],
 }
 
@@ -78,6 +85,7 @@ POST = {
     "iframe-cross-origin": "document.getElementById('o').contentWindow.postMessage({msg}, '*')",
     "iframe-nested": "document.getElementById('o').contentWindow.frames[0].postMessage({msg}, '*')",
     "worker": "window.wk.postMessage({msg})",
+    "service-worker": "(await navigator.serviceWorker.ready).active.postMessage({msg})",
     "popup": "window.pop.postMessage({msg}, '*')",
 }
 
@@ -122,6 +130,9 @@ class Cell:
                     "sock.onclose = () => postMessage('closed', '*');" % (json.dumps(self.url), twin))
         if self.owner == "worker":
             return "window.wk = new Worker('/wsworker.js?u=' + encodeURIComponent(%s));" % json.dumps(self.url)
+        if self.owner == "service-worker":
+            return ("window.wk = navigator.serviceWorker;"
+                    "wk.register('/wsworker.js?u=' + encodeURIComponent(%s));" % json.dumps(self.url))
         if self.owner == "popup":
             return "window.pop = window.open(%s);" % json.dumps(self.owner_page("same"))
         src = {
@@ -157,6 +168,9 @@ class Cell:
             self.js("sock.close(); 1")
         elif self.cause == "reload":
             self.server.call("reload", {})
+        elif self.cause in ("tab-navigated", "tab-left"):
+            to = self.site.url("/second.html") if self.cause == "tab-navigated" else self.site.other_origin("/basic.html")
+            self.server.call("navigate", {"url": to})
         elif self.owner in ("document", "popup"):
             target = self.site.url("/second.html") if self.cause == "nav-same-origin" else self.site.other_origin("/basic.html")
             self.server.call("navigate", {"url": target, **({"tab_id": self.tab} if self.tab else {})})
@@ -178,9 +192,31 @@ class Cell:
         else:
             self.js(post.format(msg=json.dumps(message)) + "; 1")
 
-    def logs(self):
-        args = {"type_filter": "websocket", **({"tab_id": self.tab} if self.tab else {})}
+    def logs(self, **filters):
+        args = {"type_filter": "websocket", **({"tab_id": self.tab} if self.tab else {}), **filters}
         return self.server.call("get_network_logs", args).text
+
+    def current(self):
+        """The lines of the socket that `current_navigation_only` lists."""
+        return [line for line in self.logs(current_navigation_only=True).splitlines() if self.url in line]
+
+    def page_left(self):
+        """Whether the cell's cause had the tab show another page."""
+        navigated = self.owner in ("document", "popup") and self.cause.startswith("nav-")
+        return navigated or self.cause in ("reload", "tab-navigated", "tab-left")
+
+    def goes_on(self):
+        """What is wrong with the service worker's socket once the tab shows
+        another page of the site, if anything is."""
+        self.end()
+        self.command("send:since")
+        time.sleep(0.5)
+        lines = [line.split(" ", 1)[1] for line in self.logs().splitlines() if self.url in line]
+        kinds = [(line.split(" ")[0], line.rsplit(" ", 1)[1]) for line in lines]
+        if kinds != [("sent", "hi"), ("received", "hi"), ("sent", "since"), ("received", "since")]:
+            return "listed: %s" % lines
+        since = [line.rsplit(" ", 1)[1] for line in self.current()]
+        return None if since == ["since", "since"] else "with current_navigation_only: %s" % self.current()
 
     def closes(self):
         """The close lines of the cell's socket, once one came (at most 8 s)
@@ -280,6 +316,13 @@ class Cell:
         if self.tab:
             self.server.call("close_tab", {"tab_id": self.tab})
 
+    def clean(self):
+        self.close_popup()
+        if self.owner == "service-worker":
+            self.server.call("navigate", {"url": self.site.url("/second.html")})
+            self.server.call("evaluate_js", {"expression": "const all = await navigator.serviceWorker.getRegistrations();"
+                                                           "await Promise.all(all.map(r => r.unregister())); 1"})
+
 
 def run_cell(server, site, port, owner, cause):
     cell = Cell(server, site, port, owner, cause)
@@ -287,6 +330,8 @@ def run_cell(server, site, port, owner, cause):
         if cause != "idle":
             cell.open()
         check = {"times": cell.times, "slow-navigation": cell.slow_navigation, "idle": cell.idle}.get(cause)
+        if (owner, cause) == ("service-worker", "tab-navigated"):
+            check = cell.goes_on
         if check:
             wrong = check()
             return ("FAIL", wrong.replace(cell.url, "<url>")) if wrong else ("PASS", "")
@@ -294,10 +339,12 @@ def run_cell(server, site, port, owner, cause):
         lines = cell.closes()
         verdict = "PASS" if len(lines) == 1 else "FAIL"
         detail = lines[0].split(" ", 1)[1] if len(lines) == 1 else "%d close lines" % len(lines)
+        if verdict == "PASS" and cell.page_left() and cell.current():
+            verdict, detail = "FAIL", "with current_navigation_only: %s" % cell.current()[:3]
     except Exception as error:  # a cell that cannot run is a failure
         verdict, detail = "FAIL", str(error)
     finally:
-        cell.close_popup()
+        cell.clean()
     return verdict, detail.replace(cell.url, "<url>")
 
 
@@ -305,7 +352,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--browser", default="chrome", choices=["chrome", "firefox"])
     parser.add_argument("--bin", default=os.path.join(ROOT, "target", "debug", "browser-control-mcp"))
-    parser.add_argument("--only", help="owner/cause")
+    parser.add_argument("--only", help="owner or owner/cause")
     parser.add_argument("--visible", action="store_true")
     args = parser.parse_args()
 
@@ -318,7 +365,9 @@ def main():
     try:
         for owner, causes in OWNERS.items():
             for cause in causes:
-                if args.only and args.only != "%s/%s" % (owner, cause):
+                if args.only and args.only not in (owner, "%s/%s" % (owner, cause)):
+                    continue
+                if (args.browser, owner) == ("firefox", "service-worker"):
                     continue
                 verdict, detail = run_cell(server, site, port, owner, cause)
                 cells += 1
