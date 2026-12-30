@@ -1099,6 +1099,9 @@ that is missing or has no text.
 - Firefox: after a lost connection a launched Firefox gets a new session on
   the next tool call; an attached Firefox keeps its orphan session, so
   restart that Firefox.
+- An attached Firefox keeps its own preferences: it asks a person, in a window
+  no tool can answer, before it sends a form of a local page to an `http` site,
+  or one again at a `reload`. A launched one does not ask.
 - Firefox debugger: tabs are mapped to the debugger through Firefox's Remote
   Agent (verified on Firefox 157 to 162); a Firefox without it answers the
   debugger tools with an error instead of guessing a tab.

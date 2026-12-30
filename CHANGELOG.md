@@ -27,6 +27,14 @@ from a copy of its code: entries describe the differences from that release.
 - `navigate` with `history` onto an entry whose server gives no page now (a 204, a
   download) fails on Chrome, as on Firefox: it answered after 30 s that it went
   there, with the tab where it was.
+- On Firefox a form that a local page sends to an `http` site is sent, by a click
+  or as the page loads. Firefox asked a person first, in a window no tool can
+  answer: the click, and each input after it, failed after 10 s, and `navigate`
+  took 30 s (#428).
+- On Firefox `reload` sends again the form (`POST`) that gave the page, as on
+  Chrome: it answered "Page reloaded." after 10 s without reloading, and headless a
+  click on a page that prints (`window.print()`) failed after 10 s, both for the
+  same reason.
 
 ## [1.21.0] - 2026-12-29
 

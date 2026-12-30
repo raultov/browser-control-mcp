@@ -27,6 +27,23 @@ pub(crate) struct FirefoxSpec {
 /// feed the server reads.
 pub(crate) const WORKER_CONSOLE_PREF: &str = "dom.worker.console.dispatch_events_to_main_thread";
 
+/// What Firefox asks in a window of its own before it goes on (#428): no tool
+/// can answer it, headless nobody sees it, and what waited for it (a click, a
+/// `reload`) timed out. A launched Firefox does as Chrome, which asks neither
+/// of a page a debugger drives.
+const UNASKED_PREFS: [(&str, bool); 2] = [
+    // Whether to send a form of a secure page, one of `127.0.0.1` too, to an
+    // `http` URL.
+    ("security.warn_submit_secure_to_insecure", false),
+    // Whether a reload is to send the form the page answered again.
+    ("dom.confirm_repost.testing.always_accept", true),
+];
+
+/// Whether `window.print()` asks how to print, and the page waits for the
+/// answer: `false` when headless, where Chrome does nothing either. What
+/// `save_pdf` sends prints as before.
+const PRINT_PREF: &str = "print.enabled";
+
 impl FirefoxSpec {
     /// Whether the debugger (RDP) port will be available.
     pub(crate) fn has_debugger(&self) -> bool {
@@ -56,17 +73,21 @@ impl FirefoxSpec {
             None if self.browser.user_profile => {
                 return Err("--user-profile on Firefox needs --firefox-port: attach to your running Firefox (started with --remote-debugging-port) instead of launching one".into());
             }
-            None if self.firefox.no_firefox_debugger => builder
-                .mode(LaunchMode::LaunchNew)
-                .profile(ProfileMode::Ephemeral)
-                .port(0)
-                .rdp(false),
-            None => builder
-                .mode(LaunchMode::LaunchNew)
-                .profile(ProfileMode::Ephemeral)
-                .port(0)
-                .rdp(true)
-                .pref(WORKER_CONSOLE_PREF, false),
+            None => {
+                let mut launched = builder
+                    .mode(LaunchMode::LaunchNew)
+                    .profile(ProfileMode::Ephemeral)
+                    .port(0)
+                    .rdp(self.has_debugger())
+                    .prefs(UNASKED_PREFS);
+                if self.has_debugger() {
+                    launched = launched.pref(WORKER_CONSOLE_PREF, false);
+                }
+                if self.browser.headless {
+                    launched = launched.pref(PRINT_PREF, false);
+                }
+                launched
+            }
         };
         // bidi-browser-lite refuses a proxy URL with credentials;
         // enable_proxy_auth reads them from --proxy-server instead.
@@ -177,6 +198,37 @@ mod tests {
         );
         assert!(!prefs(&without).contains(WORKER_CONSOLE_PREF));
         assert!(!prefs(&attached).contains(WORKER_CONSOLE_PREF));
+    }
+
+    /// #428: a launched Firefox asks nothing that no tool can answer: before
+    /// it sends a form of a secure page to an `http` URL, or one again at a
+    /// reload, nor, headless, how to print. With a window a person can
+    /// answer the last one, and an attached Firefox is its owner's.
+    #[test]
+    fn a_launched_firefox_asks_nothing_no_tool_answers() {
+        // Given a Firefox launched with its debugger and without, headless
+        // and with a window, and an attached one
+        let mut spec = FirefoxSpec::default();
+        for (debugger, headless) in [(true, true), (true, false), (false, true), (false, false)] {
+            spec.firefox.no_firefox_debugger = !debugger;
+            spec.browser.headless = headless;
+            // Then each launched one is told not to ask
+            let config = format!("{:?}", spec.config().unwrap());
+            for (name, _) in UNASKED_PREFS {
+                assert!(config.contains(name), "{name}: {config}");
+            }
+            assert_eq!(config.contains(PRINT_PREF), headless, "{config}");
+        }
+        spec.firefox.firefox_port = Some(9333);
+        spec.browser.headless = true;
+        let config = format!("{:?}", spec.config().unwrap());
+        for name in UNASKED_PREFS
+            .map(|(name, _)| name)
+            .iter()
+            .chain([&PRINT_PREF])
+        {
+            assert!(!config.contains(name), "{name}: {config}");
+        }
     }
 
     /// CLI-06: --user-profile with a launched Firefox fails clearly.

@@ -46,6 +46,10 @@ the page, which stays, and is answered once the frame has loaded what its server
 gives it now, wherever the frame is and however late: Chrome took 30 s, and
 Firefox failed when the server took over 1 s. When it gives no page (a 204, a
 download) nothing moves, and the call fails, as it does for the tab's own page.
+`unasked/...`: what a browser asks a person before it goes on, in a window no tool
+can answer, is not asked (#428, on Firefox): a form a local page sends to an `http`
+site is sent, a reload sends again the form its page answered, and headless a page
+that prints goes on, all at once.
 Whatever the way, `list_tabs` gives the URL the page is at (#375: Firefox
 announces no event for a move back from a `#fragment` to the page without
 one, and the list kept the URL the tab had left).
@@ -477,9 +481,9 @@ def moves_within_a_frame(server, site, how):
 
 # ---- local: with --local, a page that goes on to one that is not local ----
 
-# Over https: Firefox asks a person before a page of 127.0.0.1 sends a form to
-# an http site that is not local, and the page waits for the answer.
-REMOTE = "https://remote.test"
+# A site that is not local, by http: Firefox asks a person before a page of
+# 127.0.0.1 sends a form there (`unasked/`).
+REMOTE = "http://remote.test"
 # Each cell: how the page goes on, and what loads it.
 LOCAL = {"%s-%s" % (how, by): (how, by) for how in ("inline", "timer", "form", "chain") for by in ("navigate", "reload", "back")}
 
@@ -494,6 +498,43 @@ def stays_local(server, site, cell):
     server.call("close_tab", {})
     ok = reply.is_error and "--local" in reply.text and REMOTE in reply.text and href == "about:blank"
     return ok, "at %s: %s" % (href, reply.short(160))
+
+
+# ---- unasked: what a browser asks a person, in a window no tool answers ----
+
+FORM = "<form method=%s action='%s'><input name=q value=1><button>Send</button></form>"
+SENT = "<script>document.forms[0].submit()</script>"
+PRINTS = "print(); document.title = 'printed'"
+# Each cell: the page, the call then made on it, if any, and what the tab must
+# show at once, as an expression and its value.
+UNASKED = {
+    "form-click": (FORM % ("get", REMOTE + "/there"), ("click_element", {"selector": "button"}), "location.href", REMOTE + "/there?q=1"),
+    "form-load": (FORM % ("get", REMOTE + "/there") + SENT, None, "location.href", REMOTE + "/there?q=1"),
+    "post-click": (FORM % ("post", REMOTE + "/there"), ("click_element", {"selector": "button"}), "location.href", REMOTE + "/there"),
+    # Another document, which the same fields gave.
+    "post-reload": (FORM % ("post", "/post") + SENT, ("reload", {}), "[window.before, fields.innerText].join()", ",q=1"),
+    "print-click": ("<button onclick=\"%s\">Print</button>" % PRINTS, ("click_element", {"selector": "button"}), "document.title", "printed"),
+    "print-load": ("<script>%s</script>" % PRINTS, None, "document.title", "printed"),
+}
+
+
+def asks_nobody(server, site, way):
+    """Runs `way` of UNASKED in a new tab."""
+    html, then, shows, wanted = UNASKED[way]
+    server.call("open_tab", {"url": "about:blank"})
+    server.call("mock_route", {"url_pattern": REMOTE + "/*", "body": "<!doctype html>there", "content_type": "text/html"})
+    replies = [server.call("navigate", {"url": site.url(page_at(html=html))}, timeout=60)]
+    if then:
+        server.call("evaluate_js", {"expression": "window.before = 1"})
+        replies.append(server.call(*then, timeout=60))
+    for _ in range(20):  # a click is answered as the page starts to leave
+        got = body_of(server.call("evaluate_js", {"expression": shows})).get("value")
+        if got == wanted:
+            break
+        time.sleep(0.1)
+    server.call("close_tab", {})
+    ok = got == wanted and all(not reply.is_error and reply.ms <= ONWARD_LIMIT for reply in replies)
+    return ok, "%s, then %r: %s" % ([reply.ms for reply in replies], got, replies[-1].short(120))
 
 
 # ---- hurry: a call right after the reply about a page that goes on ----
@@ -830,6 +871,12 @@ def main():
     server = Server(command + ["--local", "--tool-groups", "network"], timeout=120)
     try:
         run_cells({"local/" + cell: lambda cell=cell: stays_local(server, site, cell) for cell in LOCAL})
+    finally:
+        server.close()
+    server = Server(command + ["--tool-groups", "network"], timeout=120)
+    try:
+        run_cells({"unasked/" + way: lambda way=way: asks_nobody(server, site, way) for way in UNASKED
+                   if not (args.visible and way.startswith("print"))})
     finally:
         server.close()
     proxy = ThreadingHTTPServer(("127.0.0.1", 0), Proxy)
