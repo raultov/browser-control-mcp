@@ -23,6 +23,10 @@ use tokio::sync::MutexGuard;
 /// the tab's requests are listed from WebDriver BiDi's.
 const NETWORK_EVENT: &str = "network-event";
 
+/// What Firefox takes of an upload at a time, in bytes. Each second it takes
+/// whole pieces until their bytes reach the rate, and so go past it.
+const UPLOAD_PIECE: f64 = 32_768.0;
+
 /// The actors a tab's emulation goes to, each from the first call that needs
 /// it.
 #[derive(Default)]
@@ -233,9 +237,21 @@ async fn throttle(entry: &TabDebugger, profile: NetworkThrottling) -> Result<(),
     if let Err(error) = ask(debugger, actor, bodies).await {
         tracing::debug!(%error, "Firefox keeps the bodies of throttled requests");
     }
-    let conditions = json!({"options": profile.conditions()});
+    let mut options = profile.conditions();
+    let rate = options["uploadThroughput"].as_f64();
+    options["uploadThroughput"] = json!(rate.map(upload_rate));
+    let conditions = json!({"options": options});
     ask(debugger, actor, ("setNetworkThrottling", conditions)).await?;
     Ok(())
+}
+
+/// The rate to ask of Firefox for uploads of `rate` bytes a second: that of a
+/// piece fewer than it would take, where that is nearer (`4g`, which went
+/// 17 % faster than its rate, #434).
+fn upload_rate(rate: f64) -> f64 {
+    let fewer = (rate / UPLOAD_PIECE).floor() * UPLOAD_PIECE;
+    let nearer = rate - fewer < UPLOAD_PIECE / 2.0;
+    if fewer > 0.0 && nearer { fewer } else { rate }
 }
 
 /// Removes the tab's network throttling, if any: first the throttling, so
@@ -398,6 +414,12 @@ mod tests {
         let faster = json!({"network_throttling": "4g"});
         emulate(call("emulate", faster), &handler).await.unwrap();
         assert_eq!(named(rdp, "getNetworkParentActor").len(), 1);
+        // And its upload rate is one Firefox can keep (#434)
+        let sent = named(rdp, "setNetworkThrottling");
+        assert_eq!(
+            sent[1].params["options"],
+            json!({"latency": 165.0, "downloadThroughput": 1_012_500.0, "uploadThroughput": 163_840.0})
+        );
         // When it is removed
         let none = json!({"network_throttling": "none"});
         let reply = emulate(call("emulate", none), &handler).await.unwrap();
@@ -410,6 +432,28 @@ mod tests {
         assert!(at("clearNetworkThrottling") < at("unwatchResources"));
         assert!(at("clearNetworkThrottling").is_some());
         ts::stop(&handler).await;
+    }
+
+    /// #434: Firefox takes an upload in whole pieces of 32 768 bytes, until a
+    /// second's reach the rate: a rate nearer to one piece fewer is given as
+    /// that, and the others as they are.
+    #[test]
+    fn an_upload_rate_is_the_nearest_firefox_can_keep() {
+        for (profile, given, kept) in [
+            (NetworkThrottling::Slow3g, 50_000.0, 2.0),
+            (NetworkThrottling::Fast3g, 84_375.0, 3.0),
+            (NetworkThrottling::FourG, 163_840.0, 5.0),
+        ] {
+            // Given the rate of a profile
+            let rate = profile.conditions()["uploadThroughput"].as_f64().unwrap();
+            // When it is asked of Firefox, Then it keeps the nearest it can
+            assert_eq!(upload_rate(rate), given);
+            let pieces = (upload_rate(rate) / UPLOAD_PIECE).ceil();
+            assert_eq!(pieces, kept, "{profile:?}");
+            assert!((pieces * UPLOAD_PIECE - rate).abs() <= UPLOAD_PIECE / 2.0);
+        }
+        // And a rate of less than a piece is not taken for no upload at all
+        assert_eq!(upload_rate(1_000.0), 1_000.0);
     }
 
     /// #366: reduced motion and print go to the tab's

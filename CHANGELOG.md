@@ -66,6 +66,10 @@ from a copy of its code: entries describe the differences from that release.
 - On Firefox a response body whose type is not text (`application/x-ndjson`, or
   none) is the base64 of its bytes, as `response_body_encoding` says: one in UTF-8
   was given as text, called base64, or as the base64 of other bytes.
+- `emulate` with `network_throttling: "4g"` sends uploads at the profile's rate on
+  Firefox, where they went 17 % faster (#434). With `slow-3g` and `fast-3g`
+  Firefox can keep no rate nearer to theirs: `docs/BEHAVIOUR.md` says how long a
+  transfer takes there, which it gave as the same as on Chrome.
 
 ## [1.21.0] - 2026-12-29
 

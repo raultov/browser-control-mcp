@@ -222,6 +222,8 @@ class Handler(SimpleHTTPRequestHandler):
         if path == "/api/echo":
             answer = {"method": "POST", "body": body, "type": self.headers.get("Content-Type")}
             return self.send_body(200, json.dumps(answer), "application/json")
+        if path == "/sent":
+            return self.send_body(200, str(length), "text/plain")
         if path == "/post":
             fields = urllib.parse.parse_qsl(body, keep_blank_values=True)
             items = "".join(f"<li>{urllib.parse.quote(k)}={urllib.parse.quote(v)}</li>" for k, v in fields)

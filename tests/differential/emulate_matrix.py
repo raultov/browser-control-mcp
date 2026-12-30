@@ -16,10 +16,10 @@ read at once and, for what Chrome keeps per renderer process, 2.5 s later:
 as the tab loads another page with the same frame (#411: the frame of the
 page before held the time zone and the locale for a while, and the new one
 lost them as it went), removes one of two, nests them, swaps the origins of
-the page and its frame, and goes back. Last, a download under
-each network profile must take about its latency and its size at the
-profile's rate (`rate:`). A cell a browser cannot keep is skipped, saying why
-(each in the README).
+the page and its frame, and goes back. Last, a download and an upload under
+each network profile must take its latency and their size at the profile's
+rate, on Firefox by the whole seconds it gives them in (`rate:`, #434). A cell
+a browser cannot keep is skipped, saying why (each in the README).
 
 Usage (from the repository root):
     python3 -I tests/differential/emulate_matrix.py [--browser chrome|firefox]
@@ -70,11 +70,16 @@ OPTIONS = {
                     {"geolocation": {"latitude": -33.5, "longitude": 151}}, POSITION, 10.5, -33.5),
 }
 
-# Each network profile, its latency (ms) and rate (bytes/s), and how much
-# is downloaded. Firefox sends what a second allows at once, so a download
-# is some seconds long, and the time may differ by a third.
-RATES = {"slow-3g": (2000, 50_000, 150_000), "fast-3g": (562.5, 180_000, 540_000),
-         "4g": (165, 1_012_500, 3_037_500)}
+# Each network profile: its latency (ms) and, for each way, its rate (bytes a
+# second) and what Firefox gives each second, all at its start: of an upload
+# whole pieces of 32 768 bytes.
+RATES = {
+    "slow-3g": (2000, {"download": (50_000, 50_000), "upload": (50_000, 65_536)}),
+    "fast-3g": (562.5, {"download": (180_000, 180_000), "upload": (84_375, 98_304)}),
+    "4g": (165, {"download": (1_012_500, 1_012_500), "upload": (168_750, 163_840)}),
+}
+# What is sent, in seconds at the rate, and how far its time may be (ms).
+SENT, MARGIN = 3.3, 500
 
 # The checks an option leaves out, and why.
 UNCHECKED = {
@@ -270,18 +275,29 @@ def frames(server, pages, option):
     return failed
 
 
-def rate(server, site, profile):
-    """The `rate` cell: how long a download takes under `profile`."""
-    latency, speed, size = RATES[profile]
+def rate(server, browser, site, profile):
+    """The `rate` cell: how long a download and an upload take under
+    `profile`. A busy machine makes one longer: it is timed again."""
+    latency, ways = RATES[profile]
     server.call("navigate", {"tab_id": "tab-1", "url": site.url("/basic.html")})
     emulate(server, "tab-1", {"network_throttling": profile})
+    failed = []
     try:
-        took = read(server, "tab-1", "(async () => { const t = performance.now(); "
-                                     "await (await fetch('/bytes?n=%d')).text(); return performance.now() - t; })()" % size)
+        for way, (speed, second) in ways.items():
+            size = int(SENT * speed)
+            asked = ("'/bytes?n=%d'" if way == "download" else "'/sent', {method: 'POST', body: 'x'.repeat(%d)}") % size
+            code = ("(async () => { const t = performance.now(); await (await fetch(%s)).text(); "
+                    "return performance.now() - t; })()" % asked)
+            wanted = latency + 1000 * (SENT if browser == "chrome" else size // second)
+            took = []
+            while len(took) < 3 and not (took and took[-1] < wanted + MARGIN):
+                time.sleep(1.1)  # what the second before sent counts on Firefox
+                took.append(read(server, "tab-1", code))
+            if abs(took[-1] - wanted) >= MARGIN:
+                failed.append("%s of %d bytes took %s ms, wanted %d" % (way, size, [round(ms) for ms in took], wanted))
     finally:
         server.call("emulate", {"tab_id": "tab-1", "reset": True})
-    wanted = latency + 1000 * size / speed
-    return [] if abs(took - wanted) < wanted / 3 else ["took %d ms, wanted about %d" % (took, wanted)]
+    return failed
 
 
 def main():
@@ -328,7 +344,7 @@ def main():
             if only_option and (only_option, only_relation or profile) != ("rate", profile):
                 continue
             count += 1
-            failures += report("rate:" + profile, lambda: rate(server, site, profile))
+            failures += report("rate:" + profile, lambda: rate(server, args.browser, site, profile))
     finally:
         server.close()
         site.stop()
