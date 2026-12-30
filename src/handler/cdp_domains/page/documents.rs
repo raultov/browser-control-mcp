@@ -12,17 +12,29 @@ use crate::handler::cdp_domains::cdp_target::CdpTarget;
 use crate::handler::navigation::{NOT_LOADED_NOTE, NavigationOutcome};
 use cdp_browser_lite::{EventFilter, WsResponse};
 use serde_json::{Value, json};
-use tokio::time::Instant;
+use std::time::Duration;
+use tokio::time::{Instant, sleep_until};
 use tokio_stream::StreamExt;
+
+/// How long the tab may be on its way to another page before the one it shows
+/// is told without asking it (#431): Chrome holds what is asked of a page
+/// while its tab waits for a server, for as long as that takes, and the reply
+/// waited for it until the command timeout. One a script goes back to, which
+/// the back-forward cache kept, was there after 4 ms (Chrome 158).
+const NEXT_WAIT: Duration = Duration::from_secs(1);
 
 /// The documents a tab commits from [`Documents::of`] on, which goes before
 /// the command that loads one: its events can come before its reply.
 pub(crate) struct Documents {
     pub(crate) events: EventFilter,
+    /// The tab's top frame.
+    top: Option<String>,
     /// The loader of the call's navigation until it commits: a document
     /// committed before is of a navigation started before the call's.
     awaited: Option<String>,
     shown: Option<Document>,
+    /// Since when the tab is on its way to another page, not shown yet.
+    leaves: Option<Instant>,
 }
 
 /// A document of a tab's top frame.
@@ -72,8 +84,10 @@ impl Documents {
     pub(crate) fn of(target: &CdpTarget) -> Self {
         Self {
             events: target.on_domain("Page"),
+            top: target.tab_target_id().map(str::to_string),
             awaited: None,
             shown: None,
+            leaves: None,
         }
     }
 
@@ -92,6 +106,7 @@ impl Documents {
         let (Some(method), Some(params)) = (event.method.as_deref(), event.params.as_ref()) else {
             return false;
         };
+        self.note_leaving(method, params);
         if method == "Page.frameNavigated" {
             return self.committed(params);
         }
@@ -113,6 +128,22 @@ impl Documents {
             _ => {}
         }
         within
+    }
+
+    /// Notes whether the tab is on its way to another page, as `method` tells
+    /// of its top frame: until it shows it, moves within its own or stops.
+    fn note_leaving(&mut self, method: &str, params: &Value) {
+        let frame = params.get("frameId").or(params.pointer("/frame/id"));
+        if self.top.is_none() || frame.and_then(Value::as_str) != self.top.as_deref() {
+            return;
+        }
+        match method {
+            "Page.frameStartedNavigating" => self.leaves = Some(Instant::now()),
+            "Page.frameNavigated" | "Page.navigatedWithinDocument" | "Page.frameStoppedLoading" => {
+                self.leaves = None;
+            }
+            _ => {}
+        }
     }
 
     /// Notes the document a frame committed (`Page.frameNavigated`'s
@@ -189,12 +220,10 @@ impl Documents {
         // before the rest is read, so that all the tab told by then is.
         let ask = self.shown.is_none() || self.over() == Some(Over::Stopped);
         let now = match ask {
-            true => in_frame_tree(target).await,
+            true => self.unless_left(in_frame_tree(target)).await,
             false => None,
         };
-        while let Ok(Some(event)) =
-            tokio::time::timeout(std::time::Duration::ZERO, self.events.next()).await
-        {
+        while let Ok(Some(event)) = tokio::time::timeout(Duration::ZERO, self.events.next()).await {
             if let Ok(event) = event {
                 self.note(&event);
             }
@@ -226,6 +255,31 @@ impl Documents {
             status: None,
         }
     }
+
+    /// What the page answers, `asked` something, unless the tab has been on
+    /// its way to another for [`NEXT_WAIT`].
+    async fn unless_left<T>(&mut self, asked: impl Future<Output = Option<T>>) -> Option<T> {
+        let mut asked = std::pin::pin!(asked);
+        loop {
+            let given_up = self.leaves.map(|since| since + NEXT_WAIT);
+            let given_up = async {
+                match given_up {
+                    Some(at) => sleep_until(at).await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                biased;
+                Some(event) = self.events.next() => {
+                    if let Ok(event) = event {
+                        self.note(&event);
+                    }
+                }
+                () = given_up => return None,
+                answer = &mut asked => return answer,
+            }
+        }
+    }
 }
 
 /// The document of the tab's top frame now (`Page.getFrameTree`).
@@ -242,7 +296,6 @@ async fn in_frame_tree(target: &CdpTarget) -> Option<Document> {
 mod tests {
     use super::*;
     use crate::handler::cdp_domains::tests::make_event;
-    use std::time::Duration;
 
     /// The documents a tab whose events are `told` commits, those of the
     /// navigation of `awaited` on.
@@ -255,8 +308,10 @@ mod tests {
         Box::leak(Box::new(sender));
         Documents {
             events: EventFilter::new(events, "Page"),
+            top: Some("F1".to_string()),
             awaited: awaited.map(str::to_string),
             shown: None,
+            leaves: None,
         }
     }
 
@@ -288,6 +343,46 @@ mod tests {
 
     fn shown(loader: &str, url: &str) -> Option<(String, String)> {
         Some((loader.to_string(), url.to_string()))
+    }
+
+    /// #431: Chrome answers nothing asked of a page whose tab waits for a
+    /// server: the page is not waited for once the tab has been on its way to
+    /// another for a second. One that shows it, or stays, is, as is one that
+    /// only a frame of the page leaves.
+    #[tokio::test(start_paused = true)]
+    async fn a_page_left_for_a_silent_server_is_not_waited_for() {
+        let goes = |frame: &str| {
+            let to = json!({"frameId": frame, "url": "http://a/silent", "loaderId": "L9"});
+            make_event("Page.frameStartedNavigating", to)
+        };
+        let within = json!({"frameId": "F1", "url": "http://a/#x"});
+        let within = make_event("Page.navigatedWithinDocument", within);
+        for (told, answer) in [
+            (vec![goes("F1")], None),
+            (vec![goes("F1"), stopped("F2"), framed_commit("L2")], None),
+            (vec![goes("F2")], Some(7)),
+            (vec![goes("F1"), commit("L9", "http://a/late")], Some(7)),
+            (vec![goes("F1"), stopped("F1")], Some(7)),
+            (vec![goes("F1"), within], Some(7)),
+            (vec![], Some(7)),
+        ] {
+            // Given a tab that tells so, whose page answers 5 s later
+            let mut documents = documents(told, None);
+            let start = Instant::now();
+            let answers = async || {
+                sleep_until(start + Duration::from_secs(5)).await;
+                Some(7)
+            };
+            // When it is asked, Then its answer is waited for unless it left
+            assert_eq!(documents.unless_left(answers()).await, answer);
+            let waited = if answer.is_some() { 5 } else { 1 };
+            assert_eq!(start.elapsed(), Duration::from_secs(waited));
+            // And one left for longer than that is not asked at all
+            if answer.is_none() {
+                assert_eq!(documents.unless_left(answers()).await, None);
+                assert_eq!(start.elapsed(), Duration::from_secs(1));
+            }
+        }
     }
 
     /// ISSUE-94: only the `load` of the document the navigation commits

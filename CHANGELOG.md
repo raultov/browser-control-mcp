@@ -42,6 +42,10 @@ from a copy of its code: entries describe the differences from that release.
   that had not loaded after 30 s, or that the server answered with an error (#437).
 - `open_tab` on Firefox with a URL that is a download fails, as `navigate` does and
   as on Chrome: it answered with a tab on `about:blank`.
+- `navigate`, `reload` and `open_tab` on Chrome answer after 30 s, as they say, when
+  the server never answers: they took 40 s (#431). A `history` move onto such a
+  server names the page the tab is still at, not the one it waits for, and a page
+  that stops loading and goes to one is answered after 1 s instead of 10 s.
 
 ## [1.21.0] - 2026-12-29
 

@@ -448,17 +448,41 @@ async fn traverse_and_wait(
     let move_to = json!({"entryId": entry["id"]});
     let moving = once_active(target, "Page.navigateToHistoryEntry", move_to);
     frames.during(moving).await.map_err(refused)?;
-    let mut loaded = moved(target, &history, (&mut documents, &mut frames), deadline).await?;
-    let mut frame_note = None;
-    if documents.shows_another() {
-        loaded = documents.finished(deadline).await;
-    } else if loaded {
-        loaded = document_loaded(target, deadline).await;
-        frame_note = frames.settled(deadline, by_its_events).await?;
-    }
+    let moved = moved(target, &history, (&mut documents, &mut frames), deadline).await?;
+    let (loaded, note) = match moved {
+        true => arrived(target, (&mut documents, &mut frames), deadline).await?,
+        false => (false, None),
+    };
     let requested = entry["url"].as_str().unwrap_or_default();
     let outcome = documents.outcome(target, (requested, json!({})), loaded);
-    with_status(target, outcome.await.noting(frame_note), network).await
+    let mut outcome = outcome.await.noting(note);
+    if !moved {
+        outcome.url = still_at(&history, outcome.url);
+    }
+    with_status(target, outcome, network).await
+}
+
+/// Waits, until `deadline`, for what a history move of `target` took to load:
+/// the page the tab shows since, or the one it was at, and its frames.
+/// Whether the page has, and the note of a frame that has not.
+async fn arrived(
+    target: &CdpTarget,
+    (documents, frames): (&mut Documents, &mut FrameMoves<impl FrameEvents>),
+    deadline: tokio::time::Instant,
+) -> Result<(bool, Option<String>), BackendError> {
+    if documents.shows_another() {
+        return Ok((documents.finished(deadline).await, None));
+    }
+    let loaded = document_loaded(target, deadline).await;
+    Ok((loaded, frames.settled(deadline, by_its_events).await?))
+}
+
+/// The URL a tab is at while its server does not answer a history move, by
+/// its history `before` it: Chrome's gives by then the entry the tab waits
+/// for, `awaited`.
+fn still_at(before: &Value, awaited: String) -> String {
+    let there = current_entry(before)["url"].as_str();
+    there.map_or(awaited, str::to_string)
 }
 
 /// The entry of `history` one `step` away, or why there is none.

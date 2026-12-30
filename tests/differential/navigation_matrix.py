@@ -49,6 +49,11 @@ download) nothing moves, and the call fails, as it does for the tab's own page.
 `opened/...`: `open_tab`, in front or behind, says of a page what `navigate` says:
 its URL and its notes (#437), or why it fails, at once when `navigate` does (#429:
 Chrome took 30 s for a page that opens a dialog as it loads), naming the tab.
+`silent/...`: a server that takes the request and never answers it (#431) is waited
+for 30 s, whatever asks it, and the reply is of the page the tab is still at, with
+the note; a page that stops, or moves within itself, before it goes to one is
+answered as it does (on Firefox one that stops is waited for as well). Chrome
+answers nothing asked of the page meanwhile, and each took 10 s more.
 `unasked/...`: what a browser asks a person before it goes on, in a window no tool
 can answer, is not asked (#428, on Firefox): a form a local page sends to an `http`
 site is sent, a reload sends again the form its page answered, and headless a page
@@ -544,6 +549,84 @@ def opens_as_navigate(server, site, way):
     return all(got.get(key) == wanted.get(key) for key in ("url", "notes")), detail
 
 
+# ---- silent: a server that never answers ----
+
+SILENT = "/slow?ms=120000"
+STOPS = page_at(html="<script>window.stop(); location = '%s'</script>" % SILENT)
+LEFT_BY_FRAGMENT = page_at(html="<script>onhashchange = () => { location = '%s' }</script>" % SILENT)
+# Each cell: the steps, the page the reply is of, and on which browsers the
+# last step waits for the server.
+BOTH = ("chrome", "firefox")
+SILENCES = {
+    "navigate": ([to("/second.html"), to(SILENT)], "/second.html", BOTH),
+    "reload": ([TURN_BACK, to(turning(SILENT)), TURN, RELOAD], turning(SILENT), BOTH),
+    "back": ([TURN_BACK, to(turning(SILENT)), to("/second.html"), TURN, BACK], "/second.html", BOTH),
+    "stop": ([to(STOPS)], STOPS, ("firefox",)),
+    "fragment": ([to(LEFT_BY_FRAGMENT), to(LEFT_BY_FRAGMENT + "#there")], LEFT_BY_FRAGMENT + "#there", ()),
+}
+# What navigate waits for a page to load, and the most the reply may take
+# more, in ms.
+LOAD_WAIT, LOAD_SLACK = 30000, 2000
+
+
+def despite_the_network(cell):
+    """The outcome of `cell`, run again when Firefox gave up on a server that
+    says nothing: it does as the machine's network changes (a container that
+    starts), whatever the call."""
+    for _ in range(3):
+        ok, detail = cell()
+        if ok or "NS_ERROR_ABORT" not in detail:
+            break
+    return ok, detail
+
+
+def waits_for_it(command, way, browser):
+    """Runs `way` of SILENCES in a browser and a site of its own."""
+    steps, page, waiting = SILENCES[way]
+    site, server = Site(), Server(command, timeout=120)
+    try:
+        server.call("open_tab", {"url": "about:blank"})
+        for step in steps:
+            (tool, arg), = step.items()
+            if tool == "turn":
+                urllib.request.urlopen(site.url("/turn/" + arg), timeout=10).read()
+                continue
+            args = {"url": site.url(arg)} if isinstance(arg, str) else arg
+            reply = server.call(tool, args, timeout=60)
+    finally:
+        server.close()
+        site.stop()
+    detail = "%d ms: %s" % (reply.ms, reply.short(300))
+    if reply.is_error or body_of(reply)["url"] != site.url(page):
+        return False, detail
+    noted = "had not fired `load`" in reply.text
+    if browser in waiting:
+        return noted and LOAD_WAIT <= reply.ms <= LOAD_WAIT + LOAD_SLACK, detail
+    return not noted and reply.ms <= ONWARD_LIMIT, detail
+
+
+def at_once(cells):
+    """`cells` (each a call and its name) run together, for those that take
+    long: each gives its outcome when it is asked for."""
+    outcomes = {}
+
+    def outcome(way, cell):
+        try:
+            outcomes[way] = cell()
+        except Exception as error:
+            outcomes[way] = (False, str(error)[:220])
+
+    threads = {way: threading.Thread(target=outcome, args=(way, cell)) for way, cell in cells.items()}
+    for thread in threads.values():
+        thread.start()
+
+    def join(way):
+        threads[way].join()
+        return outcomes[way]
+
+    return {way: lambda way=way: join(way) for way in cells}
+
+
 # ---- unasked: what a browser asks a person, in a window no tool answers ----
 
 FORM = "<form method=%s action='%s'><input name=q value=1><button>Send</button></form>"
@@ -925,6 +1008,8 @@ def main():
                    if not (args.visible and way.startswith("print"))})
     finally:
         server.close()
+    run_cells(at_once({"silent/" + way: lambda way=way: despite_the_network(lambda: waits_for_it(command, way, args.browser)) for way in SILENCES
+                       if args.only in (None, "silent", "silent/" + way)}))
     proxy = ThreadingHTTPServer(("127.0.0.1", 0), Proxy)
     proxy.handle_error = lambda *_: None  # a browser that hangs up
     threading.Thread(target=proxy.serve_forever, daemon=True).start()
