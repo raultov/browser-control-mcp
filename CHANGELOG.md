@@ -49,7 +49,7 @@ from a copy of its code: entries describe the differences from that release.
   `open_instance` launches (#447).
 - With `--host ::1`, the server finds the Chrome it launches (#448).
 - An `open_instance` under way when the server is told to stop leaves no browser
-  running (#457).
+  running (#457): the server waits for it to start, 15 s at most, and stops it.
 
 ## [1.21.2] - 2026-12-30
 

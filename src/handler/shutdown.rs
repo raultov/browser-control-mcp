@@ -5,6 +5,11 @@ use super::chrome_instance::registry::{AnySession, Registry};
 use std::sync::Arc;
 use std::time::Duration;
 
+/// How long a browser being launched is waited for, before the time it has to
+/// stop: a slow machine takes seconds to start one, and one left to start by
+/// itself outlives the server (#457).
+const LAUNCH_ENDS: Duration = Duration::from_secs(15);
+
 /// Stops the browsers of a handler after the handler itself was handed to
 /// the MCP runtime.
 pub(crate) struct ShutdownHook {
@@ -12,16 +17,17 @@ pub(crate) struct ShutdownHook {
 }
 
 impl ShutdownHook {
-    /// Stops every running instance concurrently, and those still being
-    /// launched (each once its launch ends), waiting at most `timeout` for
-    /// each. Returns `(instance id, reason)` for each failure; never panics.
-    /// Logs ids only.
+    /// Stops every running instance concurrently, waiting at most `timeout` for
+    /// each, and those still being launched, each once its launch ends (at most
+    /// [`LAUNCH_ENDS`]). Returns `(instance id, reason)` for each failure; never
+    /// panics. Logs ids only.
     pub(crate) async fn stop_all(&self, timeout: Duration) -> Vec<(String, String)> {
         // First, so a call still in flight cannot launch a browser afterwards.
         self.registry.close();
         let mut tasks = tokio::task::JoinSet::new();
         for (id, session) in self.registry.all_sessions() {
             tasks.spawn(async move {
+                let _ = tokio::time::timeout(LAUNCH_ENDS, launched(&session)).await;
                 let stopped = tokio::time::timeout(timeout, stop_one(session)).await;
                 let stopped =
                     stopped.unwrap_or_else(|_| Err(format!("did not stop within {timeout:?}")));
@@ -43,8 +49,16 @@ impl ShutdownHook {
     }
 }
 
-/// Stops the browser of `session`; one being launched holds the lock this
-/// waits for until its browser has started.
+/// Waits for the launch of the browser of `session` to end, when one is under
+/// way: it holds the browser's lock.
+async fn launched(session: &AnySession) {
+    match session {
+        AnySession::Chrome(session) => drop(session.chrome_manager.lock().await),
+        AnySession::Firefox(session) => session.launched().await,
+    }
+}
+
+/// Stops the browser of `session`.
 async fn stop_one(session: AnySession) -> Result<(), String> {
     match session {
         AnySession::Chrome(session) => stop_chrome(&session).await,
@@ -167,7 +181,8 @@ mod tests {
 
     /// #457: an instance `open_instance` is launching when the server shuts
     /// down is stopped too, once its browser has started; it was in no list
-    /// yet, and its Firefox outlived the server.
+    /// yet, and its Firefox outlived the server. A slow start takes none of the
+    /// time the browser has to stop.
     #[tokio::test]
     async fn shutdown_stops_an_instance_being_launched() {
         // Given an instance whose launch, which holds its manager, goes on
@@ -184,10 +199,10 @@ mod tests {
         let hook = ShutdownHook {
             registry: registry.clone(),
         };
-        let stop = hook.stop_all(Duration::from_secs(5));
+        let stop = hook.stop_all(Duration::from_millis(200));
         let start = async move {
             let mut launch = launch;
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            tokio::time::sleep(Duration::from_millis(400)).await;
             launch.ensure_instance().await.unwrap();
         };
         // When the server shuts down

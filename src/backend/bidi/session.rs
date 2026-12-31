@@ -574,6 +574,12 @@ impl FirefoxSession {
         Ok(browser)
     }
 
+    /// Waits for the launch under way to end, if there is one: it holds the
+    /// browser's slot.
+    pub(crate) async fn launched(&self) {
+        drop(self.browser.lock().await);
+    }
+
     /// The running `Browser` and whether this call started its session.
     async fn browser_slot(&self) -> Result<(Arc<Browser>, bool), BackendError> {
         let mut slot = self.browser.lock().await;
