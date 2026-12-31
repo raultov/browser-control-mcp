@@ -111,12 +111,12 @@ impl OpenInstanceTool {
     }
 
     /// Launch parameters of a secondary instance: port 0 (ephemeral,
-    /// coordinated by the pool), no automation infobar, never the user
-    /// profile (it must allow multiple profile dirs).
+    /// coordinated by the pool), never the user profile (it must allow
+    /// multiple profile dirs).
     fn launch_params(&self, handler: &McpHandler) -> LaunchParams {
         let browser = crate::cli::BrowserFlags {
             headless: self.headless_for(handler),
-            enable_automation: false,
+            enable_automation: handler.base_params.browser.enable_automation,
             user_profile: false,
             window_size: handler.base_params.browser.window_size,
         };

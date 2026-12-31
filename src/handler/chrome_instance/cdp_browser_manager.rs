@@ -2,12 +2,14 @@ use async_trait::async_trait;
 use cdp_browser_lite::{BrowserClient, BrowserConfig, CdpClient};
 
 use crate::handler::chrome_instance::cookie_seed::SeedReport;
-use crate::handler::chrome_instance::launch::{LaunchParams, LaunchPlan};
+use crate::handler::chrome_instance::launch::{LAUNCHED_HOST, LaunchParams, LaunchPlan};
 
 pub(crate) struct CdpBrowserManager {
     pub(crate) params: LaunchParams,
     pub(crate) launcher: Box<dyn BrowserLauncher>,
     pub(crate) browser: Option<Box<dyn ManagedBrowser>>,
+    /// Where that browser is reached.
+    host: String,
     pub(crate) resolved_port: u16,
     pub(crate) seed_report: Option<SeedReport>,
 }
@@ -26,12 +28,25 @@ impl CdpBrowserManager {
     pub(crate) fn new(params: LaunchParams, launcher: Box<dyn BrowserLauncher>) -> Self {
         let resolved_port = params.configured_port();
         Self {
+            host: params.host().to_string(),
             params,
             launcher,
             browser: None,
             resolved_port,
             seed_report: None,
         }
+    }
+
+    /// Where the Chrome of the next launch is reached: at the operator's host
+    /// when something listens there on the port they named, which is attached
+    /// to, or on another machine; else where a Chrome launched here listens.
+    async fn next_host(&self) -> String {
+        let given = self.params.host();
+        let launched = match self.params.asked_port() {
+            Some(port) => !self.launcher.is_listening(given, port).await,
+            None => false,
+        };
+        if launched { LAUNCHED_HOST } else { given }.to_string()
     }
 }
 
@@ -49,11 +64,9 @@ impl crate::handler::chrome_instance::ChromeManager for CdpBrowserManager {
                 crate::handler::BROWSER_GONE
             ));
         }
+        let host = self.next_host().await;
         if let Some(port) = self.params.asked_port()
-            && self
-                .launcher
-                .held_by_another(self.params.host(), port)
-                .await
+            && self.launcher.held_by_another(&host, port).await
         {
             // Launched on another port instead, whoever looks for the
             // browser on this one never finds it (#397).
@@ -62,8 +75,9 @@ impl crate::handler::chrome_instance::ChromeManager for CdpBrowserManager {
             ));
         }
         let plan: LaunchPlan = self.params.plan();
-        let config = self.params.to_config(&plan);
+        let config = self.params.to_config(&plan, &host);
         let browser = self.launcher.launch(config).await?;
+        self.host = host;
         self.resolved_port = browser.resolved_port().await;
         self.browser = Some(browser);
         Ok(())
@@ -111,7 +125,7 @@ impl crate::handler::chrome_instance::ChromeManager for CdpBrowserManager {
                 "Chrome instance has not been ensured yet"
             ));
         }
-        let address = format!("{}:{}", self.params.host(), self.resolved_port);
+        let address = format!("{}:{}", self.host, self.resolved_port);
         BrowserClient::connect(&address, OWN_CONNECTION_TIMEOUT)
             .await
             .map_err(Into::into)
@@ -230,6 +244,10 @@ pub(crate) trait BrowserLauncher: Send + Sync {
     async fn held_by_another(&self, _host: &str, _port: u16) -> bool {
         false
     }
+    /// Whether anything listens on `port` of `host`. Defaults to `false`.
+    async fn is_listening(&self, _host: &str, _port: u16) -> bool {
+        false
+    }
     #[cfg(test)]
     fn as_any(&self) -> &dyn std::any::Any;
 }
@@ -312,8 +330,12 @@ impl BrowserLauncher for RealLauncher {
     }
 
     async fn held_by_another(&self, host: &str, port: u16) -> bool {
-        use cdp_browser_lite::probe::{is_chrome_cdp, is_port_open};
-        is_port_open(host, port, PORT_TIMEOUT).await && !is_chrome_cdp(host, port).await
+        self.is_listening(host, port).await
+            && !cdp_browser_lite::probe::is_chrome_cdp(host, port).await
+    }
+
+    async fn is_listening(&self, host: &str, port: u16) -> bool {
+        cdp_browser_lite::probe::is_port_open(host, port, PORT_TIMEOUT).await
     }
 
     #[cfg(test)]

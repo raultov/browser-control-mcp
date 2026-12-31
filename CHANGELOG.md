@@ -34,6 +34,9 @@ from a copy of its code: entries describe the differences from that release.
   or loses a frame, that was still loading: nothing more came until `emulate` was
   called again (#449). The page that comes no longer waits for what the one before
   still had to get.
+- `--enable-automation` shows Chrome's automation infobar, also in the instances
+  `open_instance` launches (#447).
+- With `--host ::1`, the server finds the Chrome it launches (#448).
 
 ## [1.21.2] - 2026-12-30
 

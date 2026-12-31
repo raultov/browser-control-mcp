@@ -65,6 +65,11 @@ const KEYRING_SWITCHES: [&str; 2] = ["--password-store=basic", "--use-mock-keych
 /// The page a launched Chrome's first tab opens, as on Firefox.
 const START_PAGE: &str = "about:blank";
 
+/// Where a Chrome launched here is reached, whichever name of this machine
+/// `--host` has: Chrome opens its debugging port on this address (#448: with
+/// `--host ::1` each call launched one and never found it).
+pub(crate) const LAUNCHED_HOST: &str = "127.0.0.1";
+
 #[derive(Debug, Clone)]
 pub(crate) struct LaunchParams {
     host: String,
@@ -92,6 +97,11 @@ impl LaunchParams {
         port: impl Into<Option<u16>>,
         browser: crate::cli::BrowserFlags,
     ) -> Self {
+        // In brackets, as a URL needs it.
+        let host = match host.trim() {
+            "::1" => "[::1]".to_string(),
+            _ => host,
+        };
         Self {
             host,
             port: port.into(),
@@ -128,9 +138,13 @@ impl LaunchParams {
         self.proxy.as_deref()
     }
 
-    /// The host the browser's DevTools endpoint listens on.
+    /// The host of the Chrome to attach to, or [`LAUNCHED_HOST`] when the
+    /// instance launches its own.
     pub(crate) fn host(&self) -> &str {
-        &self.host
+        match self.launches_own() {
+            true => LAUNCHED_HOST,
+            false => &self.host,
+        }
     }
 
     /// The port before a launch: 0 when Chrome picks it (the real one is
@@ -177,11 +191,13 @@ impl LaunchParams {
             ProfileMode::Ephemeral
         };
 
-        let mut extra_args = if self.browser.enable_automation {
-            Vec::new()
-        } else {
-            vec!["--disable-infobars".to_string()]
+        // An argument of ours, not the lifecycle crate's setting, which adds
+        // the switch that hides the infobar this one is for (#447).
+        let infobar = match self.browser.enable_automation {
+            true => "--enable-automation",
+            false => "--disable-infobars",
         };
+        let mut extra_args = vec![infobar.to_string()];
         // Nothing in a profile that is deleted with the browser needs the
         // keyring; the cookies of the other two are encrypted with its key.
         if profile == ProfileMode::Ephemeral {
@@ -215,17 +231,17 @@ impl LaunchParams {
         }
     }
 
-    pub(crate) fn to_config(&self, plan: &LaunchPlan) -> BrowserConfig {
+    /// The configuration of `plan`, for a Chrome reached at `host`.
+    pub(crate) fn to_config(&self, plan: &LaunchPlan, host: &str) -> BrowserConfig {
         let mut builder = BrowserConfig::builder()
             .mode(plan.mode.clone())
-            .host(self.host.clone())
+            .host(host)
             .port(self.resolve_port())
             .headless(self.browser.headless)
             .window_size(
                 self.browser.window_size.width,
                 self.browser.window_size.height,
             )
-            .enable_automation(self.browser.enable_automation)
             .profile(plan.profile.clone())
             .args(plan.extra_args.iter().cloned())
             .keep_alive_on_drop(false)
@@ -316,6 +332,11 @@ mod tests {
         LaunchParams::new("127.0.0.1".into(), 9222, flags(false, true, false))
     }
 
+    /// The configuration of `params`, reached where its own launch is.
+    fn config_of(params: &LaunchParams) -> BrowserConfig {
+        params.to_config(&params.plan(), params.host())
+    }
+
     #[test]
     fn given_secondary_params_when_planning_then_mode_is_launch_new_with_ephemeral_port() {
         let mut params = LaunchParams::new("127.0.0.1".into(), 9222, flags(false, false, false));
@@ -334,7 +355,7 @@ mod tests {
         let params = LaunchParams::new("127.0.0.1".into(), None, flags(false, true, false));
         assert_eq!(params.plan().mode, LaunchMode::LaunchNew);
         assert_eq!(params.resolve_port(), 0);
-        assert_eq!(params.to_config(&params.plan()).port(), 0);
+        assert_eq!(config_of(&params).port(), 0);
         // An explicit port keeps attaching to the Chrome there (or launching on it)
         let given = LaunchParams::new("127.0.0.1".into(), 9333, flags(false, true, false));
         assert_eq!(given.plan().mode, LaunchMode::Auto);
@@ -423,10 +444,31 @@ mod tests {
         assert_eq!(chosen_args(&default_params()), ["--disable-infobars"]);
     }
 
+    /// #447: `--enable-automation` is for the infobar, so nothing hides it:
+    /// the lifecycle crate's setting of that name adds `--disable-infobars`.
     #[test]
-    fn given_automation_enabled_when_planning_then_no_extra_args() {
+    fn enable_automation_shows_the_infobar() {
         let params = LaunchParams::new("127.0.0.1".into(), 9222, flags(true, false, false));
-        assert!(chosen_args(&params).is_empty());
+        assert_eq!(chosen_args(&params), ["--enable-automation"]);
+        let config = format!("{:?}", config_of(&params));
+        assert!(config.contains("enable_automation: false"), "{config}");
+    }
+
+    /// #448: a Chrome the server launches is reached at the address where
+    /// Chrome opens its port, whichever name of this machine `--host` has; one
+    /// it may attach to, where the operator says.
+    #[test]
+    fn a_launched_chrome_is_reached_where_it_listens() {
+        let host = |host: &str, port: Option<u16>| {
+            let params = LaunchParams::new(host.into(), port, flags(false, true, false));
+            params.host().to_string()
+        };
+        for own in ["::1", "[::1]", " ::1 ", "localhost", "127.0.0.1"] {
+            assert_eq!(host(own, None), "127.0.0.1", "{own}");
+        }
+        assert_eq!(host("::1", Some(9333)), "[::1]");
+        assert_eq!(host("localhost", Some(9333)), "localhost");
+        assert_eq!(host("10.0.0.5", None), "10.0.0.5");
     }
 
     /// #440: a Chrome on a fresh profile does not ask the desktop's keyring,
@@ -455,8 +497,7 @@ mod tests {
     #[test]
     fn given_plan_when_building_config_then_validate_succeeds() {
         let params = default_params();
-        let plan = params.plan();
-        let config = params.to_config(&plan);
+        let config = config_of(&params);
         config
             .validate()
             .expect("default params + Auto + 127.0.0.1 + ephemeral chrome must validate");
@@ -467,10 +508,10 @@ mod tests {
     #[test]
     fn chrome_config_carries_window_size() {
         let mut params = default_params();
-        let config = params.to_config(&params.plan());
+        let config = config_of(&params);
         assert!(format!("{config:?}").contains("window_size: Some((1920, 1080))"));
         params.browser.window_size = crate::cli::WindowSize::parse("1280x800").unwrap();
-        let config = params.to_config(&params.plan());
+        let config = config_of(&params);
         assert!(format!("{config:?}").contains("window_size: Some((1280, 800))"));
     }
 
@@ -481,12 +522,12 @@ mod tests {
         // Given the launch of a Chrome of the server's own
         let params = default_params();
         // When its configuration is built
-        let config = format!("{:?}", params.to_config(&params.plan()));
+        let config = format!("{:?}", config_of(&params));
         // Then about:blank is the last argument: the URL its tab opens
         assert!(config.contains(", \"about:blank\"]"), "{config}");
         // But the user's own profile opens what the user chose
         let user = LaunchParams::new("127.0.0.1".into(), 9222, flags(false, false, true));
-        let config = format!("{:?}", user.to_config(&user.plan()));
+        let config = format!("{:?}", config_of(&user));
         assert!(!config.contains("about:blank"), "{config}");
     }
 
@@ -496,7 +537,7 @@ mod tests {
     fn proxy_credentials_stay_off_the_command_line() {
         let mut params = default_params();
         params.set_proxy(Some("http://alice:s3cr3t@127.0.0.1:3128".to_string()));
-        let config = params.to_config(&params.plan());
+        let config = config_of(&params);
         let text = format!("{config:?}");
         assert!(
             !text.contains("s3cr3t") && !text.contains("alice"),
@@ -509,8 +550,7 @@ mod tests {
     fn given_proxy_set_when_building_config_then_port_accessor_matches_configured_port() {
         let mut params = default_params();
         params.set_proxy(Some("http://proxy.example.com:8080".to_string()));
-        let plan = params.plan();
-        let config = params.to_config(&plan);
+        let config = config_of(&params);
         assert_eq!(config.port(), 9222);
     }
 
@@ -536,6 +576,7 @@ mod tests {
         assert_eq!(
             chosen_args(&params),
             [
+                "--enable-automation",
                 "--use-gl=angle",
                 "--use-angle=swiftshader",
                 "--enable-unsafe-swiftshader",
