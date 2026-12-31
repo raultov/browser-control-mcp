@@ -37,7 +37,8 @@ from a copy of its code: entries describe the differences from that release.
   - on Chrome, a `reload` that a dialog held fails naming it: it answered with no
     timings and the advice to use `reload` (#455);
   - on Chrome, with `insights`, a page that a dialog or a slow server holds as the
-    profile ends keeps what the trace gave: the call failed;
+    profile ends keeps what the trace gave: the call failed. The notes say what holds
+    it, or that it is paused in the debugger;
   - a second call on an instance, or a `lighthouse_report`, waits for the one that is
     measuring: it made that one fail, and lose its trace on Chrome (#456);
   - its insights list an oversized image that comes from a `srcset`, and one that is

@@ -17,6 +17,9 @@ fail naming it.
 `stuck/`: the page is busy for 300 ms, then cannot answer (a dialog, a way to a
 server that does not), without a `reload`: the call must give the long task,
 which Chrome traced, and say what holds the page.
+`before/`: the page is held as the call comes: on its way to a server that does
+not answer, it is profiled for the time asked, whatever that takes; paused in the
+debugger, it answers, so nothing of the reply is missing.
 `images/`: an image larger than what it is shown at, from each kind of source and
 turned in each way, must be listed with the pixels of its file and the sides it is
 shown at, and one that fits not (#452).
@@ -87,6 +90,15 @@ STUCK = {
     "leaving": ("location.href = '/never'", "/never"),
 }
 
+# What holds the page as the call comes, and what the reply says of it. It is busy
+# for 200 ms twice a second, until then.
+BEFORE = {"leaving": "/never", "paused": "paused in the debugger"}
+BUSY = """let turns = 0;
+setInterval(() => { const end = performance.now() + 200; while (performance.now() < end); turn(); }, 500);
+function turn() {
+  turns++;
+}"""
+
 # Each image: how it is on the page, and the pixels and sides it must be listed
 # with; None when it fits. The file has as many pixels as its name.
 BIG = "/800x800.png"
@@ -155,6 +167,10 @@ def site():
                 body = head + (HELD[which] if self.server.hold else "<h1>held</h1>")
             elif path == "/image":
                 body = head + IMAGES[which][0]
+            elif path == "/busy.js":
+                body, kind = BUSY, "text/javascript"
+            elif path == "/busy":
+                body = head + "<h1>busy</h1><script src=/busy.js></script>"
             elif path == "/never":
                 self.server.over.wait(60)
                 return
@@ -302,6 +318,28 @@ def stuck(server, httpd, how):
     return wrong
 
 
+def before(server, httpd, how):
+    page = Page(server, httpd, "/busy")
+    try:
+        if how == "paused":
+            page.call("set_breakpoint", url=page.own + "/busy.js", line_number=4)
+            time.sleep(1.5)
+            said = page.profile()
+        else:
+            page.js("setTimeout(() => { location.href = '/never' }); 1")
+            time.sleep(0.3)
+            said = page.profile(duration_ms=2000, insights=False)
+    finally:
+        page.call("resume")
+        page.close()
+    wrong = [] if BEFORE[how] in " ".join(said["notes"]) else ["not named: %s" % json.dumps(said["notes"])[:200]]
+    if how == "paused":
+        wrong += [name for name, given in (("no timings", said["load_event_ms"]), ("no insights", said["insights"].get("document"))) if not given]
+    elif not (3 <= len(said["top_long_tasks"]) <= 5 and 400 <= said["total_blocking_time_ms"] <= 900):
+        wrong.append("blocked for %d ms, %d long tasks" % (said["total_blocking_time_ms"], len(said["top_long_tasks"])))
+    return wrong
+
+
 def images(server, httpd, how):
     page = Page(server, httpd, "/image?" + how)
     try:
@@ -315,7 +353,7 @@ def images(server, httpd, how):
 
 
 GROUPS = {"blocking": (blocking, WHO), "reflows": (reflows, WHO), "unused": (unused, UNUSED), "held": (held, HELD),
-          "stuck": (stuck, STUCK), "images": (images, IMAGES)}
+          "stuck": (stuck, STUCK), "before": (before, BEFORE), "images": (images, IMAGES)}
 
 
 def main():
@@ -326,7 +364,7 @@ def main():
     parser.add_argument("--visible", action="store_true")
     args = parser.parse_args()
 
-    server = Server([args.bin, "--browser", args.browser, "--tool-groups", "perf"]
+    server = Server([args.bin, "--browser", args.browser, "--tool-groups", "perf,debug"]
                     + ([] if args.visible else ["--headless"]), timeout=60)
     httpd, count, failures = site(), 0, 0
     try:

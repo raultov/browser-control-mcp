@@ -131,10 +131,12 @@ impl ProfilePagePerformanceTool {
         };
         let traced = self.trace(target, tracing).await;
         let held = recording::held(target, "profile_page_performance").await;
-        let unused = unused_code(target, coverage, held.as_deref()).await;
+        let silent = held.as_ref().filter(|held| !held.answers);
+        let silent = silent.map(|held| held.why.clone());
+        let unused = unused_code(target, coverage, silent.as_deref()).await;
         let (mut frames, raw) = traced?;
         let events = trace_events(&raw);
-        if held.is_none() {
+        if silent.is_none() {
             frames.add(PageFrames::now(target).await);
         }
         frames.add_loaded(&events);
@@ -142,7 +144,8 @@ impl ProfilePagePerformanceTool {
             raw,
             events,
             frames,
-            held,
+            held: held.map(|held| held.why),
+            silent,
             unused,
             since,
         })
@@ -162,15 +165,13 @@ impl ProfilePagePerformanceTool {
             set_cache_disabled(target, true).await;
         }
         let window = async {
-            // Read once Chrome traces: it tells those that come later.
-            let frames = PageFrames::now(target).await;
             if self.reloads() {
                 let params = json!({ "ignoreCache": disable_cache });
                 let _ = target.send_raw_command("Page.reload", params).await;
             }
             tokio::time::sleep(Duration::from_millis(self.duration())).await;
-            frames
         };
+        let window = PageFrames::during(target, window);
         let recorded = recording::traced(target, tracing, CATEGORIES, window).await;
         if disable_cache {
             set_cache_disabled(target, false).await;
@@ -180,9 +181,9 @@ impl ProfilePagePerformanceTool {
 
     /// The summary of what was `recorded`, with the page's own timings when
     /// nothing loaded during it (ISSUE-92) and what held the page as it ended,
-    /// which is then not asked for them. A reload held that gave nothing fails
-    /// saying so (#455: it answered with no timings, and the advice to use
-    /// 'reload').
+    /// which is not asked for them when it does not answer then. A reload held
+    /// that gave nothing fails saying so (#455: it answered with no timings, and
+    /// the advice to use 'reload').
     async fn summary(
         &self,
         target: &Target,
@@ -192,10 +193,10 @@ impl ProfilePagePerformanceTool {
         let summary = Self::analyze_trace(&recorded.events, self.duration(), &recorded.frames);
         let mut summary = serde_json::to_value(summary).unwrap_or_default();
         if nothing_loaded(&summary) {
-            let vitals = match held {
-                Some(why) if self.reloads() => {
-                    return Err(CallToolError::from_message(why.clone()));
-                }
+            if let Some(why) = held.as_ref().filter(|_| self.reloads()) {
+                return Err(CallToolError::from_message(why.clone()));
+            }
+            let vitals = match recorded.silent {
                 Some(_) => None,
                 None => crate::handler::snippet_value(target, crate::util::js::PAGE_VITALS)
                     .await
@@ -415,6 +416,8 @@ struct Recorded {
     frames: PageFrames,
     /// What held the page as the trace ended, if anything ([`recording::held`]).
     held: Option<String>,
+    /// The same, when the page answers nothing then: it is not asked.
+    silent: Option<String>,
     unused: Result<serde_json::Value, String>,
     since: Option<f64>,
 }
@@ -426,7 +429,7 @@ impl Recorded {
             reflows: forced_reflows(&self.frames.events(&self.events)),
             unused: self.unused,
             since: self.since,
-            held: self.held,
+            silent: self.silent,
         }
     }
 }
@@ -440,8 +443,8 @@ struct TraceInsights {
     /// The page's clock when the window started, if it did not start
     /// with a load (see [`insights::snippet`]).
     since: Option<f64>,
-    /// What held the page as the trace ended, which is then not asked.
-    held: Option<String>,
+    /// Why the page is not asked ([`Recorded::silent`]).
+    silent: Option<String>,
 }
 
 /// The reply: the summary, with the page's insights, the reload's unused
@@ -456,7 +459,7 @@ async fn reply(
         result_json["saved_trace"] = saved;
     }
     if let Some(extras) = extras {
-        let mut annotated = insights::of_chrome(target, extras.since, extras.held).await;
+        let mut annotated = insights::of_chrome(target, extras.since, extras.silent).await;
         insights::add_unused_code(&mut annotated, extras.unused);
         insights::add_forced_reflows(&mut annotated, Ok(extras.reflows));
         result_json["insights"] = annotated;
@@ -1083,6 +1086,34 @@ mod tests {
         for notes in [&body["notes"], &body["insights"]["notes"]] {
             assert!(notes.to_string().contains("handle_dialog"), "{notes}");
         }
+    }
+
+    /// A page paused in the debugger answers what it is asked: its timings and
+    /// its insights are there, and a note tells the pause.
+    #[tokio::test]
+    async fn a_paused_page_is_asked_all_the_same() {
+        // Given a page paused in the debugger, which loaded in 12 ms
+        let (mock, handler) = traced_page("[]", 1).await;
+        mock.respond_with("Runtime.evaluate", |params| {
+            let vitals = params["expression"] == crate::util::js::PAGE_VITALS;
+            let value = match vitals {
+                true => json!({"load_event_ms": 12.0}),
+                false => json!({"dom_size": 5}),
+            };
+            json!({"result": {"result": {"type": "object", "value": value}}})
+        });
+        let session = handler.session(None).await.unwrap();
+        session.target(None).await.unwrap();
+        let state = session.debugger_state(None).unwrap();
+        state.lock().await.paused_call_frame_id = Some("cf".into());
+        // When it is profiled
+        let args = json!({"duration_ms": 500, "insights": true});
+        let body = profiled(&handler, args).await.unwrap();
+        // Then nothing of the reply is missing
+        assert_eq!(body["load_event_ms"], 12.0);
+        assert_eq!(body["insights"]["dom_size"], 5);
+        let notes = body["notes"].to_string();
+        assert!(notes.contains("paused in the debugger"), "{notes}");
     }
 
     /// #456: Chrome records one trace at a time, so of two profiles sent at

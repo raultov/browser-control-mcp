@@ -91,7 +91,8 @@ async fn put_back(target: &CdpTarget, commands: &[(&str, Value)], blocked: bool)
 
 /// What holds the page now, if anything, which stops the report.
 async fn blocker(target: &CdpTarget) -> Option<String> {
-    recording::held(target, "lighthouse_report").await
+    let held = recording::held(target, "lighthouse_report").await;
+    held.map(|held| held.why)
 }
 
 /// What the report says when it stopped on a blocked page.

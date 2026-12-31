@@ -18,15 +18,39 @@ pub(crate) struct PageFrames {
 }
 
 impl PageFrames {
-    /// The frames the page has now; none when it cannot answer.
+    /// The frames the page has now, or its main one alone when it cannot answer.
     pub(crate) async fn now(target: &CdpTarget) -> Self {
         let reply = target.send_raw_command("Page.getFrameTree", json!({}));
-        let tree = reply.await.ok().and_then(|reply| reply.result);
+        let Some(tree) = reply.await.ok().and_then(|reply| reply.result) else {
+            return Self::main_of(target);
+        };
         let mut frames = Self::default();
-        if let Some(tree) = tree {
-            frames.take(&tree["frameTree"]);
-        }
+        frames.take(&tree["frameTree"]);
         frames
+    }
+
+    /// The main frame of the tab's page, whose id is the tab's.
+    fn main_of(target: &CdpTarget) -> Self {
+        let mut frames = Self::default();
+        frames.take(&json!({"frame": {"id": target.tab_target_id()}}));
+        frames
+    }
+
+    /// The frames the page has as `work` starts, which ends when it does,
+    /// however long the page takes to answer: a profile that waited for one its
+    /// scripts kept busy, or on its way to a server, measured more than it was
+    /// asked to. Its main frame alone when it did not answer by then.
+    pub(crate) async fn during(target: &CdpTarget, work: impl Future<Output = ()>) -> Self {
+        let mut work = std::pin::pin!(work);
+        tokio::select! {
+            // In this order: `work` may load another page.
+            biased;
+            frames = Self::now(target) => {
+                work.await;
+                frames
+            }
+            () = &mut work => Self::main_of(target),
+        }
     }
 
     /// Takes the frame of a `FrameTree` and those under it; the first one
@@ -161,6 +185,42 @@ mod tests {
         assert_eq!(frames.main(), "F");
         // And a page that could not say has none
         assert!(PageFrames::default().events(&events).is_empty());
+    }
+
+    /// The frames are asked for while the page is profiled, which takes what it
+    /// was asked to whether they come or not: a page on its way to a server that
+    /// did not answer was profiled for 10 s, and none of it was the page's.
+    #[tokio::test]
+    async fn a_silent_page_is_profiled_no_longer() {
+        use crate::handler::cdp_domains::tests::{mock_handler, on_own_runtime, register_tab_on};
+        use cdp_browser_lite::test_support::mock_devtools::{MockDevTools, MockWsBehavior};
+        use std::time::{Duration, Instant};
+        let tree_after = |ms: u64| {
+            move |_: &Value| {
+                std::thread::sleep(Duration::from_millis(ms));
+                json!({"frameTree": {"frame": {"id": "F"}}})
+            }
+        };
+        for (ms, main) in [(0, "F"), (1500, "T-page-1")] {
+            // Given a tab whose page answers at once, or after 1.5 s
+            let mock = on_own_runtime(move || async move {
+                let mock = MockDevTools::start(MockWsBehavior::StayOpen).await;
+                mock.respond_with("Page.getFrameTree", tree_after(ms));
+                mock
+            });
+            let handler = mock_handler(mock.http_port);
+            let session = handler.session(None).await.unwrap();
+            register_tab_on(&session, mock.http_port).await;
+            let target = session.target(None).await.unwrap();
+            // When something is done for 300 ms
+            let started = Instant::now();
+            let work = tokio::time::sleep(Duration::from_millis(300));
+            let frames = PageFrames::during(&target, work).await;
+            // Then that is how long it takes, and the page's main frame is known
+            let took = started.elapsed().as_millis();
+            assert!((300..1200).contains(&took), "{took} ms");
+            assert_eq!(frames.main(), main);
+        }
     }
 
     /// An iframe that loaded during the trace is the page's though it was

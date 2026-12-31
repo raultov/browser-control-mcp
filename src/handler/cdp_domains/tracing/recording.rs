@@ -72,19 +72,33 @@ async fn read_stream(target: &CdpTarget, handle: &str) -> String {
     data
 }
 
-/// What holds the page now, if anything: an open dialog, a pause in the
-/// debugger, or its tab being on its way to another page, which is waited for
-/// as any call does (#442). Commands to the page wait for it, so `tool` says so
-/// instead of asking the page.
-pub(crate) async fn held(target: &CdpTarget, tool: &str) -> Option<String> {
+/// What holds a page.
+#[derive(Debug, Clone)]
+pub(crate) struct Held {
+    /// What does, and what to do about it.
+    pub(crate) why: String,
+    /// Whether the page answers what it is asked all the same.
+    pub(crate) answers: bool,
+}
+
+/// What holds the page now, if anything: an open dialog, or its tab being on
+/// its way to another page, which is waited for as any call does (#442), whose
+/// page answers nothing, so `tool` says so instead of asking it; or a pause in
+/// the debugger, whose page does.
+pub(crate) async fn held(target: &CdpTarget, tool: &str) -> Option<Held> {
+    let silent = |why| Held {
+        why,
+        answers: false,
+    };
     if let Some(open) = target.open_dialog().await {
-        return Some(open.blocking());
+        return Some(silent(open.blocking()));
     }
     if target.is_paused().await {
-        return Some(format!(
+        let why = format!(
             "The page is paused in the debugger: resume it (resume), then call {tool} again."
-        ));
+        );
+        return Some(Held { why, answers: true });
     }
     let answers = target.page_answers(None).await;
-    answers.err().map(|leaving| leaving.note())
+    answers.err().map(|leaving| silent(leaving.note()))
 }
