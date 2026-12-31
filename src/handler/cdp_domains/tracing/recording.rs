@@ -74,9 +74,9 @@ async fn read_stream(target: &CdpTarget, handle: &str) -> String {
 
 /// What holds the page now, if anything: an open dialog, a pause in the
 /// debugger, or its tab being on its way to another page, which is waited for
-/// as any call does (#442). Commands to the page wait for it, so `tool`, for
-/// what it still `asks` of the page, says so instead.
-pub(crate) async fn held(target: &CdpTarget, (tool, asks): (&str, &str)) -> Option<String> {
+/// as any call does (#442). Commands to the page wait for it, so `tool` says so
+/// instead of asking the page.
+pub(crate) async fn held(target: &CdpTarget, tool: &str) -> Option<String> {
     if let Some(open) = target.open_dialog().await {
         return Some(open.blocking());
     }
@@ -86,5 +86,5 @@ pub(crate) async fn held(target: &CdpTarget, (tool, asks): (&str, &str)) -> Opti
         ));
     }
     let answers = target.page_answers(None).await;
-    answers.err().map(|leaving| leaving.unsent(asks))
+    answers.err().map(|leaving| leaving.note())
 }

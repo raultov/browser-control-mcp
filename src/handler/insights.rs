@@ -225,12 +225,25 @@ fn files() -> String {
     )
 }
 
-/// The insights of the page of the Chrome `target` ([`snippet`]), told the
-/// sizes of its images' files, which its own scripts are asked for.
+/// The insights of the page of the Chrome `target`, annotated ([`annotate`]).
+/// Of one that cannot be read, or that `held` says is not to be asked, a note
+/// saying why alone: what the trace gives is added to it.
 pub(crate) async fn of_chrome(
     target: &CdpTarget,
     since: Option<f64>,
-) -> Result<Value, CallToolError> {
+    held: Option<String>,
+) -> Value {
+    let found = match held {
+        Some(why) => Err(why),
+        None => read(target, since).await.map_err(|e| e.to_string()),
+    };
+    let missing = |why| json!({"notes": [format!("the page could not be read, so only what the trace gives is here: {why}")]});
+    found.map_or_else(missing, annotate)
+}
+
+/// What [`snippet`] says of the page of the Chrome `target`, told the sizes of
+/// its images' files, which its own scripts are asked for.
+async fn read(target: &CdpTarget, since: Option<f64>) -> Result<Value, CallToolError> {
     let files = crate::handler::page_value(target, &files()).await;
     let files = files.unwrap_or_else(|_| json!([]));
     crate::handler::snippet_value(target, &told(since, &files)).await
@@ -238,7 +251,7 @@ pub(crate) async fn of_chrome(
 
 /// The page's insights with notes for what the browser does not report,
 /// and the findings they show.
-pub(crate) fn annotate(found: Value) -> Value {
+fn annotate(found: Value) -> Value {
     annotated(found, NO_RENDER_BLOCKING)
 }
 
@@ -787,7 +800,7 @@ mod tests {
             let session = handler.session(None).await.unwrap();
             let target = session.target(None).await.unwrap();
             // When its insights are read
-            of_chrome(&target, Some(7.5)).await.unwrap();
+            of_chrome(&target, Some(7.5), None).await;
             // Then they were told it
             let sent = mock.commands_named("Runtime.evaluate");
             let insights = sent.last().unwrap().params["expression"].clone();
@@ -796,6 +809,33 @@ mod tests {
                 insights.ends_with(&format!("}})(7.5, {told})")),
                 "{insights}"
             );
+        }
+    }
+
+    /// The insights of a page that cannot be read say why, and take what the
+    /// trace gives; one that is held is not asked, as each question would wait.
+    #[tokio::test]
+    async fn a_page_that_cannot_be_read_says_why() {
+        use crate::handler::cdp_domains::tests::{mock_handler, spawn_recording_mock};
+        for (held, why, asked) in [
+            (Some("a dialog".to_string()), "a dialog", false),
+            (None, "Boom", true),
+        ] {
+            // Given a page whose snippets throw
+            let mock = spawn_recording_mock().await;
+            let thrown = json!({"result": {"type": "undefined"}, "exceptionDetails": {"exception": {"description": "Boom"}}});
+            mock.respond_with("Runtime.evaluate", move |_| json!({"result": thrown}));
+            let handler = mock_handler(mock.http_port);
+            let session = handler.session(None).await.unwrap();
+            let target = session.target(None).await.unwrap();
+            mock.clear_commands();
+            // When its insights are read
+            let mut insights = of_chrome(&target, None, held).await;
+            add_forced_reflows(&mut insights, Ok(json!({"count": 0})));
+            // Then they say why, and have what the trace gave
+            assert!(insights["notes"][0].as_str().unwrap().ends_with(why));
+            assert_eq!(insights["forced_reflows"]["count"], 0);
+            assert_eq!(!mock.commands_named("Runtime.evaluate").is_empty(), asked);
         }
     }
 

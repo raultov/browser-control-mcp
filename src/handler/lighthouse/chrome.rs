@@ -91,7 +91,7 @@ async fn put_back(target: &CdpTarget, commands: &[(&str, Value)], blocked: bool)
 
 /// What holds the page now, if anything, which stops the report.
 async fn blocker(target: &CdpTarget) -> Option<String> {
-    recording::held(target, ("lighthouse_report", "the report")).await
+    recording::held(target, "lighthouse_report").await
 }
 
 /// What the report says when it stopped on a blocked page.
@@ -202,12 +202,10 @@ async fn performance(
     found.metrics = Some(metrics.unwrap_or_default());
     let reflows = profile::forced_reflows(&frames.events(&events));
     drop(events);
-    if let Ok(page) = insights::of_chrome(target, None).await {
-        let mut annotated = insights::annotate(page);
-        insights::add_unused_code(&mut annotated, unused);
-        insights::add_forced_reflows(&mut annotated, Ok(reflows));
-        found.insights = Some(annotated);
-    }
+    let mut insights = insights::of_chrome(target, None, None).await;
+    insights::add_unused_code(&mut insights, unused);
+    insights::add_forced_reflows(&mut insights, Ok(reflows));
+    found.insights = Some(insights);
 }
 
 /// What the page and the trace found, once the load is recorded.

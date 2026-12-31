@@ -14,6 +14,9 @@ by a frame of its origin, or by both: `unused_code` must give each its size, and
 half of it unused.
 `held/`: a dialog holds the page a `reload` brings, as it loads: the call must
 fail naming it.
+`stuck/`: the page is busy for 300 ms, then cannot answer (a dialog, a way to a
+server that does not), without a `reload`: the call must give the long task,
+which Chrome traced, and say what holds the page.
 `images/`: an image larger than what it is shown at, from each kind of source and
 turned in each way, must be listed with the pixels of its file and the sides it is
 shown at, and one that fits not (#452).
@@ -76,6 +79,12 @@ HELD = {
     "alert": "<h1>held</h1><script>alert('held')</script>",
     "alert-first": "<script>alert('held')</script><h1>held</h1>",
     "confirm": "<h1>held</h1><script src=/confirm.js></script>",
+}
+
+# What leaves the page without an answer, and what the reply says of it.
+STUCK = {
+    "alert": ("alert('stuck')", "handle_dialog"),
+    "leaving": ("location.href = '/never'", "/never"),
 }
 
 # Each image: how it is on the page, and the pixels and sides it must be listed
@@ -146,6 +155,9 @@ def site():
                 body = head + (HELD[which] if self.server.hold else "<h1>held</h1>")
             elif path == "/image":
                 body = head + IMAGES[which][0]
+            elif path == "/never":
+                self.server.over.wait(60)
+                return
             else:
                 size = tuple(int(side) for side in path[1:-4].split("x"))
                 body, kind = files.setdefault(size, png(*size)), "image/png"
@@ -161,7 +173,7 @@ def site():
 
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     httpd.daemon_threads = True
-    httpd.hold = False
+    httpd.hold, httpd.over = False, threading.Event()
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     return httpd
 
@@ -273,6 +285,23 @@ def held(server, httpd, how):
         page.close()
 
 
+def stuck(server, httpd, how):
+    page = Page(server, httpd, "/who?page")
+    script, named = STUCK[how]
+    try:
+        page.js("setTimeout(() => { busy(); setTimeout(() => { %s }, 100); }, 600)" % script)
+        said = page.profile()
+    finally:
+        page.close()
+    wrong = [] if len(said["top_long_tasks"]) == 1 else ["%d long tasks" % len(said["top_long_tasks"])]
+    if said["insights"]["forced_reflows"] is None:
+        wrong.append("no forced_reflows")
+    for place, notes in ("the reply", said["notes"]), ("its insights", said["insights"]["notes"]):
+        if named not in " ".join(notes):
+            wrong.append("%s does not name %s: %s" % (place, named, json.dumps(notes)[:200]))
+    return wrong
+
+
 def images(server, httpd, how):
     page = Page(server, httpd, "/image?" + how)
     try:
@@ -286,7 +315,7 @@ def images(server, httpd, how):
 
 
 GROUPS = {"blocking": (blocking, WHO), "reflows": (reflows, WHO), "unused": (unused, UNUSED), "held": (held, HELD),
-          "images": (images, IMAGES)}
+          "stuck": (stuck, STUCK), "images": (images, IMAGES)}
 
 
 def main():
@@ -313,6 +342,7 @@ def main():
                 count, failures = count + 1, failures + bool(wrong)
                 print("%s %-30s %s" % ("FAIL" if wrong else "PASS", name, "; ".join(wrong)), flush=True)
     finally:
+        httpd.over.set()
         server.close()
     print("Profile matrix (%s): %d cells, %d failure(s)" % (args.browser, count, failures))
     return 1 if failures else 0

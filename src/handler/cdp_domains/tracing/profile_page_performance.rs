@@ -99,6 +99,8 @@ impl ProfilePagePerformanceTool {
         let tracing_state = session.tracing_state(args.tab_id.clone())?;
         let recorded = args.record(&target, &tracing_state).await;
         let recorded = recorded.map_err(CallToolError::from_message)?;
+        // Fails only when there is nothing to tell: what was recorded is not
+        // lost to a page that no longer answers.
         let summary = args.summary(&target, &recorded).await?;
         let saved = match &trace_file {
             Some(path) => write_trace(path, &recorded.raw).await.map(Some),
@@ -121,17 +123,16 @@ impl ProfilePagePerformanceTool {
         target: &Target,
         tracing: &tokio::sync::Mutex<super::TracingState>,
     ) -> Result<Recorded, String> {
-        let mut frames = PageFrames::now(target).await;
         let since = window_start(target, self).await;
         // Coverage spans the reload; it is stopped whatever the trace does.
         let coverage = match self.insights.unwrap_or(false) && self.reloads() {
             true => Some(coverage::start(target).await),
             false => None,
         };
-        let raw = self.trace(target, tracing).await;
-        let held = recording::held(target, ("profile_page_performance", "the profile")).await;
+        let traced = self.trace(target, tracing).await;
+        let held = recording::held(target, "profile_page_performance").await;
         let unused = unused_code(target, coverage, held.as_deref()).await;
-        let raw = raw?;
+        let (mut frames, raw) = traced?;
         let events = trace_events(&raw);
         if held.is_none() {
             frames.add(PageFrames::now(target).await);
@@ -148,35 +149,40 @@ impl ProfilePagePerformanceTool {
     }
 
     /// The raw trace of the page, reloaded and with its cache bypassed as the
-    /// arguments say; the cache is put back on every path. What holds the
-    /// reload (a dialog, a pause) is told once the trace ends.
+    /// arguments say, and the frames the page had as it started; the cache is
+    /// put back on every path. What holds the reload (a dialog, a pause) is told
+    /// once the trace ends.
     async fn trace(
         &self,
         target: &Target,
         tracing: &tokio::sync::Mutex<super::TracingState>,
-    ) -> Result<String, String> {
+    ) -> Result<(PageFrames, String), String> {
         let disable_cache = self.disable_cache.unwrap_or(false);
         if disable_cache {
             set_cache_disabled(target, true).await;
         }
         let window = async {
+            // Read once Chrome traces: it tells those that come later.
+            let frames = PageFrames::now(target).await;
             if self.reloads() {
                 let params = json!({ "ignoreCache": disable_cache });
                 let _ = target.send_raw_command("Page.reload", params).await;
             }
             tokio::time::sleep(Duration::from_millis(self.duration())).await;
+            frames
         };
         let recorded = recording::traced(target, tracing, CATEGORIES, window).await;
         if disable_cache {
             set_cache_disabled(target, false).await;
         }
-        recorded.map(|((), raw)| raw)
+        recorded
     }
 
     /// The summary of what was `recorded`, with the page's own timings when
-    /// nothing loaded during it (ISSUE-92) and what held the page as it ended.
-    /// A reload held that gave nothing fails saying so (#455: it answered with
-    /// no timings, and the advice to use 'reload').
+    /// nothing loaded during it (ISSUE-92) and what held the page as it ended,
+    /// which is then not asked for them. A reload held that gave nothing fails
+    /// saying so (#455: it answered with no timings, and the advice to use
+    /// 'reload').
     async fn summary(
         &self,
         target: &Target,
@@ -186,14 +192,14 @@ impl ProfilePagePerformanceTool {
         let summary = Self::analyze_trace(&recorded.events, self.duration(), &recorded.frames);
         let mut summary = serde_json::to_value(summary).unwrap_or_default();
         if nothing_loaded(&summary) {
-            if let (true, Some(why)) = (self.reloads(), held) {
-                return Err(CallToolError::from_message(why.clone()));
-            }
-            let page = crate::handler::snippet_value(target, crate::util::js::PAGE_VITALS).await;
-            // Of a page that cannot answer, the error names what holds it.
             let vitals = match held {
-                Some(_) => Some(page?),
-                None => page.ok(),
+                Some(why) if self.reloads() => {
+                    return Err(CallToolError::from_message(why.clone()));
+                }
+                Some(_) => None,
+                None => crate::handler::snippet_value(target, crate::util::js::PAGE_VITALS)
+                    .await
+                    .ok(),
             };
             with_page_vitals(&mut summary, vitals.as_ref(), self.reloads());
         }
@@ -420,6 +426,7 @@ impl Recorded {
             reflows: forced_reflows(&self.frames.events(&self.events)),
             unused: self.unused,
             since: self.since,
+            held: self.held,
         }
     }
 }
@@ -433,6 +440,8 @@ struct TraceInsights {
     /// The page's clock when the window started, if it did not start
     /// with a load (see [`insights::snippet`]).
     since: Option<f64>,
+    /// What held the page as the trace ended, which is then not asked.
+    held: Option<String>,
 }
 
 /// The reply: the summary, with the page's insights, the reload's unused
@@ -447,8 +456,7 @@ async fn reply(
         result_json["saved_trace"] = saved;
     }
     if let Some(extras) = extras {
-        let found = insights::of_chrome(target, extras.since).await?;
-        let mut annotated = insights::annotate(found);
+        let mut annotated = insights::of_chrome(target, extras.since, extras.held).await;
         insights::add_unused_code(&mut annotated, extras.unused);
         insights::add_forced_reflows(&mut annotated, Ok(extras.reflows));
         result_json["insights"] = annotated;
@@ -1044,6 +1052,36 @@ mod tests {
                 (_, other) => panic!("{other:?}"),
             };
             assert!(told.contains("paused in the debugger"), "{told}");
+        }
+    }
+
+    /// Without a reload, a page that cannot answer as the trace ends keeps what
+    /// the trace gave: its own timings and insights are missing, and the reply
+    /// says what holds it. The call failed, and the trace was lost.
+    #[tokio::test]
+    async fn a_page_held_at_the_end_keeps_what_its_trace_gave() {
+        use crate::handler::cdp_domains::tests::fire_after;
+        // Given a page that has a long task, then alerts
+        let busy = r#"[{"name": "FunctionCall", "ph": "X", "ts": 1000, "dur": 90000, "pid": 1, "tid": 1, "args": {"data": {"frame": "F"}}}]"#;
+        let (mock, handler) = traced_page(busy, 1).await;
+        let session = handler.session(None).await.unwrap();
+        session.target(None).await.unwrap();
+        let dialog = json!({"type": "alert", "message": "hold", "url": "http://a.test/", "defaultPrompt": ""});
+        fire_after(
+            mock,
+            "Tracing.start",
+            "Page.javascriptDialogOpening",
+            dialog,
+        );
+        // When it is profiled
+        let args = json!({"duration_ms": 500, "insights": true});
+        let body = profiled(&handler, args).await.unwrap();
+        // Then the task is there, and what the page alone knows is not
+        assert_eq!(body["top_long_tasks"][0]["duration_ms"], 90.0);
+        assert!(body["load_event_ms"].is_null());
+        assert_eq!(body["insights"]["forced_reflows"]["count"], 0);
+        for notes in [&body["notes"], &body["insights"]["notes"]] {
+            assert!(notes.to_string().contains("handle_dialog"), "{notes}");
         }
     }
 
