@@ -402,17 +402,21 @@ fn status_of(selector: &str, body: &str) -> String {
 /// scroll to) or `{status: 'done', before, after, in_view}` with the window
 /// positions, so the reply can tell what moved. `in_view` is whether part
 /// of its box is left once cut by the viewport and by each ancestor that
-/// clips it (#348).
+/// clips it (#348). Sideways it moves only as far as the element needs, and a
+/// carousel that snaps goes back from one on the near half of its next slide:
+/// it is then asked for the middle, as a click does (#444).
 pub fn scroll_into_view(selector: &str) -> String {
     let body = [COMPOSED, IN_VIEW, INTO_VIEW, SCROLL_INTO_VIEW].join(" ");
     status_of(selector, &body)
 }
 
-const SCROLL_INTO_VIEW: &str = "const before = { x: scrollX, y: scrollY }; \
-    intoView(el, { block: 'center' }); \
-    const r = el.getBoundingClientRect(), win = viewOf(el); \
+const SCROLL_INTO_VIEW: &str = "const before = { x: scrollX, y: scrollY }, win = viewOf(el); \
+    const shown = how => { intoView(el, { block: 'center', ...how }); return inView(el, el.getBoundingClientRect(), win); }; \
+    let in_view = shown(); \
+    const r = el.getBoundingClientRect(); \
     if (r.width === 0 && r.height === 0) return { status: 'hidden' }; \
-    return { status: 'done', before, after: { x: scrollX, y: scrollY }, in_view: inView(el, r, win) };";
+    in_view = in_view || shown({ inline: 'center' }); \
+    return { status: 'done', before, after: { x: scrollX, y: scrollY }, in_view };";
 
 /// `inView(el, r, win)`: whether part of `el`'s box `r` is left once cut
 /// by `win`'s viewport and by each ancestor, in the flat tree, that clips
@@ -1662,11 +1666,21 @@ mod tests {
     fn scroll_cuts_the_view_by_the_clipping_ancestors() {
         let expression = scroll_into_view("#clipped");
         assert!(expression.contains(COMPOSED), "{expression}");
-        assert!(expression.contains("in_view: inView(el, r, win)"));
+        assert!(expression.contains("inView(el, el.getBoundingClientRect(), win)"));
         for clip in ["flatParent(el)", "s.overflowX !== 'visible'", "paints(s)"] {
             assert!(IN_VIEW.contains(clip), "{clip}");
         }
         assert!(!IN_VIEW.contains("parentElement"), "{IN_VIEW}");
+    }
+
+    /// #444: an element that a carousel went back from is asked for in the
+    /// middle, and only then: another would be moved sideways for nothing.
+    #[test]
+    fn scroll_asks_for_the_middle_when_the_element_is_not_shown() {
+        let expression = scroll_into_view("#slide");
+        let first = expression.find("let in_view = shown();").unwrap();
+        let middle = "in_view = in_view || shown({ inline: 'center' });";
+        assert!(expression.find(middle).is_some_and(|then| first < then));
     }
 
     /// AUD-IN-27: inspect_dom searches and cuts in the page; the query

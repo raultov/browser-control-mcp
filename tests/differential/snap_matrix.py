@@ -75,8 +75,7 @@ def framed(path):
 # How a page snaps: its style, what is in it, the attributes of its root and
 # its Content-Security-Policy. `far`: where the page snaps for the element
 # further on, in windows (0, 0 for `near`). `out`: that keeps it out of the
-# window. `back`: a box goes back from the element for `scroll`, which moves it
-# sideways only as far as it must. `within`: where the elements are.
+# window. `within`: where the elements are.
 WAYS = {
     "screens": {"css": "html { scroll-snap-type: y mandatory }", "body": screens()},
     # Only near the place it snaps to.
@@ -95,13 +94,14 @@ WAYS = {
     # Its policy lets no script write a style attribute.
     "policy": {"css": "html { scroll-snap-type: y mandatory }", "body": screens().replace(" style=", " data-style="),
                "policy": "style-src 'nonce-it'"},
-    # A box that snaps, on a page that does.
+    # A box that snaps, on a page that does: `scroll`, which moves it sideways
+    # only as far as it must, had it go back from the near half of a slide (#444).
     "carousel": {"css": """html { scroll-snap-type: y mandatory }
         .box { position: absolute; top: 60vh; width: 600px; height: 200px; display: flex; overflow-x: auto; scroll-snap-type: x mandatory }
         .box > div { flex: 0 0 600px; position: relative; scroll-snap-align: start }""",
                  "body": "<section><div class=box><div></div><div>%s</div></div></section>"
                          "<section><div class=box><div></div><div>%s</div></div></section><section></section>"
-                         % (things("near", "100px"), things("far", "100px")), "back": True},
+                         % (things("near", "100px"), things("far", "100px"))},
     "frame": {"css": "html { scroll-snap-type: y mandatory }", "body": framed("/framed"), "within": "#%s-frame >>> "},
     "frame-of-another-origin": {"css": "html { scroll-snap-type: y mandatory }", "body": framed("http://localhost:%PORT%/framed"),
                                 "within": "of its number"},
@@ -193,7 +193,7 @@ def capture(on, name):
 
 def scroll(on, name):
     said = body(on.call("scroll", selector=on.fresh(name)))
-    seen = "back" not in on.way and not ("out" in on.way and name == "far")
+    seen = not ("out" in on.way and name == "far")
     expect("whether %s is in view" % name, said["element_in_view"], seen)
     if on.way.get("within") == "of its number":
         return  # It says where the frame is, which does not scroll.

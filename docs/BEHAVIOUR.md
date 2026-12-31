@@ -224,7 +224,7 @@ server only when a sentence of the README is broken too (see the README's
 
 - `selector` brings the element to the middle of its scroll containers and the viewport (`overflow: hidden` boxes scroll too), and `element_in_view` says whether part of its box is then shown: the box cut by the viewport and by each ancestor that clips it (`overflow` other than `visible`, `contain: paint`) and holds it in its containing-block chain, through open shadow roots and slots (an absolutely positioned element escapes a static ancestor, a fixed one every ancestor without a transform, a filter or containment); otherwise the reply says a fixed or clipped container hides it. #348: only the viewport was read, so an element an `overflow: clip` parent hid whole was in view. Measured on Chrome 158 and Firefox 162 against the page's hit test, 16 layouts; `tree_matrix.py` has the `scroll` column. A `clip-path` is not read
 - on a page that snaps (`scroll-snap-type` on its root), the page is left where it snaps for the element, on both browsers. That may keep the element out of view: `element_in_view` is then false, and `click_element` fails saying that it is outside the viewport. Firefox 162 moves such a page twice for one `scrollIntoView`, at once to where it snaps and some 20 ms later to the place asked for: until 1.21.1 `scroll` gave a position the page left, a capture left the page scrolled, `drag` dropped beside its target and said that it was done, and a click went now and then to another place (#439). So there the root's own style has the snapping off while the element is scrolled to, and the page is then asked for the same place with it on. `snap_matrix.py`: 12 ways a page snaps, Chrome 158 and Firefox 162
-- a carousel that snaps may go back from the element (`element_in_view` false), as `scroll` moves a box sideways only as far as the element needs. `click_element`, `hover`, `drag` and `capture_screenshot` bring it to the middle of the box, and reach it (measured on both browsers)
+- sideways, a box is scrolled only as far as the element needs. A carousel that snaps goes back from one on the near half of its next slide: an element still out of view is then brought to the middle of the box, as `click_element`, `hover`, `drag` and `capture_screenshot` do (#444: `element_in_view` was false, and the reply said that a container hides it; both browsers, `snap_matrix.py`)
 
 ## evaluate_js
 
@@ -899,7 +899,8 @@ root's style alone, in each of 12 ways to snap (mandatory, by proximity, on both
 axes, sideways from right to left, the first screen only, scrolling smoothly, by
 an `!important` rule in a layer, by its own style, under a policy, with a
 carousel that snaps too, and for an element in a frame, of the page's origin and
-of another) (71 cells, #439; 1.21.1 failed 64 on Firefox and none on Chrome), and
+of another) (71 cells, #439; 1.21.1 failed 64 on Firefox and none on Chrome; 1.21.2
+one on each, #444), and
 `frame_point_matrix.py`: `click_element` at a point over a frame of
 another origin must reach the frame's button at the point in the frame's
 viewport, wherever the frame is (with a border and padding, in a shadow

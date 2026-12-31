@@ -15,6 +15,8 @@ from a copy of its code: entries describe the differences from that release.
 - On Chrome, a tool called right after a click on a link to a slow server acts on the
   whole page that comes: `snapshot` often gave its URL and no element (#450), and
   `evaluate_js` ran before it had a title or a body (#451).
+- `scroll` with `selector` shows an element of a carousel that snaps: the box went
+  back from it, and the reply said that a container hides it (#444).
 
 ## [1.21.2] - 2026-12-30
 
