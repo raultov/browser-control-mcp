@@ -378,19 +378,25 @@ impl CdpTarget {
         Some(Paused(location.map(|at| with_script_url(at, &state))))
     }
 
-    /// [`Self::paused`], when it is what the target acts in that is: the page, or
-    /// the frame of another origin, each of which runs on while the other is
-    /// paused, in a process of its own.
+    /// [`Self::paused`], when that holds what the target acts in: the page, or a
+    /// frame of another origin. Each runs on while the other is paused, unless
+    /// Chrome has both in one process, as it does two frames of a site.
     pub(crate) async fn paused_here(&self) -> Option<Paused> {
         let paused = self.paused().await?;
-        let frame = self.debugger.as_ref()?.lock().await.paused_frame.clone();
-        let tab = self.page_tab();
-        let acts_in = match (&self.frame, tab) {
-            (Some(frame), Some(tab)) => Some(frame.session_of(tab, EVALUATE)),
-            _ => tab,
+        let tab = Self {
+            frame: None,
+            ..self.clone()
         };
-        let session = |tab: &Tab| tab.session_id().to_string();
-        (frame.or(tab.map(session)) == acts_in.map(session)).then_some(paused)
+        let there = tab.paused_target().await.isolate().await;
+        (self.isolate().await == there).then_some(paused)
+    }
+
+    /// The id of the JavaScript isolate the target acts in, one for each process
+    /// of Chrome's; `None` when it does not say.
+    async fn isolate(&self) -> Option<String> {
+        let said = self.send_raw_command("Runtime.getIsolateId", json!({}));
+        let id = said.await.ok()?.result?.get("id")?.as_str()?.to_string();
+        Some(id)
     }
 
     /// Where a pause of the tab is resumed: the frame of another origin its

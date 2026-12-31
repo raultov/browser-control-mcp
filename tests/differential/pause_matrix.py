@@ -20,7 +20,8 @@ breakpoints reach workers) stays so until resume, and then nothing is.
 
 `styles/...`: the page, or its frame of another origin, is paused, and
 get_css_styles reads an element of each: the other one, which runs on, answers,
-and on Chrome the one paused, whose inspector would wait 10 s, says so at once.
+and on Chrome the one paused, whose inspector would wait 10 s, says so at once,
+as does a second frame of that site, which Chrome runs in the same process.
 
 `crash/...`: a page crashes and a tool its error names loads it again: what
 paused it before must pause it (#420: nothing did after a reload), within 5 s
@@ -295,22 +296,24 @@ def worker_ended(cell):
 
 
 def styles_while(paused):
-    """The styles of an element of the page and of one of its frame, with one of the two `paused`."""
+    """The styles of an element of the page, of its frame and of a second frame of that site, with one of the first two `paused`."""
     def run(cell):
         cell.start()
-        frame = re.search(r"\[frame=(f\d+)\]", cell.on.call("snapshot", tab_id=cell.tab))[1]
+        cell.on.js(cell.tab, "document.body.append(Object.assign(document.createElement('iframe'), {src: f.src + '?2'})); 1")
+        cell.says("loaded?2", 1)
+        frame, second = re.findall(r"\[frame=(f\d+)\]", cell.on.call("snapshot", tab_id=cell.tab))
+        held = {"page": ["page"], "frame": ["frame", "second frame"]}[paused] if cell.options.browser == "chrome" else []
         if paused == "frame":
             cell.on.call("set_breakpoint", url=cell.frame, line_number=3, tab_id=cell.tab)
             cell.stops()
         else:
             cell.on.call("pause_on_exceptions", state="uncaught", tab_id=cell.tab)
             cell.stops(poke="setTimeout(() => { throw new Error('held') }, 0); 1")
-        for where, selector in (("page", "button"), ("frame", frame + " >>> button")):
-            asked = lambda: cell.on.server.call("get_css_styles", {"selector": selector, "tab_id": cell.tab})
-            said = timed(asked)
-            refused = where == paused and cell.options.browser == "chrome"
-            expect("get_css_styles in the %s was refused" % where, said.is_error, refused)
-            expect("it says why, or the styles of", "paused in the debugger" in said.text, refused)
+        for where, within in ("page", ""), ("frame", frame + " >>> "), ("second frame", second + " >>> "):
+            asked = {"selector": within + "button", "tab_id": cell.tab}
+            said = timed(lambda: cell.on.server.call("get_css_styles", asked))
+            expect("get_css_styles in the %s was refused" % where, said.is_error, where in held)
+            expect("it names the pause", "paused in the debugger" in said.text, where in held)
         cell.on.call("resume", tab_id=cell.tab)
     return run
 

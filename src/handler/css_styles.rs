@@ -2003,33 +2003,21 @@ mod tests {
 
     /// Chrome turns `CSS` on once the page's stylesheets loaded, which waits for
     /// a page paused in the debugger: said at once, not after 10 s for each call.
-    /// One whose frame of another origin is paused runs on, and answers.
     #[tokio::test]
     async fn chrome_reads_no_styles_of_a_paused_page() {
         use crate::handler::cdp_domains::tests::{call, mock_handler, spawn_recording_mock};
-        for frame in [None, Some("the frame's session")] {
-            // Given a page paused, or its frame
-            let mock = spawn_recording_mock().await;
-            css_page(mock);
-            let handler = mock_handler(mock.http_port);
-            let session = handler.session(None).await.unwrap();
-            let state = session.debugger_state(None).unwrap();
-            state.lock().await.paused_call_frame_id = Some("f1".into());
-            state.lock().await.paused_frame = frame.map(str::to_string);
-            // When the styles of an element of the page are read
-            let asked = call("get_css_styles", json!({"selector": "#inner"}));
-            let reply = GetCssStylesTool::handle(asked, &handler).await;
-            // Then they are, or the pause is told
-            let error = reply.err().map(|e| e.to_string());
-            let Some(error) = error else {
-                assert!(frame.is_some());
-                continue;
-            };
-            let said =
-                "The page is paused in the debugger: Chrome reads its stylesheets only once it";
-            assert!(frame.is_none() && error.starts_with(said), "{error}");
-            assert!(mock.commands_named("DOM.enable").is_empty());
-        }
+        let mock = spawn_recording_mock().await;
+        css_page(mock);
+        let handler = mock_handler(mock.http_port);
+        let session = handler.session(None).await.unwrap();
+        let state = session.debugger_state(None).unwrap();
+        state.lock().await.paused_call_frame_id = Some("f1".into());
+        let asked = call("get_css_styles", json!({"selector": "#inner"}));
+        let reply = GetCssStylesTool::handle(asked, &handler).await;
+        let error = reply.unwrap_err().to_string();
+        let said = "The page is paused in the debugger: Chrome reads its stylesheets only once it";
+        assert!(error.starts_with(said), "{error}");
+        assert!(mock.commands_named("DOM.enable").is_empty());
     }
 
     /// Sheets of a page `page` none of which was found elsewhere.

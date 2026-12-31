@@ -1424,11 +1424,20 @@ pub(crate) mod tests {
     }
 
     /// A pause holds the page or the frame of another origin it is in, and the
-    /// other answers: only a call that acts in the one paused is refused.
+    /// other answers unless Chrome has both in one process: only a call that acts
+    /// in what is held is refused.
     #[tokio::test]
     async fn a_pause_is_of_the_page_or_of_its_frame() {
         // Given the page and its out-of-process frame f1, which it watches
         let mock = page_with_an_out_of_process_frame(Default::default()).await;
+        let one_process = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let together = one_process.clone();
+        mock.respond_with("Runtime.getIsolateId", move |_| {
+            let asked = mock.commands_named("Runtime.getIsolateId");
+            let session = asked.last().unwrap().session_id.clone();
+            let one = together.load(std::sync::atomic::Ordering::SeqCst);
+            json!({"id": session.filter(|_| !one).unwrap_or("a5".into())})
+        });
         let handler = with_frame_one(mock).await;
         let session = handler.session(None).await.unwrap();
         let page = session.target(None).await.unwrap();
@@ -1439,17 +1448,24 @@ pub(crate) mod tests {
         state.lock().await.register_frame("FRAME1", frame);
         let entered = crate::handler::resolve_target_at(&handler, None, None, Some("f1e5"));
         let frame = entered.await.unwrap();
-        for paused in [None, paused_frame] {
+        assert!(page.paused_here().await.is_none());
+        for (paused, one) in [
+            (None, false),
+            (paused_frame.clone(), false),
+            (None, true),
+            (paused_frame, true),
+        ] {
             // When one of them is paused
             let of_the_frame = paused.is_some();
+            one_process.store(one, std::sync::atomic::Ordering::SeqCst);
             state.lock().await.paused_call_frame_id = Some("c1".into());
             state.lock().await.paused_frame = paused;
-            // Then that one is, and the other is not
+            // Then that one is held, and the other with it in one process
             let held = [&page, &frame].map(CdpTarget::paused_here);
             let [page, frame] = held;
             assert_eq!(
                 (page.await.is_some(), frame.await.is_some()),
-                (!of_the_frame, of_the_frame)
+                (one || !of_the_frame, one || of_the_frame)
             );
         }
     }
