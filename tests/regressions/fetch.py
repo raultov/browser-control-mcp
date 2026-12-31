@@ -10,7 +10,10 @@ regular expression `...`"). This writes the files as they are, and
 meta.json: {number, title, family, command, bug_regex, exit_on_bug}.
 
 Usage (from the repository root):
-    python3 -I tests/regressions/fetch.py [--repo raultov/browser-control-mcp] [--state all]
+    python3 -I tests/regressions/fetch.py [--repo raultov/browser-control-mcp] [--state all] [--issue N ...]
+
+`--issue` saves those alone, open or closed: `run.py --issue N` then shows the
+bug of an open one, and that its fix ends it.
 """
 
 import argparse
@@ -89,14 +92,17 @@ def main():
     parser.add_argument("--repo", default="raultov/browser-control-mcp")
     parser.add_argument("--state", default="closed", choices=["closed", "all"],
                         help="all: also the open issues, to check a fix before closing them")
+    parser.add_argument("--issue", type=int, action="append", default=[], help="this one alone (repeatable)")
     args = parser.parse_args()
+    state = "all" if args.issue else args.state
     listed = subprocess.run(
-        ["gh", "api", "--paginate", f"repos/{args.repo}/issues?state={args.state}&per_page=100",
+        ["gh", "api", "--paginate", f"repos/{args.repo}/issues?state={state}&per_page=100",
          "--jq", ".[] | select(.pull_request == null) | {number, title, body}"],
         check=True, capture_output=True, text=True).stdout
     issues = [json.loads(line) for line in listed.splitlines() if line.strip()]
+    issues = [issue for issue in issues if not args.issue or issue["number"] in args.issue]
     saved = [i["number"] for i in issues if snapshot(i)]
-    print("%d %s issues, %d with a reproduction saved" % (len(issues), args.state, len(saved)))
+    print("%d %s issues, %d with a reproduction saved" % (len(issues), state, len(saved)))
     return 0
 
 

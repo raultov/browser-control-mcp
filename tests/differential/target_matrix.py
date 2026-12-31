@@ -49,10 +49,11 @@ from urllib.parse import quote
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
-sys.path.insert(0, os.path.join(ROOT, "tests", "compare"))
+sys.path[:0] = [HERE, os.path.join(ROOT, "tests", "compare")]
 
 from mcp_client import Server  # noqa: E402
 from siteserver import Site  # noqa: E402
+from targets import add_part, in_part  # noqa: E402
 
 OWNERS = ["document", "iframe-same-origin", "iframe-cross-origin", "iframe-nested",
           "worker", "worker-nested", "worker-parent", "worker-in-cross-iframe", "popup",
@@ -404,12 +405,9 @@ def main():
     parser.add_argument("--bin", default=os.path.join(ROOT, "target", "debug", "browser-control-mcp"))
     parser.add_argument("--only", help="owner/feature")
     parser.add_argument("--feature", action="append", default=[], help="only these features (repeatable)")
-    parser.add_argument("--part", default="1/1", help="K/N: one cell of every N, from the Kth")
+    add_part(parser)
     parser.add_argument("--visible", action="store_true")
     args = parser.parse_args()
-    part, parts = map(int, args.part.split("/"))
-    if not 1 <= part <= parts:
-        parser.error("--part %s: K goes from 1 to N" % args.part)
 
     command = [args.bin, "--browser", args.browser, "--tool-groups", "network,emulation"]
     command += [] if args.visible else ["--headless"]
@@ -419,7 +417,7 @@ def main():
     try:
         for row, owner in enumerate(OWNERS):
             for column, feature in enumerate(FEATURES):
-                if (row * len(FEATURES) + column) % parts != part - 1:
+                if not in_part(row * len(FEATURES) + column, args.part):
                     continue
                 if args.only and args.only != "%s/%s" % (owner, feature):
                     continue

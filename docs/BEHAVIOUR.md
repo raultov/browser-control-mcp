@@ -517,11 +517,13 @@ move on: one that only the last tenth of the way reached got nothing.
 
 ## The checks of make e2e
 
-Four run at once (`E2E_JOBS=<n>` sets how many), except those that measure
-how long a reply takes, which run alone; with `E2E_VISIBLE=1` they run one
-after another, as windows take each other's focus. One after another they
-took 35 minutes; the whole of `make e2e` takes about 16 with four, on a
-machine with 32 threads.
+As many run at once as half the machine's threads, 16 at most (`E2E_JOBS=<n>`
+sets how many), beside the smoke; those that measure how long a reply takes run
+once the others end. With `E2E_VISIBLE=1` they run one after another, as windows
+take each other's focus. The whole of `make e2e` takes 7 minutes on a machine with
+32 threads (40 when the smoke ran first and four checks at once). It uses a copy of
+the tree and of what was built, so the tree can be edited meanwhile, and writes
+what each check says to `target/e2e.log`.
 
 The differential checks of
 [tests/differential](../tests/differential), where the browser itself is the

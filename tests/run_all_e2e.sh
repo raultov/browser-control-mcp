@@ -3,6 +3,9 @@
 # Not a quality gate: it needs both browsers. Headless by default, so no
 # window opens on the host; E2E_VISIBLE=1 shows them. Linux and macOS only.
 set -uo pipefail
+# In braces, so that bash reads all of it before it runs it: it reads a script
+# as it goes, and an edit made meanwhile broke the run at its end.
+{
 
 cd "$(dirname "$0")/.."
 
@@ -18,11 +21,13 @@ if [ "${E2E_VISIBLE:-0}" != 1 ]; then
 fi
 
 started=()
+copy=""
 cleanup() {
   # Only stop the browsers this script started, never ones already open.
-  for script in "${started[@]}"; do
+  for script in ${started[@]+"${started[@]}"}; do
     "$script" stop > /dev/null 2>&1 || true
   done
+  [ -z "$copy" ] || rm -rf "$copy"
 }
 trap cleanup EXIT
 
@@ -36,16 +41,27 @@ ensure_running() {
 
 echo "Building..."
 cargo build --quiet || exit 1
-cargo test --quiet --no-run --test e2e_mcp || exit 1
+built=$(cargo test --no-run --test e2e_mcp 2>&1) || { echo "$built"; exit 1; }
+smoke=$(sed -n 's/.*Executable .*(\(.*\))$/\1/p' <<< "$built")
 
 ensure_running tests/chrome.sh || exit 1
 ensure_running tests/firefox.sh || exit 1
 
+# The run uses a copy of the checks and of what was built, so the working
+# tree can be edited and built while it goes on.
+copy=$(mktemp -d "$PWD/target/e2e.XXXXXX") || exit 1
+mkdir -p "$copy/target/debug"
+cp target/debug/browser-control-mcp "$copy/target/debug/" || exit 1
+cp "$smoke" "$copy/smoke" || exit 1
+cp -R tests README.md Cargo.toml "$copy/" || exit 1
+
 export BCM_E2E_ATTACH_CHROME="--port $CHROME_PORT"
 export BCM_E2E_ATTACH_FIREFOX="--browser firefox --firefox-port $FIREFOX_PORT --firefox-rdp-port $RDP_PORT"
 
-output=$(cargo test --quiet --test e2e_mcp -- --ignored --nocapture --test-threads=1 2>&1)
-status=$?
+# What each step says, as it goes; the summary comes at the end.
+log=$PWD/target/e2e.log
+: > "$log"
+echo "Running (the output goes to $log)..."
 
 # Differential checks on both browsers (launched, headless unless
 # E2E_VISIBLE=1): the browser's own `eval` is the oracle for what
@@ -155,91 +171,106 @@ status=$?
 # through its encoders must show in no reply (secrets.py). One PASS or FAIL
 # line each.
 # Each check launches browsers of its own and mostly waits for them, so
-# E2E_JOBS of them (4) run at once; those that measure how long a reply
-# takes run alone, or with others that only wait for a server, and all of them
-# do when shown, as windows take each other's focus.
+# many run at once: half the machine's threads, 16 at most, or E2E_JOBS, and
+# the tests of the smoke beside them. Those that measure how long a reply
+# takes run once the others end. When shown they all run one after another, as
+# windows take each other's focus. The longest go first, as the last to start
+# decides when a run ends.
 checks=(
-  "fuzz_tla.py:top-level await"
+  "emulate_matrix.py:emulation per tab"
+  "held_matrix.py --only new/ --part 1/3:tabs just gone to a page 1/3"
+  "held_matrix.py --only new/ --part 2/3:tabs just gone to a page 2/3"
+  "held_matrix.py --only new/ --part 3/3:tabs just gone to a page 3/3"
+  "held_matrix.py --only old/:tabs on their way to a page"
+  "held_matrix.py --only frame/:frames on their way to a page"
   "ws_matrix.py:WebSocket closes"
+  "pause_matrix.py:ended pauses"
+  "frame_point_matrix.py:point clicks in frames"
   "target_matrix.py --part 1/3:target matrix 1/3"
   "target_matrix.py --part 2/3:target matrix 2/3"
   "target_matrix.py --part 3/3:target matrix 3/3"
+  "snap_matrix.py:elements of pages that snap"
+  "isolation_matrix.py:isolated tabs"
+  "leave_matrix.py:leaving a beforeunload page"
+  "breakpoint_matrix.py:breakpoint places"
+  "wait_text_matrix.py:shown and hidden text"
+  "fuzz_tla.py:top-level await"
+  "capture_matrix.py:captures of right-to-left pages"
+  "drag_matrix.py:HTML5 drags"
+  "document_names_matrix.py:elements named as properties"
   "outcome_matrix.py:request outcomes"
+  "step_matrix.py:debugger steps"
+  "load_matrix.py:prepared loads"
+  "eval_navigation_matrix.py:navigation while evaluating"
+  "pipelined_matrix.py:calls sent at once"
+  "clear_matrix.py:get_network_logs clear"
+  "document_matrix.py:current document's errors"
+  "key_matrix.py:typing keys"
+  "service_worker_matrix.py:service workers' console"
+  "heading_matrix.py:heading levels"
+  "cookie_matrix.py:cookie kinds"
+  "front_matrix.py:the tab in front"
+  "disabled_matrix.py:disabled controls"
+  "name_matrix.py:accessible names"
+  "form_names_matrix.py:fields named as properties"
   "body_matrix.py:request and response bodies"
+  "tree_matrix.py:places of the tree"
+  "sheet_matrix.py:rules' stylesheets"
+  "role_matrix.py:header and footer roles"
+  "route_type_matrix.py:typed routes"
+  "cascade_matrix.py:cascade order"
+  "console_matrix.py:console calls"
+  "inert_matrix.py:inert content"
+  "contrast_matrix.py:contrast backgrounds"
+  "deep_message_matrix.py:deeply nested messages"
   "value_matrix.py:evaluated values"
   "value_matrix.py --paused:values in a paused frame"
-  "eval_navigation_matrix.py:navigation while evaluating"
-  "step_matrix.py:debugger steps"
-  "pause_matrix.py:ended pauses"
-  "service_worker_matrix.py:service workers' console"
-  "breakpoint_matrix.py:breakpoint places"
-  "console_matrix.py:console calls"
-  "pipelined_matrix.py:calls sent at once"
-  "isolation_matrix.py:isolated tabs"
-  "inert_matrix.py:inert content"
-  "disabled_matrix.py:disabled controls"
-  "contrast_matrix.py:contrast backgrounds"
-  "frame_point_matrix.py:point clicks in frames"
-  "capture_matrix.py:captures of right-to-left pages"
-  "snap_matrix.py:elements of pages that snap"
-  "leave_matrix.py:leaving a beforeunload page"
-  "cascade_matrix.py:cascade order"
-  "clear_matrix.py:get_network_logs clear"
-  "sheet_matrix.py:rules' stylesheets"
-  "tree_matrix.py:places of the tree"
-  "name_matrix.py:accessible names"
-  "role_matrix.py:header and footer roles"
-  "heading_matrix.py:heading levels"
-  "document_matrix.py:current document's errors"
-  "emulate_matrix.py:emulation per tab"
-  "wait_text_matrix.py:shown and hidden text"
-  "form_names_matrix.py:fields named as properties"
-  "document_names_matrix.py:elements named as properties"
-  "deep_message_matrix.py:deeply nested messages"
-  "route_type_matrix.py:typed routes"
-  "load_matrix.py:prepared loads"
-  "cookie_matrix.py:cookie kinds"
-  "drag_matrix.py:HTML5 drags"
-  "key_matrix.py:typing keys"
   "headers.py:header redaction"
   "secrets.py:secret masking"
-  "front_matrix.py:the tab in front"
 )
 timed=(
-  "navigation_matrix.py:navigation status"
-  "background_matrix.py:input on a background tab"
+  "navigation_matrix.py --part 1/4:navigation status 1/4"
+  "navigation_matrix.py --part 2/4:navigation status 2/4"
+  "navigation_matrix.py --part 3/4:navigation status 3/4"
+  "navigation_matrix.py --part 4/4:navigation status 4/4"
   "dialog_matrix.py:input opening a dialog"
   "waits_matrix.py:pages that settle no wait"
+  "background_matrix.py:input on a background tab"
 )
-waiting=(
-  "held_matrix.py --only new/:tabs just gone to a page"
-  "held_matrix.py --only old/:tabs on their way to a page"
-  "held_matrix.py --only frame/:frames on their way to a page"
-)
-visible=()
-jobs="${E2E_JOBS:-4}"
-if [ "${E2E_VISIBLE:-0}" = 1 ]; then
-  visible=(--visible)
-  jobs=1
-fi
-differential() {
-  output+=$'\n'$(python3 -I tests/differential/run.py ${visible[@]+"${visible[@]}"} --jobs "$@") || status=1
+options=()
+[ -z "${E2E_JOBS:-}" ] || options=(--jobs "$E2E_JOBS")
+[ "${E2E_VISIBLE:-0}" != 1 ] || options=(--visible --jobs 1)
+status=0
+smoke() {
+  BCM_E2E_BIN="$copy/target/debug/browser-control-mcp" "$copy/smoke" --ignored --nocapture "$@" >> "$log" 2>&1
 }
-differential "$jobs" "${checks[@]}"
-differential 1 "${timed[@]}"
-differential "$jobs" "${waiting[@]}"
+differential() {
+  python3 -I "$copy/tests/differential/run.py" ${options[@]+"${options[@]}"} "$@" >> "$log" 2>&1 || status=1
+}
+if [ "${E2E_VISIBLE:-0}" = 1 ]; then
+  smoke --test-threads=1 || status=1
+  differential "${checks[@]}"
+else
+  smoke &
+  smoking=$!
+  differential "${checks[@]}"
+  wait "$smoking" || status=1
+fi
+differential "${timed[@]}"
 
 echo
 echo "Summary:"
 # A failed step keeps the text it got (the indented line after it), so an
 # intermittent failure can be diagnosed from one run (ISSUE-94).
-awk '/^(PASS|FAIL|SKIP) / { print; failed = /^FAIL / ; next } failed && /^      / { print; failed = 0; next } { failed = 0 }' <<< "$output"
-pass=$(grep -cE '^PASS ' <<< "$output")
-fail=$(grep -cE '^FAIL ' <<< "$output")
-skip=$(grep -cE '^SKIP ' <<< "$output")
+awk '/^(PASS|FAIL|SKIP) / { print; failed = /^FAIL / ; next } failed && /^      / { print; failed = 0; next } { failed = 0 }' "$log"
+pass=$(grep -cE '^PASS ' "$log")
+fail=$(grep -cE '^FAIL ' "$log")
+skip=$(grep -cE '^SKIP ' "$log")
 echo "PASS $pass, FAIL $fail, SKIP $skip"
 
 if [ "$status" -ne 0 ] || [ "$fail" -ne 0 ]; then
-  grep -E 'panicked|failed steps' <<< "$output"
+  grep -E 'panicked|failed steps' "$log"
   exit 1
 fi
+exit 0
+}

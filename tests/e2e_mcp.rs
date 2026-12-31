@@ -3086,9 +3086,14 @@ mod e2e {
         ]
     }
 
-    fn pdf_steps(instance: &str) -> Vec<Step> {
+    fn pdf_steps(instance: &str, chrome: bool) -> Vec<Step> {
         let i = json!(instance);
-        let path = format!("{}/target/e2e-{instance}.pdf", env!("CARGO_MANIFEST_DIR"));
+        // A file per browser: their suites run at once.
+        let browser = if chrome { "chrome" } else { "firefox" };
+        let path = format!(
+            "{}/target/e2e-{instance}-{browser}.pdf",
+            env!("CARGO_MANIFEST_DIR")
+        );
         vec![
             (
                 "ISSUE-13 save_pdf to a file",
@@ -5454,7 +5459,7 @@ mod e2e {
             form_steps("e2e"),
             secret_steps("e2e"),
             upload_steps("e2e"),
-            pdf_steps("e2e"),
+            pdf_steps("e2e", browser == "chrome"),
             video_steps("e2e", browser == "chrome"),
             key_and_pointer_steps("e2e"),
             key_combination_steps("e2e"),
@@ -5663,7 +5668,7 @@ mod e2e {
             widget_steps("default"),
             form_steps("default"),
             upload_steps("default"),
-            pdf_steps("default"),
+            pdf_steps("default", chrome),
             video_steps("default", chrome),
             key_and_pointer_steps("default"),
             key_combination_steps("default"),

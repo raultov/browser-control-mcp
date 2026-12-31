@@ -97,6 +97,20 @@ implementation uses its own protocol.
     had been added by an earlier fix. A limit is written as a limit
     ("at most", "not promised"), never as "every", "never" or "on both
     browsers" unless a matrix holds its cell on both.
+15. **What waits for a browser runs at once.** Most of the time an issue
+    takes goes to checks and probes that wait for a browser (two thirds of
+    2026-12-29, half of the 30th), so never one browser, version or round
+    after another: `tests/differential/run.py` runs matrices and
+    `tests/differential/probe.py` a function of yours on both browsers, on
+    each `--bin` and `--repeat` times at once. Between fixes run the cells
+    the change touches (`--only`), and reproduce the issues of a batch
+    together (`tests/regressions/fetch.py --issue N`, then `run.py --issue N`).
+16. **Review first, then one `make e2e`.** The full `make e2e` and
+    `make regressions` run once, on the code that the review of the batch
+    leaves: on 2026-12-30 three of five full runs were lost to what a review
+    running beside them changed. `make e2e` uses a copy of the tree: go on
+    with the next task while it runs; `target/e2e.log` holds its output so
+    far.
 
 ## Architecture
 
@@ -335,6 +349,7 @@ instance's capabilities before dispatching to its browser's implementation.
 make check        # fmt-check, clippy -D warnings, test, doc, dupes (0), publish-check, version-check, changelog-check
 make test-lib     # fast loop, not a gate
 make e2e          # real Chrome + Firefox over stdio MCP (headless; E2E_VISIBLE=1 shows them; not in make check)
+python3 -I tests/differential/run.py --bin OLD --bin NEW "snap_matrix.py --only carousel:snap"   # some cells, versions compared
 make check-all    # make check + make e2e
 make compare      # tests/compare: same tasks on several browser MCP servers (real browsers, npx; not a gate)
 cargo clippy --all-targets --all-features --target x86_64-pc-windows-gnu -- -D warnings   # Windows cross-check

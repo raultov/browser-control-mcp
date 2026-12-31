@@ -82,8 +82,9 @@ one, and the list kept the URL the tab had left).
 
 Usage (from the repository root):
     python3 -I tests/differential/navigation_matrix.py [--browser chrome|firefox]
-        [--bin target/debug/browser-control-mcp] [--only way]
-Exits 1 when a cell fails.
+        [--bin target/debug/browser-control-mcp] [--only way] [--part K/N]
+`--part 2/4` runs the second of every four cells: `make e2e` runs the parts at
+once. Exits 1 when a cell fails.
 """
 
 import argparse
@@ -107,6 +108,7 @@ sys.path[:0] = [HERE, os.path.join(ROOT, "tests", "compare")]
 import pipelined_matrix  # noqa: E402
 from mcp_client import Server  # noqa: E402
 from siteserver import SITE, Site  # noqa: E402
+from targets import add_part, in_part  # noqa: E402
 
 PUSH = {"evaluate_js": "history.pushState({}, '', '#pushed'); 1"}
 
@@ -1294,6 +1296,7 @@ def main():
     parser.add_argument("--browser", default="chrome", choices=["chrome", "firefox"])
     parser.add_argument("--bin", default=os.path.join(ROOT, "target", "debug", "browser-control-mcp"))
     parser.add_argument("--only", help="a way")
+    add_part(parser)
     parser.add_argument("--visible", action="store_true")
     args = parser.parse_args()
 
@@ -1301,13 +1304,21 @@ def main():
     site = Site()
     server = Server(command, timeout=120)
     server.browser = args.browser
-    failures = count = 0
+    failures = count = listed = 0
+
+    def mine(cells):
+        """Those of `cells` that `--part` and `--only` leave to this run."""
+        nonlocal listed
+        kept = {}
+        for way, cell in cells.items():
+            if in_part(listed, args.part) and (not args.only or args.only in (way, way.split("/")[0])):
+                kept[way] = cell
+            listed += 1
+        return kept
 
     def run_cells(cells):
         nonlocal failures, count
         for way, cell in cells.items():
-            if args.only and args.only not in (way, way.split("/")[0]):
-                continue
             count += 1
             try:
                 ok, detail = cell()
@@ -1328,7 +1339,7 @@ def main():
     cells.update({"frames/page-" + how: lambda how=how: moves_the_page(server, site, how) for how in OF_THE_PAGE})
     cells.update({"left/" + cell: lambda cell=cell: leaves(server, site, cell) for cell in LEFT})
     try:
-        run_cells(cells)
+        run_cells(mine(cells))
     finally:
         server.close()
     server = Server(command + ["--local", "--tool-groups", "network,raw"], timeout=120)
@@ -1342,17 +1353,17 @@ def main():
         cells["local/failed-input"] = lambda: failed_input_leads_nowhere(server, site)
         cells["local/at-once"] = lambda: read_at_once(server, site)
         cells.update({"local/start-" + how: lambda how=how: start_tab_left(server, site, how) for how in ("script", "raw", "instance")})
-        run_cells(cells)
+        run_cells(mine(cells))
     finally:
         server.close()
     server = Server(command + ["--tool-groups", "network"], timeout=120)
     try:
-        run_cells({"unasked/" + way: lambda way=way: asks_nobody(server, site, way) for way in UNASKED
-                   if not (args.visible and way.startswith("print"))})
+        run_cells(mine({"unasked/" + way: lambda way=way: asks_nobody(server, site, way) for way in UNASKED
+                        if not (args.visible and way.startswith("print"))}))
     finally:
         server.close()
-    run_cells(at_once({"silent/" + way: lambda way=way: unless_given_up(lambda: waits_for_it(command, way, args.browser)) for way in SILENCES
-                       if args.only in (None, "silent", "silent/" + way)}))
+    run_cells(at_once(mine({"silent/" + way: lambda way=way: unless_given_up(lambda: waits_for_it(command, way, args.browser))
+                            for way in SILENCES})))
     proxy = ThreadingHTTPServer(("127.0.0.1", 0), Proxy)
     proxy.handle_error = lambda *_: None  # a browser that hangs up
     threading.Thread(target=proxy.serve_forever, daemon=True).start()
@@ -1360,7 +1371,7 @@ def main():
     alone = {"proxy/" + way: lambda way=way: behind_proxy(command, port, way) for way in PROXY}
     if not args.visible:
         alone.update({"prompt/" + way: lambda way=way: without_a_person(args, site, port, way) for way in PROMPT})
-    run_cells(alone)
+    run_cells(mine(alone))
     site.stop()
     print("Navigation matrix (%s): %d cells, %d failure(s)" % (args.browser, count, failures))
     return 1 if failures else 0

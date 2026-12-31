@@ -13,7 +13,7 @@ reproduction that does not finish in time fails too.
 Usage (from the repository root):
     python3 -I tests/regressions/run.py [--bin target/debug/browser-control-mcp]
         [--family top-level-await|headers|secrets|websockets|console|other]
-        [--issue N ...] [--jobs 4] [--timeout 300]
+        [--issue N ...] [--jobs N] [--timeout 300]
 """
 
 import argparse
@@ -178,7 +178,8 @@ def main():
     parser.add_argument("--bin", default=os.path.join(ROOT, "target", "debug", "browser-control-mcp"))
     parser.add_argument("--family", action="append", default=[])
     parser.add_argument("--issue", type=int, action="append", default=[])
-    parser.add_argument("--jobs", type=int, default=4)
+    # They mostly wait for a browser: half the machine's threads, 16 at most.
+    parser.add_argument("--jobs", type=int, default=max(1, min(16, (os.cpu_count() or 2) // 2)))
     parser.add_argument("--timeout", type=int, default=300)
     args = parser.parse_args()
     binary = os.path.abspath(args.bin)

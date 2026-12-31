@@ -28,7 +28,7 @@ page, wherever that comes from.
 
 Usage (from the repository root):
     python3 -I tests/differential/held_matrix.py [--browser chrome|firefox]
-        [--bin target/debug/browser-control-mcp] [--only cell] [--visible]
+        [--bin target/debug/browser-control-mcp] [--only cell] [--part K/N] [--visible]
 Exits 1 when a cell fails.
 """
 
@@ -46,6 +46,7 @@ sys.path.insert(0, HERE)
 
 from isolation_matrix import ROOT, Check, Running, body, expect, serve  # noqa: E402
 
+from targets import add_part, in_part  # noqa: E402
 # How long a call waits for the page to come, from when the tab left.
 WAIT = 10
 # The tabs that wait at once: an instance has 16 at most.
@@ -673,10 +674,11 @@ def main():
         cells += 1
         failures += bool(wrong)
         print("%s %-34s %s" % ("FAIL" if wrong else "PASS", cell, wrong), flush=True)
+    add_part(parser)
 
     try:
-        for name, run in NEW.items():
-            if options.only and not ("new/" + name).startswith(options.only):
+        for index, (name, run) in enumerate(NEW.items()):
+            if options.only and not ("new/" + name).startswith(options.only) or not in_part(index, options.part):
                 continue
             wrong = ""
             try:
@@ -687,8 +689,8 @@ def main():
             told("new/" + name, wrong)
         skipped = CHROME_ONLY if options.browser == "firefox" else []
         for group, (_, tools, _) in GROUPS.items():
-            wanted = [cell for cell in tools
-                      if cell not in skipped and (group + "/" + cell).startswith(options.only or "")]
+            wanted = [cell for index, cell in enumerate(tools) if in_part(index, options.part)
+                      and cell not in skipped and (group + "/" + cell).startswith(options.only or "")]
             for first in range(0, len(wanted), TABS):
                 for cell, wrong in old(running, site, group, wanted[first:first + TABS]):
                     told(cell, wrong)
