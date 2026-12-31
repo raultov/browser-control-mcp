@@ -143,10 +143,17 @@ class Page:
     def __init__(self, server, base, firefox, kind, which):
         self.server, self.base, self.firefox, self.which = server, base, firefox, which
         self.query = "kind=%s&names=%s" % (kind, which)
-        server.call("navigate", {"url": "%s/page?%s" % (base, self.query)})
+        self.load()
         self.context = self.raw("browsingContext.getTree", maxDepth=0)["contexts"][0]["context"] if firefox else None
         if kind in SCRIPTS and not self.value("[window, fr.contentWindow].every(w => w.declared)"):
             raise RuntimeError("the page's script did not run")
+
+    def load(self):
+        self.server.call("navigate", {"url": "%s/page?%s" % (self.base, self.query)})
+
+    def called(self):
+        """Whether a function of the page's, or of its frame's, was called."""
+        return self.value("[window, fr.contentWindow].some(w => w.called)")
 
     def call(self, tool, **args):
         """The text of a reply, and the digest of its images: every tool answers, and without an error on the plain page."""
@@ -176,8 +183,7 @@ class Page:
     def read(self, tool):
         special = getattr(self, tool.replace(" ", "_"), None)
         told = special() if special else self.call(tool)
-        called = self.value("[window, fr.contentWindow].some(w => w.called)")
-        return (told, "a function of the page was called") if called else told
+        return (told, "a function of the page was called") if self.called() else told
 
     def find_in_snapshot(self):
         return self.call("find_in_snapshot", text="shadow")
@@ -219,8 +225,13 @@ class Page:
         return self.call("drag", **{"from": "#from", "to": "#to"}) + str(self.value("window.dropped"))
 
     def capture_screenshot(self):
-        return [self.call("capture_screenshot", **what) for what in
-                ({"selector": "#words"}, {"selector": "#fr >>> #words"}, {"full_page": True})]
+        """Each of a page just loaded: in a page it captured before, Chrome draws
+        the edge of a text another way once in some hundred times."""
+        told = []
+        for what in {"selector": "#words"}, {"selector": "#fr >>> #words"}, {"full_page": True}:
+            self.load()
+            told.append((self.call("capture_screenshot", **what), self.called()))
+        return told
 
     def get_css_styles(self):
         return self.call("get_css_styles", selector="#b", properties=["color"])
