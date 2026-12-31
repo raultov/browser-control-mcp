@@ -28,15 +28,15 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
-from targets import add_targets, targets  # noqa: E402
+from targets import add_targets, at_once, named, targets  # noqa: E402
 
 FAILED = re.compile(r"^FAIL|failure|^  ")
 
 
-def named(target, args):
+def told(target, args):
     """How a line names `target`: the binary and the round only when there are several."""
     browser, binary, turn = target
-    return ", ".join([browser] + ([os.path.basename(binary)] if len(args.bin or []) > 1 else [])
+    return ", ".join([browser] + ([named(binary)] if len(args.bin or []) > 1 else [])
                      + (["%d of %d" % (turn + 1, args.repeat)] if args.repeat > 1 else []))
 
 
@@ -52,7 +52,7 @@ def run_one(check, target, args):
         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
     passed = done.returncode == 0
     line = "%s differential %s (%s), %.0f s" % (
-        "PASS" if passed else "FAIL", title or command, named(target, args), time.monotonic() - started)
+        "PASS" if passed else "FAIL", title or command, told(target, args), time.monotonic() - started)
     if not passed:
         # A check that did not get to its cells says why in its last line.
         said = done.stdout.splitlines()
@@ -65,7 +65,7 @@ def main():
     parser.add_argument("checks", nargs="+")
     add_targets(parser)
     args = parser.parse_args()
-    with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as pool:
+    with at_once(concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs)) as pool:
         runs = [pool.submit(run_one, check, target, args) for check in args.checks for target in targets(args)]
         failures = 0
         for run in runs:

@@ -456,13 +456,20 @@ mod e2e {
             (ok, texts.collect())
         }
 
-        /// Records one PASS/FAIL line.
+        /// Records one PASS/FAIL line, which names the test, as several run at
+        /// once; the reply that failed goes with it, in one print, or the line
+        /// of another test could come in between.
         fn report(&mut self, label: &str, passed: bool, text: &str) {
-            println!("{} {label}", if passed { "PASS" } else { "FAIL" });
-            if !passed {
-                println!("      {}", text.chars().take(300).collect::<String>());
-                self.failures.push(label.to_string());
+            let thread = std::thread::current();
+            let test = thread.name().unwrap_or_default().rsplit("::").next();
+            let test = test.unwrap_or_default();
+            if passed {
+                println!("PASS {label} ({test})");
+                return;
             }
+            let said: String = text.chars().take(300).collect();
+            println!("FAIL {label} ({test})\n      {}", said.replace('\n', " | "));
+            self.failures.push(label.to_string());
         }
 
         /// One step: PASS when the outcome and the text match `expected`.

@@ -2,6 +2,8 @@
 and probe.py share, and `--part`, by which a long matrix is split."""
 
 import argparse
+import contextlib
+import multiprocessing
 import os
 
 BROWSERS = ("chrome", "firefox")
@@ -25,6 +27,26 @@ def targets(args):
     binaries = [os.path.abspath(path) for path in args.bin or []] or [None]
     return [(browser, binary, turn) for browser in args.browser or BROWSERS for binary in binaries
             for turn in range(args.repeat)]
+
+
+@contextlib.contextmanager
+def at_once(pool):
+    """`pool`, which starts no more of what waits in it once it is interrupted:
+    left to itself it runs all of it first. What a thread of it runs is
+    interrupted too; a process of it is ended, and its server with it."""
+    with pool:
+        try:
+            yield pool
+        except BaseException:
+            pool.shutdown(wait=False, cancel_futures=True)
+            for process in multiprocessing.active_children():
+                process.terminate()
+            raise
+
+
+def named(binary):
+    """How a line names `binary`: by its path, as two builds may have one name."""
+    return os.path.relpath(binary)
 
 
 def part(text):

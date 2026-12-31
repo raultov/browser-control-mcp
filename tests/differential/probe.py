@@ -39,7 +39,7 @@ sys.path[:0] = [HERE, os.path.join(ROOT, "tests", "compare")]
 
 from mcp_client import Server  # noqa: E402
 from siteserver import Site  # noqa: E402
-from targets import add_targets, targets  # noqa: E402
+from targets import add_targets, at_once, named, targets  # noqa: E402
 
 
 def run_one(function, extra, target, visible):
@@ -73,7 +73,7 @@ def main(function, extra=()):
     args = parser.parse_args()
     answers = collections.OrderedDict()
     # A process each: the client reads in the main thread of its process.
-    with concurrent.futures.ProcessPoolExecutor(args.jobs, multiprocessing.get_context("fork")) as pool:
+    with at_once(concurrent.futures.ProcessPoolExecutor(args.jobs, multiprocessing.get_context("fork"))) as pool:
         runs = [(target, pool.submit(run_one, function, extra, target, args.visible)) for target in targets(args)]
         for (browser, binary, _), run in runs:
             took, said = run.result()
@@ -81,5 +81,5 @@ def main(function, extra=()):
     for (browser, binary), said in answers.items():
         for text, times in said.items():
             print("%s%s: %d of %d, %s s: %s" % (
-                browser, " " + os.path.basename(binary) if binary else "", len(times), args.repeat,
+                browser, " " + named(binary) if binary else "", len(times), args.repeat,
                 "-".join(sorted({"%.1f" % min(times), "%.1f" % max(times)}, key=float)), text), flush=True)

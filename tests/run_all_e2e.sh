@@ -23,6 +23,8 @@ fi
 started=()
 copy=""
 cleanup() {
+  # An interrupted run leaves its smoke going, on a copy that goes now.
+  [ -z "${smoking:-}" ] || kill "$smoking" 2> /dev/null || true
   # Only stop the browsers this script started, never ones already open.
   for script in ${started[@]+"${started[@]}"}; do
     "$script" stop > /dev/null 2>&1 || true
@@ -41,7 +43,8 @@ ensure_running() {
 
 echo "Building..."
 cargo build --quiet || exit 1
-built=$(cargo test --no-run --test e2e_mcp 2>&1) || { echo "$built"; exit 1; }
+# Without colours, which would be in the path read from it.
+built=$(CARGO_TERM_COLOR=never cargo test --no-run --test e2e_mcp 2>&1) || { echo "$built"; exit 1; }
 smoke=$(sed -n 's/.*Executable .*(\(.*\))$/\1/p' <<< "$built")
 
 ensure_running tests/chrome.sh || exit 1
