@@ -1,5 +1,7 @@
 pub(crate) mod coverage;
+pub(crate) mod page_events;
 pub mod profile_page_performance;
+pub(crate) mod recording;
 
 use cdp_browser_lite::WsResponse;
 use std::sync::Arc;

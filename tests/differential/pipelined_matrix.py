@@ -363,6 +363,24 @@ def evaluate_overlap(server, browser, site):
     return values == ["slow"] + [{"q": k} for k in range(BATCH - 1)], "values %s" % values
 
 
+def profiles(server, browser, site):
+    """Loads measured at once, on a tab and on another, each give theirs
+    (#456: Chrome records one trace at a time, and the call that came first
+    failed, its trace lost, as the second was refused)."""
+    other = server.call("open_tab", {"url": site.url("/basic.html"), "background": True})
+    other = json.loads(other.text[other.text.index("{"):])["tab_id"]
+    reload = {"action": "reload", "duration_ms": 1000}
+    replies = at_once(server, [("profile_page_performance", reload),
+                               ("profile_page_performance", dict(reload, insights=True)),
+                               ("profile_page_performance", dict(reload, tab_id=other)),
+                               ("lighthouse_report", {"categories": ["performance"]})])
+    server.call("close_tab", {"tab_id": other})
+    if failed(replies):
+        return False, "; ".join(failed(replies))
+    loads = [json.loads(r.text[r.text.index("{"):]).get("load_event_ms") for r in replies[:3]]
+    return all(loads), "load_event_ms %s" % loads
+
+
 CASES = {
     "emulate-keys": emulate_keys,
     "emulate-media": emulate_media,
@@ -380,6 +398,7 @@ CASES = {
     "input-actions": input_actions,
     "input-order": input_order,
     "evaluate-overlap": evaluate_overlap,
+    "profiles": profiles,
 }
 
 # The cases a browser cannot run, and why: skipped, not failed.
@@ -394,7 +413,7 @@ def main():
     parser.add_argument("--visible", action="store_true")
     args = parser.parse_args()
 
-    command = [args.bin, "--browser", args.browser, "--tool-groups", "network,emulation,storage,debug"]
+    command = [args.bin, "--browser", args.browser, "--tool-groups", "network,emulation,storage,debug,perf"]
     command += [] if args.visible else ["--headless"]
     site = Site()
     server = Server(command, timeout=120)

@@ -521,6 +521,10 @@ pub(crate) struct FirefoxSession {
     /// The instance's mouse and keyboard, held by one input action at a
     /// time (see `registry::input_turn`, #254).
     pub(crate) input: Arc<tokio::sync::Mutex<()>>,
+    /// Held to its end by a call that measures a load, as on Chrome, where one
+    /// trace is recorded at a time: calls sent at once for a tab interrupted
+    /// each other's reload, and each failed (#456).
+    pub(crate) measuring: Mutex<()>,
 }
 
 impl FirefoxSession {
@@ -545,6 +549,7 @@ impl FirefoxSession {
             rdp_forwards: Mutex::new(Vec::new()),
             proxy_task: Mutex::new(ListenerHandles::default()),
             proxy_intercept: Mutex::new(None),
+            measuring: Mutex::default(),
             pump_client: RwLock::new(None),
             crashed: Default::default(),
             frames,

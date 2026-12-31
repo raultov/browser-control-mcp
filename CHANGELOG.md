@@ -19,6 +19,17 @@ from a copy of its code: entries describe the differences from that release.
   back from it, and the reply said that a container hides it (#444).
 - `audit_page` compares the colours that show: text made faint by an `opacity`, its
   own or an ancestor's, passed `color-contrast` (#445).
+- `profile_page_performance`:
+  - on Chrome, `total_blocking_time_ms`, `top_long_tasks` and `forced_reflows` are the
+    page's alone: they counted what its workers and other tabs did (#446, #453);
+  - on Chrome, a file that the page and a frame of its origin both load counts once in
+    `unused_code` (#454);
+  - on Chrome, a `reload` that a dialog held fails naming it: it answered with no
+    timings and the advice to use `reload` (#455);
+  - a second call on an instance, or a `lighthouse_report`, waits for the one that is
+    measuring: it made that one fail, and lose its trace on Chrome (#456);
+  - its insights list an oversized image that comes from a `srcset`, and one that is
+    turned by the size it shows at (#452).
 
 ## [1.21.2] - 2026-12-30
 

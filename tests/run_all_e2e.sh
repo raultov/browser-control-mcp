@@ -107,7 +107,8 @@ echo "Running (the output goes to $log)..."
 # looks at it (disabled_matrix.py), audit_page
 # must name as a text's background the layer painted under it, wherever
 # that layer is, and the contrast of what shows of both, however faded
-# (contrast_matrix.py), a point click over a frame of
+# (contrast_matrix.py), profile_page_performance must count the page's own work,
+# of all that Chrome traces (profile_matrix.py), a point click over a frame of
 # another origin must reach the frame at the point in its viewport, wherever
 # the frame is (frame_point_matrix.py), a page that opens at its right or its
 # bottom edge must give the captures of the same page laid out from left to
@@ -190,6 +191,7 @@ checks=(
   "target_matrix.py --part 1/3:target matrix 1/3"
   "target_matrix.py --part 2/3:target matrix 2/3"
   "target_matrix.py --part 3/3:target matrix 3/3"
+  "profile_matrix.py:the profiled page's own work"
   "snap_matrix.py:elements of pages that snap"
   "isolation_matrix.py:isolated tabs"
   "leave_matrix.py:leaving a beforeunload page"

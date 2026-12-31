@@ -10,16 +10,17 @@ use crate::handler::cdp_domains::cdp_target::CdpTarget;
 use crate::handler::cdp_domains::log::LogState;
 use crate::handler::cdp_domains::page::emulate::Emulation;
 use crate::handler::cdp_domains::page::navigate::{load_and_wait, unless_stopped};
+use crate::handler::cdp_domains::tracing::page_events::PageFrames;
 use crate::handler::cdp_domains::tracing::profile_page_performance as profile;
+use crate::handler::cdp_domains::tracing::recording::{self, send, traced};
 use crate::handler::cdp_domains::tracing::{TracingState, coverage};
-use crate::handler::dialogs::DialogState;
 use crate::handler::navigation::NavigationOutcome;
 use crate::handler::{NetworkState, insights};
 use rust_mcp_sdk::schema::{CallToolError, CallToolRequestParams, CallToolResult};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::Mutex;
 
 /// The trace categories: the paint and navigation marks, layout shifts,
 /// the main thread's tasks, the stacks of forced layouts and the
@@ -45,7 +46,6 @@ struct States<'a> {
     /// How the tab numbers the refs of the elements the checks find.
     refs: crate::handler::frames::TabRefs<'a>,
     emulation: Arc<Mutex<Emulation>>,
-    dialog: Arc<Mutex<DialogState>>,
     network: Arc<Mutex<NetworkState>>,
     tracing: Arc<Mutex<TracingState>>,
     log: Arc<Mutex<LogState>>,
@@ -64,13 +64,6 @@ struct Recorded {
     /// When the load started (ms since the epoch): console errors count
     /// from then.
     since: f64,
-}
-
-/// Sends `method`; its error as text.
-async fn send(target: &CdpTarget, method: &str, params: Value) -> Result<Value, String> {
-    let reply = target.send_raw_command(method, params).await;
-    let reply = reply.map_err(|e| format!("{method} failed: {e}"))?;
-    Ok(reply.result.unwrap_or_default())
 }
 
 /// Sends each command in order, stopping at the first that fails.
@@ -96,24 +89,10 @@ async fn put_back(target: &CdpTarget, commands: &[(&str, Value)], blocked: bool)
     refused
 }
 
-/// What blocks the page now, if anything: an open dialog, a pause in the
-/// debugger, or its tab being on its way to another page, which is waited for
-/// as any call does (#442). Commands to the page wait for it, so the report
-/// stops.
-async fn blocker(target: &CdpTarget, dialog: &Mutex<DialogState>) -> Option<String> {
-    if let Some(open) = dialog.lock().await.open.clone() {
-        return Some(open.blocking());
-    }
-    if target.is_paused().await {
-        return Some(PAUSED.to_string());
-    }
-    let answers = target.page_answers(None).await;
-    answers.err().map(|leaving| leaving.unsent("the report"))
+/// What holds the page now, if anything, which stops the report.
+async fn blocker(target: &CdpTarget) -> Option<String> {
+    recording::held(target, ("lighthouse_report", "the report")).await
 }
-
-/// Why the report stopped on a page paused in the debugger.
-const PAUSED: &str =
-    "The page is paused in the debugger: resume it (resume), then call lighthouse_report again.";
 
 /// What the report says when it stopped on a blocked page.
 const PUT_BACK_LATER: &str =
@@ -160,35 +139,6 @@ async fn navigation(
     shown.map(|()| outcome).map_err(|e| e.to_string())
 }
 
-/// Runs `during` while Chrome traces the page: its output and the raw
-/// trace. The completion channel is cleared on every path.
-async fn traced<T>(
-    target: &CdpTarget,
-    tracing: &Mutex<TracingState>,
-    during: impl std::future::Future<Output = T>,
-) -> Result<(T, String), String> {
-    let (tx, mut rx) = mpsc::channel(1);
-    tracing.lock().await.completion_channel = Some(tx);
-    let start = json!({"transferMode": "ReturnAsStream", "categories": CATEGORIES});
-    let recorded = match send(target, "Tracing.start", start).await {
-        Ok(_) => {
-            let output = during.await;
-            let ended = send(target, "Tracing.end", json!({})).await;
-            let completed = tokio::time::timeout(profile::COMPLETION_TIMEOUT, rx.recv()).await;
-            match (ended, completed) {
-                (Ok(_), Ok(Some(handle))) => {
-                    Ok((output, profile::read_stream(target, &handle).await))
-                }
-                (Err(e), _) => Err(e),
-                _ => Err("Timeout waiting for Tracing.tracingComplete".to_string()),
-            }
-        }
-        Err(e) => Err(e),
-    };
-    tracing.lock().await.completion_channel = None;
-    recorded
-}
-
 /// From `about:blank`, emulates the device and loads `url`: traced, with
 /// coverage, when `perf`.
 async fn record(
@@ -219,16 +169,9 @@ async fn record(
         }
         outcome
     };
-    let traced = traced(target, &states.tracing, load).await;
-    let blocked = blocker(target, &states.dialog).await;
-    let unused = match (recording, blocked) {
-        (Ok(recording), None) => recording.finish(target).await,
-        (Ok(recording), Some(why)) => {
-            recording.abandon(target);
-            Err(why)
-        }
-        (Err(why), _) => Err(why),
-    };
+    let traced = traced(target, &states.tracing, CATEGORIES, load).await;
+    let blocked = blocker(target).await;
+    let unused = profile::unused_code(target, Some(recording), blocked.as_deref()).await;
     let (outcome, raw) = traced?;
     let outcome = outcome?;
     Ok(Recorded {
@@ -248,15 +191,16 @@ async fn performance(
     found: &mut Findings,
 ) {
     let events = profile::trace_events(raw);
-    let frame = profile::main_frame(target).await.unwrap_or_default();
-    let metrics = trace::load_metrics(&events, &frame);
+    let mut frames = PageFrames::now(target).await;
+    frames.add_loaded(&events);
+    let metrics = trace::load_metrics(&events, frames.main());
     if metrics.is_none() {
         found
             .notes
             .push("the trace has no navigation of the tab: no metric could be read".into());
     }
     found.metrics = Some(metrics.unwrap_or_default());
-    let reflows = profile::forced_reflows(&events);
+    let reflows = profile::forced_reflows(&frames.events(&events));
     drop(events);
     let page = crate::handler::snippet_value(target, &insights::snippet(None)).await;
     if let Ok(page) = page {
@@ -308,7 +252,7 @@ async fn run(
     let recorded = record(target, states, url, mode).await;
     let mut back = before.throttling_commands();
     back.push(("Network.setCacheDisabled", json!({"cacheDisabled": false})));
-    if let Some(why) = blocker(target, &states.dialog).await {
+    if let Some(why) = blocker(target).await {
         back.extend(before.viewport_commands());
         put_back(target, &back, true).await;
         let why = recorded.err().unwrap_or(why);
@@ -365,6 +309,9 @@ impl LighthouseReportTool {
         let args: Self = crate::handler::parse_args(params)?;
         let given = args.checked_url(handler.flags.local)?.map(str::to_string);
         let session = handler.session(args.instance_id.clone()).await?;
+        // To the end: the browser records one trace at a time, and two reports
+        // on a tab would load over each other.
+        let _turn = session.trace.lock().await;
         let target = session.target(args.tab_id.clone()).await?;
         let url = match given {
             Some(url) => url,
@@ -375,7 +322,6 @@ impl LighthouseReportTool {
         let states = States {
             refs: crate::handler::frames::TabRefs::page(&session.frames, key.as_deref()),
             emulation: session.emulation_state(tab())?,
-            dialog: session.dialog_state(tab())?,
             network: session.network_state(tab())?,
             tracing: session.tracing_state(tab())?,
             log: session.log_state(tab())?,

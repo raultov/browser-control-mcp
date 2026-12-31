@@ -4,6 +4,7 @@
 //! browser does not report are `null`, with a note; a few findings are
 //! derived from the web.dev thresholds.
 
+use crate::util::js::{COMPOSED, NATIVE};
 use serde_json::{Value, json};
 
 /// The snippet: `{document, lcp, inp, cls, render_blocking, long_frames,
@@ -13,10 +14,11 @@ use serde_json::{Value, json};
 /// frame's parts are only those the browser reports (Chrome 157 adds
 /// `styleDuration` and `forcedStyleDuration`): a missing one is left out,
 /// never 0 (#152). `cls` holds every shift not caused by input, of which
-/// [`layout_shift`] makes the score. A function of `since`, see [`snippet`].
+/// [`layout_shift`] makes the score. An image is oversized by the pixels of
+/// its file, which `naturalWidth` divides by the density of a `srcset`'s
+/// candidate, and by the sides of its box, which a turned one's bounding box
+/// exceeds (#452). The body of a function of `since`, see [`snippet`].
 const SNIPPET: &str = concat!(
-    "((since) => { ",
-    crate::util::js::native!(),
     crate::util::js::slice_text!(),
     r#"
     const types = (window.PerformanceObserver && PerformanceObserver.supportedEntryTypes) || [];
@@ -122,16 +124,47 @@ const SNIPPET: &str = concat!(
         return { nodes, max_depth: maxDepth, widest_element: widest, max_children: maxChildren };
     })();
     const dpr = window.devicePixelRatio || 1;
+    // Another image of the same URL has the file's own size, and has it at
+    // once: the browser asks no server for what the page shows.
+    const filePixels = img => {
+        const shown = [img.naturalWidth, img.naturalHeight];
+        if (!img.hasAttribute('srcset') && !(img.parentElement && tagOf(img.parentElement) === 'PICTURE')) return shown;
+        const file = native(document, 'createElement')('img');
+        if (img.crossOrigin !== null) file.crossOrigin = img.crossOrigin;
+        file.src = img.currentSrc;
+        const known = file.complete && file.naturalWidth ? [file.naturalWidth, file.naturalHeight] : shown;
+        file.removeAttribute('src');
+        return known;
+    };
+    const AXES = { x: '1, 0, 0', y: '0, 1, 0', z: '0, 0, 1' };
+    const ownTurn = ({ rotate, scale, transform }) => {
+        let turn = new DOMMatrix();
+        if (rotate && rotate !== 'none') {
+            const axis = rotate.split(' '), angle = axis.pop();
+            turn = turn.multiply(new DOMMatrix(`rotate3d(${axis.length === 3 ? axis.join(', ') : AXES[axis[0] || 'z']}, ${angle})`));
+        }
+        if (scale && scale !== 'none') { const [x, y = x] = scale.split(' '); turn = turn.multiply(new DOMMatrix(`scale(${x}, ${y})`)); }
+        return transform === 'none' ? turn : turn.multiply(new DOMMatrix(transform));
+    };
+    const sidesOf = (el, r) => {
+        const bounds = [r.width, r.height], box = [el.offsetWidth, el.offsetHeight];
+        if (bounds.every((side, i) => Math.abs(side - box[i]) <= 1)) return bounds;
+        let turn = new DOMMatrix();
+        for (let at = el; at; at = flatParent(at)) turn = ownTurn(styleOf(at)).multiply(turn);
+        const none = n => Math.abs(n) < 0.001;
+        if (none(turn.b) && none(turn.c) || none(turn.a) && none(turn.d)) return bounds;
+        return [box[0] * Math.hypot(turn.a, turn.b), box[1] * Math.hypot(turn.c, turn.d)];
+    };
     const allImages = Array.from(native(document, 'querySelectorAll')('img')).map(img => {
         const r = img.getBoundingClientRect();
         if (r.width <= 0 || r.height <= 0 || !img.complete || !img.naturalWidth) return null;
-        const natural = img.naturalWidth * img.naturalHeight, shown = r.width * r.height * dpr * dpr;
+        const pixels = filePixels(img), sides = sidesOf(img, r);
+        const natural = pixels[0] * pixels[1], shown = sides[0] * sides[1] * dpr * dpr;
         const oversized = natural > shown * 2 && natural - shown > 100000;
         const missing = !img.hasAttribute('width') || !img.hasAttribute('height');
         if (!oversized && !missing) return null;
         return { element: describe(img), url: url(img.currentSrc || img.src),
-            rendered_px: [Math.round(r.width), Math.round(r.height)],
-            natural_px: [img.naturalWidth, img.naturalHeight],
+            rendered_px: sides.map(Math.round), natural_px: pixels,
             oversized, missing_dimensions: missing, _waste: Math.max(0, natural - shown) };
     }).filter(Boolean);
     const images = top(allImages.slice(), '_waste').map(({ _waste, ...rest }) => rest);
@@ -152,7 +185,7 @@ const SNIPPET: &str = concat!(
         totals: { images: allImages.length, render_blocking: allBlocking.length,
             blocked_until_ms: ms(allBlocking.reduce((last, r) => Math.max(last, r.responseEnd), 0)) },
         lcp_supported: types.includes('largest-contentful-paint'), inp_supported: types.includes('event') };
-})"#
+"#
 );
 
 /// The page's clock (Unix time, ms) when a profile starts: [`snippet`]
@@ -165,7 +198,8 @@ pub(crate) const CLOCK: &str = "performance.timeOrigin + performance.now()";
 /// window that starts with a load (a reload, `lighthouse_report`). A page
 /// that navigated since keeps all of its own.
 pub(crate) fn snippet(since: Option<f64>) -> String {
-    format!("{SNIPPET}({})", json!(since))
+    let since = json!(since);
+    format!("((since) => {{ {NATIVE} {COMPOSED} {SNIPPET} }})({since})")
 }
 
 /// The page's insights with notes for what the browser does not report,
@@ -672,6 +706,24 @@ mod tests {
             json!(["unused_code is null: it needs action: 'reload'"])
         );
         assert!(quiet.get("findings").is_none(), "{quiet}");
+    }
+
+    /// #452: an image is measured by the pixels of its file, which a
+    /// `srcset`'s density divides in `naturalWidth`, and by the sides of its
+    /// box, which the bounds of a turned one exceed; what the page names as
+    /// `document`'s own takes nothing's place.
+    #[test]
+    fn an_image_is_measured_by_its_file_and_its_box() {
+        let snippet = snippet(None);
+        for part in [
+            NATIVE,
+            COMPOSED,
+            "file.src = img.currentSrc;",
+            "const pixels = filePixels(img), sides = sidesOf(img, r);",
+            "rendered_px: sides.map(Math.round), natural_px: pixels",
+        ] {
+            assert!(snippet.contains(part), "{part}");
+        }
     }
 
     /// ISSUE-22: Chrome reports every section; nothing is noted missing.

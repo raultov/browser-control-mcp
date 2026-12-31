@@ -1672,6 +1672,9 @@ pub(crate) struct BrowserSession {
     /// The instance's mouse and keyboard, held by one input action at a
     /// time (see `registry::input_turn`, #254).
     pub(crate) input: Arc<Mutex<()>>,
+    /// The browser's trace, held to its end by the call that records it:
+    /// Chrome records one at a time, whichever tab asks (#456).
+    pub(crate) trace: Arc<Mutex<()>>,
 }
 
 impl BrowserSession {
@@ -1757,6 +1760,7 @@ impl BrowserSession {
             fetch_connection: Default::default(),
             unseen_logins: Default::default(),
             input: Default::default(),
+            trace: Default::default(),
         }
     }
 

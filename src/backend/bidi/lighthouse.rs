@@ -154,6 +154,23 @@ async fn page_to_report(
     LighthouseReportTool::checked_page(shown, local)
 }
 
+/// What `examine` finds in the viewport of the device `args` name and without
+/// the cache, both as they were after it.
+async fn in_conditions<T>(
+    args: &LighthouseReportTool,
+    tab: &super::session::FirefoxTab,
+    examine: impl AsyncFnOnce() -> Result<T, BackendError>,
+) -> Result<T, BackendError> {
+    let before = viewport_of(&page::run_snippet(&tab.tab, VIEWPORT).await?);
+    let c = args.device().conditions();
+    set_viewport(&tab.tab, Some((c.width.into(), c.height.into(), c.scale))).await?;
+    super::performance::set_cache_behavior(&tab.tab, "bypass").await?;
+    let found = examine().await;
+    let _ = super::performance::set_cache_behavior(&tab.tab, "default").await;
+    restore_viewport(&tab.tab, before).await;
+    found
+}
+
 /// `lighthouse_report` on Firefox.
 pub(crate) async fn report(
     params: CallToolRequestParams,
@@ -162,17 +179,14 @@ pub(crate) async fn report(
     let args: LighthouseReportTool = parse_args(params)?;
     let given = args.checked_url(handler.flags.local)?.map(str::to_string);
     let (session, id, tab) = target(handler, &ids(&args.instance_id, &args.tab_id)).await?;
+    let _turn = session.measuring.lock().await;
     super::debugger::watch_session_tab(&session, &id, &tab).await;
     let url = page_to_report(given, &session, &tab, handler.flags.local).await?;
-    let before = viewport_of(&page::run_snippet(&tab.tab, VIEWPORT).await?);
-    let c = args.device().conditions();
-    set_viewport(&tab.tab, Some((c.width.into(), c.height.into(), c.scale))).await?;
-    super::performance::set_cache_behavior(&tab.tab, "bypass").await?;
     let refs = crate::handler::frames::TabRefs::page(&session.frames, Some(&id));
-    let found = examine(&args, (&tab, refs), &url, handler.flags.local).await;
-    let _ = super::performance::set_cache_behavior(&tab.tab, "default").await;
-    restore_viewport(&tab.tab, before).await;
-    let mut found = found?;
+    let mut found = in_conditions(&args, &tab, async || {
+        examine(&args, (&tab, refs), &url, handler.flags.local).await
+    })
+    .await?;
     let emulated = super::emulation::state(&session, (&id, &tab)).await;
     found.own_network = emulated.network_throttling();
     if args.wants_performance() {

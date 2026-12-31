@@ -69,27 +69,11 @@ pub(crate) async fn profile(params: CallToolRequestParams, handler: &McpHandler)
         return Err(CallToolError::from_message(SAVE_UNSUPPORTED));
     }
     let session = handler.firefox(args.instance_id.as_deref()).await?;
+    let _turn = session.measuring.lock().await;
     let (_, tab) = session.tab(args.tab_id.as_deref()).await?;
     let duration = args.duration_ms.unwrap_or(3000).clamp(500, 15000);
     let since = window_start(&tab.tab, &args).await;
-    // Firefox rejects `ignoreCache` on browsingContext.reload: bypass the
-    // cache with network.setCacheBehavior, restored on every exit path.
-    let bypass = args.disable_cache.unwrap_or(false);
-    if bypass {
-        set_cache_behavior(&tab.tab, "bypass").await?;
-    }
-    let profiled = async {
-        if args.reloads() {
-            page::reload(&tab.tab).await?;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(duration)).await;
-        Ok::<(), BackendError>(())
-    }
-    .await;
-    if bypass {
-        set_cache_behavior(&tab.tab, "default").await?;
-    }
-    profiled?;
+    run_for(&tab.tab, &args, duration).await?;
     let vitals = page::run_snippet(&tab.tab, crate::util::js::PAGE_VITALS).await?;
     let mut summary = summary(&vitals, duration);
     if args.insights.unwrap_or(false) {
@@ -104,6 +88,33 @@ pub(crate) async fn profile(params: CallToolRequestParams, handler: &McpHandler)
             .unwrap_or_default()
             .into(),
     ]))
+}
+
+/// Lets the page of `tab` run for `duration` ms, reloaded first and without
+/// its cache as `args` say.
+async fn run_for(
+    tab: &bidi_browser_lite::Tab,
+    args: &ProfilePagePerformanceTool,
+    duration: u64,
+) -> Result<(), BackendError> {
+    // Firefox rejects `ignoreCache` on browsingContext.reload: bypass the
+    // cache with network.setCacheBehavior, restored on every exit path.
+    let bypass = args.disable_cache.unwrap_or(false);
+    if bypass {
+        set_cache_behavior(tab, "bypass").await?;
+    }
+    let ran = async {
+        if args.reloads() {
+            page::reload(tab).await?;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(duration)).await;
+        Ok::<(), BackendError>(())
+    }
+    .await;
+    if bypass {
+        set_cache_behavior(tab, "default").await?;
+    }
+    ran
 }
 
 /// The page's [`insights::CLOCK`] as profiling starts, when `args` need it
