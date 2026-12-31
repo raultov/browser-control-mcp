@@ -99,9 +99,9 @@ echo "Running (the output goes to $log)..."
 # (eval_navigation_matrix.py), a debugger step that leaves the outermost
 # frame must leave nothing armed, and one with somewhere to stop must stop
 # there (step_matrix.py), a page paused when the server leaves its browser
-# must go on, a pause end with the frame its page reloads or removes, and a
-# crashed page loaded again pause as before
-# (pause_matrix.py), what a service worker logs must be listed in
+# must go on, a pause end with the frame its page reloads or removes, a
+# crashed page loaded again pause as before, and get_css_styles read what is
+# not paused (pause_matrix.py), what a service worker logs must be listed in
 # each tab it serves and in no other (service_worker_matrix.py), a
 # breakpoint must bind on the line asked for, by the url and line
 # search_scripts gives, however a script is on it, and pause there, or fail

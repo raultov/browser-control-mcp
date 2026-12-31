@@ -1423,6 +1423,37 @@ pub(crate) mod tests {
         }
     }
 
+    /// A pause holds the page or the frame of another origin it is in, and the
+    /// other answers: only a call that acts in the one paused is refused.
+    #[tokio::test]
+    async fn a_pause_is_of_the_page_or_of_its_frame() {
+        // Given the page and its out-of-process frame f1, which it watches
+        let mock = page_with_an_out_of_process_frame(Default::default()).await;
+        let handler = with_frame_one(mock).await;
+        let session = handler.session(None).await.unwrap();
+        let page = session.target(None).await.unwrap();
+        let frame = Attached::to("FRAME1", page.page_tab().unwrap()).await;
+        let frame = frame.unwrap().session().clone();
+        let state = session.debugger_state(None).unwrap();
+        let paused_frame = Some(frame.session_id().to_string());
+        state.lock().await.register_frame("FRAME1", frame);
+        let entered = crate::handler::resolve_target_at(&handler, None, None, Some("f1e5"));
+        let frame = entered.await.unwrap();
+        for paused in [None, paused_frame] {
+            // When one of them is paused
+            let of_the_frame = paused.is_some();
+            state.lock().await.paused_call_frame_id = Some("c1".into());
+            state.lock().await.paused_frame = paused;
+            // Then that one is, and the other is not
+            let held = [&page, &frame].map(CdpTarget::paused_here);
+            let [page, frame] = held;
+            assert_eq!(
+                (page.await.is_some(), frame.await.is_some()),
+                (!of_the_frame, of_the_frame)
+            );
+        }
+    }
+
     /// `get_css_styles` in an out-of-process frame: its `CSS` commands go to
     /// the frame's session, as its `DOM` ones do, and the stylesheets the
     /// frame announces are heard there. They went to the tab's, where `DOM`

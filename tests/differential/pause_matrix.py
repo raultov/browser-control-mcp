@@ -18,6 +18,10 @@ pause, refusing every input; Chrome left the new document blank.
 `worker/...`: a dedicated worker the page ends while paused (Firefox, whose
 breakpoints reach workers) stays so until resume, and then nothing is.
 
+`styles/...`: the page, or its frame of another origin, is paused, and
+get_css_styles reads an element of each: the other one, which runs on, answers,
+and on Chrome the one paused, whose inspector would wait 10 s, says so at once.
+
 `crash/...`: a page crashes and a tool its error names loads it again: what
 paused it before must pause it (#420: nothing did after a reload), within 5 s
 (navigate took 10). Chrome; no command crashes a page of Firefox.
@@ -290,6 +294,27 @@ def worker_ended(cell):
     cell.says("ran", 1)
 
 
+def styles_while(paused):
+    """The styles of an element of the page and of one of its frame, with one of the two `paused`."""
+    def run(cell):
+        cell.start()
+        frame = re.search(r"\[frame=(f\d+)\]", cell.on.call("snapshot", tab_id=cell.tab))[1]
+        if paused == "frame":
+            cell.on.call("set_breakpoint", url=cell.frame, line_number=3, tab_id=cell.tab)
+            cell.stops()
+        else:
+            cell.on.call("pause_on_exceptions", state="uncaught", tab_id=cell.tab)
+            cell.stops(poke="setTimeout(() => { throw new Error('held') }, 0); 1")
+        for where, selector in (("page", "button"), ("frame", frame + " >>> button")):
+            asked = lambda: cell.on.server.call("get_css_styles", {"selector": selector, "tab_id": cell.tab})
+            said = timed(asked)
+            refused = where == paused and cell.options.browser == "chrome"
+            expect("get_css_styles in the %s was refused" % where, said.is_error, refused)
+            expect("it says why, or the styles of", "paused in the debugger" in said.text, refused)
+        cell.on.call("resume", tab_id=cell.tab)
+    return run
+
+
 # ---- crash: the page's process dies, and a tool loads it again ----
 
 STOPS = {"an exception": "throw new Error('uncaught')", "a breakpoint": "hit()", "debugger;": "debugger"}
@@ -371,6 +396,8 @@ MOVING = {
     "popup/other-origin": popup_moved("%(third)s/frame", ("loaded", 2)),
     "popup/page-origin": popup_moved("/frame", ("loaded", 2)),
     "worker/ended": worker_ended,
+    "styles/page": styles_while("page"),
+    "styles/frame": styles_while("frame"),
     "crash/reload": crashed(RELOAD),
     "crash/reload-twice": crashed(RELOAD, RELOAD),
     "crash/navigate": crashed(NAVIGATE),

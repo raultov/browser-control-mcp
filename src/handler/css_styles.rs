@@ -15,6 +15,7 @@ use rust_mcp_sdk::{
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use tokio::sync::OwnedMutexGuard;
 
 /// Rules listed by default (matched, pseudo-element and inherited ones).
 pub(crate) const DEFAULT_MAX_RULES: usize = 30;
@@ -1045,7 +1046,7 @@ const SHEETS_MAX: std::time::Duration = std::time::Duration::from_secs(1);
 /// ([`CdpTarget::styles_turn`]): turned off as they were, however it ends.
 struct Inspecting<'a> {
     target: &'a CdpTarget,
-    _turn: Option<tokio::sync::OwnedMutexGuard<()>>,
+    _turn: Option<OwnedMutexGuard<()>>,
 }
 
 impl Drop for Inspecting<'_> {
@@ -1056,11 +1057,14 @@ impl Drop for Inspecting<'_> {
     }
 }
 
-/// The styles of the element `selector` names on Chrome. Not while the page is
+/// The styles of the element `selector` names on Chrome. Not while its page is
 /// paused in the debugger: Chrome turns `CSS` on once its stylesheets loaded,
 /// and each of several calls would wait for that until the command timeout.
 async fn chrome_styles(target: &CdpTarget, selector: &str) -> Result<CssStyles, String> {
-    if let Some(paused) = target.paused().await {
+    // Before the element is looked for: a profile that has the turn loads the
+    // page again.
+    let turn = target.styles_turn().await;
+    if let Some(paused) = target.paused_here().await {
         return Err(crate::handler::debugging::paused_styles(&paused));
     }
     let params = json!({"expression": crate::util::js::element(selector)});
@@ -1074,18 +1078,23 @@ async fn chrome_styles(target: &CdpTarget, selector: &str) -> Result<CssStyles, 
         .and_then(Value::as_str)
         .ok_or_else(|| not_found(selector))?
         .to_string();
-    let read = chrome_read(target, &object).await;
+    let read = chrome_read(target, &object, turn).await;
     target.queue_raw_command("Runtime.releaseObject", json!({"objectId": object}));
     read
 }
 
-/// The styles of the remote object `object` (an element).
-async fn chrome_read(target: &CdpTarget, object: &str) -> Result<CssStyles, String> {
+/// The styles of the remote object `object` (an element), read in the call's
+/// `turn`.
+async fn chrome_read(
+    target: &CdpTarget,
+    object: &str,
+    turn: Option<OwnedMutexGuard<()>>,
+) -> Result<CssStyles, String> {
     let described = command(target, "DOM.describeNode", json!({"objectId": object})).await?;
     let label = chrome_label(&described["node"]);
     let _on = Inspecting {
         target,
-        _turn: target.styles_turn().await,
+        _turn: turn,
     };
     command(target, "DOM.enable", json!({})).await?;
     command(target, "DOM.getDocument", json!({"depth": 0})).await?;
@@ -1974,6 +1983,17 @@ mod tests {
             };
             let turn = [on, &["CSS.disable", "DOM.disable"]].concat();
             assert_eq!(turned, [turn.clone(), turn].concat());
+            // and each looked for its element in its turn
+            let sent = mock.commands().into_iter().map(|c| c.method);
+            let sent: Vec<String> = sent.collect();
+            let places = |method: &str| -> Vec<usize> {
+                let places = sent.iter().enumerate();
+                places
+                    .filter(|(_, m)| *m == method)
+                    .map(|(at, _)| at)
+                    .collect()
+            };
+            assert!(places("DOM.describeNode")[1] > places("DOM.disable")[0]);
             // in no session of theirs
             let attached = mock.commands_named("Target.attachToTarget");
             assert!(attached.is_empty(), "{attached:?}");
@@ -1983,21 +2003,33 @@ mod tests {
 
     /// Chrome turns `CSS` on once the page's stylesheets loaded, which waits for
     /// a page paused in the debugger: said at once, not after 10 s for each call.
+    /// One whose frame of another origin is paused runs on, and answers.
     #[tokio::test]
     async fn chrome_reads_no_styles_of_a_paused_page() {
         use crate::handler::cdp_domains::tests::{call, mock_handler, spawn_recording_mock};
-        let mock = spawn_recording_mock().await;
-        css_page(mock);
-        let handler = mock_handler(mock.http_port);
-        let session = handler.session(None).await.unwrap();
-        let state = session.debugger_state(None).unwrap();
-        state.lock().await.paused_call_frame_id = Some("f1".into());
-        let asked = call("get_css_styles", json!({"selector": "#inner"}));
-        let reply = GetCssStylesTool::handle(asked, &handler).await;
-        let error = reply.unwrap_err().to_string();
-        let said = "The page is paused in the debugger: Chrome reads its stylesheets only once it";
-        assert!(error.starts_with(said), "{error}");
-        assert!(mock.commands_named("DOM.enable").is_empty());
+        for frame in [None, Some("the frame's session")] {
+            // Given a page paused, or its frame
+            let mock = spawn_recording_mock().await;
+            css_page(mock);
+            let handler = mock_handler(mock.http_port);
+            let session = handler.session(None).await.unwrap();
+            let state = session.debugger_state(None).unwrap();
+            state.lock().await.paused_call_frame_id = Some("f1".into());
+            state.lock().await.paused_frame = frame.map(str::to_string);
+            // When the styles of an element of the page are read
+            let asked = call("get_css_styles", json!({"selector": "#inner"}));
+            let reply = GetCssStylesTool::handle(asked, &handler).await;
+            // Then they are, or the pause is told
+            let error = reply.err().map(|e| e.to_string());
+            let Some(error) = error else {
+                assert!(frame.is_some());
+                continue;
+            };
+            let said =
+                "The page is paused in the debugger: Chrome reads its stylesheets only once it";
+            assert!(frame.is_none() && error.starts_with(said), "{error}");
+            assert!(mock.commands_named("DOM.enable").is_empty());
+        }
     }
 
     /// Sheets of a page `page` none of which was found elsewhere.

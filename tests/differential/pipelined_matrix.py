@@ -408,6 +408,19 @@ def styles(server, browser, site):
     return not wrong, "; ".join(wrong[:3])
 
 
+def styles_profile(server, browser, site):
+    """The styles asked for while a profile loads the page again are those of the
+    page it leaves, as a profile that measures `unused_code` has the inspector
+    until its end (the element was looked for before, in the page of then)."""
+    replies = at_once(server, [("profile_page_performance", {"action": "reload", "duration_ms": 1000, "insights": True}),
+                               ("get_css_styles", {"selector": "h1", "properties": ["color"]}),
+                               ("get_css_styles", {"selector": "p", "properties": ["color"]})])
+    unused = json.loads(replies[0].text[replies[0].text.index("{"):])["insights"]["unused_code"] if not failed(replies) else None
+    if browser == "chrome" and not unused:
+        return False, "unused_code %s; %s" % (unused, "; ".join(failed(replies)))
+    return not failed(replies), "; ".join(failed(replies))
+
+
 CASES = {
     "emulate-keys": emulate_keys,
     "emulate-media": emulate_media,
@@ -427,6 +440,7 @@ CASES = {
     "evaluate-overlap": evaluate_overlap,
     "profiles": profiles,
     "styles": styles,
+    "styles-profile": styles_profile,
 }
 
 # The cases a browser cannot run, and why: skipped, not failed.

@@ -378,6 +378,21 @@ impl CdpTarget {
         Some(Paused(location.map(|at| with_script_url(at, &state))))
     }
 
+    /// [`Self::paused`], when it is what the target acts in that is: the page, or
+    /// the frame of another origin, each of which runs on while the other is
+    /// paused, in a process of its own.
+    pub(crate) async fn paused_here(&self) -> Option<Paused> {
+        let paused = self.paused().await?;
+        let frame = self.debugger.as_ref()?.lock().await.paused_frame.clone();
+        let tab = self.page_tab();
+        let acts_in = match (&self.frame, tab) {
+            (Some(frame), Some(tab)) => Some(frame.session_of(tab, EVALUATE)),
+            _ => tab,
+        };
+        let session = |tab: &Tab| tab.session_id().to_string();
+        (frame.or(tab.map(session)) == acts_in.map(session)).then_some(paused)
+    }
+
     /// Where a pause of the tab is resumed: the frame of another origin its
     /// state says paused, else the tab itself.
     pub(crate) async fn paused_target(&self) -> Self {
