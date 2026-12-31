@@ -163,7 +163,7 @@ echo "Running (the output goes to $log)..."
 # current_navigation_only that document's requests, and without it the last 3
 # navigations' (document_matrix.py), each tab
 # must keep its own emulation, another origin's or a page's popup, and
-# hold it as it moves (emulate_matrix.py),
+# hold it as it moves, and what it left loading hold up nothing (emulate_matrix.py),
 # an HTML5 drag must give the page the same events wherever it is in the
 # tree, taken, not taken or cancelled (drag_matrix.py),
 # each key of a US keyboard that types must give the page its key and code,

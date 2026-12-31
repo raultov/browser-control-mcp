@@ -1,5 +1,6 @@
 //! Firefox's parent process, as its debugger (RDP) port gives it: whether
-//! that port is the browser's own, and the captures BiDi does not take.
+//! that port is the browser's own, the captures BiDi does not take, and what
+//! else only code run there does ([`text`]).
 
 use super::page::ShotRequest;
 use super::session::FirefoxSession;
@@ -65,6 +66,39 @@ pub(crate) async fn evaluate(client: &RdpClient, console: &str, text: &str) -> B
     Err(BidiError::Disconnected)
 }
 
+/// The error of an evaluation that did not run, or gave nothing.
+fn failed(message: impl Into<String>) -> BackendError {
+    BackendError::RdpProtocol {
+        request: "evaluateJSAsync".into(),
+        message: message.into(),
+    }
+}
+
+/// The text `snippet` gives in the parent process, if it gives any, within
+/// `limit`.
+pub(crate) async fn text(
+    client: &RdpClient,
+    snippet: &str,
+    limit: Duration,
+) -> Result<Option<String>, BackendError> {
+    let process = process(client).await;
+    let process = process.ok_or_else(|| failed("Firefox named no parent process"))?;
+    let console = process["consoleActor"].as_str().unwrap_or_default();
+    let reading = async {
+        let grip = evaluate(client, console, snippet).await?;
+        client.text_of(&grip).await
+    };
+    let read = tokio::time::timeout(limit, reading).await;
+    // Its target goes, and what it holds with it: it would last as long as
+    // the connection.
+    if let Some(target) = process["actor"].as_str() {
+        let _ = client.request(target, "detach", json!({})).await;
+    }
+    let late = |_| failed(format!("no answer within {} s", limit.as_secs()));
+    let read = read.map_err(late)?;
+    read.map_err(|e| super::rdp_protocol_error("evaluateJSAsync", &e))
+}
+
 /// How long a capture may take, as long as BiDi's.
 const CAPTURE: Duration = Duration::from_secs(10);
 
@@ -112,28 +146,10 @@ pub(crate) async fn screenshot(
     let browser = session.browser().await?;
     let client = browser.rdp_client().await;
     let client = client.map_err(|_| BackendError::InvalidArgument(NO_DEBUGGER.into()))?;
-    let failed = |message: String| BackendError::RdpProtocol {
-        request: "evaluateJSAsync".into(),
-        message,
-    };
-    let process = process(&client).await;
-    let process = process.ok_or_else(|| failed("Firefox named no parent process".into()))?;
-    let console = process["consoleActor"].as_str().unwrap_or_default();
-    let taking = async {
-        let grip = evaluate(&client, console, &screenshot_snippet(context, request)).await?;
-        client.text_of(&grip).await
-    };
-    let taken = tokio::time::timeout(CAPTURE, taking).await;
-    // Its target goes, and the image with it: it would last as long as the
-    // connection.
-    if let Some(target) = process["actor"].as_str() {
-        let _ = client.request(target, "detach", json!({})).await;
-    }
-    let taken = taken.map_err(|_| failed(format!("no image within {} s", CAPTURE.as_secs())))?;
-    let image = taken.map_err(|e| super::rdp_protocol_error("evaluateJSAsync", &e))?;
-    let image = image.ok_or_else(|| failed("Firefox gave no image".into()))?;
+    let image = text(&client, &screenshot_snippet(context, request), CAPTURE).await?;
+    let image = image.ok_or_else(|| failed("Firefox gave no image"))?;
     match image.strip_prefix(FAILED) {
-        Some(reason) => Err(failed(reason.to_string())),
+        Some(reason) => Err(failed(reason)),
         None => Ok(image),
     }
 }

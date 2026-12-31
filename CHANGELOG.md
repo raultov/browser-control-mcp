@@ -30,6 +30,10 @@ from a copy of its code: entries describe the differences from that release.
     measuring: it made that one fail, and lose its trace on Chrome (#456);
   - its insights list an oversized image that comes from a `srcset`, and one that is
     turned by the size it shows at (#452).
+- On Firefox, a tab with `network_throttling` keeps its network after it leaves a page,
+  or loses a frame, that was still loading: nothing more came until `emulate` was
+  called again (#449). The page that comes no longer waits for what the one before
+  still had to get.
 
 ## [1.21.2] - 2026-12-30
 

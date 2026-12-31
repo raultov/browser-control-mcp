@@ -17,11 +17,44 @@ use crate::handler::cdp_domains::page::emulate::{EmulateTool, Emulation, Network
 use bidi_browser_lite::bidi_lite::error::codes;
 use bidi_browser_lite::{BidiError, Debugger, Tab};
 use serde_json::{Map, Value, json};
+use std::time::Duration;
 use tokio::sync::MutexGuard;
 
 /// The watcher resource Firefox throttles with. Nothing reads its packets:
 /// the tab's requests are listed from WebDriver BiDi's.
 const NETWORK_EVENT: &str = "network-event";
+
+/// Mends the queue in which Firefox's developer tools hold the throttled
+/// responses (`NetworkThrottleManager`, as Firefox 162 has it), for as long as
+/// that Firefox runs, once. It gives them in their order, and:
+/// - the end of one whose page is gone with its process, as the tab left for
+///   another origin, throws; the queue then takes itself for busy for ever,
+///   and nothing of the tab came any more, the page it went to first (#449);
+/// - what a page that was left had not got yet took its time still, before
+///   the page that comes: 19 s for 1 MB at `slow-3g`. Chrome drops it.
+const MEND_QUEUE: &str = r#"(() => {
+  const { prototype } = ChromeUtils.importESModule(
+    "resource://devtools/shared/network-observer/NetworkThrottleManager.sys.mjs",
+    { global: "devtools" }).NetworkThrottleManager;
+  const { manage } = prototype;
+  if (!manage.mended) prototype.manage = Object.assign(function (channel) {
+    const response = manage.call(this, channel), send = response?.sendSomeData;
+    if (send) response.sendSomeData = permitted => {
+      const left = !Components.isSuccessCode(channel.status);
+      try {
+        const { length, done } = send.call(response, left ? Infinity : permitted);
+        return { length: left ? 0 : length, done };
+      } catch {
+        return { length: 0, done: true };
+      }
+    };
+    return response;
+  }, { mended: true });
+  return "mended";
+})()"#;
+
+/// How long that may take.
+const MENDING: Duration = Duration::from_secs(5);
 
 /// What Firefox takes of an upload at a time, in bytes. Each second it takes
 /// whole pieces until their bytes reach the rate, and so go past it.
@@ -117,6 +150,11 @@ async fn prepare(
         }
         if args.throttles().is_some() && entry.emulation.network.is_none() {
             let form = watcher_actor(&entry.debugger, "getNetworkParentActor", "network").await?;
+            // One of another version is throttled as it is.
+            let mended = super::parent::text(entry.debugger.client(), MEND_QUEUE, MENDING).await;
+            if !matches!(&mended, Ok(Some(said)) if said == "mended") {
+                tracing::warn!("Firefox's throttling was not mended: leaving a page may stop it");
+            }
             entry.emulation.network = Some(form.0);
         }
         Ok(())
@@ -432,6 +470,37 @@ mod tests {
         assert!(at("clearNetworkThrottling") < at("unwatchResources"));
         assert!(at("clearNetworkThrottling").is_some());
         ts::stop(&handler).await;
+    }
+
+    /// #449: the queue Firefox throttles with is mended in its parent process
+    /// before the tab is first throttled, and once; one that does not take it
+    /// is throttled all the same.
+    #[tokio::test]
+    async fn the_queue_is_mended_before_the_first_throttling() {
+        for answer in [json!("mended"), json!({"type": "undefined"})] {
+            // Given a tab whose Firefox answers what mends it with `answer`
+            let mock = ts::firefox_with_debugger().await;
+            let (handler, rdp) = attached(&mock).await;
+            let form = json!({"actor": "net1"});
+            watcher_answers(rdp, "getNetworkParentActor", "network", form);
+            let session = handler.firefox(None).await.unwrap();
+            ts::parent_answers(&mock, &session, &answer).await;
+            // When it is throttled, then again
+            for profile in ["slow-3g", "4g"] {
+                let args = json!({"network_throttling": profile});
+                emulate(call("emulate", args), &handler).await.unwrap();
+            }
+            // Then its queue is mended once, first
+            let all = rdp.requests().into_iter().enumerate();
+            let mends = |r: &RecordedRdpRequest| r.params["text"] == MEND_QUEUE;
+            let mended: Vec<usize> = all.filter(|(_, r)| mends(r)).map(|(at, _)| at).collect();
+            let kinds: Vec<String> = rdp.requests().into_iter().map(|r| r.request_type).collect();
+            let throttled = kinds.iter().position(|kind| kind == "setNetworkThrottling");
+            assert_eq!(mended.len(), 1, "{kinds:?}");
+            assert!(mended.first().copied() < throttled, "{kinds:?}");
+            assert_eq!(named(rdp, "setNetworkThrottling").len(), 2, "{answer}");
+            ts::stop(&handler).await;
+        }
     }
 
     /// #434: Firefox takes an upload in whole pieces of 32 768 bytes, until a

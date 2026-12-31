@@ -16,10 +16,14 @@ read at once and, for what Chrome keeps per renderer process, 2.5 s later:
 as the tab loads another page with the same frame (#411: the frame of the
 page before held the time zone and the locale for a while, and the new one
 lost them as it went), removes one of two, nests them, swaps the origins of
-the page and its frame, and goes back. Last, a download and an upload under
+the page and its frame, and goes back. Then a download and an upload under
 each network profile must take its latency and their size at the profile's
-rate, on Firefox by the whole seconds it gives them in (`rate:`, #434). A cell
-a browser cannot keep is skipped, saying why (each in the README).
+rate, on Firefox by the whole seconds it gives them in (`rate:`, #434). Last,
+what is left with a request under way, small or big, must hold nothing of what
+the tab asks for next (`left:`): a page, by each way out of it, to its own
+origin or another (#449: the page that came never loaded, or after what the one
+before still had to get), a frame, or the request. A cell a browser cannot keep
+is skipped, saying why (each in the README).
 
 Usage (from the repository root):
     python3 -I tests/differential/emulate_matrix.py [--browser chrome|firefox]
@@ -300,6 +304,90 @@ def rate(server, browser, site, profile):
     return failed
 
 
+# What asks for some bytes as it loads (`/asks?N`), in a frame of another origin
+# (`/holds?N`), or for none (`/next`).
+ASKS = "<script>const stop = new AbortController(); onload = () => { fetch('/bytes?%s', { signal: stop.signal }).then(r => r.text()).catch(() => 0) }</script>"
+LEFT = ["navigate-same", "navigate-other", "link-same", "link-other", "script-same", "script-other", "frame", "request"]
+# The bytes under way, and how long they are given to get so: a page left at
+# once, and one whose request would take 5 s more.
+UNDER_WAY = ((200, 0), (1_000_000, 1))
+# What a page, and a request of it, may take then (ms), of a latency of 562.
+LOADS, ANSWERS = 1700, 1100
+
+
+def loading_pages():
+    """The server of `ASKS`."""
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            path, _, size = self.path.partition("?")
+            other = "http://localhost:%d" % self.server.server_port
+            page = "x" * int(size) if path == "/bytes" else "<!doctype html><link rel=icon href=data:,><h1>%s</h1>%s" % (
+                path[1:], {"/asks": ASKS % size, "/holds": "<iframe src='%s/asks?%s'></iframe>" % (other, size)}.get(path, ""))
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", str(len(page)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            try:
+                self.wfile.write(page.encode())
+            except OSError:
+                pass  # The request is given up.
+
+    class Quiet(ThreadingHTTPServer):
+        daemon_threads = True
+
+        def handle_error(self, *args):
+            pass
+
+    httpd = Quiet(("127.0.0.1", 0), Handler)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    return httpd
+
+
+def left(server, pages, cell):
+    """The `left` cell: how long what comes after it takes."""
+    way, _, origin = cell.partition("-")
+    own = "http://127.0.0.1:%d" % pages.server_port
+    after = own.replace("127.0.0.1", "localhost" if origin == "other" else "127.0.0.1") + "/next"
+    run = lambda code: server.call("evaluate_js", {"tab_id": "tab-1", "expression": code})
+    failed = []
+    for size, wait in UNDER_WAY:
+        server.call("navigate", {"tab_id": "tab-1", "url": own + "/next"})
+        emulate(server, "tab-1", {"network_throttling": "fast-3g"})
+        try:
+            page = "holds" if way == "frame" else "asks"
+            server.call("navigate", {"tab_id": "tab-1", "url": "%s/%s?%d" % (own, page, size)})
+            run("document.body.insertAdjacentHTML('beforeend', '<a id=go href=\"%s\">go</a>')" % after)
+            time.sleep(wait)
+            started = time.time()
+            if way == "navigate":
+                server.call("navigate", {"tab_id": "tab-1", "url": after})
+            elif way == "link":
+                server.call("click_element", {"tab_id": "tab-1", "selector": "#go"})
+            else:
+                run({"script": "setTimeout(() => { location.href = '%s' }); 1" % after,
+                     "frame": "document.querySelector('iframe').remove()", "request": "stop.abort()"}[way])
+            if way not in ("frame", "request"):
+                shown = server.call("wait_for", {"tab_id": "tab-1", "text": "next", "timeout_ms": 10000})
+                took = 1000 * (time.time() - started)
+                if shown.is_error or took > LOADS:
+                    failed.append("%d bytes under way: the next page took %d ms" % (size, took))
+            started = time.time()
+            asked = server.call("evaluate_js", {"tab_id": "tab-1", "timeout_ms": 10000,
+                                                "expression": "(await (await fetch('/bytes?20')).text()).length"})
+            took = 1000 * (time.time() - started)
+            if asked.is_error or took > ANSWERS:
+                failed.append("%d bytes under way: a request then took %d ms" % (size, took))
+        finally:
+            server.call("emulate", {"tab_id": "tab-1", "reset": True})
+    return failed
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--browser", default="chrome", choices=["chrome", "firefox"])
@@ -311,7 +399,7 @@ def main():
     command = [args.bin, "--browser", args.browser, "--tool-groups", "emulation"]
     command += [] if args.visible else ["--headless"]
     only_option, _, only_relation = (args.only or "").partition(":")
-    site, pages = Site(), framed_pages()
+    site, pages, loading = Site(), framed_pages(), loading_pages()
     server = Server(command, timeout=120)
     failures = count = 0
 
@@ -345,6 +433,11 @@ def main():
                 continue
             count += 1
             failures += report("rate:" + profile, lambda: rate(server, args.browser, site, profile))
+        for name in LEFT:
+            if only_option and (only_option, only_relation or name) != ("left", name):
+                continue
+            count += 1
+            failures += report("left:" + name, lambda: left(server, loading, name))
     finally:
         server.close()
         site.stop()

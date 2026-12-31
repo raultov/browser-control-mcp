@@ -96,6 +96,7 @@ server only when a sentence of the README is broken too (see the README's
 - `media: "print"` with `color_scheme: "dark"`: a page on Firefox reads light, as Firefox prints light, and the reply says so; Chrome reads both
 - Chrome can lose `media: "print"` at a navigation or a reload (measured on Chrome 158, also with 1.15.0): each CDP session of a page puts its own media type back then, the last one attached wins, and one that set none puts back none. The tab an instance starts with keeps it until a route is added to it with `mock_route` (removed since or not); a tab opened with `open_tab` loses it at its first navigation. Give `media` again once the page loaded. The media features (`color_scheme`, `reduced_motion`, `forced_colors`) and the rest of the emulation hold, and on Firefox all of it does
 - `network_throttling` asks the same numbers of both browsers, but for the uploads of `4g` (below). Different on Firefox, whose developer tools do the throttling (#434, measured on Firefox 162): the bytes of each second go at once, as it starts, so a transfer ends up to 1 s sooner than on Chrome, which spreads them (337 500 bytes down with `fast-3g`: 1.6 s, against 2.4 s); an upload goes in whole pieces of 32 768 bytes, as many a second as reach the rate, so faster than it: 65 536 bytes a second with `slow-3g` (31 % more) and 98 304 with `fast-3g` (17 % more: 337 500 bytes up take 3.6 s, against 4.6 s on Chrome). With `4g` one piece fewer is nearer the rate and is what is asked: 163 840 bytes a second (3 % less). Also, a response from the HTTP cache is throttled (200 kB from the cache: 6.0 s, against 1 ms on Chrome), and so is a mocked one (its latency, 2.0 s, against 1 ms); with a second profile, or with `none`, an upload under way keeps the rate it started with (Chrome changes it at once), and so does a download with a second profile (`none` lets it go on at full speed). A request of the service worker is throttled on neither
+- what is left with a throttled request under way (a page, a frame, or the request alone) holds nothing of what the tab asks for next, on both browsers. Firefox 162 gives the throttled responses one after another, in the order they came: the page a tab went to waited for what the one before still had to get (19 s after 1 MB at `slow-3g`; 2 s now, as on Chrome), and when the page left, or a frame, was of an origin whose process ended, the end of its response threw in that queue, which then gave the tab nothing more until `emulate` was called again (#449). The server mends the queue (`NetworkThrottleManager`, in Firefox's parent process) as it first throttles a tab: what is given up is dropped, and what throws stops nothing. `emulate_matrix.py`, the `left:` cells; 1.21.2 failed its 8 on Firefox
 
 ## virtual_authenticator
 
@@ -707,7 +708,8 @@ another site, and back and forward between them, and in the tab's frames of
 another origin as they come and go (8 options, #411), and a download and an
 upload under each network profile must take its latency and their size at its
 rate, on Firefox by the whole seconds it gives them in (#366; 1.21.0 failed the
-upload of `4g` there, #434), and
+upload of `4g` there, #434), and what a throttled tab asks for after leaving a page,
+a frame or a request under way must come as if it had not (#449), and
 `role_matrix.py`: a `<header>` or `<footer>` in 22 places (the page, each
 kind of section, deep in one, an ARIA role, a named region, a shadow root,
 a slot) must have the role in `snapshot` that the browser's accessibility
