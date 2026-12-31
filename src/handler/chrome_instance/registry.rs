@@ -1,6 +1,6 @@
 use crate::handler::{BrowserSession, BrowserVersion};
 use crate::util::sync::{read, write};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::RwLock;
@@ -39,6 +39,13 @@ impl InstanceDescriptor {
     }
 }
 
+/// The session of an instance, whichever its browser.
+#[derive(Clone)]
+pub(crate) enum AnySession {
+    Chrome(Arc<BrowserSession>),
+    Firefox(Arc<crate::backend::bidi::session::FirefoxSession>),
+}
+
 /// Sessions and their descriptors behind **one** lock: two locks taken in
 /// different orders by different operations could deadlock.
 #[derive(Default)]
@@ -46,9 +53,9 @@ struct RegistryState {
     sessions: HashMap<InstanceId, Arc<BrowserSession>>,
     firefox: HashMap<InstanceId, Arc<crate::backend::bidi::session::FirefoxSession>>,
     descriptors: HashMap<InstanceId, InstanceDescriptor>,
-    /// The ids of the instances being launched, each held by its
-    /// [`Planned`].
-    launching: HashSet<InstanceId>,
+    /// The instances being launched, each held by its [`Planned`], with the
+    /// session of those whose browser may have started.
+    launching: HashMap<InstanceId, Option<AnySession>>,
 }
 
 impl RegistryState {
@@ -58,7 +65,7 @@ impl RegistryState {
         self.descriptors.contains_key(id)
             || self.sessions.contains_key(id)
             || self.firefox.contains_key(id)
-            || self.launching.contains(id)
+            || self.launching.contains_key(id)
     }
 }
 
@@ -69,6 +76,20 @@ impl RegistryState {
 pub(crate) struct Planned<'a> {
     registry: &'a Registry,
     pub(crate) desc: InstanceDescriptor,
+}
+
+impl Planned<'_> {
+    /// Has a shutdown stop `session`, whose browser starts next: one still
+    /// being launched was in no list, and stayed running (#457). Refused once
+    /// the server is shutting down.
+    pub(crate) fn track(&self, session: AnySession) -> Result<(), String> {
+        let mut state = write(&self.registry.state);
+        if self.registry.is_closing() {
+            return Err("The server is shutting down; no browser is launched".to_string());
+        }
+        state.launching.insert(self.desc.id.clone(), Some(session));
+        Ok(())
+    }
 }
 
 impl Drop for Planned<'_> {
@@ -163,7 +184,7 @@ impl Registry {
             Some(label) => label.to_string(),
             None => self.generate_id(&state, browser),
         };
-        if state.launching.contains(&id) {
+        if state.launching.contains_key(&id) {
             return Err(id_taken(&id));
         }
         let desc = InstanceDescriptor {
@@ -174,7 +195,7 @@ impl Registry {
             ..InstanceDescriptor::default_instance(0, Vec::new())
         };
         self.check_can_add(&state, &desc)?;
-        state.launching.insert(id);
+        state.launching.insert(id, None);
         Ok(Planned {
             registry: self,
             desc,
@@ -298,6 +319,22 @@ impl Registry {
             .iter()
             .map(|(id, s)| (id.clone(), s.clone()))
             .collect()
+    }
+
+    /// Every session a shutdown stops: the registered ones, and those whose
+    /// browser is being launched ([`Planned::track`]).
+    pub(crate) fn all_sessions(&self) -> Vec<(InstanceId, AnySession)> {
+        let state = read(&self.state);
+        let chrome = state.sessions.iter();
+        let chrome = chrome.map(|(id, s)| (id, AnySession::Chrome(s.clone())));
+        let firefox = state.firefox.iter();
+        let firefox = firefox.map(|(id, s)| (id, AnySession::Firefox(s.clone())));
+        let launching = state.launching.iter();
+        let launching = launching
+            .filter(|(id, _)| !state.sessions.contains_key(*id) && !state.firefox.contains_key(*id))
+            .filter_map(|(id, session)| Some((id, session.clone()?)));
+        let all = chrome.chain(firefox).chain(launching);
+        all.map(|(id, session)| (id.clone(), session)).collect()
     }
 
     /// The browser of instance `id`, if it is registered.

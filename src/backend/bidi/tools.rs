@@ -37,6 +37,7 @@ use crate::handler::cdp_domains::runtime::evaluate_js::EvaluateJsTool;
 use crate::handler::cdp_domains::runtime::find_in_snapshot::FindInSnapshotTool;
 use crate::handler::cdp_domains::runtime::inspect_dom::InspectDomTool;
 use crate::handler::cdp_domains::runtime::snapshot::SnapshotTool;
+use crate::handler::chrome_instance::registry::AnySession;
 use crate::handler::chrome_instance::tab_registry::NewTab;
 use crate::handler::chrome_instance::{
     close_instance, list_tabs, open_instance, open_tab, switch_tab,
@@ -1712,6 +1713,9 @@ pub(crate) async fn open_instance(
         spec.proxy = Some(proxy.clone());
     }
     let session = Arc::new(FirefoxSession::new(spec));
+    planned
+        .track(AnySession::Firefox(session.clone()))
+        .map_err(CallToolError::from_message)?;
     session.browser().await?;
     let (host, port, profile_dir) = session.address().await.unwrap_or_default();
     (desc.host, desc.port, desc.profile_dir) = (host, port, profile_dir);

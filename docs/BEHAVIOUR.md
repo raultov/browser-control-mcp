@@ -38,6 +38,7 @@ server only when a sentence of the README is broken too (see the README's
 
 ## close_instance and stop_browser
 
+- the server's end stops the browser of an instance still being launched too, once it has started: a `SIGTERM` during `open_instance` left its Firefox running (#457)
 - a page paused at a breakpoint in a browser the server attached to goes on when the server leaves it: by either tool, by the server's exit and when it is killed (`pause_matrix.py`, Chrome 158 and Firefox 162). On Chrome with `cdp-lite` 0.3.3 it stayed frozen after both tools until the server exited: 0 requests in 5 s of a page that sends one every 100 ms, against 52 now (#389)
 
 ## navigate

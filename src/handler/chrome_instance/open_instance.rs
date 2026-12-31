@@ -2,7 +2,7 @@ use crate::handler::cdp_domains;
 use crate::handler::chrome_instance::ChromeManager;
 use crate::handler::chrome_instance::cdp_browser_manager::{CdpBrowserManager, RealLauncher};
 use crate::handler::chrome_instance::launch::{ChromeFeature, LaunchParams};
-use crate::handler::chrome_instance::registry::InstanceDescriptor;
+use crate::handler::chrome_instance::registry::{AnySession, InstanceDescriptor};
 use crate::handler::{BrowserSession, McpHandler};
 use rust_mcp_sdk::{
     macros,
@@ -88,6 +88,9 @@ impl OpenInstanceTool {
         .map_err(CallToolError::from_message)?;
         let manager = new_manager(handler, &child_params, seed_report);
         let session = new_session(handler, manager, &instance_id);
+        planned
+            .track(AnySession::Chrome(session.clone()))
+            .map_err(CallToolError::from_message)?;
         let desc = launch(&session, instance_id, &args, &child_params).await?;
         if let Err(e) = handler.registry.add_session(desc.clone(), session.clone()) {
             // Lost a race with a concurrent open_instance.

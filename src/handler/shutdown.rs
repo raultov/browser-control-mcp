@@ -1,7 +1,7 @@
 //! Stopping every browser on every shutdown path (specs D26).
 
 use super::BrowserSession;
-use super::chrome_instance::registry::Registry;
+use super::chrome_instance::registry::{AnySession, Registry};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -12,24 +12,20 @@ pub(crate) struct ShutdownHook {
 }
 
 impl ShutdownHook {
-    /// Stops every running instance concurrently, waiting at most `timeout`
-    /// for each. Returns `(instance id, reason)` for each failure; never
-    /// panics. Logs ids only.
+    /// Stops every running instance concurrently, and those still being
+    /// launched (each once its launch ends), waiting at most `timeout` for
+    /// each. Returns `(instance id, reason)` for each failure; never panics.
+    /// Logs ids only.
     pub(crate) async fn stop_all(&self, timeout: Duration) -> Vec<(String, String)> {
         // First, so a call still in flight cannot launch a browser afterwards.
         self.registry.close();
         let mut tasks = tokio::task::JoinSet::new();
-        for (id, session) in self.registry.sessions() {
-            tasks.spawn(async move { stop_one(session, timeout).await.err().map(|e| (id, e)) });
-        }
-        for (id, session) in self.registry.firefox_sessions() {
+        for (id, session) in self.registry.all_sessions() {
             tasks.spawn(async move {
-                let stop = tokio::time::timeout(timeout, session.stop()).await;
-                match stop {
-                    Ok(Ok(())) => None,
-                    Ok(Err(e)) => Some((id, e.to_string())),
-                    Err(_) => Some((id, format!("did not stop within {timeout:?}"))),
-                }
+                let stopped = tokio::time::timeout(timeout, stop_one(session)).await;
+                let stopped =
+                    stopped.unwrap_or_else(|_| Err(format!("did not stop within {timeout:?}")));
+                stopped.err().map(|e| (id, e))
             });
         }
         let mut failures = Vec::new();
@@ -47,21 +43,25 @@ impl ShutdownHook {
     }
 }
 
-async fn stop_one(session: Arc<BrowserSession>, timeout: Duration) -> Result<(), String> {
-    let stop = async {
-        let mut manager = session.chrome_manager.lock().await;
-        if manager.is_running().await {
-            manager.stop_instance().await.map_err(|e| e.to_string())
-        } else {
-            // A crashed or never-launched browser can still hold a seeded
-            // profile (a copy of the user's cookies): drop it.
-            manager.set_seed_profile(None);
-            Ok(())
-        }
-    };
-    tokio::time::timeout(timeout, stop)
-        .await
-        .unwrap_or_else(|_| Err(format!("did not stop within {timeout:?}")))
+/// Stops the browser of `session`; one being launched holds the lock this
+/// waits for until its browser has started.
+async fn stop_one(session: AnySession) -> Result<(), String> {
+    match session {
+        AnySession::Chrome(session) => stop_chrome(&session).await,
+        AnySession::Firefox(session) => session.stop().await.map_err(|e| e.to_string()),
+    }
+}
+
+async fn stop_chrome(session: &BrowserSession) -> Result<(), String> {
+    let mut manager = session.chrome_manager.lock().await;
+    if manager.is_running().await {
+        manager.stop_instance().await.map_err(|e| e.to_string())
+    } else {
+        // A crashed or never-launched browser can still hold a seeded
+        // profile (a copy of the user's cookies): drop it.
+        manager.set_seed_profile(None);
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -163,6 +163,41 @@ mod tests {
         for session in [a, b, c] {
             assert!(!is_running(&session).await);
         }
+    }
+
+    /// #457: an instance `open_instance` is launching when the server shuts
+    /// down is stopped too, once its browser has started; it was in no list
+    /// yet, and its Firefox outlived the server.
+    #[tokio::test]
+    async fn shutdown_stops_an_instance_being_launched() {
+        // Given an instance whose launch, which holds its manager, goes on
+        let registry = Arc::new(Registry::new(8));
+        let session = Arc::new(BrowserSession::new(
+            mock(false).await,
+            WebmcpAvailability::NotRequested,
+            false,
+        ));
+        let chrome = crate::backend::BrowserKind::Chrome;
+        let planned = registry.plan(Some("new"), chrome).unwrap();
+        planned.track(AnySession::Chrome(session.clone())).unwrap();
+        let launch = session.chrome_manager.clone().lock_owned().await;
+        let hook = ShutdownHook {
+            registry: registry.clone(),
+        };
+        let stop = hook.stop_all(Duration::from_secs(5));
+        let start = async move {
+            let mut launch = launch;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            launch.ensure_instance().await.unwrap();
+        };
+        // When the server shuts down
+        let (failures, ()) = tokio::join!(stop, start);
+        // Then the browser that started meanwhile is stopped
+        assert!(failures.is_empty(), "{failures:?}");
+        assert!(!is_running(&session).await);
+        // And no other is launched from then on
+        let refused = planned.track(AnySession::Chrome(session));
+        assert!(refused.is_err_and(|e| e.contains("shutting down")));
     }
 
     /// AUD-LC-01: the seed of an instance that is no longer running (Chrome
