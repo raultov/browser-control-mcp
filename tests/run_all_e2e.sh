@@ -117,7 +117,7 @@ echo "Running (the output goes to $log)..."
 # accepting the beforeunload of a page left in any way must name the URL
 # reached, and with --local fail when it is not local (leave_matrix.py),
 # each input action on a tab in the background
-# must act and answer within 2 s, and within 600 ms one after another on a
+# must act and answer within 2 s, and within 800 ms one after another on a
 # tab 3 s there, the page left hidden, and open_tab in the background must
 # leave the active and the shown tab as they were (background_matrix.py),
 # each input action whose handler opens a dialog, in front and in the

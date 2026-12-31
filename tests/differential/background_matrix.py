@@ -14,7 +14,8 @@ and frames come at 1 s wake-ups. 1.7.0 took 1 s for every action there on
 Firefox (the watch of the page settling waited with the page's timer),
 and on Chrome 1 s for a click and up to 2 s for a hover (a mouse move
 waits for the page's next frame). The `later/` cells act one after
-another on one tab 3 s in the background, each within 600 ms.
+another on one tab 3 s in the background, each within 800 ms: a drag on
+Chrome takes 600 ms itself.
 
 `open_tab` with `background: true` opens a tab behind the shown one
 (#340): the `behind/` cells run each action on a tab opened so, and the
@@ -79,7 +80,7 @@ LIMIT_MS = 2000
 # there, one after another, in this order: a hover finds the mouse away
 # from the button (the drag leaves it on #t), as a hover where the mouse
 # already is gets no `mouseover`.
-LATER_S, LATER_LIMIT_MS = 3, 600
+LATER_S, LATER_LIMIT_MS = 3, 800
 LATER = ["hover-selector", "click-selector", "fill-input", "press-key", "drag", "hover-point", "click-point"]
 
 

@@ -1128,7 +1128,7 @@ than waiting with the page's own timer: an action there answers about as
 fast as in front, 60 to 80 ms when nothing reacts (`background_matrix.py`,
 Chrome 158 and Firefox 162: each action on a new tab in the background,
 also one `open_tab` opened there, and one after another on a tab 3 s
-there, within 600 ms; 1.7.0 took 1 s
+there, within 800 ms; 1.7.0 took 1 s
 for each on Firefox, and on Chrome 1 s for a click, up to 2 s for a hover
 and 3.4 s for a drag).
 
