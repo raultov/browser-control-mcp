@@ -192,7 +192,9 @@ echo "Running (the output goes to $log)..."
 # windows take each other's focus. The longest go first, as the last to start
 # decides when a run ends.
 checks=(
-  "emulate_matrix.py # emulation per tab"
+  "emulate_matrix.py --part 1/3 # emulation per tab 1/3"
+  "emulate_matrix.py --part 2/3 # emulation per tab 2/3"
+  "emulate_matrix.py --part 3/3 # emulation per tab 3/3"
   "held_matrix.py --only new/ --part 1/3 # tabs just gone to a page 1/3"
   "held_matrix.py --only new/ --part 2/3 # tabs just gone to a page 2/3"
   "held_matrix.py --only new/ --part 3/3 # tabs just gone to a page 3/3"

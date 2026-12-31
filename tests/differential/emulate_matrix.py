@@ -29,7 +29,7 @@ cell a browser cannot keep is skipped, saying why (each in the README).
 
 Usage (from the repository root):
     python3 -I tests/differential/emulate_matrix.py [--browser chrome|firefox]
-        [--bin target/debug/browser-control-mcp] [--only option[:relation]]
+        [--bin target/debug/browser-control-mcp] [--only option[:relation]] [--part K/N]
 Exits 1 when a cell fails.
 """
 
@@ -49,6 +49,7 @@ sys.path[:0] = [HERE, os.path.join(ROOT, "tests", "compare")]
 from mcp_client import Server  # noqa: E402
 from pipelined_matrix import at_once  # noqa: E402
 from siteserver import Site  # noqa: E402
+from targets import add_part, in_part  # noqa: E402
 
 INTL = "Intl.DateTimeFormat().resolvedOptions()"
 POSITION = ("new Promise(r => navigator.geolocation.getCurrentPosition(p => r(p.coords.latitude), "
@@ -102,7 +103,7 @@ GAPS = {
     ("chrome", "locale", "popup"): PER_PROCESS % "locale",
     ("chrome", "timezone", "popup"): PER_PROCESS % "time zone",
     ("firefox", "geolocation", "frames"): "Firefox 162 gives an emulated position to the tab's own origin alone",
-    ("firefox", "save_pdf", "tools"): "Firefox 162 takes the media type back as it saves a PDF, and the server does not give it again yet",
+    ("firefox", "tools", "save_pdf"): "Firefox 162 takes the media type back as it saves a PDF, and the server does not give it again yet",
 }
 
 
@@ -437,70 +438,59 @@ def tools(server, browser, site, tool):
     return failed
 
 
+def cells(server, browser, site):
+    """Each cell: its option and its relation, and what runs it."""
+    pages, loading = framed_pages(), loading_pages()
+    for option in OPTIONS:
+        for relation in ("other-origin", "popup"):
+            yield option, relation, lambda: cell(server, site, option, relation)
+        yield option, "moves", lambda: moves(server, site, option)
+        if option in FRAMED:
+            yield option, "frames", lambda: frames(server, pages, option)
+    for profile in RATES:
+        yield "rate", profile, lambda: rate(server, browser, site, profile)
+    for name in LEFT:
+        yield "left", name, lambda: left(server, loading, name)
+    for name in TOOLS:
+        yield "tools", name, lambda: tools(server, browser, site, name)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--browser", default="chrome", choices=["chrome", "firefox"])
     parser.add_argument("--bin", default=os.path.join(ROOT, "target", "debug", "browser-control-mcp"))
     parser.add_argument("--only", help="an option, or option:relation")
+    add_part(parser)
     parser.add_argument("--visible", action="store_true")
     args = parser.parse_args()
 
     command = [args.bin, "--browser", args.browser, "--tool-groups", "all"]
     command += [] if args.visible else ["--headless"]
-    only_option, _, only_relation = (args.only or "").partition(":")
-    site, pages, loading = Site(), framed_pages(), loading_pages()
+    site = Site()
     server = Server(command, timeout=120)
     failures = count = 0
-
-    def report(name, run):
-        try:
-            failed = run()
-        except Exception as error:  # a cell that cannot run is a failure
-            failed = [str(error)[:220]]
-        print("%s %-27s %s" % ("FAIL" if failed else "PASS", name, "; ".join(failed)), flush=True)
-        return bool(failed)
-
     try:
         server.call("navigate", {"url": site.url("/tabs.html")})  # the session's tab-1
-        for option in OPTIONS:
-            if only_option and only_option != option:
-                continue
-            for relation in ("other-origin", "popup", "moves") + (("frames",) if option in FRAMED else ()):
-                if only_relation and only_relation != relation:
-                    continue
-                count += 1
-                name = "%s:%s" % (option, relation)
-                gap = GAPS.get((args.browser, option, relation))
-                if gap:
-                    print("SKIP %-27s %s" % (name, gap), flush=True)
-                    continue
-                failures += report(name, lambda: moves(server, site, option) if relation == "moves"
-                                   else frames(server, pages, option) if relation == "frames"
-                                   else cell(server, site, option, relation))
-        for profile in RATES:
-            if only_option and (only_option, only_relation or profile) != ("rate", profile):
+        for index, (option, relation, run) in enumerate(cells(server, args.browser, site)):
+            name = "%s:%s" % (option, relation)
+            if args.only not in (None, option, name) or not in_part(index, args.part):
                 continue
             count += 1
-            failures += report("rate:" + profile, lambda: rate(server, args.browser, site, profile))
-        for name in LEFT:
-            if only_option and (only_option, only_relation or name) != ("left", name):
-                continue
-            count += 1
-            failures += report("left:" + name, lambda: left(server, loading, name))
-        for name in TOOLS:
-            if only_option and (only_option, only_relation or name) != ("tools", name):
-                continue
-            count += 1
-            gap = GAPS.get((args.browser, name, "tools"))
+            gap = GAPS.get((args.browser, option, relation))
             if gap:
-                print("SKIP %-27s %s" % ("tools:" + name, gap), flush=True)
+                print("SKIP %-27s %s" % (name, gap), flush=True)
                 continue
-            failures += report("tools:" + name, lambda: tools(server, args.browser, site, name))
+            try:
+                failed = run()
+            except Exception as error:  # a cell that cannot run is a failure
+                failed = [str(error)[:220]]
+            failures += bool(failed)
+            print("%s %-27s %s" % ("FAIL" if failed else "PASS", name, "; ".join(failed)), flush=True)
     finally:
         server.close()
         site.stop()
     print("Emulate matrix (%s): %d cells, %d failure(s)" % (args.browser, count, failures))
-    return 1 if failures else 0
+    return 1 if failures or not count else 0
 
 
 if __name__ == "__main__":
