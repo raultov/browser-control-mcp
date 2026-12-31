@@ -34,6 +34,7 @@ Exits 1 when a cell fails.
 """
 
 import argparse
+import atexit
 import json
 import os
 import sys
@@ -181,6 +182,7 @@ class Framed(On):
 
 # Where the server may read it, and a Firefox that is a snap too.
 UPLOAD = tempfile.NamedTemporaryFile(suffix=".txt", dir=os.path.join(ROOT, "target"))
+atexit.register(UPLOAD.close)  # Its end alone left it there.
 FIELD = {"selector": "#text", "value": "x"}
 # What each tool is asked, and what it must do on Chrome: "page" when it needs
 # the page, else a text of the reply it gives without it.
