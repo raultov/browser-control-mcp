@@ -22,9 +22,17 @@ fi
 
 started=()
 copy=""
+# The processes under the process `$1`.
+under() {
+  local child
+  for child in $(pgrep -P "$1"); do
+    echo "$child"
+    under "$child"
+  done
+}
 cleanup() {
-  # An interrupted run leaves its smoke going, on a copy that goes now.
-  [ -z "${smoking:-}" ] || kill "$smoking" 2> /dev/null || true
+  # What an interrupted run left going, on a copy that goes now.
+  kill $(under $$) 2> /dev/null || true
   # Only stop the browsers this script started, never ones already open.
   for script in ${started[@]+"${started[@]}"}; do
     "$script" stop > /dev/null 2>&1 || true
@@ -261,9 +269,8 @@ if [ "${E2E_VISIBLE:-0}" = 1 ]; then
   differential "${checks[@]}"
 else
   smoke &
-  smoking=$!
   differential "${checks[@]}"
-  wait "$smoking" || status=1
+  wait $! || status=1
 fi
 differential "${timed[@]}"
 
