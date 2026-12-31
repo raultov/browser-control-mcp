@@ -10,6 +10,14 @@ from a copy of its code: entries describe the differences from that release.
 
 ## [Unreleased]
 
+## [1.21.3] - 2026-12-31
+
+Fixes only. The tools work on a page whose scripts use a browser's name for something
+of their own, as `class Map`. `profile_page_performance` counts only what the page
+did, and calls sent at once each get their answer. On Chrome, a tool called right
+after a click on a link to a slow server waits for the page that comes. On Firefox, a
+throttled tab keeps its network after it leaves a page that was still loading.
+
 ### Fixed
 
 - The tools work on a page whose scripts use a browser's name for something of their
