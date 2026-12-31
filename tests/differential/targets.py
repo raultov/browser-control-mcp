@@ -1,10 +1,14 @@
 """What checks and probes run on, several at once: the arguments that run.py
-and probe.py share, and `--part`, by which a long matrix is split."""
+and probe.py share, `--part`, by which a long matrix is split, and whether the
+machine's network changed meanwhile."""
 
 import argparse
 import contextlib
 import multiprocessing
 import os
+import socket
+import threading
+import time
 
 BROWSERS = ("chrome", "firefox")
 
@@ -42,6 +46,35 @@ def at_once(pool):
             for process in multiprocessing.active_children():
                 process.terminate()
             raise
+
+
+class Network:
+    """When an interface of the machine last came or went, as a container's does
+    as it starts and ends: Chrome then gives up the requests under way in every
+    page (`ERR_NETWORK_CHANGED`), and what fails meanwhile tells nothing."""
+
+    def __init__(self):
+        self.changed = 0.0
+        threading.Thread(target=self.watch, daemon=True).start()
+
+    def watch(self):
+        known = socket.if_nameindex()
+        while True:
+            time.sleep(0.2)
+            now = socket.if_nameindex()
+            if now != known:
+                known, self.changed = now, time.monotonic()
+
+    def run(self, once, tries=3):
+        """What `once()` gives, `(result, whether it passed)`, run again when it
+        failed as the network changed; and what each failed run before gave."""
+        before = []
+        while True:
+            started = time.monotonic()
+            result, passed = once()
+            if passed or self.changed < started or len(before) + 1 == tries:
+                return result, passed, before
+            before.append(result)
 
 
 def named(binary):

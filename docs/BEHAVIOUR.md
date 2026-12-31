@@ -573,7 +573,10 @@ once the others end. With `E2E_VISIBLE=1` they run one after another, as windows
 take each other's focus. The whole of `make e2e` takes 7 minutes on a machine with
 32 threads (40 when the smoke ran first and four checks at once). It uses a copy of
 the tree and of what was built, so the tree can be edited meanwhile, and writes
-what each check says to `target/e2e.log`.
+what each check says to `target/e2e.log`. A check that fails as a network interface
+of the machine comes or goes, as a container's does, runs again, and its line says
+so: Chrome gives up every request under way then (`ERR_NETWORK_CHANGED`).
+`make regressions` does the same.
 
 The differential checks of
 [tests/differential](../tests/differential), where the browser itself is the

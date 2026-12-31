@@ -28,6 +28,10 @@ import tempfile
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(os.path.dirname(HERE), "differential"))
+
+from targets import Network  # noqa: E402
+
 ROOT = os.path.dirname(os.path.dirname(HERE))
 
 # Reproductions whose check still fails by design: the issue was closed
@@ -134,7 +138,17 @@ def serial(directory, info):
     return False
 
 
-def run_one(directory, info, binary, timeout):
+def run_one(network, directory, info, binary, timeout):
+    """[`reproduced`], once more when it failed as the machine's network changed."""
+    def once():
+        said = reproduced(directory, info, binary, timeout)
+        return said, said[0] != "FAIL"
+    (verdict, seconds, detail), _, before = network.run(once)
+    again = "again, as the network changed; before: %s. " % before[0][2] if before else ""
+    return verdict, seconds, again + detail
+
+
+def reproduced(directory, info, binary, timeout):
     """`(verdict, seconds, detail)` of one reproduction."""
     if info["number"] in CHANGED_BY_DESIGN:
         return "SKIP", 0.0, CHANGED_BY_DESIGN[info["number"]]
@@ -189,10 +203,10 @@ def main():
     selected = issues(set(args.family), set(args.issue))
     alone = [(d, i) for d, i in selected if serial(d, i)]
     together = [(d, i) for d, i in selected if not serial(d, i)]
-    failures = 0
+    failures, network = 0, Network()
     for batch, jobs in ((together, args.jobs), (alone, 1)):
         with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
-            futures = {pool.submit(run_one, d, i, binary, args.timeout): i for d, i in batch}
+            futures = {pool.submit(run_one, network, d, i, binary, args.timeout): i for d, i in batch}
             for future in concurrent.futures.as_completed(futures):
                 info = futures[future]
                 verdict, seconds, detail = future.result()

@@ -409,16 +409,17 @@ def styles(server, browser, site):
 
 
 def styles_profile(server, browser, site):
-    """The styles asked for while a profile loads the page again are those of the
-    page it leaves, as a profile that measures `unused_code` has the inspector
-    until its end (the element was looked for before, in the page of then)."""
+    """Chrome: the styles asked for while a profile loads the page again are those
+    of the page it leaves, as a profile that measures `unused_code` has the
+    inspector until its end (the element was looked for before, in the page of
+    then)."""
     replies = at_once(server, [("profile_page_performance", {"action": "reload", "duration_ms": 1000, "insights": True}),
                                ("get_css_styles", {"selector": "h1", "properties": ["color"]}),
                                ("get_css_styles", {"selector": "p", "properties": ["color"]})])
-    unused = json.loads(replies[0].text[replies[0].text.index("{"):])["insights"]["unused_code"] if not failed(replies) else None
-    if browser == "chrome" and not unused:
-        return False, "unused_code %s; %s" % (unused, "; ".join(failed(replies)))
-    return not failed(replies), "; ".join(failed(replies))
+    if failed(replies):
+        return False, "; ".join(failed(replies))
+    unused = json.loads(replies[0].text[replies[0].text.index("{"):])["insights"]["unused_code"]
+    return bool(unused), "unused_code %s" % unused
 
 
 CASES = {
@@ -444,7 +445,7 @@ CASES = {
 }
 
 # The cases a browser cannot run, and why: skipped, not failed.
-GAPS = {}
+GAPS = {("firefox", "styles-profile"): "Firefox's inspector is not one for all: the call reads the page as it loads again"}
 
 
 def main():
