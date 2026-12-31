@@ -1,0 +1,10 @@
+{
+ "number": 452,
+ "title": "profile_page_performance insights: an oversized image is not listed when it comes from srcset",
+ "family": "other",
+ "command": [
+  "repro_images.py"
+ ],
+ "bug_regex": "BUG: the oversized file is listed through src and not through srcset",
+ "exit_on_bug": true
+}

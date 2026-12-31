@@ -1,0 +1,10 @@
+{
+ "number": 456,
+ "title": "profile_page_performance: a second call on the tab makes the running one fail and lose its trace (Chrome)",
+ "family": "other",
+ "command": [
+  "repro_profile_pair.py"
+ ],
+ "bug_regex": "BUG: both calls failed in \\d of 3 rounds",
+ "exit_on_bug": true
+}

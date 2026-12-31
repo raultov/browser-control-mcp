@@ -1,0 +1,10 @@
+{
+ "number": 455,
+ "title": "profile_page_performance: a reload held by an alert is answered as a success that says to use 'reload' (Chrome)",
+ "family": "other",
+ "command": [
+  "repro_profile_dialog.py"
+ ],
+ "bug_regex": "BUG: the alert held the reload, and the reply does not name it",
+ "exit_on_bug": true
+}

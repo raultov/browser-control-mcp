@@ -1,0 +1,10 @@
+{
+ "number": 447,
+ "title": "--enable-automation shows no infobar: Chrome is started with --disable-infobars too",
+ "family": "other",
+ "command": [
+  "repro_infobar.py"
+ ],
+ "bug_regex": "BUG: --enable-automation shows no infobar",
+ "exit_on_bug": true
+}

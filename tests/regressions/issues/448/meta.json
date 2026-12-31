@@ -1,0 +1,10 @@
+{
+ "number": 448,
+ "title": "--host ::1 never gets a browser: the server launches a Chrome it cannot reach and says it opened no port",
+ "family": "other",
+ "command": [
+  "repro_host6.py"
+ ],
+ "bug_regex": "BUG: with --host ::1 no Chrome can be launched",
+ "exit_on_bug": true
+}

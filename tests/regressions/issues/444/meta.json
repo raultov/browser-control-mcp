@@ -1,0 +1,10 @@
+{
+ "number": 444,
+ "title": "scroll with selector: an element of a carousel that snaps is left out of view, and the reply says that a container hides it",
+ "family": "other",
+ "command": [
+  "repro_scroll_carousel.py"
+ ],
+ "bug_regex": "NOT BROUGHT INTO VIEW",
+ "exit_on_bug": true
+}

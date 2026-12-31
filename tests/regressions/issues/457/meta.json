@@ -1,0 +1,10 @@
+{
+ "number": 457,
+ "title": "SIGTERM while open_instance launches a Firefox: the server exits and leaves that Firefox running",
+ "family": "other",
+ "command": [
+  "repro_shutdown.py"
+ ],
+ "bug_regex": "BUG: the Firefox it was launching still runs 15 s after the server exited",
+ "exit_on_bug": true
+}

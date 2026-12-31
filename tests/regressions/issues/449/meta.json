@@ -1,0 +1,10 @@
+{
+ "number": 449,
+ "title": "Firefox: with network_throttling on, a tab that changes origin during a fetch gets no more network answers",
+ "family": "other",
+ "command": [
+  "repro_ff_stall.py"
+ ],
+ "bug_regex": "BUG: on Firefox the throttled tab gets no more answers from the network",
+ "exit_on_bug": true
+}

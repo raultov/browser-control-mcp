@@ -1,0 +1,10 @@
+{
+ "number": 453,
+ "title": "profile_page_performance insights: forced_reflows lists the scripts of other tabs as the page's (Chrome)",
+ "family": "other",
+ "command": [
+  "repro_reflows.py"
+ ],
+ "bug_regex": "BUG: the script of another tab is given as what forces layouts in this page",
+ "exit_on_bug": true
+}

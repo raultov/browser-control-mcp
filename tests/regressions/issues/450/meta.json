@@ -1,0 +1,10 @@
+{
+ "number": 450,
+ "title": "On Chrome, a snapshot right after a click on a link to a slow server often shows the new page empty",
+ "family": "other",
+ "command": [
+  "repro_blank_snapshot.py"
+ ],
+ "bug_regex": "BUG: \\d+ of 12 snapshots succeeded with /later and nothing of its content",
+ "exit_on_bug": true
+}

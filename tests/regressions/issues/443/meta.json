@@ -1,0 +1,10 @@
+{
+ "number": 443,
+ "title": "fill_input, snapshot, scroll and others fail or report wrongly on a page with a global of its own named Event, Map, scrollY or alike",
+ "family": "other",
+ "command": [
+  "repro_page_globals.py"
+ ],
+ "bug_regex": "GLOBALS OF THE PAGE READ",
+ "exit_on_bug": true
+}

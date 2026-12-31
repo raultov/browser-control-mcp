@@ -1,0 +1,10 @@
+{
+ "number": 454,
+ "title": "profile_page_performance unused_code counts a script twice when a same-origin iframe loads it too (Chrome)",
+ "family": "other",
+ "command": [
+  "repro_unused_shared.py"
+ ],
+ "bug_regex": "BUG: a file counted twice",
+ "exit_on_bug": true
+}

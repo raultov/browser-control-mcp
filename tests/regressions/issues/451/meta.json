@@ -1,0 +1,10 @@
+{
+ "number": 451,
+ "title": "On Chrome, evaluate_js sent while a link waits for its server often runs before the new page has a title or body",
+ "family": "other",
+ "command": [
+  "repro_blank_eval.py"
+ ],
+ "bug_regex": "BUG: \\d+ of 12 evaluate_js ran in /later before it had its title and body",
+ "exit_on_bug": true
+}

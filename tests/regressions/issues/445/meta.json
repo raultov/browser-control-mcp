@@ -1,0 +1,10 @@
+{
+ "number": 445,
+ "title": "audit_page: text made faint by opacity passes color-contrast",
+ "family": "other",
+ "command": [
+  "repro_contrast_opacity.py"
+ ],
+ "bug_regex": "BUG: text painted at 2\\.1:1 through opacity passes color-contrast",
+ "exit_on_bug": true
+}
