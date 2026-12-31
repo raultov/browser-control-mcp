@@ -106,7 +106,8 @@ echo "Running (the output goes to $log)..."
 # own attribute or a fieldset disables must be disabled for each tool that
 # looks at it (disabled_matrix.py), audit_page
 # must name as a text's background the layer painted under it, wherever
-# that layer is (contrast_matrix.py), a point click over a frame of
+# that layer is, and the contrast of what shows of both, however faded
+# (contrast_matrix.py), a point click over a frame of
 # another origin must reach the frame at the point in its viewport, wherever
 # the frame is (frame_point_matrix.py), a page that opens at its right or its
 # bottom edge must give the captures of the same page laid out from left to

@@ -249,17 +249,52 @@ const AUDIT: &str = r#"const audit = (wanted, maxElements) => {
             if (body && !below.includes(body) && clear(top)) below.push(body);
             return below.concat(top);
         };
+        // The groups that fade what a node paints, outermost first: itself
+        // and its ancestors with an opacity under 1 (#445), up to one the
+        // browser shows above the page, which its ancestors do not fade.
+        const onTop = node => matches(node, ':modal') || matches(node, ':popover-open');
+        const fading = new Map();
+        const groupsOf = node => {
+            const path = []; let at = node;
+            for (; at && !fading.has(at); at = flatParent(at)) path.push(at);
+            let groups = at ? fading.get(at) : [];
+            for (const next of path.reverse()) {
+                const opacity = Number(getComputedStyle(next).opacity);
+                if (onTop(next)) groups = [];
+                if (opacity < 1) groups = groups.concat({ opacity });
+                fading.set(next, groups);
+            }
+            return groups;
+        };
+        const shownThrough = groups => groups.reduce((alpha, group) => alpha * group.opacity, 1);
+        // The colour that layers paint, bottom first, a colour and its groups
+        // each: a group is painted apart, then faded as one over what is below.
+        const painted = (layers, depth = 0) => {
+            let below = [0, 0, 0, 0];
+            for (let i = 0, end; i < layers.length; i = end) {
+                const [color, groups] = layers[i], group = groups[depth]; end = i + 1;
+                if (!group) { below = over(color, below); continue; }
+                while (end < layers.length && layers[end][1][depth] === group) end++;
+                const [r, g, b, a] = painted(layers.slice(i, end), depth + 1);
+                below = over([r, g, b, a * group.opacity], below);
+            }
+            return below;
+        };
         const PICTURES = new Set(['IMG', 'VIDEO', 'CANVAS', 'SVG', 'IFRAME', 'OBJECT', 'EMBED']);
-        const backgroundOf = el => {
-            const layers = [];
+        // The layers under the element's text, or null when one is not a colour.
+        const layersUnder = el => {
+            const layers = [], top = native(doc, 'documentElement'), body = native(doc, 'body');
             for (const node of under(el)) {
+                // The page's canvas, when the root has no background, is the body's: no opacity of the body fades it.
+                const groups = node === body && clear(top) ? [] : groupsOf(node), alpha = shownThrough(groups);
+                if (!alpha) continue;
                 if (node !== el && !node.contains(el) && PICTURES.has(node.tagName.toUpperCase())) return null;
                 const style = getComputedStyle(node);
                 if (style.backgroundImage !== 'none') return null;
                 const color = parseColor(style.backgroundColor); if (!color) return null;
-                if (color[3] > 0) { layers.push(color); if (color[3] >= 1) break; }
+                if (color[3] > 0) { layers.push([color, groups]); if (color[3] * alpha >= 1) break; }
             }
-            return layers.reverse().reduce((below, layer) => over(layer, below), [255, 255, 255, 1]);
+            return [[[255, 255, 255, 1], []]].concat(layers.reverse());
         };
         const luminance = c => { const [r, g, b] = c.slice(0, 3).map(v => { v /= 255; return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4); }); return 0.2126 * r + 0.7152 * g + 0.0722 * b; };
         const hex = c => '#' + c.slice(0, 3).map(v => Math.round(v).toString(16).padStart(2, '0')).join('');
@@ -269,10 +304,11 @@ const AUDIT: &str = r#"const audit = (wanted, maxElements) => {
         let unknown = 0; const faint = [];
         for (const el of texts) {
             const style = getComputedStyle(el), color = parseColor(style.color), size = parseFloat(style.fontSize);
-            if (!size || (color && color[3] === 0)) continue;
-            const background = color && backgroundOf(el);
-            if (!background) { unknown++; continue; }
-            const fg = over(color, background), [l1, l2] = [luminance(fg), luminance(background)].sort((a, b) => b - a);
+            const groups = groupsOf(el);
+            if (!size || (color && color[3] === 0) || !shownThrough(groups)) continue;
+            const layers = color && layersUnder(el);
+            if (!layers) { unknown++; continue; }
+            const background = painted(layers), fg = painted(layers.concat([[color, groups]])), [l1, l2] = [luminance(fg), luminance(background)].sort((a, b) => b - a);
             const ratio = (l1 + 0.05) / (l2 + 0.05), bold = Number(style.fontWeight) >= 700;
             const needed = size >= 24 || (bold && size >= 18.66) ? 3 : 4.5;
             if (ratio < needed) faint.push({ el, detail: 'contrast ' + ratio.toFixed(2) + ':1, needs ' + needed + ':1 (' + hex(fg) + ' on ' + hex(background) + ', ' + Math.round(size) + ' px)' });
@@ -572,6 +608,20 @@ mod tests {
         assert!(AUDIT.contains("PICTURES.has("), "{AUDIT}");
         // And the ancestors remain where hit testing cannot say
         assert!(AUDIT.contains("if (at < 0) return chain;"), "{AUDIT}");
+    }
+
+    /// #445: a text and its background are compared as they show: what fades
+    /// them, an ancestor's `opacity` too, is a layer over what is below it.
+    /// Faded whole, the text is not checked.
+    #[test]
+    fn a_faded_text_is_compared_as_it_shows() {
+        for part in [
+            "if (opacity < 1) groups = groups.concat({ opacity });",
+            "const background = painted(layers), fg = painted(layers.concat([[color, groups]]))",
+            "if (!size || (color && color[3] === 0) || !shownThrough(groups)) continue;",
+        ] {
+            assert!(AUDIT.contains(part), "{part}");
+        }
     }
 
     /// #290: what an open shadow root paints under a text is its

@@ -17,6 +17,8 @@ from a copy of its code: entries describe the differences from that release.
   `evaluate_js` ran before it had a title or a body (#451).
 - `scroll` with `selector` shows an element of a carousel that snaps: the box went
   back from it, and the reply said that a container hides it (#444).
+- `audit_page` compares the colours that show: text made faint by an `opacity`, its
+  own or an ancestor's, passed `color-contrast` (#445).
 
 ## [1.21.2] - 2026-12-30
 
