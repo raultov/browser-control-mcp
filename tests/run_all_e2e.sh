@@ -126,7 +126,7 @@ echo "Running (the output goes to $log)..."
 # each action that waits for the page must do its work within 4 s on one
 # whose scripts are off, or that has a clock of its own (waits_matrix.py),
 # each tool on a tab, or in a frame of another origin, that waits for a server
-# must wait for its page once, then say where it goes or do without the page,
+# must wait for its page once, whole, then say where it goes or do without the page,
 # and leave nothing to run in the page that comes (held_matrix.py),
 # a tab a page shows during an action, a new one or one already open, must be
 # named and leave the active tab in front (front_matrix.py),

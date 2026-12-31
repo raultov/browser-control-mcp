@@ -21,6 +21,11 @@
 //! question. Only what a call leaves for the tab's next pages (how it pauses)
 //! or puts back is left with Chrome ([`CdpTarget::put`]).
 //!
+//! Chrome runs what it held as soon as the page that comes has a document,
+//! before any of it is parsed: `snapshot` gave it without an element, and
+//! `evaluate_js` ran with no `document.body` (#450, #451). So a page that has
+//! just come is waited for a moment more ([`PARSED`]).
+//!
 //! [`CdpTarget::page_answers`]: crate::handler::cdp_domains::cdp_target::CdpTarget::page_answers
 //! [`CdpTarget::put`]: crate::handler::cdp_domains::cdp_target::CdpTarget::put
 
@@ -41,12 +46,24 @@ pub(crate) const WAIT: Duration = Duration::from_secs(10);
 /// that came by now.
 pub(crate) const LEAST: Duration = Duration::from_millis(250);
 
+/// How long a call waits, from when a page came, for it to be parsed: one that
+/// takes longer (a script it waits for) is read as far as it got.
+pub(crate) const PARSED: Duration = Duration::from_secs(1);
+
 /// How long a question no page answered stands for those after it: a call that
 /// sends one command per element, or per response, waited [`LEAST`] for each.
 const SILENCE: Duration = Duration::from_secs(1);
 
-/// A question that does nothing, whichever page answers it.
-pub(crate) const ASK: &str = "0";
+/// A question that does nothing, whichever page answers it: whether it is
+/// parsed yet, which [`PARSING`] says that it is not.
+pub(crate) const ASK: &str = concat!(
+    "(() => { ",
+    crate::util::js::native!(),
+    " return native(document, 'readyState'); })()"
+);
+
+/// The state of a document that is still being parsed.
+pub(crate) const PARSING: &str = "loading";
 
 /// The domains of whose commands Chrome holds some, or all.
 const HELD_DOMAINS: [&str; 10] = [
@@ -226,7 +243,8 @@ impl Leaving {
 /// `top`, is on its way to another page, as `event`, one of the `Page` events
 /// of its session, tells: it started for one (not for a place within the page
 /// it shows), or shows a page, or stopped. Its page still loading does not
-/// count as stopped (measured on Chrome 158).
+/// count as stopped (measured on Chrome 158). And whether the page it shows
+/// has just come, and is not parsed yet.
 pub(crate) async fn note_leaving(
     event: &WsResponse,
     (shown, top): (Shown, Option<&str>),
@@ -235,20 +253,27 @@ pub(crate) async fn note_leaving(
     let (Some(method), Some(params)) = (event.method.as_deref(), event.params.as_ref()) else {
         return;
     };
+    // It names no frame, as it tells of the session's top one alone.
+    if method == "Page.domContentEventFired" {
+        state.lock().await.parsing = None;
+        return;
+    }
     let frame = params.get("frameId").or(params.pointer("/frame/id"));
     if top.is_none() || frame.and_then(Value::as_str) != top {
         return;
     }
     let text = |key: &str| params[key].as_str().unwrap_or_default();
-    let leaves = match method {
+    let (leaves, parsing) = match method {
         "Page.frameStartedNavigating" => match text("navigationType") {
             "sameDocument" | "historySameDocument" => return,
-            _ => Some(Leaving::to(shown, text("url"))),
+            _ => (Some(Leaving::to(shown, text("url"))), None),
         },
-        "Page.frameNavigated" | "Page.frameStoppedLoading" => None,
+        "Page.frameNavigated" => (None, Some(Instant::now())),
+        "Page.frameStoppedLoading" => (None, None),
         _ => return,
     };
-    state.lock().await.leaves = leaves;
+    let mut state = state.lock().await;
+    (state.leaves, state.parsing) = (leaves, parsing);
 }
 
 /// Keeps in `page` whether the frame of another origin `frame_id` is on its way
@@ -272,7 +297,7 @@ pub(crate) mod tests {
     use crate::handler::cdp_domains::tests::{make_event, mock_handler, on_own_runtime, received};
     use cdp_browser_lite::test_support::mock_devtools::{MockDevTools, MockWsBehavior};
     use serde_json::json;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     impl Leaving {
         /// A tab for `url`, whose page has just not answered a question: what
@@ -323,6 +348,25 @@ pub(crate) mod tests {
         }
         assert_eq!(leaves(started("F1", "differentDocument")).await, None);
         assert_eq!(leaves(started("T", "sameDocument")).await, None);
+    }
+
+    /// #450, #451: a page is being parsed from when the tab shows it until the
+    /// event that says it is parsed, or that its load is over.
+    #[tokio::test]
+    async fn a_page_that_came_is_parsed_for_a_while() {
+        let state = Mutex::new(DialogState::default());
+        let parsing = async |method: &str, params: Value| {
+            note_leaving(&make_event(method, params), (Shown::Tab, Some("T")), &state).await;
+            state.lock().await.parsing.is_some()
+        };
+        for over in ["Page.domContentEventFired", "Page.frameStoppedLoading"] {
+            let page = |id: &str| json!({"frame": {"id": id}});
+            assert!(!parsing("Page.frameNavigated", page("F1")).await);
+            assert!(parsing("Page.frameNavigated", page("T")).await, "{over}");
+            // A frame of it that stops, or goes on, is not the page
+            assert!(parsing("Page.frameStoppedLoading", json!({"frameId": "F1"})).await);
+            assert!(!parsing(over, json!({"frameId": "T"})).await, "{over}");
+        }
     }
 
     /// #442: a call waits 10 s from when the tab left, and a moment on one
@@ -517,6 +561,40 @@ pub(crate) mod tests {
         tab.send("CSS.enable").await.unwrap();
         assert_eq!(tab.sent(), ["Runtime.evaluate", "DOM.enable", "CSS.enable"]);
         assert_eq!(tab.state.lock().await.leaves, None);
+    }
+
+    /// #450, #451: the page that comes is asked for more once it is parsed;
+    /// Chrome runs what it held before that, and `snapshot` read no element.
+    /// One that takes longer is read as it is.
+    #[tokio::test]
+    async fn a_page_that_has_just_come_is_read_once_it_is_parsed() {
+        let state = |asked: &AtomicUsize, parsed_after: usize| {
+            let parsing = asked.fetch_add(1, Ordering::SeqCst) < parsed_after;
+            let state = if parsing { PARSING } else { "interactive" };
+            json!({"result": {"result": {"type": "string", "value": state}}})
+        };
+        for (parsed_after, waits) in [(3, false), (usize::MAX, true)] {
+            // Given a tab on its way to a page that answers before it is parsed
+            let tab = Held::new().await;
+            tab.held.store(false, Ordering::SeqCst);
+            let asked = AtomicUsize::new(0);
+            let answer = move |_: &Value| state(&asked, parsed_after);
+            tab.mock.respond_with("Runtime.evaluate", answer);
+            tab.leaves().await;
+            // When a tool asks something of it, twice
+            let started = Instant::now();
+            tab.send("DOM.enable").await.unwrap();
+            let took = started.elapsed();
+            tab.send("CSS.enable").await.unwrap();
+            // Then the first is sent once it is parsed, or after a second
+            assert_eq!(took >= PARSED, waits, "{took:?}");
+            assert!(took < 2 * PARSED, "{took:?}");
+            let sent = tab.sent();
+            let (questions, rest) = sent.split_at(sent.len() - 2);
+            assert_eq!(rest, ["DOM.enable", "CSS.enable"]);
+            assert!(questions.iter().all(|method| method == "Runtime.evaluate"));
+            assert!(waits || questions.len() == parsed_after + 1, "{sent:?}");
+        }
     }
 
     /// #442: a call that asks over and over, as `wait_for` does, asks again

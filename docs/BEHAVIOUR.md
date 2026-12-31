@@ -756,8 +756,9 @@ one, within 4 s (47 cells on Chrome, 37 on Firefox; 1.20.2 failed 26 and 2,
 `held_matrix.py`: each tool on a tab, or in a frame of another origin, that has
 waited for a server for over 10 s must answer within 2 s, naming it or doing
 without the page, and leave nothing to run in the page that comes; one called as
-the tab leaves must wait for that page once, and act on it (103 cells on Chrome, 101
-on Firefox; 1.21.1 failed 83 and 11, #442), and
+the tab leaves must wait for that page once, and act on it, whole (107 cells on
+Chrome, 105 on Firefox; 1.21.1 failed 83 and 11, #442; 1.21.2 2 on Chrome, #450,
+#451), and
 `front_matrix.py`: a link, a form, `window.open` and `focus()` that show
 another tab, a new one or one already open, by a click, by a key, in a tab in
 the background and before a dialog, must leave the active tab active and in
@@ -1075,10 +1076,17 @@ server, as a payment's does for its bank, while the page around it answers:
 is refused, as above; `snapshot` gives the page, says in the frame's place where it
 goes, and `wait_for` waits for its next page. Past the first 50 such frames of a
 tab the server does not know it, and each command waits its 10 s.
-`held_matrix.py`: 38 calls on tabs that have waited for long, 22 on frames, and 43
-cases of tabs and frames that have just left (103 cells on Chrome 158, 101 on
+`held_matrix.py`: 38 calls on tabs that have waited for long, 22 on frames, and 47
+cases of tabs and frames that have just left (107 cells on Chrome 158, 105 on
 Firefox 162; 1.21.1 failed 83, 6 of them only as the `web_storage` it had given up
 ran in the page that came, and 11).
+
+Chrome runs what it held as soon as the page that comes has a document, before any
+of it is parsed: `snapshot` gave the new URL and no element (#450), and
+`evaluate_js` ran without a `document.body` (#451), in some half of the calls sent
+right after a click on a link to a slow server. So a tool that comes upon a page
+still being parsed waits for the whole of it, up to 1 s from when it came; one that
+takes longer is read as far as it got.
 
 A call that fails because the browser did not answer a command in time
 (`Command <method> timed out after 10s`, on either protocol) adds what

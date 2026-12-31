@@ -114,17 +114,15 @@ impl EvaluateJsTool {
 const AFTER_THE_PAGE: Duration = Duration::from_secs(1);
 
 /// Waits for the page of `target` to answer when the tab is on its way to
-/// another, for as long as any call, or as the agent `asked` to `wait`: what is
-/// left of `wait` for the code then. The code does not run on a page that does
-/// not come: Chrome would run it whenever one does, long after the call (#442).
+/// another, or has just got there, for as long as any call, or as the agent
+/// `asked` to `wait`: what is left of `wait` for the code then. The code does
+/// not run on a page that does not come: Chrome would run it whenever one does,
+/// long after the call (#442).
 async fn page_first(
     target: &CdpTarget,
     wait: Duration,
     asked: bool,
 ) -> Result<Duration, CallToolError> {
-    if target.leaving().await.is_none() {
-        return Ok(wait);
-    }
     let started = Instant::now();
     let answers = target.page_answers(asked.then(|| started + wait)).await;
     answers.map_err(|leaving| CallToolError::from_message(leaving.unsent("the code")))?;

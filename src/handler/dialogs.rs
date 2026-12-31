@@ -142,6 +142,8 @@ pub(crate) struct DialogState {
     /// Where the tab goes, while it is on its way to another page (Chrome:
     /// Firefox answers for the page shown meanwhile).
     pub(crate) leaves: Option<crate::handler::cdp_domains::page::leaving::Leaving>,
+    /// Since when the tab shows a page that is still being parsed (Chrome).
+    pub(crate) parsing: Option<tokio::time::Instant>,
 }
 
 impl DialogState {

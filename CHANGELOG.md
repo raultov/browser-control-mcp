@@ -10,6 +10,12 @@ from a copy of its code: entries describe the differences from that release.
 
 ## [Unreleased]
 
+### Fixed
+
+- On Chrome, a tool called right after a click on a link to a slow server acts on the
+  whole page that comes: `snapshot` often gave its URL and no element (#450), and
+  `evaluate_js` ran before it had a title or a body (#451).
+
 ## [1.21.2] - 2026-12-30
 
 Fixes only. On Chrome, a tool called while its tab waits for a slow server waits for

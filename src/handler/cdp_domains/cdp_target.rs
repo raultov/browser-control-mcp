@@ -106,7 +106,7 @@ impl CdpTarget {
     }
 
     /// The dialog open on the tab, when the target guards against one.
-    async fn open_dialog(&self) -> Option<OpenDialog> {
+    pub(crate) async fn open_dialog(&self) -> Option<OpenDialog> {
         self.dialog.as_ref()?.lock().await.open.clone()
     }
 
@@ -116,10 +116,43 @@ impl CdpTarget {
     }
 
     /// Waits for the page to answer, when the tab is on its way to another
-    /// ([`leaving`]): the one that comes, or the one shown when none does. For
-    /// as long as a call does ([`Leaving::until`]), or until `limit`; then
-    /// where the tab goes, and nothing may be asked of the page.
+    /// ([`leaving`]): the one that comes, once it is parsed, or the one shown
+    /// when none does. For as long as a call does ([`Leaving::until`]), or until
+    /// `limit`; then where the tab goes, and nothing may be asked of the page.
     pub(crate) async fn page_answers(&self, limit: Option<Instant>) -> Result<(), Leaving> {
+        self.page_comes(limit).await?;
+        self.page_parsed(limit).await;
+        Ok(())
+    }
+
+    /// Waits for the page that has just come to be parsed, until `limit` and
+    /// for [`leaving::PARSED`] at most: it is asked, as its events may be read
+    /// later than its answer.
+    async fn page_parsed(&self, limit: Option<Instant>) {
+        let Some(state) = self.dialog.as_ref().filter(|_| self.frame.is_none()) else {
+            return;
+        };
+        loop {
+            let (since, blocked) = {
+                let state = state.lock().await;
+                (state.parsing, state.open.is_some())
+            };
+            let Some(since) = since.filter(|_| !blocked) else {
+                return;
+            };
+            let over = since + leaving::PARSED;
+            let until = limit.map_or(over, |limit| limit.min(over));
+            // Paused in the debugger as it loads, it is parsed no further.
+            if self.is_paused().await || self.answers_by(until).await != Some(true) {
+                break;
+            }
+            tokio::time::sleep(PARSE_POLL).await;
+        }
+        state.lock().await.parsing = None;
+    }
+
+    /// Waits for the tab's way to another page to end, or for `limit`.
+    async fn page_comes(&self, limit: Option<Instant>) -> Result<(), Leaving> {
         let (mut limit, mut unanswered) = (limit, false);
         // Again when it has gone on to another meanwhile.
         while let Some(leaving) = self.leaving().await {
@@ -128,7 +161,7 @@ impl CdpTarget {
                 // Of a question asked: a call that asks over and over would
                 // else keep the page from being asked ever again.
                 if unanswered {
-                    self.asked(&leaving, false).await;
+                    self.asked(&leaving, None).await;
                 }
                 return Err(leaving);
             }
@@ -138,26 +171,29 @@ impl CdpTarget {
                 () = self.over(&leaving) => continue,
             };
             // A frame of another process says nothing of the tab's.
-            if answered && self.frame.is_some() {
+            if answered.is_some() && self.frame.is_some() {
                 return Ok(());
             }
-            unanswered = !answered;
-            if answered {
-                self.asked(&leaving, true).await;
+            unanswered = answered.is_none();
+            if !unanswered {
+                self.asked(&leaving, answered).await;
             }
         }
         Ok(())
     }
 
-    /// Whether the page answers a question that asks nothing by `until`.
-    async fn answers_by(&self, until: Instant) -> bool {
-        let nothing = serde_json::json!({"expression": leaving::ASK});
-        let ask = self.routed("Runtime.evaluate", nothing);
-        let answer = tokio::time::timeout_at(until, ask).await;
-        !matches!(
-            answer,
-            Err(_) | Ok(Err(cdp_browser_lite::CdpError::Timeout { .. }))
-        )
+    /// Whether the page that answers by `until` is still being parsed; `None`
+    /// when none does.
+    async fn answers_by(&self, until: Instant) -> Option<bool> {
+        let question = serde_json::json!({"expression": leaving::ASK});
+        let ask = self.routed("Runtime.evaluate", question);
+        match tokio::time::timeout_at(until, ask).await {
+            Err(_) | Ok(Err(cdp_browser_lite::CdpError::Timeout { .. })) => None,
+            Ok(answer) => {
+                let state = answer.ok().and_then(|reply| reply.result);
+                Some(state.is_some_and(|state| state["result"]["value"] == leaving::PARSING))
+            }
+        }
     }
 
     /// Waits until the tab is on the way `leaving` tells no more, as its events
@@ -197,17 +233,20 @@ impl CdpTarget {
         frame.map(|frame| frame.target())
     }
 
-    /// Keeps whether a page answered on a tab that was `leaving`: it is then on
-    /// its way no more, though no event told.
-    async fn asked(&self, leaving: &Leaving, answered: bool) {
+    /// Keeps whether a page answered on a tab that was `leaving`, and is still
+    /// being parsed ([`Self::answers_by`]): the tab is then on its way no more,
+    /// though no event told.
+    async fn asked(&self, leaving: &Leaving, answered: Option<bool>) {
         let Some(state) = &self.dialog else { return };
         let mut state = state.lock().await;
         let Some(now) = state.leaves.as_mut().filter(|now| now.is(leaving)) else {
             return;
         };
         match answered {
-            true => state.leaves = None,
-            false => now.unanswered(),
+            Some(parsing) => {
+                (state.leaves, state.parsing) = (None, parsing.then(Instant::now));
+            }
+            None => now.unanswered(),
         }
     }
 
@@ -789,6 +828,9 @@ async fn unless<T, S>(
 /// How often a tab is asked whether it left while a call reads its page, or
 /// has got there.
 const LEFT_POLL: Duration = Duration::from_millis(50);
+
+/// How often a page that has just come is asked whether it is parsed.
+const PARSE_POLL: Duration = Duration::from_millis(10);
 
 /// The error of CDP `method`, which `interruption` left unfinished, or unsent:
 /// a dialog open by then opened since the tool started, which one open before

@@ -14,8 +14,9 @@ call left behind may run in it.
 
 `new`: a tab that has just left, for a server that never answers, or answers
 later. A call waits for the page that comes (Chrome), as long as it may, and
-acts on it when it does; so does a tab that opens at such a server. What a
-debugger tool sets meanwhile is that page's too. A server that answers with no
+acts on it when it does, once it is parsed: Chrome runs what it held in a page
+of which nothing is there yet (#450, #451). So does a tab that opens at such a
+server. What a debugger tool sets meanwhile is that page's too. A server that answers with no
 page (a download, a 204) leaves the tab where it was, and keeps the value of the
 code that asked for it. `navigate`, `reload` and `lighthouse_report` go on at
 once, and stop nothing when they fail, or say so; a page that does not come has no
@@ -45,8 +46,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
 from isolation_matrix import ROOT, Check, Running, body, expect, serve  # noqa: E402
-
 from targets import add_part, in_part  # noqa: E402
+
 # How long a call waits for the page to come, from when the tab left.
 WAIT = 10
 # The tabs that wait at once: an instance has 16 at most.
@@ -79,7 +80,8 @@ FINDME = {"line_number": 4, "column_number": 20}
 
 class Site(BaseHTTPRequestHandler):
     """`/first`, at once; `/held`, once `answer` is set; `/never`; `/later?N`,
-    after N seconds; so `/none?N` and `/file?N`, which are no page; `/framed`
+    after N seconds; so `/parts?N`, whose body comes a moment after its head,
+    and `/none?N` and `/file?N`, which are no page; `/framed`
     and `/near`, with a frame of another origin, in a process of its own and, as
     its site is the page's, in that of the page; `/outer`, whose frame has one."""
 
@@ -114,6 +116,11 @@ class Site(BaseHTTPRequestHandler):
                 self.send_header("Content-Disposition", "attachment; filename=held.txt")
             self.send_header("Content-Length", str(len(page)))
             self.end_headers()
+            if path == "/parts":
+                head, page = page.split(b"<h1", 1)
+                self.wfile.write(head)
+                time.sleep(0.4)
+                page = b"<h1" + page
             self.wfile.write(page)
         except OSError:
             pass  # The tab is gone.
@@ -358,16 +365,16 @@ def new_given_up(running, site):
     expect("the page that came", json.loads(running.js(on.tab, STATE)), UNTOUCHED)
 
 
-def new_waits(tool, args, check):
+def new_waits(tool, args, check, path="/later?2"):
     """A call made as the tab left acts on the page that comes (Chrome), or at once on the one shown (Firefox)."""
     def run(running, site):
-        on = On(running, site, "/later?2")
+        on = On(running, site, path)
         on.leave()
         said, took = on.call(tool, **args)
         chrome = running.browser == "chrome"
         if said.is_error or took > (3.5 if chrome else 1.5):
             raise Check("took %.1f s: %s" % (took, said.short(300)))
-        if (check if chrome else check.replace("/later", "/first")) not in said.text:
+        if (check if chrome else check.replace(path.partition("?")[0], "/first")) not in said.text:
             raise Check("says %s" % said.short(300))
     return run
 
@@ -442,16 +449,16 @@ def frame_click(running, site):
             raise Check("%s took %.1f s: %s" % (tool, took, said.short(300)))
 
 
-def frame_waits(host=None):
+def frame_waits(host=None, path="/later?2"):
     """A call made as the frame left acts on its page that comes (Chrome), or at
     once on the one shown (Firefox)."""
     def run(running, site):
-        on = Framed(running, site, "/later?2")
+        on = Framed(running, site, path)
         on.leave(host(site) if host else None)
         said, took = on.call("click_element", selector="f1 >>> #buy")
         if said.is_error or took > (3.5 if running.browser == "chrome" else 1.5):
             raise Check("took %.1f s: %s" % (took, said.short(300)))
-        running.call("wait_for", tab_id=on.tab, selector='f1 >>> [data-at="/later"]')
+        running.call("wait_for", tab_id=on.tab, selector='f1 >>> [data-at="%s"]' % path.partition("?")[0])
         time.sleep(0.3)
         said = running.call("snapshot", tab_id=on.tab, selector="f1")
         if ("got mousedown,click" if running.browser == "chrome" else "got nothing") not in said:
@@ -616,6 +623,10 @@ NEW = {
     "snapshot": new_waits("snapshot", {}, '("/later")'),
     "click_element": new_waits("click_element", {"selector": "#buy"}, "clicked"),
     "press_key": new_waits("press_key", {"key": "a"}, "Pressed"),
+    "parsed-evaluate_js": new_waits("evaluate_js", {"expression": "document.body.tagName + document.title"},
+                                    "BODY/parts", "/parts?1"),
+    "parsed-snapshot": new_waits("snapshot", {}, 'heading "Shop"', "/parts?1"),
+    "parsed-click_element": new_waits("click_element", {"selector": "#buy"}, "clicked", "/parts?1"),
     "timeout_ms": new_longer,
     "once-snapshot": new_once("snapshot"),
     "once-capture_screenshot": new_once("capture_screenshot", selector="h1"),
@@ -647,6 +658,7 @@ NEW = {
     "frame-click": frame_click,
     "frame-waits": frame_waits(),
     "frame-waits-home": frame_waits(HOME),
+    "frame-parsed": frame_waits(path="/parts?1"),
     "frame-followed": frame_followed("/later?0"),
     "frame-followed-late": frame_followed("/later?11"),
     "frame-followed-near": frame_followed("/later?1", "/near", lambda site: "http://127.0.0.1:%d" % Site.near),
@@ -662,6 +674,7 @@ def main():
     parser.add_argument("--browser", default="chrome", choices=["chrome", "firefox"])
     parser.add_argument("--bin", default=os.path.join(ROOT, "target", "debug", "browser-control-mcp"))
     parser.add_argument("--only", help="a cell (old/snapshot), or the start of some")
+    add_part(parser)
     parser.add_argument("--visible", action="store_true")
     options = parser.parse_args()
 
@@ -674,7 +687,6 @@ def main():
         cells += 1
         failures += bool(wrong)
         print("%s %-34s %s" % ("FAIL" if wrong else "PASS", cell, wrong), flush=True)
-    add_part(parser)
 
     try:
         for index, (name, run) in enumerate(NEW.items()):
