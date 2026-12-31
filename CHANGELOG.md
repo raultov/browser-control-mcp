@@ -21,9 +21,9 @@ from a copy of its code: entries describe the differences from that release.
   fails on a page with one whose `disabled` or `required` throws.
 - On Chrome, `get_css_styles` calls sent at once each answer: some failed with
   `CSS agent was not enabled`.
-- On Chrome, a tool called right after a click on a link to a slow server acts on the
-  whole page that comes: `snapshot` often gave its URL and no element (#450), and
-  `evaluate_js` ran before it had a title or a body (#451).
+- On Chrome, a tool called right after a click on a link to a slow server waits for the
+  page that comes to be parsed, 1 s at most: `snapshot` often gave its URL and no
+  element (#450), and `evaluate_js` ran before it had a title or a body (#451).
 - `scroll` with `selector` shows an element of a carousel that snaps: the box went
   back from it, and the reply said that a container hides it (#444).
 - `audit_page` compares the colours that show: text made faint by an `opacity`, its

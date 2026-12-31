@@ -1156,7 +1156,8 @@ of it is parsed: `snapshot` gave the new URL and no element (#450), and
 `evaluate_js` ran without a `document.body` (#451), in some half of the calls sent
 right after a click on a link to a slow server. So a tool that comes upon a page
 still being parsed waits for the whole of it, up to 1 s from when it came; one that
-takes longer is read as far as it got.
+takes longer is read as far as it got. A page that goes on to another as soon as it
+came is waited for with that one, 2 s at most.
 
 A call that fails because the browser did not answer a command in time
 (`Command <method> timed out after 10s`, on either protocol) adds what

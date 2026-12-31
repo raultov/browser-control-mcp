@@ -133,12 +133,15 @@ impl CdpTarget {
 
     /// Waits for the page that has just come to be parsed, until `limit` and
     /// for [`leaving::PARSED`] at most: it is asked, as its events may be read
-    /// later than its answer.
+    /// later than its answer. One that comes meanwhile is waited for as well,
+    /// as a page may go on to another at once, for as long as two take at most.
     async fn page_parsed(&self, limit: Option<Instant>) {
         let Some(state) = self.dialog.as_ref().filter(|_| self.frame.is_none()) else {
             return;
         };
-        loop {
+        let last = Instant::now() + 2 * leaving::PARSED;
+        let limit = limit.map_or(last, |limit| limit.min(last));
+        while Instant::now() < limit {
             let (since, blocked) = {
                 let state = state.lock().await;
                 (state.parsing, state.open.is_some())
@@ -147,14 +150,18 @@ impl CdpTarget {
                 return;
             };
             let over = since + leaving::PARSED;
-            let until = limit.map_or(over, |limit| limit.min(over));
             // Paused in the debugger as it loads, it is parsed no further.
-            if self.is_paused().await || self.answers_by(until).await != Some(true) {
-                break;
+            let done = self.is_paused().await
+                || self.answers_by(limit.min(over)).await == Some(false)
+                || Instant::now() >= over;
+            let mut state = state.lock().await;
+            if done && state.parsing == Some(since) {
+                state.parsing = None;
+                return;
             }
+            drop(state);
             tokio::time::sleep(PARSE_POLL).await;
         }
-        state.lock().await.parsing = None;
     }
 
     /// Waits for the tab's way to another page to end, or for `limit`.

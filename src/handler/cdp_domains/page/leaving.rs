@@ -598,6 +598,44 @@ pub(crate) mod tests {
         }
     }
 
+    /// #450: a page may go on to another as soon as it is parsed: the one that
+    /// came while the first answered is waited for too, and one after another
+    /// for as long as two take at most.
+    #[tokio::test]
+    async fn a_page_that_goes_on_to_another_leaves_that_one_to_be_parsed() {
+        // The answer to the `asked`-th question, as another of `pages` comes; the
+        // first of those is still being parsed.
+        let answer = |asked: usize, pages: usize, state: &Mutex<DialogState>| {
+            if asked < pages {
+                state.try_lock().unwrap().parsing = Some(Instant::now());
+            }
+            let said = if asked == 1 { PARSING } else { "interactive" };
+            json!({"result": {"result": {"type": "string", "value": said}}})
+        };
+        for (pages, asked) in [(1, 3), (usize::MAX, usize::MAX)] {
+            // Given a page that says it is parsed as another comes, which is not
+            let tab = Held::new().await;
+            let (state, questions) = (tab.state.clone(), AtomicUsize::new(0));
+            tab.mock.respond_with("Runtime.evaluate", move |_| {
+                answer(questions.fetch_add(1, Ordering::SeqCst), pages, &state)
+            });
+            tab.state.lock().await.parsing = Some(Instant::now());
+            // When a tool asks something of it
+            let started = Instant::now();
+            tab.send("DOM.enable").await.unwrap();
+            // Then it waited for that one, within its time
+            let sent = tab.sent();
+            assert_eq!(sent.last().unwrap(), "DOM.enable");
+            let questions = sent.len() - 1;
+            assert!(
+                questions == asked || pages > 1 && questions > 3,
+                "{questions}"
+            );
+            assert!(started.elapsed() < 3 * PARSED);
+            assert_eq!(tab.state.lock().await.parsing.is_some(), pages > 1);
+        }
+    }
+
     /// #442: a call that asks over and over, as `wait_for` does, asks again
     /// once a while passed since a question got no answer: that it asked in
     /// between silences the page no longer.
