@@ -22,8 +22,10 @@ rate, on Firefox by the whole seconds it gives them in (`rate:`, #434). Last,
 what is left with a request under way, small or big, must hold nothing of what
 the tab asks for next (`left:`): a page, by each way out of it, to its own
 origin or another (#449: the page that came never loaded, or after what the one
-before still had to get), a frame, or the request. A cell a browser cannot keep
-is skipped, saying why (each in the README).
+before still had to get), a frame, or the request. And all of it, given at once,
+must hold after each tool that reads the page or acts on it (`tools:`), and calls
+of it at once: Chrome takes back the media type as a session of the page ends. A
+cell a browser cannot keep is skipped, saying why (each in the README).
 
 Usage (from the repository root):
     python3 -I tests/differential/emulate_matrix.py [--browser chrome|firefox]
@@ -42,9 +44,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
-sys.path.insert(0, os.path.join(ROOT, "tests", "compare"))
+sys.path[:0] = [HERE, os.path.join(ROOT, "tests", "compare")]
 
 from mcp_client import Server  # noqa: E402
+from pipelined_matrix import at_once  # noqa: E402
 from siteserver import Site  # noqa: E402
 
 INTL = "Intl.DateTimeFormat().resolvedOptions()"
@@ -99,6 +102,7 @@ GAPS = {
     ("chrome", "locale", "popup"): PER_PROCESS % "locale",
     ("chrome", "timezone", "popup"): PER_PROCESS % "time zone",
     ("firefox", "geolocation", "frames"): "Firefox 162 gives an emulated position to the tab's own origin alone",
+    ("firefox", "save_pdf", "tools"): "Firefox 162 takes the media type back as it saves a PDF, and the server does not give it again yet",
 }
 
 
@@ -388,6 +392,51 @@ def left(server, pages, cell):
     return failed
 
 
+# What Chrome alone emulates: given, read, and the value read then.
+CHROME_ONLY = {
+    "touch": ({"mobile": True}, "matchMedia('(pointer: coarse)').matches", True),
+    "forced-colors": ({"forced_colors": True}, "matchMedia('(forced-colors: active)').matches", True),
+}
+# Each tool that reads the page or acts on it, and what it is called with.
+TOOLS = {
+    "snapshot": {}, "find_in_snapshot": {"text": "a"}, "inspect_dom": {"query": "h1"}, "get_css_styles": {"selector": "h1"},
+    "capture_screenshot": {"full_page": True}, "record_video": {"action": "start"}, "audit_page": {}, "get_issues": {},
+    "get_console_logs": {}, "search_scripts": {"query": "x"}, "cookies": {"action": "get"}, "web_storage": {"action": "get"},
+    "hover": {"selector": "h1"}, "click_element": {"selector": "h1"}, "press_key": {"key": "a"}, "scroll": {"y": 10},
+    "get_performance_metrics": {"collect_garbage": True}, "profile_page_performance": {"duration_ms": 500, "insights": True},
+    "mock_route": {"url_pattern": "*/nothing", "abort": True}, "remove_route": {}, "save_pdf": {},
+}
+
+
+def tools(server, browser, site, tool):
+    """The `tools` cell: what the tab, given every option but the network's, reads after `tool`."""
+    given, asked = {}, {}
+    for option, (args, _, expression, value, _) in OPTIONS.items():
+        if option not in ("network", "viewport"):
+            given.update(args)
+            asked[option] = (expression, value)
+    for option, (args, expression, value) in CHROME_ONLY.items() if browser == "chrome" else ():
+        given.update(args)
+        asked[option] = (expression, value)
+    if browser == "firefox":  # It prints light (README).
+        asked["color-scheme"] = (asked["color-scheme"][0], "light")
+    server.call("navigate", {"tab_id": "tab-1", "url": site.url("/basic.html")})
+    emulate(server, "tab-1", given)
+    failed = []
+    try:
+        for name, calls in (("one call", 1), ("three at once", 3)):
+            at_once(server, [(tool, dict(TOOLS[tool], tab_id="tab-1"))] * calls)
+            for option, (expression, value) in asked.items():
+                got = read(server, "tab-1", expression)
+                if got != value:
+                    failed.append("%s after %s: read %r, wanted %r" % (option, name, got, value))
+    finally:
+        if tool == "record_video":
+            server.call(tool, {"action": "stop", "tab_id": "tab-1"})
+        server.call("emulate", {"tab_id": "tab-1", "reset": True})
+    return failed
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--browser", default="chrome", choices=["chrome", "firefox"])
@@ -396,7 +445,7 @@ def main():
     parser.add_argument("--visible", action="store_true")
     args = parser.parse_args()
 
-    command = [args.bin, "--browser", args.browser, "--tool-groups", "emulation"]
+    command = [args.bin, "--browser", args.browser, "--tool-groups", "all"]
     command += [] if args.visible else ["--headless"]
     only_option, _, only_relation = (args.only or "").partition(":")
     site, pages, loading = Site(), framed_pages(), loading_pages()
@@ -438,6 +487,15 @@ def main():
                 continue
             count += 1
             failures += report("left:" + name, lambda: left(server, loading, name))
+        for name in TOOLS:
+            if only_option and (only_option, only_relation or name) != ("tools", name):
+                continue
+            count += 1
+            gap = GAPS.get((args.browser, name, "tools"))
+            if gap:
+                print("SKIP %-27s %s" % ("tools:" + name, gap), flush=True)
+                continue
+            failures += report("tools:" + name, lambda: tools(server, args.browser, site, name))
     finally:
         server.close()
         site.stop()

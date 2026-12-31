@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OwnedMutexGuard};
 use tokio::time::Instant;
 use tokio_stream::{Stream, StreamExt};
 
@@ -322,16 +322,14 @@ impl CdpTarget {
         self
     }
 
-    /// The target with its script commands (see `frame_scope`) in a session of
-    /// their own, attached for the call: what they turn on there, as `CSS`, is
-    /// the call's alone. In the tab's session one of two calls sent at once
-    /// turned it off for the other.
-    pub(crate) async fn apart(&self) -> CdpResult<Self> {
-        let Some(tab) = self.page_tab() else {
-            return Ok(self.clone());
-        };
-        let route = super::frame_scope::FrameRoute::apart(tab, self.frame.as_deref()).await?;
-        Ok(self.clone().in_frame(route))
+    /// The turn of a call that turns on `DOM` and `CSS` in the tab, or in a
+    /// frame of it, to hold until it turned them off: of two calls sent at once
+    /// one did for the other, and Chrome announces the stylesheets only as `CSS`
+    /// goes on. Not a session of the call's own: as one ends, Chrome puts back
+    /// the CSS media type the tab emulates.
+    pub(crate) async fn styles_turn(&self) -> Option<OwnedMutexGuard<()>> {
+        let turn = self.debugger.as_ref()?.lock().await.reading_styles.clone();
+        Some(turn.lock_owned().await)
     }
 
     /// Focuses each `<iframe>` from the page down to the frame of another
@@ -1073,53 +1071,6 @@ mod tests {
         assert_eq!(refused, opened);
         assert_eq!(target.own_world().await, None);
         assert!(mock.commands().is_empty(), "{:?}", mock.commands());
-    }
-
-    /// #443: what a call turns on for its session is its own: two calls that
-    /// read styles at once each have one, attached to the tab and detached with
-    /// the call, whose page's events stay the tab's.
-    #[tokio::test]
-    async fn a_call_may_have_a_session_of_its_own() {
-        use crate::handler::cdp_domains::tests::{
-            mock_handler, received, register_tab_on, spawn_recording_mock,
-        };
-        // Given a tab
-        let mock = spawn_recording_mock().await;
-        let handler = mock_handler(mock.http_port);
-        let session = handler.session(None).await.unwrap();
-        register_tab_on(&session, mock.http_port).await;
-        let target = session.target(None).await.unwrap();
-        let tab = target.page_tab().unwrap().clone();
-        mock.clear_commands();
-        // When two calls turn CSS on apart
-        let calls = [target.apart().await.unwrap(), target.apart().await.unwrap()];
-        for apart in &calls {
-            apart
-                .send_raw_command("CSS.enable", json!({}))
-                .await
-                .unwrap();
-            apart
-                .send_raw_command("Page.enable", json!({}))
-                .await
-                .unwrap();
-        }
-        // Then each did in a session of its own, attached to the tab's page
-        let attached = mock.commands_named("Target.attachToTarget");
-        assert_eq!(attached[0].params["targetId"], tab.target_id());
-        let sessions = |method: &str| {
-            let sent = mock.commands_named(method).into_iter();
-            sent.map(|sent| sent.session_id.unwrap())
-                .collect::<Vec<_>>()
-        };
-        let own = sessions("CSS.enable");
-        assert!(own[0] != own[1] && !own.contains(&tab.session_id().to_string()));
-        assert_eq!(
-            sessions("Page.enable"),
-            [tab.session_id(), tab.session_id()]
-        );
-        // which end with the call
-        drop(calls);
-        received(mock, "Target.detachFromTarget", 2).await;
     }
 
     /// #432: an input event and the files of an upload act on the page (what

@@ -7,7 +7,9 @@ scripts run apart from the page's (#443), and see none of it on Chrome: each is
 asked of the page's own. Here snapshot must show each, and press_key and
 fill_input focus the element as its class does, wherever it is: in the page, in
 an iframe of its origin, in one of another host or port, in an open shadow root
-and, on Chrome, in a closed one.
+and, on Chrome, in a closed one. The `focus()` of the last ones opens a dialog the
+first time (`-dialog`), which ends that call: a later one, once the focus went
+elsewhere, must focus them too.
 
 Usage (from the repository root):
     python3 -I tests/differential/given_matrix.py [--browser chrome|firefox]
@@ -47,6 +49,7 @@ SHOWN = {
 # In a page of its own: up to 1.21.2 one such element failed the whole snapshot.
 THROWS = {"throws": ("<x-throws role=button>throws</x-throws>", 'button "throws"')}
 CONTENT = "".join(html for html, _ in SHOWN.values()) + """<x-host id=host role=textbox aria-label=host tabindex=0></x-host>
+<x-host role=textbox aria-label=asking></x-host><x-editor role=textbox aria-label=asker tabindex=0 style='display: block; width: 100px; height: 30px'></x-editor>
 <x-editor role=textbox aria-label=editor tabindex=0 style='display: block; width: 100px; height: 30px'></x-editor>"""
 SCRIPT = """<script>
 const own = (name, members) => customElements.define(name, class extends HTMLElement {
@@ -63,7 +66,11 @@ class Host extends HTMLElement {
         const root = this.attachShadow({ mode: 'open' }); root.innerHTML = '<input>'; this.inner = root.querySelector('input');
         this.inner.oninput = () => this.after(this.getAttribute('aria-label') + ' holds ' + this.inner.value);
     }
-    focus() { this.inner.focus(); }
+    focus() {
+        const name = this.getAttribute('aria-label');
+        if (name.startsWith('ask') && !this.told) { this.told = true; alert('first'); }
+        this.inner.focus();
+    }
 }
 customElements.define('x-host', Host); customElements.define('x-editor', class extends Host {});
 const made = root => { root.getElementById('handler').onclick = () => {}; root.getElementById('drop').ondrop = () => {}; };
@@ -88,7 +95,7 @@ PLACES = {
 # Firefox gives a closed shadow root to nobody.
 GAPS = {("firefox", "closed-root"): "Firefox gives no closed shadow root"}
 # The element each tool focuses, whose class hands the focus to an input inside it.
-FOCUS = {"press_key": "host", "fill_input": "editor"}
+FOCUS = {"press_key": "host", "fill_input": "editor", "press_key-dialog": "asking", "fill_input-dialog": "asker"}
 
 
 def serve(pages):
@@ -123,8 +130,16 @@ def outlined(server):
 
 def not_typed(server, lines, tool, name):
     """Why the input inside the element `name` does not hold the `q` that `tool` typed into the element, if it does not."""
-    ref = re.search(r"\[ref=([^\]]+)\]", lines.get(name, "[ref=none]"))[1]
-    said = server.call(tool, {"selector": ref, **({"key": "q"} if tool == "press_key" else {"text": "q"})})
+    ref = lambda name: re.search(r"\[ref=([^\]]+)\]", lines.get(name, "[ref=none]"))[1]
+    tool, _, dialog = tool.partition("-")
+    typed = {"selector": ref(name), **({"key": "q"} if tool == "press_key" else {"text": "q"})}
+    said = server.call(tool, typed)
+    if dialog:
+        closed = server.call("handle_dialog", {"accept": True})
+        if closed.is_error:
+            return "no dialog opened: %s, %s" % (said.short(90), closed.short(90))
+        server.call("click_element", {"selector": ref("plain")})  # Takes the focus away.
+        said = server.call(tool, typed)
     held = "%s holds q" % name
     return "" if held in server.call("find_in_snapshot", {"text": held}).text.partition("\n")[2] else said.short(200)
 

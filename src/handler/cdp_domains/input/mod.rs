@@ -11,7 +11,7 @@ pub mod upload_file;
 
 use crate::handler::cdp_domains::cdp_target::CdpTarget;
 use crate::handler::interruption::Blockable;
-use crate::util::js::{OWN_FOCUS, TO_FOCUS};
+use crate::util::js::{OWN_FOCUS, TO_FOCUS, once_focused};
 use rust_mcp_sdk::schema::CallToolError;
 use serde_json::{Value, json};
 
@@ -52,8 +52,8 @@ pub(crate) async fn focusing_snippet(
     focused_snippet(target, expression).await
 }
 
-/// The value of a focusing snippet, run again once the page focused its element
-/// itself when it is a custom one ([`OWN_FOCUS`]).
+/// The value of a focusing snippet, which goes on once the page focused its
+/// element itself when it is a custom one ([`OWN_FOCUS`]).
 async fn focused_snippet(
     target: &CdpTarget,
     expression: &str,
@@ -65,7 +65,7 @@ async fn focused_snippet(
     if let Some(Err(blocked)) = focus_in_the_page(target).await {
         return Ok(Err(blocked));
     }
-    crate::handler::snippet_unless_blocked(target, expression).await
+    crate::handler::snippet_unless_blocked(target, &once_focused(expression)).await
 }
 
 /// Calls the `focus()` that the element [`TO_FOCUS`] has for the scripts of its
@@ -139,7 +139,7 @@ mod tests {
     /// once that ran. Any other element is focused by the snippet alone.
     #[tokio::test]
     async fn a_custom_element_is_focused_among_its_pages_scripts() {
-        for (first, called, runs) in [(OWN_FOCUS, 1, 2), ("focused", 0, 1)] {
+        for (first, called) in [(OWN_FOCUS, 1), ("focused", 0)] {
             // Given a page whose snippet asks for it, or not
             let mock = page_focusing(first).await;
             let handler = mock_handler(mock.http_port);
@@ -153,8 +153,11 @@ mod tests {
             // Then the page's own `focus()` ran before the snippet went on
             assert_eq!(found.ok().unwrap()["status"], "focused");
             let ran = mock.commands_named("Runtime.evaluate");
-            let snippets = ran.iter().filter(|ran| ran.params["expression"] == focus);
-            assert_eq!(snippets.count(), runs);
+            let times = |snippet: &str| {
+                let ran = ran.iter().filter(|ran| ran.params["expression"] == snippet);
+                ran.count()
+            };
+            assert_eq!((times(&focus), times(&once_focused(&focus))), (1, called));
             let own = json!({"objectId": "page.1.1", "functionDeclaration": "function () { this.focus(); }"});
             let calls = mock.commands_named("Runtime.callFunctionOn");
             assert_eq!(calls.len(), called);

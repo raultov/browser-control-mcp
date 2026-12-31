@@ -1041,9 +1041,28 @@ const SHEETS_QUIET: std::time::Duration = std::time::Duration::from_millis(50);
 /// Longest wait for the stylesheets `CSS.enable` announces.
 const SHEETS_MAX: std::time::Duration = std::time::Duration::from_secs(1);
 
-/// The styles of the element `selector` names on Chrome, read in a session of
-/// the call's own ([`CdpTarget::apart`]), where `DOM` and `CSS` end with it.
+/// The tab's `DOM` and `CSS`, for the one call that has them on
+/// ([`CdpTarget::styles_turn`]): turned off as they were, however it ends.
+struct Inspecting<'a> {
+    target: &'a CdpTarget,
+    _turn: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+impl Drop for Inspecting<'_> {
+    fn drop(&mut self) {
+        for method in ["CSS.disable", "DOM.disable"] {
+            self.target.queue_raw_command(method, json!({}));
+        }
+    }
+}
+
+/// The styles of the element `selector` names on Chrome. Not while the page is
+/// paused in the debugger: Chrome turns `CSS` on once its stylesheets loaded,
+/// and each of several calls would wait for that until the command timeout.
 async fn chrome_styles(target: &CdpTarget, selector: &str) -> Result<CssStyles, String> {
+    if let Some(paused) = target.paused().await {
+        return Err(crate::handler::debugging::paused_styles(&paused));
+    }
     let params = json!({"expression": crate::util::js::element(selector)});
     let found = evaluated(target, params).await?;
     let thrown = found.pointer("/exceptionDetails/exception/description");
@@ -1064,16 +1083,17 @@ async fn chrome_styles(target: &CdpTarget, selector: &str) -> Result<CssStyles, 
 async fn chrome_read(target: &CdpTarget, object: &str) -> Result<CssStyles, String> {
     let described = command(target, "DOM.describeNode", json!({"objectId": object})).await?;
     let label = chrome_label(&described["node"]);
-    let apart = target.apart().await;
-    let apart = &apart.map_err(|e| crate::handler::cdp_failure("CDP Error", &e))?;
-    command(apart, "DOM.enable", json!({})).await?;
-    command(apart, "DOM.getDocument", json!({"depth": 0})).await?;
-    let push = json!({"backendNodeIds": [described["node"]["backendNodeId"]]});
-    let pushed = command(apart, "DOM.pushNodesByBackendIdsToFrontend", push).await?;
-    let node = json!({"nodeId": pushed["nodeIds"][0]});
+    let _on = Inspecting {
+        target,
+        _turn: target.styles_turn().await,
+    };
+    command(target, "DOM.enable", json!({})).await?;
+    command(target, "DOM.getDocument", json!({"depth": 0})).await?;
+    let requested = command(target, "DOM.requestNode", json!({"objectId": object})).await?;
+    let node = json!({"nodeId": requested["nodeId"]});
     // Subscribed first: CSS.enable announces the stylesheets loaded.
-    let mut events = apart.on_domain("CSS");
-    command(apart, "CSS.enable", json!({})).await?;
+    let mut events = target.on_domain("CSS");
+    command(target, "CSS.enable", json!({})).await?;
     let (mut sheets, constructed) = stylesheet_urls(&mut events).await;
     if !constructed.is_empty()
         && let Some(url) = document_url(target, object).await
@@ -1081,8 +1101,8 @@ async fn chrome_read(target: &CdpTarget, object: &str) -> Result<CssStyles, Stri
         let named = constructed.into_iter().map(|id| (id, url.clone()));
         sheets.urls.extend(named);
     }
-    let matched = command(apart, "CSS.getMatchedStylesForNode", node.clone()).await?;
-    let computed = command(apart, "CSS.getComputedStyleForNode", node).await?;
+    let matched = command(target, "CSS.getMatchedStylesForNode", node.clone()).await?;
+    let computed = command(target, "CSS.getComputedStyleForNode", node).await?;
     Ok(from_chrome(&label, &matched, &computed, &sheets))
 }
 
@@ -1816,10 +1836,7 @@ mod tests {
         mock.respond_with("DOM.describeNode", |_| {
             json!({"result": {"node": {"localName": "p", "backendNodeId": 40, "attributes": ["id", "inner", "class", "box"]}}})
         });
-        mock.respond_with(
-            "DOM.pushNodesByBackendIdsToFrontend",
-            |_| json!({"result": {"nodeIds": [7]}}),
-        );
+        mock.respond_with("DOM.requestNode", |_| json!({"result": {"nodeId": 7}}));
         mock.respond_with("CSS.getMatchedStylesForNode", |_| {
             let rule = json!({"rule": {"origin": "regular", "styleSheetId": "s1",
                 "selectorList": {"text": "#inner", "selectors": [{"text": "#inner", "range": {"startLine": 3, "startColumn": 0}}]},
@@ -1917,28 +1934,70 @@ mod tests {
         assert_eq!(error, Err(not_found("#nope")));
     }
 
-    /// Chrome turns `CSS` and `DOM` on for a session, so each call has one of
-    /// its own, detached after it: in the tab's, one of two calls sent at once
-    /// turned them off for the other. The element, found in the tab's, is named
-    /// there by its backend id.
+    /// #443: the `CSS` of a tab is on for one call at a time, whether that ends
+    /// well or not: of two sent at once, the first to end turned it off for the
+    /// other. In the tab's own session: as one of the call's ended, Chrome took
+    /// back the `media` the tab emulates.
     #[tokio::test]
-    async fn chrome_reads_styles_in_a_session_of_the_call() {
-        let (reply, mock) = styled("#inner").await;
-        assert!(reply.is_ok(), "{reply:?}");
-        let asked = |method: &str| mock.commands_named(method).remove(0);
-        assert_eq!(
-            asked("DOM.pushNodesByBackendIdsToFrontend").params,
-            json!({"backendNodeIds": [40]})
-        );
-        let own = asked("CSS.enable").session_id;
-        assert_ne!(own, asked("DOM.describeNode").session_id);
-        for method in ["DOM.enable", "CSS.getMatchedStylesForNode"] {
-            assert_eq!(asked(method).session_id, own, "{method}");
+    async fn chrome_reads_styles_one_call_at_a_time() {
+        use crate::handler::cdp_domains::tests::{
+            call, mock_handler, received, register_tab_on, spawn_recording_mock,
+        };
+        for fails in [false, true] {
+            // Given a tab, whose element is found, or gone meanwhile
+            let mock = spawn_recording_mock().await;
+            css_page(mock);
+            if fails {
+                let gone = json!({"error": {"code": -32000, "message": "gone"}});
+                mock.respond_with("DOM.requestNode", move |_| gone.clone());
+            }
+            let handler = mock_handler(mock.http_port);
+            let session = handler.session(None).await.unwrap();
+            register_tab_on(&session, mock.http_port).await;
+            session.target(None).await.unwrap();
+            mock.clear_commands();
+            // When two calls read styles at once
+            let read = || {
+                let asked = call("get_css_styles", json!({"selector": "#inner"}));
+                GetCssStylesTool::handle(asked, &handler)
+            };
+            let (one, other) = tokio::join!(read(), read());
+            assert_eq!((one.is_err(), other.is_err()), (fails, fails));
+            // Then the domains went on and off for one, and then for the other
+            received(mock, "DOM.disable", 2).await;
+            let sent = mock.commands().into_iter();
+            let sent = sent.filter(|c| c.method.ends_with("able"));
+            let turned: Vec<String> = sent.map(|c| c.method).collect();
+            let on: &[&str] = match fails {
+                false => &["DOM.enable", "CSS.enable"],
+                true => &["DOM.enable"],
+            };
+            let turn = [on, &["CSS.disable", "DOM.disable"]].concat();
+            assert_eq!(turned, [turn.clone(), turn].concat());
+            // in no session of theirs
+            let attached = mock.commands_named("Target.attachToTarget");
+            assert!(attached.is_empty(), "{attached:?}");
+            assert_eq!(mock.commands_named("Runtime.releaseObject").len(), 2);
         }
-        for method in ["Runtime.releaseObject", "Target.detachFromTarget"] {
-            let sent = crate::handler::cdp_domains::tests::received(mock, method, 1).await;
-            assert_eq!(sent.len(), 1, "{method}");
-        }
+    }
+
+    /// Chrome turns `CSS` on once the page's stylesheets loaded, which waits for
+    /// a page paused in the debugger: said at once, not after 10 s for each call.
+    #[tokio::test]
+    async fn chrome_reads_no_styles_of_a_paused_page() {
+        use crate::handler::cdp_domains::tests::{call, mock_handler, spawn_recording_mock};
+        let mock = spawn_recording_mock().await;
+        css_page(mock);
+        let handler = mock_handler(mock.http_port);
+        let session = handler.session(None).await.unwrap();
+        let state = session.debugger_state(None).unwrap();
+        state.lock().await.paused_call_frame_id = Some("f1".into());
+        let asked = call("get_css_styles", json!({"selector": "#inner"}));
+        let reply = GetCssStylesTool::handle(asked, &handler).await;
+        let error = reply.unwrap_err().to_string();
+        let said = "The page is paused in the debugger: Chrome reads its stylesheets only once it";
+        assert!(error.starts_with(said), "{error}");
+        assert!(mock.commands_named("DOM.enable").is_empty());
     }
 
     /// Sheets of a page `page` none of which was found elsewhere.

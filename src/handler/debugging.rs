@@ -589,6 +589,14 @@ pub(crate) fn paused_input(tool: &str, paused: &Paused) -> String {
     )
 }
 
+/// Why `get_css_styles` did not run on a page paused in the debugger (Chrome).
+pub(crate) fn paused_styles(paused: &Paused) -> String {
+    let at = paused.0.as_ref().map(PauseLocation::at).unwrap_or_default();
+    format!(
+        "The page is paused in the debugger{at}: Chrome reads its stylesheets only once it resumes. Continue with resume or step_over first; evaluate_js still works while paused (getComputedStyle)."
+    )
+}
+
 /// The error of an expression that threw in a paused frame.
 pub(crate) fn frame_exception(thrown: &str) -> String {
     format!("Evaluation threw: {thrown}")

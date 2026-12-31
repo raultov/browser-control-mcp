@@ -191,6 +191,14 @@ implementation uses its own protocol.
   normal tabs' cookies. A tool that sends one names the tab's context
   (`BrowserSession::context_of`), or asks in the tab's own session, and adds
   its cell to `tests/differential/isolation_matrix.py` in the same commit.
+- **A page has one session of the server's (Chrome).** As another one ends,
+  Chrome puts the page's `media` back as if nobody emulated it, and as one lasts
+  it does at the next page: so what a call turns on, as `CSS`, goes on in the
+  tab's own session, for one call at a time (`CdpTarget::styles_turn`), never in
+  a session of the call's (it took `media: "print"` from the page after the first
+  fix of #443). `Fetch` alone has its own, with that limit in
+  `docs/BEHAVIOUR.md`. A tool adds its row to `TOOLS` of
+  `tests/differential/emulate_matrix.py` in the same commit.
 - **One event, several feeds.** A browser reports one console message or
   request over several feeds (a CDP session per frame and worker, a parent's
   copy of its worker's messages; BiDi and the RDP watcher). A buffer lists it

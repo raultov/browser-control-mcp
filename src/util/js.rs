@@ -809,13 +809,20 @@ pub fn web_storage(action: &str, kind: &str, key: Option<&str>, value: Option<&s
 /// What a focusing snippet ([`focus`], [`prepare_fill`]) answers for a custom
 /// element whose class must focus it: a field made of others has a `focus()`
 /// that hands the focus to the input inside it, and only the scripts of its page
-/// see it (see [`WORLD`]). The element is then [`TO_FOCUS`]; the same snippet
-/// goes on once it was focused among them. Firefox lets a snippet call that
-/// `focus()` itself.
+/// see it (see [`WORLD`]). The element is then [`TO_FOCUS`], and the snippet goes
+/// on, as [`once_focused`], once it was focused among them. Firefox lets a
+/// snippet call that `focus()` itself.
 pub(crate) const OWN_FOCUS: &str = "own_focus";
 
 /// The element [`OWN_FOCUS`] speaks of.
 pub(crate) const TO_FOCUS: &str = "window[Symbol.for('browser-control-mcp.focus')]";
+
+/// The snippet `asked`, which answered [`OWN_FOCUS`], to go on with. Nothing in
+/// the page says so: a dialog that a `focus()` opened stops the call there, and
+/// what it left was taken for the next one's.
+pub(crate) fn once_focused(asked: &str) -> String {
+    format!("(focusedByPage => {asked})(true)")
+}
 
 /// Declares `asksFocus(el)`: whether to answer [`OWN_FOCUS`] for `el`, which is
 /// asked for once. It focuses each iframe `el` is in first, in its parent:
@@ -824,11 +831,10 @@ pub(crate) const TO_FOCUS: &str = "window[Symbol.for('browser-control-mcp.focus'
 /// may hand the focus to a frame whose policy refuses it. Never once the page
 /// focused `el`: on Chrome that takes the focus from what is in the frame.
 const ASKS_FOCUS: &str = "const asksFocus = el => { \
-    const key = Symbol.for('browser-control-mcp.focus'), asked = window[key] === el; window[key] = null; \
-    if (asked) return false; \
+    if (typeof focusedByPage !== 'undefined') return false; \
     let w = viewOf(el); while (w.frameElement) { w.frameElement.focus(); w = viewOf(w.frameElement); } \
     if (!el.localName.includes('-') || el.wrappedJSObject) return false; \
-    window[key] = el; return true; };";
+    window[Symbol.for('browser-control-mcp.focus')] = el; return true; };";
 
 /// Declares `focusInto(el)`, which focuses `el` and answers whether it
 /// got the `focus` event (a field that blurs itself got it; a custom element
@@ -2398,17 +2404,20 @@ mod tests {
             let asks = format!("if (asksFocus(el)) return {{ status: '{OWN_FOCUS}' }};");
             assert!(expression.contains(&asks), "{expression}");
             // The frames are focused before the page is asked, and not after
+            let left = format!("{TO_FOCUS} = el; return true;");
             let order = [
-                "asked = window[key] === el; window[key] = null; if (asked) return false;",
+                "if (typeof focusedByPage !== 'undefined') return false;",
                 "w.frameElement.focus();",
                 "if (!el.localName.includes('-') || el.wrappedJSObject) return false;",
-                "window[key] = el; return true;",
+                &left,
                 "if (own && el.wrappedJSObject) { try { el.wrappedJSObject.focus(); }",
             ];
             let places = order.map(|part| expression.find(part).expect(part));
             assert!(places.is_sorted(), "{expression}");
-            let key = TO_FOCUS.trim_start_matches("window[");
-            assert!(expression.contains(key.trim_end_matches(']')), "{key}");
+            // What says that the page did is of the snippet that goes on alone
+            assert!(!expression.contains("focusedByPage =>"), "{expression}");
+            let on = format!("(focusedByPage => {expression})(true)");
+            assert_eq!(once_focused(&expression), on);
         }
     }
 

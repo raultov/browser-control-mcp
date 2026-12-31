@@ -128,6 +128,9 @@ pub(crate) struct DebuggerState {
     /// the later tells the settings as both left them
     /// (`cdp_domains::debugger::sync_pauses`).
     pub(crate) telling_pauses: Arc<Mutex<()>>,
+    /// Held by the call that has the tab's `DOM` and `CSS` on
+    /// (`CdpTarget::styles_turn`).
+    pub(crate) reading_styles: Arc<Mutex<()>>,
 }
 
 impl DebuggerState {

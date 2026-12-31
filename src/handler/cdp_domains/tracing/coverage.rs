@@ -33,11 +33,13 @@ struct Sheet {
 /// Stylesheets by id.
 type Sheets = Arc<Mutex<HashMap<String, Sheet>>>;
 
-/// Coverage being recorded on a tab: the stylesheets announced so far, and
-/// the listener collecting them (aborted when this is dropped).
+/// Coverage being recorded on a tab: the stylesheets announced so far, the
+/// listener collecting them (aborted when this is dropped), and the turn of the
+/// call that has the tab's `CSS` on (see [`CdpTarget::styles_turn`]).
 pub(crate) struct Recording {
     sheets: Sheets,
     _listener: ListenerHandles,
+    _turn: Option<tokio::sync::OwnedMutexGuard<()>>,
 }
 
 /// The commands that start the recording, in order.
@@ -63,6 +65,7 @@ const STOP: [&str; 4] = [
 /// Starts recording coverage on `target` (before the reload); on a failure
 /// the domains are left as they were and the error says why.
 pub(crate) async fn start(target: &CdpTarget) -> Result<Recording, String> {
+    let turn = target.styles_turn().await;
     let sheets: Sheets = Arc::default();
     let collected = sheets.clone();
     let mut listener = ListenerHandles::default();
@@ -95,6 +98,7 @@ pub(crate) async fn start(target: &CdpTarget) -> Result<Recording, String> {
     Ok(Recording {
         sheets,
         _listener: listener,
+        _turn: turn,
     })
 }
 
@@ -480,7 +484,8 @@ mod tests {
     }
 
     /// ISSUE-54 (Chrome): coverage starts before the reload and stops on
-    /// every path, the stylesheets coming from CSS.styleSheetAdded.
+    /// every path, the stylesheets coming from CSS.styleSheetAdded. A call that
+    /// reads styles meanwhile has its turn after: it would turn CSS off.
     #[tokio::test]
     async fn recording_starts_and_stops_the_domains() {
         // Given a page with one stylesheet and one script, a third unused
@@ -504,8 +509,12 @@ mod tests {
             .unwrap();
         // When coverage is recorded
         let recording = start(&target).await.unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let wait = std::time::Duration::from_millis(100);
+        let turn = tokio::time::timeout(wait, target.styles_turn()).await;
+        assert!(turn.is_err(), "CSS is on for the recording");
         let unused = recording.finish(&target).await.unwrap();
+        let turn = tokio::time::timeout(wait, target.styles_turn()).await;
+        assert!(turn.is_ok_and(|turn| turn.is_some()));
         // Then both counts are reported
         assert_eq!(
             (

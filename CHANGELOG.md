@@ -20,7 +20,8 @@ from a copy of its code: entries describe the differences from that release.
 - `snapshot` names a field that is a custom element by its `<label>`, and no longer
   fails on a page with one whose `disabled` or `required` throws.
 - On Chrome, `get_css_styles` calls sent at once each answer: some failed with
-  `CSS agent was not enabled`.
+  `CSS agent was not enabled`. On a page paused in the debugger it says so at once: it
+  failed after 10 s.
 - On Chrome, a tool called right after a click on a link to a slow server waits for the
   page that comes to be parsed, 1 s at most: `snapshot` often gave its URL and no
   element (#450), and `evaluate_js` ran before it had a title or a body (#451).

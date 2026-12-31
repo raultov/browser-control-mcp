@@ -666,22 +666,6 @@ const PROBES: u32 = 20;
 const PROBE_PAUSE: std::time::Duration = std::time::Duration::from_millis(50);
 
 impl FrameRoute {
-    /// The page of `tab`, or the frame `within` it, in a session attached for
-    /// the call.
-    pub(crate) async fn apart(tab: &Tab, within: Option<&Self>) -> CdpResult<Self> {
-        let scope = within.map(|route| &route.scope);
-        let shown = scope.map_or(tab, |scope| &scope.session);
-        let attached = Attached::to(shown.target_id(), tab).await?;
-        let mut own = FrameScope::attached(attached);
-        own.page = scope.and_then(|scope| scope.page.clone());
-        Ok(Self {
-            scope: own,
-            levels: Vec::new(),
-            placed: Mutex::default(),
-            reached: std::sync::atomic::AtomicBool::default(),
-        })
-    }
-
     fn new(route: Route<FrameScope>, page: &FrameScope) -> Self {
         let levels = route
             .levels
