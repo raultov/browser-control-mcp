@@ -485,6 +485,7 @@ async fn resolve_elements(
     }
     let locate = locate_function(refs.floor());
     let group = crate::handler::cdp_domains::object_group::unique(LOCATE_GROUP);
+    let world = target.own_world().await;
     let mut budget = MAX_RESOLVED;
     for issue in issues.iter_mut() {
         if !ours(issue) {
@@ -493,7 +494,8 @@ async fn resolve_elements(
         let nodes: Vec<u64> = issue.nodes.iter().copied().take(budget).collect();
         budget -= nodes.len();
         for node in nodes {
-            let Some(mut element) = locate_node(target, node, &locate, &group).await else {
+            let place = (target, world);
+            let Some(mut element) = locate_node(place, node, &locate, &group).await else {
                 continue;
             };
             refs.saw(&element);
@@ -529,11 +531,34 @@ fn locate_function(floor: u64) -> String {
 }
 
 /// Backend node `node` located by `locate` (`{ref, selector, snippet}`),
-/// if it still is an element of the page; its handle is held in `group`.
-async fn locate_node(target: &CdpTarget, node: u64, locate: &str, group: &str) -> Option<Value> {
-    let resolve = json!({"backendNodeId": node, "objectGroup": group});
-    let resolved = target.send_raw_command("DOM.resolveNode", resolve).await;
-    let object = resolved.ok()?.result?["object"]["objectId"].clone();
+/// if it still is an element of the page; its handle is held in `group`. In
+/// `world`, the server's in the page of `target`, where its refs are kept; a
+/// node of a frame of another origin, which Chrome gives that one no handle on,
+/// among the scripts of its own page.
+async fn locate_node(
+    (target, world): (&CdpTarget, Option<u64>),
+    node: u64,
+    locate: &str,
+    group: &str,
+) -> Option<Value> {
+    let mut resolve = json!({"backendNodeId": node, "objectGroup": group});
+    let handle = async |resolve: &Value| {
+        let resolved = target.send_raw_command("DOM.resolveNode", resolve).await;
+        let object = resolved.ok()?.result?["object"]["objectId"].clone();
+        object.is_string().then_some(object)
+    };
+    resolve["executionContextId"] = json!(world);
+    let known = match world {
+        Some(_) => handle(&resolve).await,
+        None => None,
+    };
+    let object = match known {
+        Some(object) => object,
+        None => {
+            resolve.as_object_mut()?.remove("executionContextId");
+            handle(&resolve).await?
+        }
+    };
     let call =
         json!({"objectId": object.as_str()?, "functionDeclaration": locate, "returnByValue": true});
     let reply = target
@@ -1208,6 +1233,39 @@ mod tests {
         let resolved = mock.commands_named("DOM.resolveNode");
         assert_eq!(resolved.len(), 1);
         assert_eq!(resolved[0].params["backendNodeId"], 6);
+        // in the world the refs are kept in (#443)
+        let world = crate::handler::cdp_domains::tests::OWN_WORLD;
+        assert_eq!(resolved[0].params["executionContextId"], world);
+    }
+
+    /// #443: Chrome gives the server's world of the page no handle on a node of
+    /// a frame of another origin, which is then located from that frame's own
+    /// page, as before; one that is gone has none in either.
+    #[tokio::test]
+    async fn a_node_of_another_origin_is_located_in_its_own_page() {
+        use crate::handler::cdp_domains::tests::{mock_handler, spawn_recording_mock};
+        for (gone, asked) in [(false, 2), (true, 2)] {
+            // Given a node that the server's world has no handle on
+            let mock = spawn_recording_mock().await;
+            mock.respond_with("DOM.resolveNode", move |params| {
+                match gone || params.get("executionContextId").is_some() {
+                    true => json!({"object": {"type": "object", "subtype": "null", "value": null}}),
+                    false => json!({"object": {"objectId": "o1"}}),
+                }
+            });
+            mock.respond_with("Runtime.callFunctionOn", |_| {
+                json!({"result": {"result": {"type": "object", "value": {"ref": null, "snippet": "<b>"}}}})
+            });
+            let handler = mock_handler(mock.http_port);
+            let session = handler.session(None).await.unwrap();
+            let target = session.target(None).await.unwrap();
+            // When it is located
+            let located = locate_node((&target, Some(5)), 9, "LOCATE", "group").await;
+            // Then it is, where a handle was found
+            let snippet = located.map(|located| located["snippet"].clone());
+            assert_eq!(snippet, (!gone).then(|| json!("<b>")));
+            assert_eq!(mock.commands_named("DOM.resolveNode").len(), asked);
+        }
     }
 
     /// ISSUE-85 (Firefox): its deprecation warnings are issues; a page's

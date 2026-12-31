@@ -3337,7 +3337,7 @@ mod tests {
         // Then the frame was marked, and the click checked and sent in it
         let evaluated = mock.bidi().commands_named("script.evaluate");
         let last = &evaluated.last().unwrap().params;
-        assert_eq!(last["target"], json!({"context": "ctx-9"}));
+        assert_eq!(last["target"], page::own_world("ctx-9"));
         assert!(evaluated.iter().any(|c| {
             c.params["expression"]
                 .as_str()
@@ -4542,9 +4542,7 @@ mod tests {
         );
         // And the evaluation was by reference, the read measured, the handle released
         let evaluated = mock.bidi().commands_named("script.evaluate");
-        let code = |c: &&bidi_browser_lite::test_support::RecordedCommand| {
-            c.params["expression"] != page::STAMP
-        };
+        let code = |c: &&bidi_browser_lite::test_support::RecordedCommand| !page::stamps(&c.params);
         let sent = &evaluated.iter().find(code).unwrap().params;
         assert_eq!(sent["resultOwnership"], "root");
         assert_eq!(sent["serializationOptions"]["maxObjectDepth"], 0);
@@ -4627,7 +4625,7 @@ mod tests {
             let commands = mock.bidi().commands_named(method);
             commands
                 .iter()
-                .filter(|c| (c.params["expression"] == page::STAMP) == own)
+                .filter(|c| page::stamps(&c.params) == own)
                 .map(|c| c.params["userActivation"].clone())
                 .collect()
         };

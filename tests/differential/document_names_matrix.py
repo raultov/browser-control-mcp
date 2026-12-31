@@ -1,14 +1,21 @@
-"""A page with elements named like the properties of `document`, on one browser.
+"""A page with names of its own for what the browser defines, on one browser.
 
 An `<img>`, a `<form>`, an `<iframe>`, an `<embed>` or an `<object>` takes, by
 its `name`, the place of the property of `document` of that name: with
 `<img name=body>`, `document.body` is the image. A script that reads such a
 property reads the element: snapshot answered an empty outline, the tools
 given a selector failed with a TypeError, and a move back took 30 s (#426; a
-form's fields do the same to their form, #410, form_names_matrix.py). Here one
-page has an element for every property `document` has, in the page and in a
-frame of it, and each tool that reads the page must answer as on the same page
-with other names.
+form's fields do the same to their form, #410, form_names_matrix.py).
+
+A script of the page takes the place of a global: a `let` (or a `class`)
+wherever a script names it, a function also as a property of the window. With a
+`class Map`, snapshot failed, with an `Event` of the page's, fill_input did, and
+with a `scrollY`, scroll said that nothing moved (#443).
+
+Here one page has an element for every property `document` has, or a global of
+its own for every one of the browser's, in the page, in a frame of it and in two
+of another origin, and each tool that reads the page must answer as on the same
+page without them.
 
 Usage (from the repository root):
     python3 -I tests/differential/document_names_matrix.py [--browser chrome|firefox]
@@ -33,6 +40,12 @@ sys.path.insert(0, os.path.join(ROOT, "tests", "compare"))
 
 from mcp_client import Server  # noqa: E402
 
+# Every global a script may take the place of.
+GLOBALS = """(() => { const names = new Set();
+for (let of = window; of && of !== Object.prototype; of = Object.getPrototypeOf(of)) for (const name of Object.getOwnPropertyNames(of))
+    if (of !== window || Object.getOwnPropertyDescriptor(of, name).configurable) names.add(name);
+return [...names].filter(name => /^[a-z_]\\w*$/i.test(name)).sort(); })()"""
+
 # Every property of `document`, those of its prototypes included.
 PROPERTIES = """(() => { const names = new Set();
 for (let of = document; of; of = Object.getPrototypeOf(of)) Object.getOwnPropertyNames(of).forEach(name => names.add(name));
@@ -48,30 +61,52 @@ KINDS = {
     "embed": "<embed hidden name=%s>",
     "iframe": "<iframe hidden name=%s></iframe>",
 }
+# The scripts that take the place of a global: a function says that it was
+# called. The same page without them declares as much, where nothing sees it.
+SCRIPTS = {
+    "let": "let %s = {page: 1};",
+    "function": "function %s() { window.called = 1; }",
+}
+DECLARED = {"all": "<script>%s window.declared = 1;</script>", "plain": "<script>(() => { %s window.declared = 1; })()</script>"}
 FEW = {"iframe": ["activeElement", "body", "createRange", "defaultView", "documentElement", "elementFromPoint", "hasFocus",
                   "host", "nodeType", "querySelector", "querySelectorAll", "readyState", "title", "visibilityState"]}
 
 # What the page and its frame hold besides the named elements.
 CONTENT = """<h1>the %(place)s</h1><p id=words>words of the %(place)s</p>
-<button id=b onclick="top.hits = (top.hits || 0) + 1">go %(place)s</button><input id=i aria-label="field %(place)s">
+<button id=b onclick="try { top.hits = (top.hits || 0) + 1; } catch (e) {}">go %(place)s</button><input id=i aria-label="field %(place)s">
 <select id=s aria-label="list %(place)s"><option>one<option>two</select>
 <div id=e contenteditable role=textbox aria-label="editor %(place)s">x</div><label id=lost for=nothing>of no field</label>
-<div id=host><template shadowrootmode=open><button id=in>shadow %(place)s</button></template></div>"""
-PAGE = ("<!doctype html><html lang=en><head><title>The title</title><link rel=icon href=data:,>"
-        "<style>#b { color: rgb(1, 2, 3) }</style></head><body>%(named)s" + CONTENT % {"place": "page"} + """
+<div id=host><template shadowrootmode=open><button id=in>shadow %(place)s</button></template></div>
+<div><template shadowrootmode=closed><button>closed %(place)s</button></template></div>
+<div id=set>set by a script</div><x-own id=own role=button>own %(place)s</x-own><script>set.onclick = () => {};</script>"""
+HEAD = """<!doctype html><html lang=en><head><title>The %s</title><link rel=icon href=data:,><style>#b { color: rgb(1, 2, 3) }</style>
+<script>customElements.define("x-own", class extends HTMLElement { get disabled() { return true; } });</script></head><body>"""
+PAGE = (HEAD % "title" + "%(named)s" + CONTENT % {"place": "page"} + """
 <div id=from draggable=true>from</div><div id=to ondragover="event.preventDefault()" ondrop="window.dropped = 1">to</div>
-<iframe id=fr width=500 height=260 src="/frame?%(query)s"></iframe><div style="height: 3000px"></div><p id=far>far</p>
+<iframe id=fr width=500 height=260 src="/frame?%(query)s"></iframe><iframe id=site width=500 height=260 src="%(site)s/frame?%(query)s"></iframe>
+<iframe id=port width=500 height=260 src="%(port)s/frame?%(query)s"></iframe><div style="height: 3000px"></div><p id=far>far</p>
 <script>window.said = 'an inline script';</script></body></html>""")
-FRAME = "<!doctype html><html lang=en><head><title>The frame</title></head><body>%(named)s" + CONTENT % {"place": "frame"} + "</body></html>"
+FRAME = HEAD % "frame" + "%(named)s" + CONTENT % {"place": "frame"} + "</body></html>"
 
 # What each cell compares.
 TOOLS = ["snapshot", "find_in_snapshot", "inspect_dom", "wait_for", "click_element", "report_changes", "hover", "scroll",
          "fill_input", "fill_form", "press_key", "drag", "capture_screenshot", "get_css_styles", "audit_page", "get_issues",
-         "get_performance_metrics", "profile_page_performance", "background tab", "navigate back", "search_scripts"]
+         "get_performance_metrics", "profile_page_performance", "background tab", "navigate back", "search_scripts",
+         "frame of another site", "frame of another port"]
 
 
-def serve(names):
-    """The site: `/page?kind=<kind>&names=all|plain|<name>`, and `/frame` with the same."""
+def named_by(kind, names, which):
+    """What gives a page its own names: `which` is all of `names`, plain or one of them."""
+    given = {"all": names, "plain": names}.get(which, [which])
+    if kind in SCRIPTS:
+        return DECLARED["plain" if which == "plain" else "all"] % " ".join(SCRIPTS[kind] % name for name in given)
+    # Names nothing has, as long as the ones they stand for.
+    return "".join(KINDS[kind] % ("z" * len(name) if which == "plain" else name) for name in given)
+
+
+def serve(names, other=None):
+    """The site: `/page?kind=<kind>&names=all|plain|<name>`, and `/frame` with the
+    same; `names` by kind. The frames of another port are of `other`."""
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass
@@ -81,11 +116,9 @@ def serve(names):
             asked = {key: value[0] for key, value in parse_qs(url.query).items()}
             body = "<!doctype html><title>other</title>other"
             if "kind" in asked:
-                every, which = FEW.get(asked["kind"], names), asked["names"]
-                # Names nothing has, as long as the ones they stand for.
-                given = {"all": every, "plain": ["z" * len(name) for name in every]}.get(which, [which])
-                named = "".join(KINDS[asked["kind"]] % name for name in given)
-                body = (FRAME if url.path == "/frame" else PAGE) % {"named": named, "query": url.query}
+                named = named_by(asked["kind"], names[asked["kind"]], asked["names"])
+                site, port = "http://localhost:%d" % self.server.server_port, other and "http://127.0.0.1:%d" % other.server_port
+                body = (FRAME if url.path == "/frame" else PAGE) % {"named": named, "query": url.query, "site": site, "port": port}
             body = body.encode()
             self.send_response(200)
             self.send_header("Content-Type", "text/html")
@@ -99,30 +132,52 @@ def serve(names):
     return httpd
 
 
+def plain(value):
+    """A value as WebDriver BiDi gives it, as Python has it."""
+    return [plain(one) for one in value["value"]] if value["type"] == "array" else value.get("value")
+
+
 class Page:
     """What each tool answers on one page, without what must differ."""
 
-    def __init__(self, server, base, firefox, query):
-        self.server, self.base, self.firefox, self.query = server, base, firefox, query
-        self.open()
-
-    def open(self):
-        self.server.call("navigate", {"url": "%s/page?%s" % (self.base, self.query)})
+    def __init__(self, server, base, firefox, kind, which):
+        self.server, self.base, self.firefox, self.which = server, base, firefox, which
+        self.query = "kind=%s&names=%s" % (kind, which)
+        server.call("navigate", {"url": "%s/page?%s" % (base, self.query)})
+        self.context = self.raw("browsingContext.getTree", maxDepth=0)["contexts"][0]["context"] if firefox else None
+        if kind in SCRIPTS and not self.value("[window, fr.contentWindow].every(w => w.declared)"):
+            raise RuntimeError("the page's script did not run")
 
     def call(self, tool, **args):
-        """The text of a reply, and the digest of its images."""
-        result = self.server.request("tools/call", {"name": tool, "arguments": args}, 60).get("result", {})
+        """The text of a reply, and the digest of its images: every tool answers, and without an error on the plain page."""
+        reply = self.server.request("tools/call", {"name": tool, "arguments": args}, 60)
+        result = reply.get("result")
+        if not result or (self.which == "plain" and result.get("isError")):
+            raise RuntimeError("%s on the %s page: %s" % (tool, self.which, json.dumps(reply)[:300]))
         said = [block.get("text") or hashlib.sha256(block.get("data", "").encode()).hexdigest() for block in result.get("content", [])]
         text = "\n".join(said).replace(self.query, "QUERY")
-        # Refs, times, and where a text is in a page as long as its names.
-        return re.sub(r'\be\d+\b|\b\d+(\.\d+)? ?ms\b|"elapsed_ms": \d+|at position \d+', "...", text)
+        # Refs and frames, times, and where a text is in a page as long as its names.
+        return re.sub(r'\b(f\d+)?e\d+\b|\bf\d+(?=\]| >>> )|\b\d+(\.\d+)? ?ms\b|"elapsed_ms": \d+|at position \d+', "...", text)
+
+    def raw(self, method, **params):
+        """The result of a command of the browser's own protocol."""
+        reply = self.server.call("send_bidi_command" if self.firefox else "send_cdp_command", {"method": method, "params": params})
+        if reply.is_error:
+            raise RuntimeError(reply.short(200))
+        said = json.loads(reply.text[reply.text.index("{"):])
+        return said if self.firefox and "contexts" in said else said["result"]
 
     def value(self, expression):
-        return json.loads(self.server.call("evaluate_js", {"expression": expression}).text)["value"]
+        """The value of `expression` in the page, whatever its names: evaluate_js reads one with the page's own JSON."""
+        if self.firefox:
+            return plain(self.raw("script.evaluate", expression=expression, awaitPromise=False, target={"context": self.context}))
+        return self.raw("Runtime.evaluate", expression=expression, returnByValue=True).get("value")
 
     def read(self, tool):
         special = getattr(self, tool.replace(" ", "_"), None)
-        return special() if special else self.call(tool)
+        told = special() if special else self.call(tool)
+        called = self.value("[window, fr.contentWindow].some(w => w.called)")
+        return (told, "a function of the page was called") if called else told
 
     def find_in_snapshot(self):
         return self.call("find_in_snapshot", text="shadow")
@@ -197,6 +252,21 @@ class Page:
         slow = " in %d ms" % reply.ms if reply.ms > 5000 else ""
         return reply.short(400).replace(self.query, "QUERY").partition(" ")[0] + slow
 
+    def foreign(self, number):
+        """The tools in the frame of another origin that is `number` in the page."""
+        within = re.findall(r"\[frame=(f\d+)\]", self.server.call("snapshot", {}).text)[number] + " >>> "
+        told = [self.call(tool, selector=within + selector, **more) for tool, selector, more in (
+            ("wait_for", "#words", {"timeout_ms": 1500}), ("hover", "#b", {}), ("click_element", "#b", {}),
+            ("click_element", "#host >>> #in", {}), ("fill_input", "#i", {"text": "typed"}), ("press_key", "#i", {"key": "x"}),
+            ("fill_input", "#s", {"text": "two"}), ("scroll", "#e", {}), ("get_css_styles", "#b", {"properties": ["color"]}))]
+        return told + [self.call("find_in_snapshot", regex="frame|two|typed")]
+
+    def frame_of_another_site(self):
+        return self.foreign(0)
+
+    def frame_of_another_port(self):
+        return self.foreign(1)
+
     def search_scripts(self):
         """The inline script of a page the browser restored, whose debugger may hold it no more."""
         self.navigate_back()
@@ -215,26 +285,29 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--browser", default="chrome", choices=["chrome", "firefox"])
     parser.add_argument("--bin", default=os.path.join(ROOT, "target", "debug", "browser-control-mcp"))
-    parser.add_argument("--only", help="a kind of element, or kind:tool")
+    parser.add_argument("--only", help="a kind of name, or kind:tool")
     parser.add_argument("--names", action="store_true", help="try each name alone where a tool fails")
     parser.add_argument("--visible", action="store_true")
     args = parser.parse_args()
 
     command = [args.bin, "--browser", args.browser, "--tool-groups", "all"] + ([] if args.visible else ["--headless"])
-    names = []
-    httpd = serve(names)
+    names = dict(FEW)
+    other = serve(names)
+    httpd = serve(names, other)
     base = "http://127.0.0.1:%d" % httpd.server_port
     server = Server(command, timeout=120)
     failures = count = 0
     kind_wanted, _, tool_wanted = (args.only or "").partition(":")
     try:
         server.call("navigate", {"url": base + "/other"})
-        names.extend(json.loads(server.call("evaluate_js", {"expression": PROPERTIES}).text)["value"])
+        for kinds, listed in (KINDS, PROPERTIES), (SCRIPTS, GLOBALS):
+            found = json.loads(server.call("evaluate_js", {"expression": listed}).text)["value"]
+            names.update((kind, FEW.get(kind, found)) for kind in kinds)
 
         def read(kind, which, tool):
-            return Page(server, base, args.browser == "firefox", "kind=%s&names=%s" % (kind, which)).read(tool)
+            return Page(server, base, args.browser == "firefox", kind, which).read(tool)
 
-        for kind in KINDS:
+        for kind in [*KINDS, *SCRIPTS]:
             for tool in TOOLS:
                 if (kind_wanted and kind != kind_wanted) or (tool_wanted and tool != tool_wanted):
                     continue
@@ -243,7 +316,7 @@ def main():
                     wanted, got = read(kind, "plain", tool), read(kind, "all", tool)
                     problem = "" if got == wanted else difference(wanted, got)
                     if problem and args.names:
-                        guilty = [name for name in FEW.get(kind, names) if read(kind, name, tool) != wanted]
+                        guilty = [name for name in names[kind] if read(kind, name, tool) != wanted]
                         problem = "%s: %s" % (", ".join(guilty), problem)
                 except Exception as error:  # a cell that cannot run is a failure
                     problem = "%s: %s" % (type(error).__name__, str(error)[:200])
@@ -252,7 +325,9 @@ def main():
     finally:
         server.close()
         httpd.shutdown()
-    print("Document names matrix (%s): %d names, %d cells, %d failure(s)" % (args.browser, len(names), count, failures))
+        other.shutdown()
+    print("Document names matrix (%s): %d properties, %d globals, %d cells, %d failure(s)" % (
+        args.browser, len(names["img"]), len(names["let"]), count, failures))
     return 1 if failures else 0
 
 

@@ -120,7 +120,7 @@ impl Page {
         match self {
             Self::Chrome(target) => {
                 let params = json!({"expression": expression, "returnByValue": true});
-                let reply = target.send_raw_command("Runtime.evaluate", params).await;
+                let reply = target.evaluate_own(params).await;
                 // Errors are dropped at once: the tool error type is not `Send`.
                 let result = reply.ok()?.result.unwrap_or_default();
                 crate::handler::snippet_outcome(result).ok()

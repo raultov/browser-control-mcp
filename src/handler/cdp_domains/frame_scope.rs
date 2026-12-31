@@ -1,8 +1,9 @@
 //! Frames of another origin on Chrome (#27, see `handler::frames`). Such a
-//! frame is either out of process, with a target of its own, attached here
-//! for the call, or in the page's process, reached through the tab's
-//! session: script then runs on the frame's document object
-//! (`Runtime.callFunctionOn`), the page's realm being out of reach.
+//! frame is either out of process, with a target of its own, reached in the
+//! session that watches it (`frame_watch`) or, when none does, in one attached
+//! here for the call, or in the page's process, reached through the tab's
+//! session. The server's snippets run in the world it has in the frame
+//! ([`own_world`]).
 //!
 //! A [`CdpTarget`] entered into a frame ([`enter_frame`]) sends its script
 //! commands (`Runtime.*`, `DOM.*`, `CSS.*`) there and its mouse events to
@@ -11,10 +12,13 @@
 //! would go.
 
 use crate::handler::cdp_domains::cdp_target::{Attached, CdpTarget};
+use crate::handler::cdp_domains::debugger::frames::DebuggedFrame;
+use crate::handler::cdp_domains::own_world::{self, LastWorld};
 use crate::handler::cdp_domains::page::leaving::{self, Leaving};
 use crate::handler::dialogs::DialogState;
 use crate::handler::frames::{FrameReader, FrameTables, Route, TabFrames, unknown_frame};
 use crate::util::js::NATIVE;
+use crate::util::outline;
 use cdp_browser_lite::{CdpError, CdpResult, EventFilter, Tab, WsResponse};
 use rust_mcp_sdk::schema::CallToolError;
 use serde_json::{Value, json};
@@ -28,8 +32,8 @@ pub(crate) struct FrameScope {
     session: Tab,
     /// The frame, when it shares its session with its parent.
     in_process: Option<InProcess>,
-    /// The frame target attached for this scope (or its parent's), detached
-    /// once the last clone is dropped.
+    /// The frame target attached for this scope (or its parent's), when no
+    /// session watches it: detached once the last clone is dropped.
     _attached: Option<Arc<Attached>>,
     /// Whether the page of that target is on its way to another; `None` in the
     /// tab's session, which whoever asks the frame looks at first.
@@ -41,7 +45,7 @@ pub(crate) struct FrameScope {
 struct InProcess {
     /// The frame's id.
     id: String,
-    /// A handle on its document.
+    /// A handle on its document, of the world of the page's scripts.
     document: String,
 }
 
@@ -56,14 +60,31 @@ impl FrameScope {
         }
     }
 
-    /// A frame with a target of its own, `attached`, whose page is `page`.
-    fn own(attached: Attached, page: Option<Arc<Mutex<DialogState>>>) -> Self {
+    /// A frame with a target of its own, `attached` for the call.
+    fn attached(attached: Attached) -> Self {
         Self {
             session: attached.session().clone(),
             in_process: None,
             _attached: Some(Arc::new(attached)),
-            page,
+            page: None,
         }
+    }
+
+    /// A frame with a target of its own that the server watches: asked in the
+    /// session that does, which lasts as long as the frame (see [`own_world`]).
+    fn watched(frame: DebuggedFrame) -> Self {
+        Self {
+            session: frame.tab,
+            in_process: None,
+            _attached: None,
+            page: Some(frame.page),
+        }
+    }
+
+    /// The frame's id.
+    fn id(&self) -> &str {
+        let in_process = self.in_process.as_ref();
+        in_process.map_or(self.session.target_id(), |frame| &frame.id)
     }
 
     /// Whether the frame is on its way to another page, when it has a target of
@@ -81,9 +102,16 @@ impl FrameScope {
         own.page_first(method).await
     }
 
-    /// `Runtime.evaluate` with `params` in the frame: on its document
-    /// object when it has one (`expression`, `returnByValue` and
-    /// `awaitPromise` are kept; the answer has the same shape).
+    /// `Runtime.evaluate` with `params` in the world the server has in the
+    /// frame, which `last` keeps.
+    async fn evaluate_own(&self, params: Value, last: &LastWorld) -> CdpResult<WsResponse> {
+        self.page_first("Runtime.evaluate").await?;
+        own_world::evaluate(&self.session, self.id(), params, last).await
+    }
+
+    /// `Runtime.evaluate` with `params` among the scripts of the frame's page:
+    /// on its document object when it has one (`expression`, `returnByValue`
+    /// and `awaitPromise` are kept; the answer has the same shape).
     async fn evaluate(&self, params: Value) -> CdpResult<WsResponse> {
         self.page_first("Runtime.evaluate").await?;
         let Some(InProcess { document, .. }) = &self.in_process else {
@@ -115,15 +143,27 @@ impl FrameScope {
     /// page is paused in the debugger, so an awaited one would wait for the
     /// timeout (ISSUE-64).
     async fn value(&self, expression: &str) -> Result<Value, CallToolError> {
-        let params = json!({"expression": expression, "returnByValue": true});
-        let reply = self.evaluate(params).await.map_err(failure)?;
-        crate::handler::snippet_outcome(reply.result.unwrap_or_default())
+        self.value_in(World::Own, expression).await
     }
 
-    /// The id of the context the frame's snippets run in: the middle of any
-    /// handle they give (`<isolate>.<context>.<object>`), here one on its
-    /// document, in `group`.
-    async fn context(&self, group: &str) -> Option<u64> {
+    /// [`Self::value`], in `world`.
+    async fn value_in(&self, world: World, expression: &str) -> Result<Value, CallToolError> {
+        let params = json!({"expression": expression, "returnByValue": true});
+        let reply = match world {
+            World::Own => self.evaluate_own(params, &LastWorld::default()).await,
+            World::Page => self.evaluate(params).await,
+        };
+        crate::handler::snippet_outcome(reply.map_err(failure)?.result.unwrap_or_default())
+    }
+
+    /// The id of the context of `world` in the frame.
+    async fn context(&self, world: World, group: &str) -> Option<u64> {
+        if world == World::Own {
+            self.page_first("Runtime.evaluate").await.ok()?;
+            return own_world::id(&self.session, self.id()).await.ok();
+        }
+        // The middle of any handle of it (`<isolate>.<context>.<object>`),
+        // here one on its document, in `group`.
         let handle = match &self.in_process {
             Some(frame) => frame.document.clone(),
             None => {
@@ -133,6 +173,26 @@ impl FrameScope {
             }
         };
         handle.split('.').nth(1)?.parse().ok()
+    }
+}
+
+/// Whose names a script of a frame sees.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum World {
+    /// The server's ([`own_world`]).
+    Own,
+    /// The page's.
+    Page,
+}
+
+impl World {
+    /// What gives the shadow root of `shadows` by its host, one of `hosts`: a
+    /// `Map` where there surely is one.
+    const fn closed_roots(self) -> &'static str {
+        match self {
+            Self::Own => "new Map(hosts.map((host, at) => [host, shadows[at]]))",
+            Self::Page => "({ get: host => shadows[hosts.indexOf(host)] })",
+        }
     }
 }
 
@@ -169,17 +229,24 @@ const HOSTS: [&str; 18] = [
     "span",
 ];
 
-/// Handles (in `group`) on `nodes` (backend node ids) for the script of
-/// `scope`, in their order, but those that are gone, and those of a document
+/// Handles (in `group`) on `nodes` (backend node ids) for a script of `world`
+/// in `scope`, in their order, but those that are gone, and those of a document
 /// of another origin, which Chrome gives it none on. Asked for at once: a page
 /// all in one closed root has thousands.
-async fn handles_on(scope: &FrameScope, nodes: Vec<u64>, group: &str) -> Vec<String> {
+async fn handles_on(
+    (scope, world): (&FrameScope, World),
+    nodes: &[u64],
+    group: &str,
+) -> Vec<String> {
     let mut resolve = json!({"objectGroup": group});
-    if let Some(context) = scope.context(group).await {
-        resolve["executionContextId"] = json!(context);
+    match scope.context(world, group).await {
+        Some(context) => resolve["executionContextId"] = json!(context),
+        // Chrome would give those of the page's scripts.
+        None if world == World::Own => return Vec::new(),
+        None => {}
     }
     let mut asked = tokio::task::JoinSet::new();
-    for (at, node) in nodes.into_iter().enumerate() {
+    for (at, node) in nodes.iter().enumerate() {
         let scope = scope.clone();
         let mut resolve = resolve.clone();
         resolve["backendNodeId"] = json!(node);
@@ -194,6 +261,89 @@ async fn handles_on(scope: &FrameScope, nodes: Vec<u64>, group: &str) -> Vec<Str
         handles.extend(answered.ok().flatten());
     }
     handles.into_values().collect()
+}
+
+/// The value of `expression` in `world` in `scope`, where
+/// `__bcm_closed_roots__` gives an element's closed shadow root: one of those
+/// the nodes `closed` are in ([`ChromeFrames::closed_roots`]). They are handed to
+/// it as arguments of the call, so the page's own scripts never get them.
+async fn with_roots(
+    (scope, world): (&FrameScope, World),
+    closed: &[u64],
+    expression: &str,
+) -> Result<Value, CallToolError> {
+    if closed.is_empty() {
+        return scope.value_in(world, expression).await;
+    }
+    let group = super::object_group::unique(CLOSED_ROOTS);
+    let roots = handles_on((scope, world), closed, &group).await;
+    let outcome = match roots.first() {
+        None => scope.value_in(world, expression).await,
+        Some(first) => {
+            let call = json!({
+                "objectId": first,
+                "functionDeclaration": format!(
+                    "function (...nodes) {{ const shadows = nodes.map(node => node.getRootNode()).filter(shadow => shadow.mode === 'closed'), hosts = shadows.map(shadow => shadow.host); \
+                     const __bcm_closed_roots__ = {}; return (\n{expression}\n); }}",
+                    world.closed_roots()
+                ),
+                "arguments": roots.iter().map(|id| json!({"objectId": id})).collect::<Vec<_>>(),
+                "returnByValue": true,
+            });
+            match scope.send("Runtime.callFunctionOn", call).await {
+                Ok(reply) => crate::handler::snippet_outcome(reply.result.unwrap_or_default()),
+                Err(error) => Err(failure(error)),
+            }
+        }
+    };
+    let release = json!({"objectGroup": group});
+    let _ = scope
+        .session
+        .send_raw_command_no_reply("Runtime.releaseObjectGroup", release);
+    outcome
+}
+
+/// How many times a page is outlined whose elements change between what its
+/// scripts say of them and the outline that is told it.
+const OUTLINES: u32 = 3;
+
+/// The value of `expression`, an outline snippet, in `scope`: with the closed
+/// shadow roots the nodes `closed` are in, and what only the page's scripts
+/// know of its elements (`util::outline::given`). Its `same` (whether the
+/// document was outlined before, see `outline::changes_read`) is what the first
+/// said, unless another document came: each marks the one it outlines.
+async fn outlined(
+    scope: &FrameScope,
+    closed: &[u64],
+    expression: &str,
+) -> Result<Value, CallToolError> {
+    let (mut attempt, mut new) = (1, false);
+    loop {
+        let given = with_roots((scope, World::Page), closed, &outline::given()).await;
+        let expression = outline::with_given(expression, &given.unwrap_or_default());
+        let mut outcome = with_roots((scope, World::Own), closed, &expression).await?;
+        new |= outcome["same"] == false;
+        if attempt == OUTLINES || outcome["moved"] != true {
+            if new {
+                outcome["same"] = json!(false);
+            }
+            return Ok(outcome);
+        }
+        attempt += 1;
+    }
+}
+
+/// The value of `expression`, an outline snippet, in the page of `target`, as
+/// [`FrameReader::outline`] gives it but for the closed shadow roots, which
+/// take a capture of the whole page.
+pub(crate) async fn page_outline(
+    target: &CdpTarget,
+    expression: &str,
+) -> Result<Value, CallToolError> {
+    match target.page_tab() {
+        Some(tab) => outlined(&FrameScope::page(tab.clone()), &[], expression).await,
+        None => crate::handler::snippet_value(target, expression).await,
+    }
 }
 
 /// A document of a `DOMSnapshot.captureSnapshot`: the page's or a frame's,
@@ -379,48 +529,20 @@ impl FrameReader for ChromeFrames {
     }
 
     /// The outline walks the closed shadow roots too (#42), those of the
-    /// frames it walks included (#422: only the page's own were found):
-    /// Chrome finds them, and they are handed to the outline as arguments of
-    /// the call, so the page's own scripts never get them.
+    /// frames it walks included (#422: only the page's own were found).
     async fn outline(
         &self,
         frame: Option<&FrameScope>,
         expression: &str,
     ) -> Result<Value, CallToolError> {
         let scope = frame.unwrap_or(&self.page);
-        let nodes = self.closed_roots(scope).await;
-        if nodes.is_empty() {
-            return scope.value(expression).await;
-        }
-        let group = super::object_group::unique(CLOSED_ROOTS);
-        let roots = handles_on(scope, nodes, &group).await;
-        let outcome = match roots.first() {
-            None => scope.value(expression).await,
-            Some(first) => {
-                let call = json!({
-                    "objectId": first,
-                    "functionDeclaration": format!(
-                        "function (...nodes) {{ const __bcm_closed_roots__ = new Map(nodes.map(node => node.getRootNode()).filter(shadow => shadow.mode === 'closed').map(shadow => [shadow.host, shadow])); return (\n{expression}\n); }}"
-                    ),
-                    "arguments": roots.iter().map(|id| json!({"objectId": id})).collect::<Vec<_>>(),
-                    "returnByValue": true,
-                });
-                match scope.send("Runtime.callFunctionOn", call).await {
-                    Ok(reply) => crate::handler::snippet_outcome(reply.result.unwrap_or_default()),
-                    Err(error) => Err(failure(error)),
-                }
-            }
-        };
-        let release = json!({"objectGroup": group});
-        let _ = scope
-            .session
-            .send_raw_command_no_reply("Runtime.releaseObjectGroup", release);
-        outcome
+        let closed = self.closed_roots(scope).await;
+        outlined(scope, &closed, expression).await
     }
 
     /// The `<iframe>`'s frame id (its key), from its node: an in-process
     /// frame has its document in the node, an out-of-process one a target
-    /// of that id, attached here.
+    /// of that id.
     async fn child(
         &self,
         parent: Option<&FrameScope>,
@@ -429,10 +551,9 @@ impl FrameReader for ChromeFrames {
     ) -> Result<(FrameScope, String), CallToolError> {
         let scope = parent.unwrap_or(&self.page);
         let expression = crate::util::js::frame_owner(owner, scroll, "");
-        let found = scope
-            .evaluate(json!({"expression": expression}))
-            .await
-            .map_err(failure)?;
+        let params = json!({"expression": expression});
+        let found = scope.evaluate_own(params, &LastWorld::default()).await;
+        let found = found.map_err(failure)?;
         let field = |reply: &WsResponse, pointer: &str| {
             reply
                 .result
@@ -466,11 +587,12 @@ impl FrameReader for ChromeFrames {
             };
             return Ok((frame, frame_id));
         }
-        let attached = Attached::to(&frame_id, &self.page.session)
-            .await
-            .map_err(failure)?;
-        let page = self.target.page_of_frame(&frame_id).await;
-        Ok((FrameScope::own(attached, page), frame_id))
+        if let Some(frame) = self.target.watched_frame(&frame_id).await {
+            return Ok((FrameScope::watched(frame), frame_id));
+        }
+        let attached = Attached::to(&frame_id, &self.page.session).await;
+        let attached = attached.map_err(failure)?;
+        Ok((FrameScope::attached(attached), frame_id))
     }
 
     async fn unread(&self, frame: &FrameScope) -> Option<String> {
@@ -544,6 +666,22 @@ const PROBES: u32 = 20;
 const PROBE_PAUSE: std::time::Duration = std::time::Duration::from_millis(50);
 
 impl FrameRoute {
+    /// The page of `tab`, or the frame `within` it, in a session attached for
+    /// the call.
+    pub(crate) async fn apart(tab: &Tab, within: Option<&Self>) -> CdpResult<Self> {
+        let scope = within.map(|route| &route.scope);
+        let shown = scope.map_or(tab, |scope| &scope.session);
+        let attached = Attached::to(shown.target_id(), tab).await?;
+        let mut own = FrameScope::attached(attached);
+        own.page = scope.and_then(|scope| scope.page.clone());
+        Ok(Self {
+            scope: own,
+            levels: Vec::new(),
+            placed: Mutex::default(),
+            reached: std::sync::atomic::AtomicBool::default(),
+        })
+    }
+
     fn new(route: Route<FrameScope>, page: &FrameScope) -> Self {
         let levels = route
             .levels
@@ -644,6 +782,15 @@ impl FrameRoute {
         }
     }
 
+    /// [`CdpTarget::evaluate_own`] in the frame.
+    pub(crate) async fn evaluate_own(
+        &self,
+        params: Value,
+        last: &LastWorld,
+    ) -> CdpResult<WsResponse> {
+        self.scope.evaluate_own(params, last).await
+    }
+
     /// Sends `method` for a target entered into the frame: script commands
     /// to the frame, mouse events to `tab` at the frame's point in the page,
     /// anything else (keys, page commands) to `tab`.
@@ -730,7 +877,7 @@ async fn entered(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::handler::cdp_domains::tests::received;
+    use crate::handler::cdp_domains::tests::{OWN_WORLD, received};
     use crate::handler::frames::FrameReader;
 
     /// ISSUE-64 (Chrome): the snippets read through the frames (outline,
@@ -802,8 +949,8 @@ pub(crate) mod tests {
     }
 
     /// The reader of a page Chrome captures as `page`, and its mock: a node
-    /// resolves, in the context 7 of the page or the 8 of an in-process
-    /// frame, to a handle named after its id and that context; one of the
+    /// resolves to a handle named after its id and the context asked for (the
+    /// page's scripts run in 7, the server's in [`OWN_WORLD`]); one of the
     /// `foreign` nodes to `null`.
     async fn reading(
         page: Value,
@@ -846,7 +993,8 @@ pub(crate) mod tests {
         (reader, mock)
     }
 
-    /// The call that ran the last outline, with the closed roots handed to it.
+    /// The call that ran the last outline, with the closed roots handed to it
+    /// (the page's scripts are asked before it, see `outlined`).
     fn handed(
         mock: &cdp_browser_lite::test_support::mock_devtools::MockDevTools,
     ) -> (Value, Vec<String>) {
@@ -887,8 +1035,8 @@ pub(crate) mod tests {
         // of x-w's, and of what may be a host in it
         assert_eq!(value["status"], "ok");
         let (call, roots) = handed(mock);
-        assert_eq!(roots, ["N104 in 7", "N108 in 7"]);
-        assert_eq!(call["objectId"], "N104 in 7");
+        assert_eq!(roots, ["N104 in 77", "N108 in 77"]);
+        assert_eq!(call["objectId"], "N104 in 77");
         // ISSUE-64: not awaited, so a page paused in the debugger answers
         assert!(call.get("awaitPromise").is_none(), "{call}");
         let declaration = call["functionDeclaration"].as_str().unwrap();
@@ -900,8 +1048,14 @@ pub(crate) mod tests {
         ] {
             assert!(declaration.contains(part), "{part}: {declaration}");
         }
-        let released = received(mock, "Runtime.releaseObjectGroup", 1).await;
-        assert_eq!(released.len(), 1);
+        // #443: in the server's world; what only the page's scripts know was
+        // asked in theirs, where the handles are others
+        let asked = &mock.commands_named("Runtime.callFunctionOn")[0].params;
+        let declaration = asked["functionDeclaration"].as_str().unwrap();
+        assert!(declaration.contains(&outline::given()), "{declaration}");
+        assert_eq!(asked["objectId"], "N104 in 7");
+        let released = received(mock, "Runtime.releaseObjectGroup", 2).await;
+        assert_eq!(released.len(), 2);
         assert!(mock.commands_named("DOM.describeNode").is_empty());
     }
 
@@ -937,21 +1091,139 @@ pub(crate) mod tests {
         });
         reader.outline(Some(&other), "FRAME_OUTLINE").await.unwrap();
         let (frame, in_frame) = handed(mock);
+        let worlds = mock.commands_named("Page.createIsolatedWorld");
+        let frames: Vec<_> = worlds.iter().map(|w| &w.params["frameId"]).collect();
+        assert_eq!(frames.last(), Some(&&json!("OTHER")));
         // Then each got the roots of the documents it walks
         assert!(
             page["functionDeclaration"]
                 .to_string()
                 .contains("PAGE_OUTLINE")
         );
-        assert_eq!(in_page, ["N102 in 7", "N202 in 7"]);
+        assert_eq!(in_page, ["N102 in 77", "N202 in 77"]);
         assert!(
             frame["functionDeclaration"]
                 .to_string()
                 .contains("FRAME_OUTLINE")
         );
-        assert_eq!(in_frame, ["N302 in 8", "N402 in 8"]);
+        assert_eq!(in_frame, ["N302 in 77", "N402 in 77"]);
         // And Chrome captured them once
         assert_eq!(mock.commands_named("DOMSnapshot.captureSnapshot").len(), 1);
+    }
+
+    /// A reader whose page's scripts say `given` of its elements, and whose
+    /// outline finds them `moved` the first times, in a document that only the
+    /// first finds new.
+    async fn told(
+        given: Value,
+        moved: usize,
+    ) -> (
+        ChromeFrames,
+        &'static cdp_browser_lite::test_support::mock_devtools::MockDevTools,
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (reader, mock) = reading(captured(&[("PAGE", &[], &[])]), &[]).await;
+        let outlined = AtomicUsize::new(0);
+        mock.respond_with("Runtime.evaluate", move |params| {
+            let value = if params["expression"] == outline::given() {
+                assert!(params.get("contextId").is_none());
+                given.clone()
+            } else if params["expression"].as_str().unwrap().contains("OUTLINE") {
+                assert_eq!(params["contextId"], OWN_WORLD);
+                let run = outlined.fetch_add(1, Ordering::SeqCst);
+                json!({"status": "ok", "moved": run < moved, "same": run > 0})
+            } else {
+                json!(true)
+            };
+            json!({"result": {"result": {"type": "object", "value": value}}})
+        });
+        (reader, mock)
+    }
+
+    /// The outlines the mock ran, without what they were told.
+    fn outlines(mock: &cdp_browser_lite::test_support::mock_devtools::MockDevTools) -> Vec<String> {
+        let ran = mock.commands_named("Runtime.evaluate").into_iter();
+        let ran = ran.map(|ran| ran.params["expression"].as_str().unwrap().to_string());
+        ran.filter(|ran| ran.contains("OUTLINE")).collect()
+    }
+
+    /// #443, #310: a handler set as a property is seen by the page's scripts
+    /// alone, so they are asked which elements have one, and the outline is told
+    /// their places. When the page changed in between it is asked again, a few
+    /// times at most: an outline without them is better than none.
+    #[tokio::test]
+    async fn an_outline_is_told_what_the_pages_scripts_know() {
+        let given = json!([[3, [1, {"click": true}]]]);
+        for (moved, runs) in [(0, 1), (1, 2), (usize::MAX, 3)] {
+            // Given a page whose second element has a handler, and changes
+            let (reader, mock) = told(given.clone(), moved).await;
+            // When it is outlined
+            let outcome = reader.outline(None, "OUTLINE").await.unwrap();
+            // Then the outline was told, once its elements were those, and is
+            // still of a document none had seen (`report_changes`)
+            assert_eq!(outcome["status"], "ok");
+            assert_eq!(outcome["same"], false);
+            let ran = outlines(mock);
+            assert_eq!(ran.len(), runs, "{moved}");
+            assert_eq!(ran[0], outline::with_given("OUTLINE", &given));
+        }
+        // And one of a page whose scripts give nothing is told nothing
+        let (reader, mock) = told(json!([[3]]), 0).await;
+        reader.outline(None, "OUTLINE").await.unwrap();
+        assert_eq!(outlines(mock), ["OUTLINE"]);
+    }
+
+    /// #443: `report_changes` is told it too, without the capture of the page
+    /// that finds its closed shadow roots; so is a frame of another origin in
+    /// the page's process, whose scripts are reached by its document.
+    #[tokio::test]
+    async fn every_outline_is_told_what_the_pages_scripts_know() {
+        let given = json!([[3, [1, {"click": true}]]]);
+        let (reader, mock) = told(given.clone(), 0).await;
+        page_outline(&reader.target, "OUTLINE").await.unwrap();
+        assert_eq!(outlines(mock), [outline::with_given("OUTLINE", &given)]);
+        assert!(
+            mock.commands_named("DOMSnapshot.captureSnapshot")
+                .is_empty()
+        );
+        // Given the frame, whose document is `DOC`
+        mock.respond_with("Runtime.callFunctionOn", move |params| {
+            assert_eq!(params["objectId"], "DOC");
+            json!({"result": {"result": {"type": "object", "value": given}}})
+        });
+        let frame = FrameScope {
+            in_process: Some(InProcess {
+                id: "OTHER".into(),
+                document: "DOC".into(),
+            }),
+            ..reader.page.clone()
+        };
+        mock.clear_commands();
+        reader.outline(Some(&frame), "OUTLINE").await.unwrap();
+        assert!(outlines(mock)[0].contains("const __bcm_given__ = [[3,[1,{"));
+        let worlds = mock.commands_named("Page.createIsolatedWorld");
+        assert!(worlds.iter().all(|w| w.params["frameId"] == "OTHER"));
+    }
+
+    /// #443: Chrome hands over a node among the scripts of its page when the
+    /// server's world is not known: an outline there would give refs that no
+    /// other snippet finds. The page's own scripts are handed theirs, and their
+    /// shadow roots without a `Map`, which may be the page's.
+    #[tokio::test]
+    async fn no_node_is_handed_over_in_another_world() {
+        let (reader, mock) = reading(captured(&[("PAGE", &[], &[])]), &[]).await;
+        let asked = async |world: World| {
+            mock.clear_commands();
+            handles_on((&reader.page, world), &[5], "group").await;
+            mock.commands_named("DOM.resolveNode")
+        };
+        let own = asked(World::Own).await;
+        assert_eq!(own[0].params["executionContextId"], OWN_WORLD);
+        mock.respond_with("Page.createIsolatedWorld", |_| json!({}));
+        assert!(asked(World::Own).await.is_empty());
+        let page = asked(World::Page).await;
+        assert_ne!(page[0].params["executionContextId"], OWN_WORLD);
+        assert!(!World::Page.closed_roots().contains("Map"));
     }
 
     /// #242: every closed shadow root of a page within the element scan
@@ -972,7 +1244,7 @@ pub(crate) mod tests {
         // Then all 250 are handed to it
         let (_, roots) = handed(mock);
         assert_eq!(roots.len(), 250);
-        assert_eq!(roots[249], "N600 in 7");
+        assert_eq!(roots[249], "N600 in 77");
         // And none of a document with too many elements
         let strings = &page["strings"];
         let mut large = page["documents"][0]["nodes"].clone();
@@ -982,13 +1254,27 @@ pub(crate) mod tests {
         assert!(in_closed_roots(&large, strings).is_empty());
     }
 
+    /// The world of the server's snippets in the frame of
+    /// [`page_with_a_frame`].
+    pub(crate) const FRAME_WORLD: u64 = 88;
+
     /// A Chrome page whose iframe `e2` (at (100, 200)) shows the in-process
-    /// frame `FRAME1`, whose document object is `DOC`.
+    /// frame `FRAME1`, whose document object is `DOC`; a snippet in the frame
+    /// answers 2.
     pub(crate) async fn page_with_a_frame()
     -> &'static cdp_browser_lite::test_support::mock_devtools::MockDevTools {
         let mock = crate::handler::cdp_domains::tests::spawn_recording_mock().await;
+        mock.respond_with("Page.createIsolatedWorld", |params| {
+            let id = match params["frameId"] == "FRAME1" {
+                true => FRAME_WORLD,
+                false => OWN_WORLD,
+            };
+            json!({ "executionContextId": id })
+        });
         mock.respond_with("Runtime.evaluate", |params| {
-            let value = if params.get("returnByValue").is_none() {
+            let value = if params["contextId"] == FRAME_WORLD {
+                json!({"type": "number", "value": 2})
+            } else if params.get("returnByValue").is_none() {
                 json!({"type": "object", "objectId": "IFRAME"})
             } else {
                 json!({"type": "object", "value": {"status": "ok", "x": 100, "y": 200, "across": [1, 0], "down": [0, 1]}})
@@ -1002,10 +1288,6 @@ pub(crate) mod tests {
         mock.respond_with(
             "DOM.resolveNode",
             |_| json!({"object": {"objectId": "DOC"}}),
-        );
-        mock.respond_with(
-            "Runtime.callFunctionOn",
-            |_| json!({"result": {"result": {"type": "number", "value": 2}}}),
         );
         mock
     }
@@ -1121,6 +1403,42 @@ pub(crate) mod tests {
         assert_eq!(asked[0].session_id, Some(page));
     }
 
+    /// #443: a frame the server watches is asked in the session that does,
+    /// which lasts: the world of a session of the call went with it on Chrome
+    /// 120, and the refs its snapshot gave. One it does not watch is attached.
+    #[tokio::test]
+    async fn a_watched_frame_is_asked_in_the_session_that_watches_it() {
+        for watched in [true, false] {
+            // Given the out-of-process frame f1, watched or not
+            let mock = page_with_an_out_of_process_frame(Default::default()).await;
+            let handler = with_frame_one(mock).await;
+            let session = handler.session(None).await.unwrap();
+            let page = session.target(None).await.unwrap();
+            let tab = page.page_tab().unwrap();
+            let lasting = Attached::to("FRAME1", tab).await.unwrap();
+            if watched {
+                let state = session.debugger_state(None).unwrap();
+                let frame = lasting.session().clone();
+                state.lock().await.register_frame("FRAME1", frame);
+            }
+            mock.clear_commands();
+            // When a call acts in it
+            let entered = crate::handler::resolve_target_at(&handler, None, None, Some("f1e5"));
+            let target = entered.await.unwrap();
+            crate::handler::snippet_value(&target, "1 + 1")
+                .await
+                .unwrap();
+            // Then its snippets ran in that session, or in one of the call's
+            let asked = mock.commands_named("Page.createIsolatedWorld");
+            let asked = asked.last().unwrap();
+            assert_eq!(asked.params["frameId"], "FRAME1");
+            let lasting = lasting.session().session_id();
+            assert_eq!(asked.session_id.as_deref() == Some(lasting), watched);
+            let attached = mock.commands_named("Target.attachToTarget");
+            assert_eq!(attached.is_empty(), watched);
+        }
+    }
+
     /// `get_css_styles` in an out-of-process frame: its `CSS` commands go to
     /// the frame's session, as its `DOM` ones do, and the stylesheets the
     /// frame announces are heard there. They went to the tab's, where `DOM`
@@ -1172,16 +1490,14 @@ pub(crate) mod tests {
         crate::handler::send_or(&target, "Input.dispatchMouseEvent", click, "CDP Error")
             .await
             .unwrap();
-        // Then its script ran on the frame's document, marked as f1
+        // Then its script ran in the server's world of the frame, marked as f1
         assert_eq!(value, json!(2));
-        let calls = mock.commands_named("Runtime.callFunctionOn");
-        assert!(
-            calls.iter().all(|c| c.params["objectId"] == "DOC"),
-            "{calls:?}"
-        );
-        let script: Vec<&str> = calls
+        let evaluated = mock.commands_named("Runtime.evaluate");
+        let in_frame = evaluated
             .iter()
-            .filter_map(|c| c.params["functionDeclaration"].as_str())
+            .filter(|c| c.params["contextId"] == FRAME_WORLD);
+        let script: Vec<&str> = in_frame
+            .filter_map(|c| c.params["expression"].as_str())
             .collect();
         assert!(
             script[0].contains("browser-control-mcp.frame')] = 1"),
@@ -1202,14 +1518,11 @@ pub(crate) mod tests {
     fn delegation_step(
         command: &cdp_browser_lite::test_support::mock_devtools::RecordedCommand,
     ) -> Option<&'static str> {
-        let script = command.params["functionDeclaration"]
-            .as_str()
-            .or_else(|| command.params["expression"].as_str())
-            .unwrap_or_default();
-        let focusing = script.contains("const focusBlocked");
-        match command.method.as_str() {
-            "Runtime.callFunctionOn" if focusing => Some("frame"),
-            "Runtime.evaluate" if focusing && script.contains("\"e2\"") => Some("owner"),
+        let script = command.params["expression"].as_str().unwrap_or_default();
+        let in_frame = command.params["contextId"] == FRAME_WORLD;
+        match script.contains("const focusBlocked") {
+            true if in_frame => Some("frame"),
+            true if script.contains("\"e2\"") => Some("owner"),
             _ => None,
         }
     }
@@ -1222,27 +1535,28 @@ pub(crate) mod tests {
         then: Value,
     ) -> &'static cdp_browser_lite::test_support::mock_devtools::MockDevTools {
         let mock = page_with_a_frame().await;
-        mock.respond_with("Runtime.evaluate", |params| {
-            let expression = params["expression"].as_str().unwrap_or_default();
-            let value = if params.get("returnByValue").is_none() {
-                json!({"type": "object", "objectId": "IFRAME"})
-            } else if expression.contains("const focusBlocked") {
-                json!({"type": "object", "value": {"status": "focused"}})
-            } else {
-                json!({"type": "object", "value": {"status": "ok", "x": 100, "y": 200, "across": [1, 0], "down": [0, 1]}})
-            };
-            json!({"result": {"result": value}})
-        });
-        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        mock.respond_with("Runtime.callFunctionOn", move |params| {
-            let script = params["functionDeclaration"].as_str().unwrap_or_default();
-            let value = if script.contains("const focusBlocked") {
-                let n = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                if n == 0 { first.clone() } else { then.clone() }
-            } else if script.contains("status: 'done'") {
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        mock.respond_with("Runtime.evaluate", move |params| {
+            let script = params["expression"].as_str().unwrap_or_default();
+            let focusing = script.contains("const focusBlocked");
+            let in_frame = params["contextId"] == FRAME_WORLD;
+            if !in_frame && params.get("returnByValue").is_none() {
+                let iframe = json!({"type": "object", "objectId": "IFRAME"});
+                return json!({"result": {"result": iframe}});
+            }
+            let value = if in_frame && focusing {
+                match calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+                    0 => first.clone(),
+                    _ => then.clone(),
+                }
+            } else if in_frame && script.contains("status: 'done'") {
                 json!({"status": "done", "matches": true, "empty": false, "rejected": false, "append": false})
-            } else {
+            } else if in_frame {
                 json!(1)
+            } else if focusing {
+                json!({"status": "focused"})
+            } else {
+                json!({"status": "ok", "x": 100, "y": 200, "across": [1, 0], "down": [0, 1]})
             };
             json!({"result": {"result": {"type": "object", "value": value}}})
         });

@@ -18,6 +18,7 @@
 //! controls, no label) is left out (#166).
 
 use super::js::{NATIVE, RESOLVE, string_literal};
+use serde_json::Value;
 
 /// Most characters `snapshot` returns: a large page would flood the agent
 /// (`find_in_snapshot` searches the whole outline instead).
@@ -205,7 +206,8 @@ const ownText = el => {
 };
 const labelMaps = new WeakMap();
 const labelsOf = el => {
-    if (!('labels' in el)) return [];
+    // A form-associated custom element has labels too, though it has no such property.
+    if (!('labels' in el) && !el.localName.includes('-')) return [];
     const root = el.getRootNode();
     let map = labelMaps.get(root);
     if (!map) {
@@ -263,8 +265,80 @@ const selectorOf = el => {
 };
 const snippetOf = el => { const html = el.outerHTML || '', end = html.indexOf('>'); return cut(clean(end > 0 ? html.slice(0, end + 1) : html), 150); };"#;
 
+/// What an outline shows of an element that only the page's own scripts know:
+/// a handler set as a property (`el.onclick = f`, #310; React sets one on each
+/// element that has an `onClick`; an attribute's is seen by all), and the
+/// states and the message a custom element's class gives it (`disabled`,
+/// `checked`...). The snippets of the server run apart from those scripts
+/// (`js::WORLD`). On Firefox they still see it, in the element's
+/// `wrappedJSObject`; on Chrome they do not, so the server asks among the
+/// page's scripts ([`given`]) and tells the outline ([`with_given`]). The two
+/// worlds share no element, only the order the elements are in: they are told
+/// by their places among all those of each document and shadow root, which both
+/// go through alike (`everyRoot`). Declares that, `shadowOf(node)`, an
+/// element's shadow root (the closed ones Chrome hands over too), and
+/// `gives(el, what)`. It names no global, as a page may have its own.
+macro_rules! given_by_the_page {
+    () => {
+        r#"const HANDLERS = ['click', 'drop', 'dragover'], STATES = ['disabled', 'required', 'checked', 'selected'], MESSAGE = 'validationMessage';
+const gives = (el, what) => {
+    if (HANDLERS.includes(what)) return typeof el['on' + what] === 'function' && !el.hasAttribute('on' + what);
+    if (!el.localName.includes('-')) return false;
+    try {
+        if (what === MESSAGE) return typeof el[what] === 'string' && el[what].slice(0, 500);
+        return el[what] === true && (what !== 'checked' || ['checkbox', 'radio'].includes(el.type));
+    } catch (e) { return false; }
+};
+const shadowOf = node => node.shadowRoot || (typeof __bcm_closed_roots__ !== 'undefined' && __bcm_closed_roots__.get(node));
+const everyRoot = () => {
+    const roots = [];
+    const go = root => {
+        const inside = native(root, 'querySelectorAll')('*'); roots.push(inside);
+        for (const el of inside) {
+            const shadow = shadowOf(el); if (shadow) go(shadow);
+            if (el.localName !== 'iframe' && el.localName !== 'frame') continue;
+            let doc = null; try { doc = el.contentDocument; } catch (e) {}
+            if (doc) go(doc);
+        }
+    };
+    go(document);
+    return roots;
+};"#
+    };
+}
+
+/// Asks the page's own scripts what they give its elements
+/// ([`given_by_the_page`]): for each of its documents and shadow roots, how
+/// many elements it has, then the place and what is given of each that has any,
+/// `[3, [1, {"click": true}]]`.
+pub(crate) fn given() -> String {
+    let shared = given_by_the_page!();
+    format!(
+        "(() => {{ {NATIVE} {shared} const ALL = [...HANDLERS, ...STATES, MESSAGE]; \
+         return everyRoot().map(inside => {{ const told = [inside.length]; \
+         for (let i = 0; i < inside.length; i++) {{ let gave = null; \
+             for (const what of inside[i].localName.includes('-') ? ALL : HANDLERS) {{ \
+                 const value = gives(inside[i], what); if (value) (gave = gave || {{}})[what] = value; }} \
+             if (gave) told.push([i, gave]); }} \
+         return told; }}); }})()"
+    )
+}
+
+/// `expression`, an outline snippet, told what the page's scripts said
+/// ([`given`]'s value), when they gave any element anything. It then answers
+/// `moved` when the page's elements are no longer those they spoke of.
+pub(crate) fn with_given(expression: &str, given: &Value) -> String {
+    let mut roots = given.as_array().into_iter().flatten();
+    match roots.any(|root| root.as_array().is_some_and(|told| told.len() > 1)) {
+        true => {
+            format!("(() => {{ const __bcm_given__ = {given}; return (\n{expression}\n); }})()")
+        }
+        false => expression.to_string(),
+    }
+}
+
 /// Declares `outline(root, maxDepth, maxChars, maxOptions, noValues)`:
-/// `{lines, truncated, foreign}` for `root` (the document, or an element
+/// `{lines, truncated, foreign, moved}` for `root` (the document, or an element
 /// and its subtree). A native `<select>` combobox lists its options under
 /// it, at most `maxOptions` (its options have no box while it is closed,
 /// so the walk would skip them). With `noValues` no field's value is read
@@ -278,10 +352,22 @@ const snippetOf = el => { const html = el.outerHTML || '', end = html.indexOf('>
 /// the server can find each frame and outline it there (`handler::frames`),
 /// none at the last level shown (#334: `depth: 0` showed a frame's "not
 /// readable" line).
-const OUTLINE: &str = r#"const outline = (root, maxDepth, maxChars, maxOptions, noValues) => {
+const OUTLINE: &str = concat!(
+    given_by_the_page!(),
+    "\n",
+    r#"const outline = (root, maxDepth, maxChars, maxOptions, noValues) => {
     const lines = [], foreign = [];
-    let size = 0, truncated = false, pending = '', pendingDepth = 0;
-    const shadowOf = node => node.shadowRoot || (typeof __bcm_closed_roots__ !== 'undefined' && __bcm_closed_roots__.get(node));
+    let size = 0, truncated = false, pending = '', pendingDepth = 0, moved = false;
+    const told = typeof __bcm_given__ === 'undefined' ? null : new Map();
+    if (told) {
+        const roots = everyRoot(); moved = roots.length !== __bcm_given__.length;
+        roots.forEach((inside, n) => {
+            const [count, ...gave] = __bcm_given__[n] || [];
+            if (count !== inside.length) { moved = true; return; }
+            for (const [i, what] of gave) told.set(inside[i], what);
+        });
+    }
+    const given = (el, what) => told ? (told.get(el) || {})[what] : gives(el.wrappedJSObject || el, what);
     const up = node => {
         const parent = flatParent(node);
         if (parent) return parent;
@@ -358,7 +444,7 @@ const OUTLINE: &str = r#"const outline = (root, maxDepth, maxChars, maxOptions, 
         if (el.paused || el.ended) out.push('[time=' + seconds(el.currentTime) + (isFinite(el.duration) ? '/' + seconds(el.duration) : '') + ']');
         return out;
     };
-    const handles = (el, event) => el.hasAttribute('on' + event) || el !== native(el.ownerDocument, 'body') && typeof el['on' + event] === 'function';
+    const handles = (el, event) => el.hasAttribute('on' + event) || el !== native(el.ownerDocument, 'body') && given(el, event);
     const roleOf = el => {
         const explicit = firstRole(el);
         if (explicit === 'presentation' || explicit === 'none') return null;
@@ -406,13 +492,13 @@ const OUTLINE: &str = r#"const outline = (root, maxDepth, maxChars, maxOptions, 
     const details = (el, role, name) => {
         const out = [], flag = (on, state) => { if (on) out.push('[' + state + ']'); };
         const box = el.type === 'checkbox' || el.type === 'radio';
-        flag(box ? el.checked : el.getAttribute('aria-checked') === 'true', 'checked');
-        flag(el.disabled === true || matches(el, ':disabled') || el.getAttribute('aria-disabled') === 'true', 'disabled');
-        flag(el.required === true || el.getAttribute('aria-required') === 'true' && REQUIRABLE.has(role), 'required');
+        flag(box ? el.checked : given(el, 'checked') || el.getAttribute('aria-checked') === 'true', 'checked');
+        flag(matches(el, ':disabled') || given(el, 'disabled') || el.getAttribute('aria-disabled') === 'true', 'disabled');
+        flag(el.required === true || given(el, 'required') || el.getAttribute('aria-required') === 'true' && REQUIRABLE.has(role), 'required');
         flag(draggable(el), 'draggable');
         let why = '';
         if (invalid(el)) {
-            why = idText(el, 'aria-errormessage') || idText(el, 'aria-describedby') || clean(el.validationMessage || '');
+            why = idText(el, 'aria-errormessage') || idText(el, 'aria-describedby') || clean(el.validationMessage || given(el, MESSAGE) || '');
             out.push('[invalid]'); if (why) out.push('[error=' + JSON.stringify(cut(why, 100)) + ']');
         }
         const description = idText(el, 'aria-describedby') || clean(el.getAttribute('aria-description'));
@@ -423,7 +509,7 @@ const OUTLINE: &str = r#"const outline = (root, maxDepth, maxChars, maxOptions, 
         if (current && current !== 'false') out.push('[current=' + cut(current, 20) + ']');
         const politeness = live(el);
         if (politeness) out.push('[live=' + politeness + ']');
-        flag((role === 'option' && el.selected) || el.getAttribute('aria-selected') === 'true', 'selected');
+        flag((role === 'option' && (el.selected || given(el, 'selected'))) || el.getAttribute('aria-selected') === 'true', 'selected');
         const summary = tagOf(el) === 'SUMMARY' && el.parentElement && tagOf(el.parentElement) === 'DETAILS' && !el.hasAttribute('aria-expanded');
         const expanded = summary ? (el.parentElement.open ? 'true' : 'false') : el.getAttribute('aria-expanded');
         if (expanded) out.push('[expanded=' + expanded + ']');
@@ -525,8 +611,9 @@ const OUTLINE: &str = r#"const outline = (root, maxDepth, maxChars, maxOptions, 
     const whole = native(root, 'nodeType') === 9, start = whole ? native(root, 'body') || native(root, 'documentElement') : root;
     if (start && !inertFrom(start)) { if (whole) walkDocument(root, 0); else if (!inHiddenContents(start)) visit(start, 0); }
     flush();
-    return { lines, truncated, foreign };
-};"#;
+    return { lines, truncated, foreign, moved };
+};"#
+);
 
 /// `snapshot`'s outline of the page, or of the element `selector` names
 /// (CSS, `>>>`, or a ref), at most `depth` levels deep and within
@@ -543,7 +630,7 @@ pub fn snapshot(selector: Option<&str>, depth: Option<u32>, limits: Limits, floo
          const root = target === null ? document : resolve(target); \
          if (!root) return {{ status: 'missing' }}; \
          const result = outline(root, {depth}, {chars}, {options}); \
-         return {{ status: 'ok', url: location.href, title: native(document, 'title'), text: result.lines.join('\\n'), truncated: result.truncated, foreign: result.foreign, refs: refCount() }}; }})()"
+         return {{ status: 'ok', url: location.href, title: native(document, 'title'), text: result.lines.join('\\n'), truncated: result.truncated, foreign: result.foreign, moved: result.moved, refs: refCount() }}; }})()"
     )
 }
 
@@ -561,7 +648,7 @@ pub fn changes_read(floor: u64) -> String {
         "(() => {{ {NATIVE} {helpers} {OUTLINE} const key = Symbol.for('browser-control-mcp.outline-read'); \
          const same = document[key] === true; document[key] = true; \
          const result = outline(document, {MAX_DEPTH}, {CHANGES_MAX_CHARS}, {SNAPSHOT_MAX_OPTIONS}, true); \
-         return {{ same, lines: result.lines, truncated: result.truncated, refs: refCount() }}; }})()"
+         return {{ same, lines: result.lines, truncated: result.truncated, moved: result.moved, refs: refCount() }}; }})()"
     )
 }
 
@@ -574,8 +661,8 @@ pub fn changes_read(floor: u64) -> String {
 pub fn find(text: Option<&str>, regex: Option<&str>, floor: u64) -> String {
     let helpers = element_helpers(floor);
     format!(
-        "(() => {{ {NATIVE} {helpers} {OUTLINE} const {{ lines, foreign }} = outline(document, {MAX_DEPTH}, {FIND_MAX_CHARS}, {FIND_MAX_OPTIONS}); \
-         return Object.assign({}, {{ foreign, refs: refCount() }}); }})()",
+        "(() => {{ {NATIVE} {helpers} {OUTLINE} const {{ lines, foreign, moved }} = outline(document, {MAX_DEPTH}, {FIND_MAX_CHARS}, {FIND_MAX_OPTIONS}); \
+         return Object.assign({}, {{ foreign, moved, refs: refCount() }}); }})()",
         filter_call("lines", text, regex)
     )
 }
@@ -797,7 +884,7 @@ mod tests {
     #[test]
     fn aria_required_fields_are_required() {
         assert!(
-            OUTLINE.contains("flag(el.required === true || el.getAttribute('aria-required') === 'true' && REQUIRABLE.has(role), 'required');"),
+            OUTLINE.contains("flag(el.required === true || given(el, 'required') || el.getAttribute('aria-required') === 'true' && REQUIRABLE.has(role), 'required');"),
             "{OUTLINE}"
         );
         assert!(
@@ -815,7 +902,7 @@ mod tests {
     #[test]
     fn handlers_set_from_script_count() {
         assert!(
-            OUTLINE.contains("const handles = (el, event) => el.hasAttribute('on' + event) || el !== native(el.ownerDocument, 'body') && typeof el['on' + event] === 'function';"),
+            OUTLINE.contains("const handles = (el, event) => el.hasAttribute('on' + event) || el !== native(el.ownerDocument, 'body') && given(el, event);"),
             "{OUTLINE}"
         );
         assert!(
@@ -859,7 +946,7 @@ mod tests {
             ),
             "{OUTLINE}"
         );
-        assert!(OUTLINE.contains("why = idText(el, 'aria-errormessage') || idText(el, 'aria-describedby') || clean(el.validationMessage || '');"), "{OUTLINE}");
+        assert!(OUTLINE.contains("why = idText(el, 'aria-errormessage') || idText(el, 'aria-describedby') || clean(el.validationMessage || given(el, MESSAGE) || '');"), "{OUTLINE}");
         assert!(OUTLINE.contains("out.push('[invalid]'); if (why) out.push('[error=' + JSON.stringify(cut(why, 100)) + ']');"), "{OUTLINE}");
     }
 
@@ -868,7 +955,7 @@ mod tests {
     #[test]
     fn a_control_of_a_disabled_fieldset_is_disabled() {
         assert!(
-            OUTLINE.contains("flag(el.disabled === true || matches(el, ':disabled') || "),
+            OUTLINE.contains("flag(matches(el, ':disabled') || given(el, 'disabled') || "),
             "{OUTLINE}"
         );
     }
@@ -1034,6 +1121,68 @@ mod tests {
         );
     }
 
+    /// #443: what only the page's scripts know of its elements is asked of
+    /// them by the places of the elements, and the outline finds the same ones
+    /// there: both go through the page alike. Told nothing, it reads them
+    /// itself, as Firefox lets it.
+    #[test]
+    fn the_pages_scripts_are_asked_by_the_places_of_the_elements() {
+        let asked = given();
+        let shared = given_by_the_page!();
+        assert!(asked.contains(shared) && OUTLINE.contains(shared));
+        assert!(asked.contains("const told = [inside.length];"));
+        assert!(asked.contains("if (gave) told.push([i, gave]);"));
+        for needle in [
+            "const [count, ...gave] = __bcm_given__[n] || [];",
+            "if (count !== inside.length) { moved = true; return; }",
+            "told ? (told.get(el) || {})[what] : gives(el.wrappedJSObject || el, what)",
+        ] {
+            assert!(OUTLINE.contains(needle), "{needle}");
+        }
+        // One whose attribute says it is not told: the outline sees it
+        assert!(shared.contains("=== 'function' && !el.hasAttribute('on' + what)"));
+    }
+
+    /// #443: an outline is told what the page's scripts said of its elements
+    /// when they said something, and says whether the page changed meanwhile.
+    #[test]
+    fn the_outline_is_told_what_the_pages_scripts_give() {
+        // When the second of three elements has a handler, it is told so
+        let some = serde_json::json!([[3, [1, {"click": true}]], [1]]);
+        let outline = with_given("OUTLINE", &some);
+        let declared = r#"const __bcm_given__ = [[3,[1,{"click":true}]],[1]];"#;
+        assert!(outline.contains(declared), "{outline}");
+        assert!(outline.contains("return (\nOUTLINE\n);"), "{outline}");
+        // And with none, or no answer, it runs as it is
+        let none = serde_json::json!([[3], [1]]);
+        for given in [none, Value::Null, serde_json::json!("said")] {
+            assert_eq!(with_given("OUTLINE", &given), "OUTLINE");
+        }
+        // Every outline says whether the page changed meanwhile
+        for outline in [snapshot(None, None, SNAPSHOT_LIMITS, 0), changes_read(0)] {
+            assert!(outline.contains("moved: result.moved"), "{outline}");
+        }
+        assert!(find(Some("a"), None, 0).contains("{ foreign, moved, refs: refCount() }"));
+    }
+
+    /// #443: what a custom element's class gives it is told as a control's own
+    /// (its states, the message of a field the page rejects), and its labels are
+    /// those whose control it is.
+    #[test]
+    fn a_custom_element_shows_what_its_class_gives() {
+        for needle in [
+            "flag(box ? el.checked : given(el, 'checked') || el.getAttribute('aria-checked') === 'true', 'checked');",
+            "flag((role === 'option' && (el.selected || given(el, 'selected'))) || el.getAttribute('aria-selected') === 'true', 'selected');",
+            "return el[what] === true && (what !== 'checked' || ['checkbox', 'radio'].includes(el.type));",
+        ] {
+            assert!(OUTLINE.contains(needle), "{needle}");
+        }
+        assert!(
+            ELEMENT_HELPERS
+                .contains("if (!('labels' in el) && !el.localName.includes('-')) return [];")
+        );
+    }
+
     /// ISSUE-27: the outline keeps the iframes it cannot read (their ref
     /// and element) for the server, and takes a size budget; the search
     /// runs the same filter over lines the server put together.
@@ -1044,7 +1193,7 @@ mod tests {
             "{OUTLINE}"
         );
         assert!(
-            OUTLINE.contains("return { lines, truncated, foreign };"),
+            OUTLINE.contains("return { lines, truncated, foreign, moved };"),
             "{OUTLINE}"
         );
         let budget = snapshot(None, None, few(1234), 0);
@@ -1057,7 +1206,7 @@ mod tests {
         );
         let page = find(Some("a"), None, 0);
         assert!(
-            page.contains("const { lines, foreign } = outline(document"),
+            page.contains("const { lines, foreign, moved } = outline(document"),
             "{page}"
         );
     }
@@ -1180,7 +1329,7 @@ mod tests {
         }
         assert!(!ELEMENT_LOCATORS.contains(".children"));
         for needle in [
-            "el.disabled === true ||",
+            "el[what] === true",
             "el.required === true ||",
             "el.inert === true ||",
             "n.inert === true)",

@@ -4,7 +4,9 @@
 //! browser does not report are `null`, with a note; a few findings are
 //! derived from the web.dev thresholds.
 
+use crate::handler::cdp_domains::cdp_target::CdpTarget;
 use crate::util::js::{COMPOSED, NATIVE};
+use rust_mcp_sdk::schema::CallToolError;
 use serde_json::{Value, json};
 
 /// The snippet: `{document, lcp, inp, cls, render_blocking, long_frames,
@@ -17,7 +19,8 @@ use serde_json::{Value, json};
 /// [`layout_shift`] makes the score. An image is oversized by the pixels of
 /// its file, which `naturalWidth` divides by the density of a `srcset`'s
 /// candidate, and by the sides of its box, which a turned one's bounding box
-/// exceeds (#452). The body of a function of `since`, see [`snippet`].
+/// exceeds (#452). The body of a function of `since` and `files`, see
+/// [`snippet`].
 const SNIPPET: &str = concat!(
     crate::util::js::slice_text!(),
     r#"
@@ -124,18 +127,6 @@ const SNIPPET: &str = concat!(
         return { nodes, max_depth: maxDepth, widest_element: widest, max_children: maxChildren };
     })();
     const dpr = window.devicePixelRatio || 1;
-    // Another image of the same URL has the file's own size, and has it at
-    // once: the browser asks no server for what the page shows.
-    const filePixels = img => {
-        const shown = [img.naturalWidth, img.naturalHeight];
-        if (!img.hasAttribute('srcset') && !(img.parentElement && tagOf(img.parentElement) === 'PICTURE')) return shown;
-        const file = native(document, 'createElement')('img');
-        if (img.crossOrigin !== null) file.crossOrigin = img.crossOrigin;
-        file.src = img.currentSrc;
-        const known = file.complete && file.naturalWidth ? [file.naturalWidth, file.naturalHeight] : shown;
-        file.removeAttribute('src');
-        return known;
-    };
     const AXES = { x: '1, 0, 0', y: '0, 1, 0', z: '0, 0, 1' };
     const ownTurn = ({ rotate, scale, transform }) => {
         let turn = new DOMMatrix();
@@ -155,10 +146,12 @@ const SNIPPET: &str = concat!(
         if (none(turn.b) && none(turn.c) || none(turn.a) && none(turn.d)) return bounds;
         return [box[0] * Math.hypot(turn.a, turn.b), box[1] * Math.hypot(turn.c, turn.d)];
     };
-    const allImages = Array.from(native(document, 'querySelectorAll')('img')).map(img => {
+    const pageImages = Array.from(native(document, 'querySelectorAll')('img'));
+    const fileOf = files === null ? filePixels : (_, at) => files.length === pageImages.length ? files[at] : null;
+    const allImages = pageImages.map((img, at) => {
         const r = img.getBoundingClientRect();
         if (r.width <= 0 || r.height <= 0 || !img.complete || !img.naturalWidth) return null;
-        const pixels = filePixels(img), sides = sidesOf(img, r);
+        const pixels = fileOf(img, at) || [img.naturalWidth, img.naturalHeight], sides = sidesOf(img, r);
         const natural = pixels[0] * pixels[1], shown = sides[0] * sides[1] * dpr * dpr;
         const oversized = natural > shown * 2 && natural - shown > 100000;
         const missing = !img.hasAttribute('width') || !img.hasAttribute('height');
@@ -198,8 +191,49 @@ pub(crate) const CLOCK: &str = "performance.timeOrigin + performance.now()";
 /// window that starts with a load (a reload, `lighthouse_report`). A page
 /// that navigated since keeps all of its own.
 pub(crate) fn snippet(since: Option<f64>) -> String {
+    told(since, &Value::Null)
+}
+
+/// [`snippet`], told the sizes of the images' `files`, unless `null`.
+fn told(since: Option<f64>, files: &Value) -> String {
     let since = json!(since);
-    format!("((since) => {{ {NATIVE} {COMPOSED} {SNIPPET} }})({since})")
+    format!(
+        "((since, files) => {{ {NATIVE} {COMPOSED} {FILE_PIXELS} {SNIPPET} }})({since}, {files})"
+    )
+}
+
+/// Declares `filePixels(img)`: the size of the file of an image chosen from a
+/// `srcset` or a `<picture>`, or `null`. Another image of the same URL has it,
+/// and at once: the browser asks no server for what the page shows. Chrome does
+/// so for the page's own scripts alone, not in the world of the server's
+/// ([`crate::util::js::WORLD`]), where that image has nothing yet.
+const FILE_PIXELS: &str = r#"const filePixels = img => {
+        if (!img.hasAttribute('srcset') && !(img.parentElement && tagOf(img.parentElement) === 'PICTURE')) return null;
+        const file = native(document, 'createElement')('img');
+        if (img.crossOrigin !== null) file.crossOrigin = img.crossOrigin;
+        file.src = img.currentSrc;
+        const known = file.complete && file.naturalWidth ? [file.naturalWidth, file.naturalHeight] : null;
+        file.removeAttribute('src');
+        return known;
+    };"#;
+
+/// The sizes of the files of the page's images ([`FILE_PIXELS`]), in their
+/// order.
+fn files() -> String {
+    format!(
+        "(() => {{ {NATIVE} {COMPOSED} {FILE_PIXELS} return [...native(document, 'querySelectorAll')('img')].map(img => img.complete ? filePixels(img) : null); }})()"
+    )
+}
+
+/// The insights of the page of the Chrome `target` ([`snippet`]), told the
+/// sizes of its images' files, which its own scripts are asked for.
+pub(crate) async fn of_chrome(
+    target: &CdpTarget,
+    since: Option<f64>,
+) -> Result<Value, CallToolError> {
+    let files = crate::handler::page_value(target, &files()).await;
+    let files = files.unwrap_or_else(|_| json!([]));
+    crate::handler::snippet_value(target, &told(since, &files)).await
 }
 
 /// The page's insights with notes for what the browser does not report,
@@ -719,10 +753,49 @@ mod tests {
             NATIVE,
             COMPOSED,
             "file.src = img.currentSrc;",
-            "const pixels = filePixels(img), sides = sidesOf(img, r);",
+            "const fileOf = files === null ? filePixels : ",
+            "const pixels = fileOf(img, at) || [img.naturalWidth, img.naturalHeight], sides = sidesOf(img, r);",
             "rendered_px: sides.map(Math.round), natural_px: pixels",
         ] {
             assert!(snippet.contains(part), "{part}");
+        }
+    }
+
+    /// #443 (Chrome): the size of an image's file is asked of the page's own
+    /// scripts, as Chrome tells it at once to them alone, and told to the
+    /// insights, which run apart from them; a page that does not say leaves
+    /// each image the size it has there.
+    #[tokio::test]
+    async fn chrome_asks_the_pages_scripts_for_the_images_files() {
+        use crate::handler::cdp_domains::tests::{mock_handler, spawn_recording_mock};
+        for (said, told) in [
+            (
+                json!({"type": "object", "value": [[800, 600], null]}),
+                "[[800,600],null]",
+            ),
+            (json!({"type": "undefined"}), "null"),
+        ] {
+            // Given a page that says the size of its first image's file
+            let mock = spawn_recording_mock().await;
+            mock.respond_with("Runtime.evaluate", move |params| {
+                match params["expression"] == files() {
+                    true => json!({"result": {"result": said}}),
+                    false => json!({"result": {"result": {"type": "object", "value": {}}}}),
+                }
+            });
+            let handler = mock_handler(mock.http_port);
+            let session = handler.session(None).await.unwrap();
+            let target = session.target(None).await.unwrap();
+            // When its insights are read
+            of_chrome(&target, Some(7.5)).await.unwrap();
+            // Then they were told it
+            let sent = mock.commands_named("Runtime.evaluate");
+            let insights = sent.last().unwrap().params["expression"].clone();
+            let insights = insights.as_str().unwrap();
+            assert!(
+                insights.ends_with(&format!("}})(7.5, {told})")),
+                "{insights}"
+            );
         }
     }
 

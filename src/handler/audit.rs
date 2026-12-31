@@ -186,8 +186,11 @@ const AUDIT: &str = r#"const audit = (wanted, maxElements) => {
         add('accessibility', 'tabindex', 'tabindex above 0 changes the focus order: use 0 or -1',
             ordered.filter(el => Number(el.getAttribute('tabindex')) > 0).map(el => ({ el, detail: 'tabindex ' + el.getAttribute('tabindex') })), ordered.length);
         const TARGET = 'a[href], button, input:not([type=hidden]), select, textarea, summary, [role=button], [role=link], [role=checkbox], [role=radio], [role=tab], [role=menuitem], [onclick]';
+        // Each box is compared with every other: read once, as each read of a
+        // DOMRect costs in the world the snippets have in Firefox.
+        const boxOf = el => { const { left, top, right, bottom, width, height } = el.getBoundingClientRect(); return { left, top, right, bottom, width, height }; };
         const targets = elements.filter(el => matches(el, TARGET) && !matches(el, ':disabled') && exposed(el))
-            .map(el => ({ el, rect: el.getBoundingClientRect() })).filter(t => t.rect.width > 0 && t.rect.height > 0).slice(0, 2000);
+            .map(el => ({ el, rect: boxOf(el) })).filter(t => t.rect.width > 0 && t.rect.height > 0).slice(0, 2000);
         const inSentence = el => {
             if (tagOf(el) !== 'A' || getComputedStyle(el).display !== 'inline') return false;
             let block = el.parentElement;
@@ -200,8 +203,9 @@ const AUDIT: &str = r#"const audit = (wanted, maxElements) => {
         const distance = ([x, y], r) => Math.hypot(Math.max(r.left - x, 0, x - r.right), Math.max(r.top - y, 0, y - r.bottom));
         const crowded = t => {
             const c = center(t.rect);
-            return targets.some(o => o !== t && !o.el.contains(t.el) && !t.el.contains(o.el)
-                && (distance(c, o.rect) < 12 || (small(o) && Math.hypot(c[0] - center(o.rect)[0], c[1] - center(o.rect)[1]) < 24)));
+            return targets.some(o => o !== t
+                && (distance(c, o.rect) < 12 || (small(o) && Math.hypot(c[0] - center(o.rect)[0], c[1] - center(o.rect)[1]) < 24))
+                && !o.el.contains(t.el) && !t.el.contains(o.el));
         };
         add('accessibility', 'target-size', 'Targets under 24x24 px too close to another target: make them larger or space them out',
             targets.filter(t => small(t) && !inSentence(t.el) && !labelled(t.el) && crowded(t))

@@ -12,6 +12,15 @@ from a copy of its code: entries describe the differences from that release.
 
 ### Fixed
 
+- The tools work on a page whose scripts use a browser's name for something of their
+  own (`class Map`, `let scrollY`, an `Event` that is the page's bus): `snapshot`,
+  `click_element` and `audit_page` failed with a `TypeError`, `fill_input` typed
+  nothing, and `scroll` said that nothing moved (#443). The server's scripts run apart
+  from the page's, on both browsers; `evaluate_js` runs among them, as before.
+- `snapshot` names a field that is a custom element by its `<label>`, and no longer
+  fails on a page with one whose `disabled` or `required` throws.
+- On Chrome, `get_css_styles` calls sent at once each answer: some failed with
+  `CSS agent was not enabled`.
 - On Chrome, a tool called right after a click on a link to a slow server acts on the
   whole page that comes: `snapshot` often gave its URL and no element (#450), and
   `evaluate_js` ran before it had a title or a body (#451).

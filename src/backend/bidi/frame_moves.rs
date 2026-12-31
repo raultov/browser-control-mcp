@@ -97,7 +97,7 @@ pub(super) async fn keep_own<E: FrameEvents>(
 pub(super) async fn loads(tab: &Tab, frame: String, deadline: Instant) {
     let ask = json!({
         "expression": crate::util::js::LOADED,
-        "target": {"context": frame},
+        "target": super::page::own_world(&frame),
         "awaitPromise": true,
         "resultOwnership": "none",
     });

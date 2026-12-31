@@ -117,7 +117,8 @@ async fn chrome_read(handler: &McpHandler, ids: &TargetArgs) -> Option<Value> {
     let tab = target.page_tab().map(|tab| tab.target_id().to_string());
     let refs = TabRefs::page(&session.frames, tab.as_deref());
     let expression = crate::util::outline::changes_read(refs.floor());
-    let reading = crate::handler::snippet_value(&target, &expression);
+    let reading = crate::handler::cdp_domains::frame_scope::page_outline(&target, &expression);
+    let reading = target.reading("report_changes", reading);
     let value = tokio::time::timeout(READ_LIMIT, reading).await.ok()?.ok()?;
     refs.saw(&value);
     Some(value)

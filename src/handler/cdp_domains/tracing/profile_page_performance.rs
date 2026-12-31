@@ -447,8 +447,7 @@ async fn reply(
         result_json["saved_trace"] = saved;
     }
     if let Some(extras) = extras {
-        let page = insights::snippet(extras.since);
-        let found = crate::handler::snippet_value(target, &page).await?;
+        let found = insights::of_chrome(target, extras.since).await?;
         let mut annotated = insights::annotate(found);
         insights::add_unused_code(&mut annotated, extras.unused);
         insights::add_forced_reflows(&mut annotated, Ok(extras.reflows));
@@ -955,8 +954,8 @@ mod tests {
             .iter()
             .filter(|e| e.contains("long-animation-frame"))
             .collect();
-        assert!(read[0].ends_with("})(1000.5)"), "{}", read[0]);
-        assert!(read[1].ends_with("})(null)"), "{}", read[1]);
+        assert!(read[0].ends_with("})(1000.5, {})"), "{}", read[0]);
+        assert!(read[1].ends_with("})(null, {})"), "{}", read[1]);
     }
 
     /// A page whose traces, the first `count`, are `trace`.

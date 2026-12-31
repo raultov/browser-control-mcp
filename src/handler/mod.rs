@@ -1393,7 +1393,18 @@ pub(crate) async fn send_unless_blocked(
     method: &str,
     params: serde_json::Value,
 ) -> std::result::Result<interruption::Blockable<cdp_browser_lite::WsResponse>, CallToolError> {
-    match target.send_interruptible(method, params).await {
+    unless_blocked(target.send_interruptible(method, params).await)
+}
+
+/// The outcome of a command of an input action, or what blocked the page
+/// before it answered.
+pub(crate) fn unless_blocked(
+    outcome: std::result::Result<
+        cdp_browser_lite::CdpResult<cdp_browser_lite::WsResponse>,
+        interruption::Interruption,
+    >,
+) -> std::result::Result<interruption::Blockable<cdp_browser_lite::WsResponse>, CallToolError> {
+    match outcome {
         Ok(Ok(reply)) => Ok(Ok(reply)),
         Ok(Err(e)) => Err(CallToolError::from_message(cdp_failure("CDP Error", &e))),
         Err(blocked) => Ok(Err(blocked)),
@@ -1408,22 +1419,44 @@ pub(crate) async fn snippet_unless_blocked(
     expression: &str,
 ) -> std::result::Result<interruption::Blockable<serde_json::Value>, CallToolError> {
     let params = serde_json::json!({"expression": expression, "returnByValue": true});
-    match send_unless_blocked(target, "Runtime.evaluate", params).await? {
+    match unless_blocked(target.evaluate_own_interruptible(params).await)? {
         Ok(reply) => snippet_outcome(reply.result.unwrap_or_default()).map(Ok),
         Err(blocked) => Ok(Err(blocked)),
     }
 }
 
-/// The value of a `util::js` snippet (`Runtime.evaluate` by value). A
-/// thrown exception, such as the `SyntaxError` of an invalid selector, is an
-/// error with its message rather than a missing value.
+/// The value of a `util::js` snippet, evaluated by value in the world the
+/// server has in the page (`CdpTarget::evaluate_own`). A thrown exception, such
+/// as the `SyntaxError` of an invalid selector, is an error with its message
+/// rather than a missing value.
 pub(crate) async fn snippet_value(
+    target: &cdp_domains::cdp_target::CdpTarget,
+    expression: &str,
+) -> std::result::Result<serde_json::Value, CallToolError> {
+    let params = serde_json::json!({"expression": expression, "returnByValue": true});
+    let reply = snippet_reply(target, params).await?;
+    snippet_outcome(reply.result.unwrap_or_default())
+}
+
+/// The value of `expression` evaluated among the scripts of the page: for the
+/// little that only they are told, by a page or by Chrome.
+pub(crate) async fn page_value(
     target: &cdp_domains::cdp_target::CdpTarget,
     expression: &str,
 ) -> std::result::Result<serde_json::Value, CallToolError> {
     let params = serde_json::json!({"expression": expression, "returnByValue": true});
     let reply = send_or(target, "Runtime.evaluate", params, "CDP Error").await?;
     snippet_outcome(reply.result.unwrap_or_default())
+}
+
+/// The reply to a snippet evaluated as `params` say (`CdpTarget::evaluate_own`),
+/// a failure as [`send_or`] gives it.
+pub(crate) async fn snippet_reply(
+    target: &cdp_domains::cdp_target::CdpTarget,
+    params: serde_json::Value,
+) -> std::result::Result<cdp_browser_lite::WsResponse, CallToolError> {
+    let reply = target.evaluate_own(params).await;
+    reply.map_err(|e| CallToolError::from_message(cdp_failure("CDP Error", &e)))
 }
 
 /// A tool's arguments and the Chrome target they address (`ids` reads its

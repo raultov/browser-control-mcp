@@ -2,6 +2,18 @@
 //! backend. Values from the agent reach JavaScript only as JSON string
 //! literals, never by hand-escaping (a `\` used to break out of the string).
 
+/// The world of a page the server's own snippets run in: they share the
+/// document with the page's scripts, its events and its storage, and none of
+/// their names (#443: on a page with a `class Map`, a bus named `Event` or a
+/// `scrollY` of its own, `snapshot` failed, `fill_input` did, and `scroll` said
+/// that nothing moved). On Chrome an isolated world
+/// (`handler::cdp_domains::own_world`), on Firefox a sandbox
+/// (`backend::bidi::page::own_world`). What a snippet keeps for the next one,
+/// on the window or on an element (the refs of `snapshot`), is of that world,
+/// so every snippet runs there: only the agent's code and what reads its value
+/// run in the page's own.
+pub(crate) const WORLD: &str = "browser-control-mcp";
+
 /// `value` as a JavaScript string literal (JSON strings are valid JS).
 pub fn string_literal(value: &str) -> String {
     serde_json::Value::String(value.to_owned()).to_string()
@@ -36,10 +48,13 @@ pub(crate) const SLICE_TEXT: &str = slice_text!();
 /// and what may be one (a root, a scope), in no other way: the test
 /// `documents_are_read_through_native` finds a snippet that does, and
 /// `tests/differential/document_names_matrix.py` tries every name. Each
-/// snippet declares it once.
+/// snippet declares it once. It names no global, as the few snippets that run
+/// among the page's scripts (see [`WORLD`]) declare it too: `super` reads the
+/// property from the prototype given, as `Reflect.get` does.
 macro_rules! native {
     () => {
-        "const native = (node, name) => { const value = Reflect.get(Object.getPrototypeOf(node), name, node); \
+        "const native = (node, name) => { \
+         const value = ({ __proto__: ({}).constructor.getPrototypeOf(node), read() { return super[name]; } }).read.call(node); \
          return typeof value === 'function' ? value.bind(node) : value; }; \
          const viewOf = node => native(native(node, 'ownerDocument'), 'defaultView');"
     };
@@ -491,8 +506,10 @@ pub fn click_point(selector: &str) -> String {
 const CLICK_POINT: &str = "intoView(el, { block: 'center', inline: 'center' }); \
     const win = viewOf(el); \
     const shown = node => Array.from(node.getClientRects()).some(r => r.width > 0 && r.height > 0); \
+    const labels = el.localName.includes('-') ? Array.from(native(el.getRootNode(), 'querySelectorAll')('label')).filter(label => label.control === el) \
+        : Array.from(el.labels || []); \
     const label = () => { \
-        const own = Array.from(el.labels || []).find(shown); \
+        const own = labels.find(shown); \
         if (!own) return undefined; \
         const css = el.id && own.htmlFor === el.id ? 'label[for=\"' + CSS.escape(el.id) + '\"]' : own.id ? '#' + CSS.escape(own.id) : null; \
         return { css, text: own.textContent.replace(/\\s+/g, ' ').trim().slice(0, 60) }; \
@@ -521,7 +538,7 @@ const CLICK_POINT: &str = "intoView(el, { block: 'center', inline: 'center' }); 
     }; \
     const root = el.getRootNode(), byId = native(root, 'getElementById'); \
     const named = (el.getAttribute('aria-labelledby') || '').split(/\\s+/).filter(Boolean).map(id => byId ? byId(id) : null); \
-    const labelOf = hit => Array.from(el.labels || []).concat(named).some(label => label && (label === hit || label.contains(hit))); \
+    const labelOf = hit => labels.concat(named).some(label => label && (label === hit || label.contains(hit))); \
     const frames = framesOver(win), inside = (view, [x, y]) => x >= 0 && y >= 0 && x < view.innerWidth && y < view.innerHeight; \
     const refusal = point => { \
         let at = point; \
@@ -789,10 +806,35 @@ pub fn web_storage(action: &str, kind: &str, key: Option<&str>, value: Option<&s
     )
 }
 
+/// What a focusing snippet ([`focus`], [`prepare_fill`]) answers for a custom
+/// element whose class must focus it: a field made of others has a `focus()`
+/// that hands the focus to the input inside it, and only the scripts of its page
+/// see it (see [`WORLD`]). The element is then [`TO_FOCUS`]; the same snippet
+/// goes on once it was focused among them. Firefox lets a snippet call that
+/// `focus()` itself.
+pub(crate) const OWN_FOCUS: &str = "own_focus";
+
+/// The element [`OWN_FOCUS`] speaks of.
+pub(crate) const TO_FOCUS: &str = "window[Symbol.for('browser-control-mcp.focus')]";
+
+/// Declares `asksFocus(el)`: whether to answer [`OWN_FOCUS`] for `el`, which is
+/// asked for once. It focuses each iframe `el` is in first, in its parent:
+/// Firefox sends keys to the top document's focused element, which a script
+/// focus inside a frame may leave on the top `<body>` (TinyMCE), and a parent
+/// may hand the focus to a frame whose policy refuses it. Never once the page
+/// focused `el`: on Chrome that takes the focus from what is in the frame.
+const ASKS_FOCUS: &str = "const asksFocus = el => { \
+    const key = Symbol.for('browser-control-mcp.focus'), asked = window[key] === el; window[key] = null; \
+    if (asked) return false; \
+    let w = viewOf(el); while (w.frameElement) { w.frameElement.focus(); w = viewOf(w.frameElement); } \
+    if (!el.localName.includes('-') || el.wrappedJSObject) return false; \
+    window[key] = el; return true; };";
+
 /// Declares `focusInto(el)`, which focuses `el` and answers whether it
-/// got the `focus` event (a field that blurs itself got it), and
-/// `focusBlocked(doc, got)`: whether a focus that did not land was refused
-/// by the Permissions-Policy of `doc`, which denies
+/// got the `focus` event (a field that blurs itself got it; a custom element
+/// its class focused already, itself or what is in it, is left so, see
+/// [`OWN_FOCUS`]), and `focusBlocked(doc, got)`: whether a focus that did not
+/// land was refused by the Permissions-Policy of `doc`, which denies
 /// `focus-without-user-activation` to a script focus without a user's
 /// gesture (Chrome 158+, #165). Not when the element got the focus, nor
 /// when its frame holds the focus (handed down by its parent): the element
@@ -800,24 +842,24 @@ pub fn web_storage(action: &str, kind: &str, key: Option<&str>, value: Option<&s
 /// and an older Chrome, which does not know the feature, answers
 /// `allowsFeature` false: the name must be in `features()`.
 const FOCUS_BLOCKED: &str = "const focusInto = el => { let got = false; const seen = () => { got = true; }; \
-    el.addEventListener('focus', seen, true); el.focus(); el.removeEventListener('focus', seen, true); return got; }; \
+    const own = el.localName.includes('-'), active = native(el.getRootNode(), 'activeElement'); \
+    el.addEventListener('focus', seen, true); \
+    if (own && el.wrappedJSObject) { try { el.wrappedJSObject.focus(); } catch (e) {} } \
+    else if (!own || !el.contains(active)) el.focus(); \
+    el.removeEventListener('focus', seen, true); return got; }; \
     const focusBlocked = (doc, got) => { const p = native(doc, 'featurePolicy'); return !got && !native(doc, 'hasFocus')() && !!p && \
     p.features().includes('focus-without-user-activation') && p.allowsFeature('focus-without-user-activation') === false; };";
 
 /// Focuses the element `selector` names (`press_key`): `{status}`
 /// `missing`, `focused` (it, or an element inside it, has the focus),
 /// `focus_blocked` (its frame's Permissions-Policy refuses a script focus,
-/// a Chrome 158+ Permissions-Policy) or `unfocusable`. Each iframe it is in is focused
-/// first, in its parent: Firefox sends keys to the top document's focused
-/// element, which a script focus inside a frame may leave on the top
-/// `<body>` (TinyMCE), and a parent may hand the focus to a frame whose
-/// policy refuses it.
+/// a Chrome 158+ Permissions-Policy), `unfocusable` or `own_focus` (a custom
+/// element that its page must focus first, see `OWN_FOCUS`).
 pub fn focus(selector: &str) -> String {
     status_of(
         selector,
         &format!(
-            "{FOCUS_BLOCKED} \
-             {{ let w = viewOf(el); while (w.frameElement) {{ w.frameElement.focus(); w = viewOf(w.frameElement); }} }} \
+            "{ASKS_FOCUS} if (asksFocus(el)) return {{ status: '{OWN_FOCUS}' }}; {FOCUS_BLOCKED} \
              const got = focusInto(el); const active = native(el.getRootNode(), 'activeElement'); \
              return {{ status: active && (active === el || el.contains(active)) ? 'focused' : focusBlocked(el.ownerDocument, got) ? 'focus_blocked' : 'unfocusable' }};"
         ),
@@ -851,6 +893,18 @@ const FILE_INPUT_STATUS: &str = " const input = fileInput(el), W = viewOf(el); \
 /// that take an element reference rather than a value.
 pub fn element(selector: &str) -> String {
     on_element(selector, "null", "return el;")
+}
+
+/// Leaves the element `selector` names in Firefox where the scripts of the page
+/// find it, and so do its developer tools, which evaluate among them: under the
+/// property `key` of the document, which nothing lists. Whether there is one.
+/// The snippet runs apart from them ([`WORLD`]), and needs nothing of theirs.
+pub(crate) fn hand_over(selector: &str, key: &str) -> String {
+    let key = string_literal(key);
+    let body = format!(
+        "Object.defineProperty(window.wrappedJSObject.document, {key}, {{ value: el, configurable: true }}); return true;"
+    );
+    on_element(selector, "false", &body)
 }
 
 /// The element `upload_file` sets the files of: the one `selector` names,
@@ -911,15 +965,15 @@ pub enum FillMode {
 /// land), `focus_blocked` (the frame's Permissions-Policy refuses a script
 /// focus, a Chrome 158+ Permissions-Policy), `no_option` (with `options`,
 /// and on a multiple select the 1-based `line` of the text no option
-/// matches, never the text: #346), `chosen`, `valued`
-/// or `ready`. Checking focus matters: typing goes to whatever element has
+/// matches, never the text: #346), `chosen`, `valued`, `own_focus` (as in
+/// [`focus`]) or `ready`. Checking focus matters: typing goes to whatever element has
 /// it, so an element that cannot take it would send the text elsewhere.
 pub fn prepare_fill(selector: &str, text: &str, mode: FillMode) -> String {
     fill_snippet(
         selector,
         text,
         mode,
-        &format!("{FOCUS_BLOCKED} {FRAME_POINTS} {INTO_VIEW} {PREPARE_FILL}"),
+        &format!("{ASKS_FOCUS} {FOCUS_BLOCKED} {FRAME_POINTS} {INTO_VIEW} {PREPARE_FILL}"),
     )
 }
 
@@ -1012,7 +1066,7 @@ const PREPARE_FILL: &str = "const W = viewOf(el); \
         return { x: Math.round(x), y: Math.round(y) }; })() : null; \
     if (field && el.matches(':disabled')) return { status: 'not_editable', reason: 'disabled' }; \
     if (field && el.readOnly) return { status: 'not_editable', reason: 'read-only' }; \
-    { let w = viewOf(el); while (w.frameElement) { w.frameElement.focus(); w = viewOf(w.frameElement); } } \
+    if (asksFocus(el)) return { status: 'own_focus' }; \
     const got = focusInto(el); \
     const active = native(el.getRootNode(), 'activeElement'); \
     if (active !== el && !(el.isContentEditable && active && active.contains(el))) return focusBlocked(el.ownerDocument, got) ? { status: 'focus_blocked' } \
@@ -1461,6 +1515,18 @@ mod tests {
         assert!(seen > 30, "{seen} snippets were looked at");
     }
 
+    /// #443 (Firefox): the snippet that finds an element for the developer
+    /// tools leaves it on the document as the page's scripts see it, where
+    /// nothing lists it, and names nothing of theirs.
+    #[test]
+    fn an_element_is_handed_over_to_the_pages_scripts() {
+        let script = hand_over("#a", "the \"key\"");
+        assert!(script.contains("resolve(\"#a\")"), "{script}");
+        let left = r#"Object.defineProperty(window.wrappedJSObject.document, "the \"key\"", { value: el, configurable: true }); return true;"#;
+        assert!(script.contains(left), "{script}");
+        assert!(script.contains("return false"), "{script}");
+    }
+
     /// #439: one place scrolls an element into view, as Firefox needs more
     /// than the call on a page that snaps.
     #[test]
@@ -1830,7 +1896,9 @@ mod tests {
         );
         assert!(snippet.contains("return { status: 'hidden', label: label() };"));
         assert!(snippet.contains("return { status: 'outside', label: label() };"));
-        assert!(snippet.contains("Array.from(el.labels || []).find(shown)"));
+        assert!(snippet.contains("const own = labels.find(shown);"));
+        // A custom element has no `labels` there: they are asked whose they are
+        assert!(snippet.contains(".filter(label => label.control === el)"));
     }
 
     /// ISSUE-3, #406: a click inside iframes is taken out to the top
@@ -2301,10 +2369,8 @@ mod tests {
                 ),
                 "{expression}"
             );
-            assert!(
-                expression.contains("el.addEventListener('focus', seen, true); el.focus();"),
-                "{expression}"
-            );
+            let focuses = "else if (!own || !el.contains(active)) el.focus(); el.removeEventListener('focus', seen, true); return got;";
+            assert!(expression.contains(focuses), "{expression}");
             assert!(
                 expression.contains("const got = focusInto(el);"),
                 "{expression}"
@@ -2321,6 +2387,29 @@ mod tests {
             fill.contains("{ status: 'not_editable', reason: 'it cannot take focus (hidden or inert)', unfocused: true }"),
             "{fill}"
         );
+    }
+
+    /// #443: a custom element may be focused by its class alone, whose
+    /// `focus()` the snippets do not see on Chrome: they ask for it once, and
+    /// leave the focus where it put it. On Firefox they call it.
+    #[test]
+    fn a_custom_element_is_focused_by_its_class() {
+        for expression in [focus("#q"), prepare_fill("#q", "x", FillMode::Replace)] {
+            let asks = format!("if (asksFocus(el)) return {{ status: '{OWN_FOCUS}' }};");
+            assert!(expression.contains(&asks), "{expression}");
+            // The frames are focused before the page is asked, and not after
+            let order = [
+                "asked = window[key] === el; window[key] = null; if (asked) return false;",
+                "w.frameElement.focus();",
+                "if (!el.localName.includes('-') || el.wrappedJSObject) return false;",
+                "window[key] = el; return true;",
+                "if (own && el.wrappedJSObject) { try { el.wrappedJSObject.focus(); }",
+            ];
+            let places = order.map(|part| expression.find(part).expect(part));
+            assert!(places.is_sorted(), "{expression}");
+            let key = TO_FOCUS.trim_start_matches("window[");
+            assert!(expression.contains(key.trim_end_matches(']')), "{key}");
+        }
     }
 
     /// #170: the fill check says when the focus went to nothing while

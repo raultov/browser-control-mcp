@@ -342,10 +342,9 @@ async fn check_in(
 /// destroyed the context), an exception ends the wait.
 async fn check(target: &CdpTarget, expression: &str) -> Result<Value, CheckError> {
     let params = json!({"expression": expression, "returnByValue": true});
-    let reply = target
-        .send_raw_command("Runtime.evaluate", params)
-        .await
-        .map_err(|e| CheckError::Retry(crate::handler::cdp_failure("CDP Error", &e)))?;
+    let reply = target.evaluate_own(params).await;
+    let reply =
+        reply.map_err(|e| CheckError::Retry(crate::handler::cdp_failure("CDP Error", &e)))?;
     crate::handler::snippet_outcome(reply.result.unwrap_or_default()).map_err(CheckError::Stop)
 }
 
@@ -544,28 +543,42 @@ mod tests {
         assert!(tool(json!({"selector": "f1"})).checks().is_err());
     }
 
+    /// The answer to a `Runtime.evaluate` whose value is `value`.
+    fn evaluated(value: Value) -> Value {
+        json!({"result": {"result": {"type": "object", "value": value}}})
+    }
+
     /// #442: a wait in a frame of another origin whose page is replaced goes on
     /// in the next one, entered again: the handle on the page left answers
     /// nothing. The page may have no such frame for a moment meanwhile; one it
     /// never had ends the wait at once.
     #[tokio::test]
     async fn a_wait_follows_its_frame_to_the_next_page() {
-        use crate::handler::cdp_domains::frame_scope::tests::{page_with_a_frame, with_frame_one};
+        use crate::handler::cdp_domains::frame_scope::tests::{
+            FRAME_WORLD, page_with_a_frame, with_frame_one,
+        };
         use crate::handler::cdp_domains::tests::call;
         use std::sync::atomic::{AtomicUsize, Ordering};
         // Given the frame f1, whose page is replaced after the first check
         let mock = page_with_a_frame().await;
         let asked = AtomicUsize::new(0);
-        mock.respond_with("Runtime.callFunctionOn", move |params| {
-            let code = params["functionDeclaration"].as_str().unwrap_or_default();
-            if !code.contains("const text = ") {
-                return json!({"result": {"result": {"type": "number", "value": 1}}});
+        mock.respond_with("Runtime.evaluate", move |params| {
+            let code = params["expression"].as_str().unwrap_or_default();
+            if params["contextId"] != FRAME_WORLD {
+                let iframe = json!({"type": "object", "objectId": "IFRAME"});
+                return match params.get("returnByValue") {
+                    None => json!({"result": {"result": iframe}}),
+                    Some(_) => evaluated(json!({"href": "http://a/"})),
+                };
             }
-            let gone = json!({"code": -32000, "message": "Cannot find context with specified id"});
+            if !code.contains("const text = ") {
+                return evaluated(json!(1));
+            }
+            let gone = json!({"code": -32000, "message": "Execution context was destroyed."});
             match asked.fetch_add(1, Ordering::SeqCst) {
-                0 => json!({"result": {"result": {"type": "object", "value": {"href": "http://b/", "selector": false}}}}),
+                0 => evaluated(json!({"href": "http://b/", "selector": false})),
                 1 => json!({ "error": gone }),
-                _ => json!({"result": {"result": {"type": "object", "value": {"href": "http://b/2", "selector": true}}}}),
+                _ => evaluated(json!({"href": "http://b/2", "selector": true})),
             }
         });
         // which has none in between

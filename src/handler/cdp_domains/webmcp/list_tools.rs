@@ -67,10 +67,10 @@ fn compact(row: &mut serde_json::Map<String, Value>, shared_frame: bool) {
     }
 }
 
-/// Whether the page has the API it registers its tools with.
-const HAS_API: &str = crate::util::js::of_document!(
-    "Boolean(native(document, 'modelContext') || navigator.modelContext)"
-);
+/// Whether the page has the API it registers its tools with: asked among its
+/// own scripts, as they may have put it there.
+const HAS_API: &str =
+    crate::util::js::of_document!("!!(native(document, 'modelContext') || navigator.modelContext)");
 
 /// What an empty list says when the page has no WebMCP API: Chrome answers
 /// `WebMCP.enable` with the feature off too, so the domain being on does
@@ -84,7 +84,7 @@ async fn lacks_api(session: &crate::handler::BrowserSession, tab_id: Option<Stri
     let Some(target) = session.target(tab_id).await.ok() else {
         return false;
     };
-    let answer = crate::handler::snippet_value(&target, HAS_API).await.ok();
+    let answer = crate::handler::page_value(&target, HAS_API).await.ok();
     answer == Some(Value::Bool(false))
 }
 

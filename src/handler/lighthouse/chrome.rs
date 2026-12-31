@@ -202,8 +202,7 @@ async fn performance(
     found.metrics = Some(metrics.unwrap_or_default());
     let reflows = profile::forced_reflows(&frames.events(&events));
     drop(events);
-    let page = crate::handler::snippet_value(target, &insights::snippet(None)).await;
-    if let Ok(page) = page {
+    if let Ok(page) = insights::of_chrome(target, None).await {
         let mut annotated = insights::annotate(page);
         insights::add_unused_code(&mut annotated, unused);
         insights::add_forced_reflows(&mut annotated, Ok(reflows));

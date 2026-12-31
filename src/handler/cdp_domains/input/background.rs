@@ -53,7 +53,7 @@ fn drawn() -> serde_json::Value {
 /// then. A page that does not answer counts as focused.
 pub(crate) async fn shown_if_hidden(target: &CdpTarget) -> Option<Shown> {
     let params = json!({"expression": PAGE_STATE, "returnByValue": true});
-    let state = target.send_raw_command("Runtime.evaluate", params).await;
+    let state = target.evaluate_own(params).await;
     let state = state.ok()?.result?;
     let hidden = match state["result"]["value"].as_str() {
         Some("hidden") => true,

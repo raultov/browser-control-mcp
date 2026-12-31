@@ -385,7 +385,11 @@ mod tests {
             .collect();
         assert_eq!(expressions.len(), 4);
         assert_eq!(expressions[0], insights::CLOCK);
-        assert!(expressions[2].ends_with("})(1000.5)"), "{}", expressions[2]);
+        assert!(
+            expressions[2].ends_with("})(1000.5, null)"),
+            "{}",
+            expressions[2]
+        );
     }
 
     /// FPF-02 / FPF-03: profile with reload answers Chrome's keys, `null`

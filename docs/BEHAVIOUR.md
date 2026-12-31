@@ -127,6 +127,7 @@ server only when a sentence of the README is broken too (see the README's
 - with `include_inherited` the ancestors' rules (`distance` 1 is the parent), whose declarations are not marked. An ancestor without rules, or without the properties asked for, is left out and the others keep their distance (#361: they were numbered as listed, so a grandparent's rule was at 1 when the parent had none). A shadow root's host is the parent of the root's children; from an element assigned to a slot Chrome's inspector goes up through the slot and the shadow root's elements to the host, as the element inherits, and Firefox's straight to the host, listing none of the rules between. `cascade_matrix.py`: 8 cells, on Chrome 158 and Firefox 162; 1.14.0 failed 7 on each
 - `computed` values of the declared properties (or of `properties`, which also limits the declarations; a shorthand matches its longhands)
 - user-agent rules only with `include_user_agent`
+- on Chrome each call reads the rules in a session of its own, so calls sent at once do not turn the inspector off for each other: up to 1.21.2 28 of 60 failed (`CSS agent was not enabled`; `pipelined_matrix.py`, `styles`)
 - at most `max_rules` rules (30). Chrome: the `CSS` domain, in the frame the selector names. Firefox: its inspector over the debugger port (refs, open shadow roots and frames work). In a frame of another origin every call failed: on Chrome when it has a process of its own (`DOM agent needs to be enabled first`: its `CSS` commands went to the tab), and on Firefox always (`Element not found`: it was looked for in the page, #379). Firefox gives such a frame's document a target of its own, but only to a watcher and as it starts, so these calls use a second connection to the debugger port that ends with them (some 15 ms a call on Firefox 162, the debugger's breakpoints left alone). `sheet_matrix.py` runs its 31 cells there too, and 6 ways a frame is inside others: 1.17.0 failed the 30 on Firefox
 - Firefox names a rule's sheet only by an id, so the page finds the sheet holding every rule of that id the inspector lists (same selector and declarations), one sheet per id: an id only one sheet left can hold takes it first, and of sheets holding the same rules the later one goes to the id of higher priority, as the cascade ranks them. A sheet the page cannot read (another origin without CORS) is named for the one id no sheet holds when it is the only such sheet; otherwise its rules name the page's URL. #332: one rule of each sheet was looked for, so a sheet sharing a rule with an earlier one took that one's URL for every rule. `sheet_matrix.py` holds 14 ways two sheets hold the same rules (a shared rule in either order, identical sheets, an inline `<style>`, an `@import`, a constructed sheet, `@media`, a chain of three, a sheet of another origin) on Chrome 158 and Firefox 162; 1.10.0 failed 11 on Firefox and the constructed sheet on Chrome. The sheets looked in are those of every root whose rules can reach the element or what it inherits from: its own and its ancestors' open shadow roots (`:host`), those of their slots (`::slotted`), the root it is in and those of the hosts over it (`::part`), and the document (#413: only its own root and the document, so a `:host` rule was named the page's; 7 cells, of which 1.20.0 failed 5 on Firefox). The sheets of a closed shadow root are not found, and their rules name the page
 - a rule written in no source has no `line_number` nor `column_number`: one the page's script added (`insertRule`, into the sheet or into a group rule) or changed (its `style`), and every rule of a constructed sheet. Chrome places a constructed sheet's rules, and those of an inline `<style>` the page changed through the CSSOM, in a text of its own, so those have none; it gives none to a rule the page added to, or changed in, a `<link>`ed sheet, and keeps the position of the sheet's other rules. Firefox gives a rule the page added the position of where its own text was parsed (`insertRule('.card { color: red; }')` at line 0, column 0, where the sheet's first rule is written) and does not say which rules of a sheet the page changed are still those of its source: it gives no position to any rule of a sheet the page changed through the CSSOM (inserted, deleted or set rules), where Chrome keeps the position of those it did not touch (#336). A `<style>` whose text the page replaced is parsed anew, and its rules have their place in the new text on both browsers. `sheet_matrix.py` checks each rule's position in its 31 cells (10 of them a sheet a script changed); 1.11.0 failed 3 on Chrome and 10 on Firefox
@@ -434,6 +435,45 @@ Values that cannot be handed over: An invalid `Date` has no JSON form (`"descrip
 
 - an empty list on a page without the API (`document.modelContext`) says so: Chrome answers `WebMCP.enable` with the feature off too, so its WebMCP domain being on does not say that a page can register a tool (#367: the server's switch named the feature as Chrome 151 and before do, and Chrome 158 and 159 have it as `WebMCP` only)
 
+## The server's scripts in a page
+
+The tools read a page, and do part of what they do in it, with scripts of the
+server's. They run in a world of their own: on Chrome an isolated world, as an
+extension's scripts have, on Firefox a sandbox. It shares the page's document,
+its events and its storage, and none of its scripts' names. Up to 1.21.2 they
+ran among the page's scripts, and a page with a `class Map`, a `let scrollY` or
+an `Event` of its own broke 20 of the 23 tools tried
+(`document_names_matrix.py`, #443).
+
+What they keep for the next call, as the refs of `snapshot`, is in that world,
+where the page's scripts do not see it. A page restored from the back-forward
+cache has it still on Chrome 158, and a new one on Firefox 162: the refs given
+before it was left name nothing there.
+
+Among the page's scripts run:
+
+- the agent's code (`evaluate_js`, an `init_script`, the raw commands) and what
+  reads its value, which needs the browser's own `Array`, `JSON`, `Object`,
+  `Reflect`, `String` and `Symbol`;
+- on Chrome, what only they can tell of an element: a handler set as a property
+  (`el.onclick = f`), and what a custom element's class gives it (`disabled`,
+  `required`, `checked`, `selected`, the message of a field it rejects). They are
+  asked before the outline, by the place of each element, as two worlds share
+  none. When the page added or removed elements in between, the two are asked
+  again, three times at most: the outline of a page that never stops may lack
+  such a handler;
+- a custom element's own `focus()`, which hands the focus to the input inside it,
+  before `press_key`, `fill_input` and `fill_form` type (`given_matrix.py`);
+- on Chrome, the size of an image's file, which Chrome gives them at once and
+  another world later;
+- whether the page has WebMCP tools (`list_tools`, on Chrome).
+
+It costs some time on a large page, more on Firefox, where each read of the
+page goes through a wrapper. Measured on one of 30 000 elements: `snapshot`
+takes 54 ms on Chrome 158 (40 before) and 108 on Firefox 162 (48),
+`find_in_snapshot` 370 (250) and 1070 (390), and a click with `report_changes`
+720 (400) and 990 (530); on one of 1500, none takes 140 ms more.
+
 ## Input actions
 
 After `click_element`, `hover`, `drag`, `fill_input`, `fill_form` and
@@ -595,12 +635,23 @@ property of the form (`id`, `children`, `disabled`...) must be read by
 `snapshot`, `audit_page`, `click_element`, `scroll` and `get_css_styles`
 as with a field of any name, and each selector `audit_page` gives must name
 the element of its ref (37 names; 1.20.0 failed 5 on each browser, #410), and
-`document_names_matrix.py`: a page, and a frame of it, with an `<img>`, a
-`<form>`, an `<object>` or an `<embed>` named like each property of
-`document` (an `<iframe>`, like 14 of them), which the browser gives in the
-property's place, must be read by each of 21 tools as the same page with
-other names (105 cells; 314 names on Chrome 158, 295 on Firefox 162; 1.20.3
-failed 20 of the 21 with `<img>` on Chrome and 19 on Firefox, #426), and
+`document_names_matrix.py`: a page, a frame of it and two of another origin,
+with an `<img>`, a `<form>`, an `<object>` or an `<embed>` named like each
+property of `document` (an `<iframe>`, like 14 of them), which the browser gives
+in the property's place, or with a script that declares each global of the
+browser, with a `let` or as a function, must be read by 21 tools, and by nine of
+them in each frame of another origin, as the same page without them (161 cells;
+314 properties and 1232 globals on Chrome 158, 295 and 989 on Firefox 162; 1.20.3
+failed 20 of the 21 with `<img>` on Chrome and 19 on Firefox, #426; of the 23
+with a `let`, or with a function, 1.21.2 failed 20 on both, #443), and
+`given_matrix.py`: what only a page's scripts know of an element (a handler set
+as a property, a state, a message or a `focus()` that a custom element's class
+gives it, one whose getter throws) must be shown by `snapshot`, and used by
+`press_key` and `fill_input`, in the page, in a frame of its origin, of another
+host and of another port, in an open shadow root and, on Chrome, in a closed one
+(79 cells on Chrome, 66 on Firefox; 1.21.2, which read it in the page, failed 7
+and 6: the `<label>` of a custom element, and the getter that throws, which
+failed the whole snapshot), and
 `route_type_matrix.py`: a `mock_route` narrowed to a kind of request
 (`Image`, `Script`, `Fetch` or `XHR`) must fail the loads of that kind
 alone, counting each, let another kind fall through to an older route,
@@ -855,9 +906,10 @@ their own worker's (17 cells, #392), and
 `mock_route`, `remove_route`, `open_tab`, `close_tab` and `cookies` must
 each answer and each hold, `close_tab` calls sent at once for one tab
 must close it once (one success, the others fail), and clicks and keys
-sent at once must each reach the page, and `pause_on_exceptions` sent as
-soon as `open_tab` answered must hold (1.17.0 lost it on Chrome 158 on two
-new tabs of three), and an `evaluate_js` awaiting past 10 s must get its
+sent at once must each reach the page, and `get_css_styles` calls for five
+elements of the page and five of a frame of another origin must each give their
+own's, and `pause_on_exceptions` sent as soon as `open_tab` answered must hold
+(1.17.0 lost it on Chrome 158 on two new tabs of three), and an `evaluate_js` awaiting past 10 s must get its
 value while quick ones sent with it end, and `isolation_matrix.py`: a
 normal tab and two isolated ones on one site must each see only their own
 cookies, storage of every kind, cached responses and service worker, the

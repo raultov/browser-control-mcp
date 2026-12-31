@@ -10,7 +10,7 @@ whatever ended first, and under a FAIL what failed.
 Usage (from the repository root):
     python3 -I tests/differential/run.py [--jobs N] [--visible]
         [--browser chrome|firefox] [--bin PATH ...] [--repeat N]
-        "matrix.py [arguments]:what it checks" ...
+        "matrix.py [arguments] # what it checks" ...
 
 `--bin`, given more than once, runs each check with each binary, which
 compares versions; `--repeat` runs each check N times, which measures a
@@ -42,7 +42,7 @@ def named(target, args):
 
 def run_one(check, target, args):
     """The lines that tell how `check` went on `target`, and whether it passed."""
-    command, _, title = check.partition(":")
+    command, _, title = check.partition(" # ")
     script, *arguments = command.split()
     browser, binary, _ = target
     flags = (["--bin", binary] if binary else []) + (["--visible"] if args.visible else [])

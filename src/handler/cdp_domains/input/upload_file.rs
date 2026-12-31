@@ -266,7 +266,7 @@ async fn set_files(
     files: Vec<String>,
 ) -> Result<(), CallToolError> {
     let params = json!({"expression": crate::util::js::file_input_element(selector)});
-    let found = crate::handler::send_or(target, "Runtime.evaluate", params, "CDP Error").await?;
+    let found = crate::handler::snippet_reply(target, params).await?;
     let object = found
         .result
         .as_ref()

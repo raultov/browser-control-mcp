@@ -213,6 +213,21 @@ implementation uses its own protocol.
   `form_names_matrix.py`). A tool that reads the tree, or a new
   place in it, adds its column or row to
   `tests/differential/tree_matrix.py` in the same commit.
+- **A snippet runs apart from the page's scripts.** Every snippet of the
+  server's runs in a world of its own (`util::js::WORLD`: an isolated world on
+  Chrome, a sandbox on Firefox): among the page's scripts a `class Map` or a
+  `let scrollY` of theirs broke most tools (#443). On Chrome it goes through
+  `snippet_value` and its siblings (`CdpTarget::evaluate_own`), never a
+  `Runtime.evaluate` of the tool's; on Firefox through `page::evaluate`. What
+  one keeps for the next is seen in that world alone, so both run there.
+  `page_value` and `page::evaluate_in_page` are for the agent's code and for
+  what only the page's scripts can tell: a property they set on an element, a
+  getter of a custom element's class (`outline::given`, told to the outline by
+  the places of the elements, as two worlds share none); each adds its row to
+  `tests/differential/given_matrix.py` in the same commit. On Chrome the world is
+  asked for before each snippet and never kept, as each renderer process counts
+  its own ids, and in a frame of another origin in the session that watches it,
+  as Chrome 120 has a world per session (`cdp_domains/own_world.rs`).
 - **A document is read through `util::js::NATIVE`.** An element named like
   a property of `document` takes its place (`<img name=body>`, #426), as a
   field takes its form's (#410): a snippet reads a document, and what may
@@ -220,7 +235,8 @@ implementation uses its own protocol.
   with `viewOf(node)`, which ask the prototypes. The unit test
   `documents_are_read_through_native` finds a snippet that does not. A tool
   that runs a snippet in the page adds its cell to
-  `tests/differential/document_names_matrix.py` in the same commit.
+  `tests/differential/document_names_matrix.py`, whose pages have both elements
+  and scripts that take the browser's names, in the same commit.
 - **An element is scrolled to with `util::js::INTO_VIEW`.** A snippet calls
   `intoView(el, how)`, never `scrollIntoView`: on a page that snaps Firefox
   moves twice for it, and what is measured in between is of a place the page
@@ -349,7 +365,7 @@ instance's capabilities before dispatching to its browser's implementation.
 make check        # fmt-check, clippy -D warnings, test, doc, dupes (0), publish-check, version-check, changelog-check
 make test-lib     # fast loop, not a gate
 make e2e          # real Chrome + Firefox over stdio MCP (headless; E2E_VISIBLE=1 shows them; not in make check)
-python3 -I tests/differential/run.py --bin OLD --bin NEW "snap_matrix.py --only carousel:snap"   # some cells, versions compared
+python3 -I tests/differential/run.py --bin OLD --bin NEW "snap_matrix.py --only carousel"   # some cells, versions compared
 make check-all    # make check + make e2e
 make compare      # tests/compare: same tasks on several browser MCP servers (real browsers, npx; not a gate)
 cargo clippy --all-targets --all-features --target x86_64-pc-windows-gnu -- -D warnings   # Windows cross-check

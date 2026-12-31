@@ -41,7 +41,7 @@ const VISIBILITY: &str = crate::util::js::of_document!("native(document, 'visibi
 /// debugger still answers; a page that does not answer counts as shown.
 pub(crate) async fn hidden(target: &crate::handler::cdp_domains::cdp_target::CdpTarget) -> bool {
     let params = json!({"expression": VISIBILITY, "returnByValue": true});
-    let reply = target.send_raw_command("Runtime.evaluate", params).await;
+    let reply = target.evaluate_own(params).await;
     reply
         .ok()
         .and_then(|r| r.result)
@@ -353,8 +353,7 @@ async fn element_clip_params(
 /// (#423: the page stayed at the element), after a measure the dialog held
 /// back. Run twice, or in another page, it puts nothing back.
 async fn restore_scroll(target: &crate::handler::cdp_domains::cdp_target::CdpTarget) {
-    let restore = json!({"expression": crate::util::js::RESTORE_SCROLL});
-    target.put("Runtime.evaluate", restore).await;
+    target.put_snippet(crate::util::js::RESTORE_SCROLL).await;
 }
 
 /// The note of an element captured only in part: the rest is outside the
@@ -767,23 +766,35 @@ mod tests {
     /// #423 (Chrome): while a dialog the page opened as it scrolled blocks
     /// it, putting the scroll back is left for Chrome to run once the dialog
     /// closes; it was refused, and the page stayed at the element. Without a
-    /// dialog it is put back once.
+    /// dialog it is put back once. In the world where the measure kept it
+    /// (#443), which nobody can ask for meanwhile; with nothing measured there
+    /// is nothing to put back.
     #[tokio::test]
     async fn the_scroll_is_put_back_once_a_dialog_closes() {
-        use crate::handler::cdp_domains::tests::{mock_handler, spawn_recording_mock};
+        use crate::handler::cdp_domains::tests::{
+            OWN_WORLD, mock_handler, register_tab_on, spawn_recording_mock,
+        };
         use crate::handler::dialogs::{DialogState, OpenDialog};
-        for blocked in [true, false] {
-            // Given a tab whose page a dialog blocks, or not
+        for (blocked, measured) in [(true, true), (false, true), (true, false)] {
+            // Given a tab whose element was measured, or not
             let mock = spawn_recording_mock().await;
             let handler = mock_handler(mock.http_port);
             let session = handler.session(None).await.unwrap();
-            let mut dialog = DialogState::default();
+            register_tab_on(&session, mock.http_port).await;
+            let dialog = std::sync::Arc::new(tokio::sync::Mutex::new(DialogState::default()));
+            let target = session.target(None).await.unwrap();
+            let target = target.guarding(dialog.clone());
+            if measured {
+                crate::handler::snippet_value(&target, "MEASURE")
+                    .await
+                    .unwrap();
+            }
+            // whose page a dialog blocks since, or not
             if blocked {
                 let alert = json!({"type": "alert", "message": "scrolled"});
-                dialog.announced(Some(OpenDialog::from_chrome(&alert)));
+                let open = Some(OpenDialog::from_chrome(&alert));
+                dialog.lock().await.announced(open);
             }
-            let dialog = std::sync::Arc::new(tokio::sync::Mutex::new(dialog));
-            let target = session.target(None).await.unwrap().guarding(dialog);
             mock.clear_commands();
             // When the scroll is put back
             restore_scroll(&target).await;
@@ -791,11 +802,11 @@ mod tests {
             let after = target.send_raw_command("Page.getNavigationHistory", json!({}));
             after.await.unwrap();
             let sent = mock.commands_named("Runtime.evaluate");
-            assert_eq!(sent.len(), 1);
-            assert_eq!(
-                sent[0].params["expression"],
-                crate::util::js::RESTORE_SCROLL
-            );
+            let restore =
+                json!({"expression": crate::util::js::RESTORE_SCROLL, "contextId": OWN_WORLD});
+            let expected = if measured { vec![restore] } else { vec![] };
+            let sent: Vec<_> = sent.into_iter().map(|sent| sent.params).collect();
+            assert_eq!(sent, expected, "blocked: {blocked}");
         }
     }
 

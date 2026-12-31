@@ -8,6 +8,7 @@ pub mod debugger;
 pub mod fetch;
 pub mod input;
 pub mod network;
+pub(crate) mod own_world;
 pub mod page;
 pub mod runtime;
 pub mod storage;
@@ -69,12 +70,18 @@ pub(crate) mod tests {
         spawn_recording_mock().await.http_port
     }
 
+    /// The id of the world of the server's snippets (`own_world`) in every
+    /// page of [`spawn_recording_mock`].
+    pub(crate) const OWN_WORLD: u64 = 77;
+
     /// A mock DevTools server that lives for the whole test run, so tests
     /// can read the commands it recorded.
     pub(crate) async fn spawn_recording_mock()
     -> &'static cdp_browser_lite::test_support::mock_devtools::MockDevTools {
         use cdp_browser_lite::test_support::mock_devtools::{MockDevTools, MockWsBehavior};
         let mock = MockDevTools::start(MockWsBehavior::StayOpen).await;
+        let world = |_: &_| json!({ "executionContextId": OWN_WORLD });
+        mock.respond_with("Page.createIsolatedWorld", world);
         // Leaked so it keeps running during the test
         Box::leak(Box::new(mock))
     }

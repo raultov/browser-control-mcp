@@ -80,7 +80,7 @@ const HELD_DOMAINS: [&str; 10] = [
 ];
 
 /// The commands of other domains it holds.
-const HELD_COMMANDS: [&str; 15] = [
+const HELD_COMMANDS: [&str; 16] = [
     "Debugger.disable",
     "Debugger.enable",
     "Debugger.evaluateOnCallFrame",
@@ -91,6 +91,7 @@ const HELD_COMMANDS: [&str; 15] = [
     "Debugger.stepOut",
     "Debugger.stepOver",
     "Page.addScriptToEvaluateOnNewDocument",
+    "Page.createIsolatedWorld",
     "Page.getFrameTree",
     "Page.getLayoutMetrics",
     "Page.removeScriptToEvaluateOnNewDocument",

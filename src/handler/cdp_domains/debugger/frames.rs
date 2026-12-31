@@ -92,6 +92,13 @@ pub(crate) fn is_unfreezing(params: &Option<Value>) -> bool {
     top.is_some_and(|name| name == UNFREEZE)
 }
 
+/// Whether the context `event` announces is the one the page's scripts run in,
+/// and not another world of the document, such as the server's (`own_world`).
+fn of_the_page(event: &WsResponse) -> bool {
+    let context = event.params.as_ref().map(|params| &params["context"]);
+    context.is_none_or(|context| context["auxData"]["isDefault"] != false)
+}
+
 /// Has the new document of a frame go on, when it replaced one that was
 /// paused in the same process: Chrome leaves that process stopped without a
 /// pause (`Debugger.resume` is refused), so the document stays blank (#388,
@@ -270,7 +277,9 @@ impl DebuggerState {
             (Some("Runtime.executionContextsCleared"), Stopped::Yes) => {
                 (Stopped::WithoutItsDocument, false)
             }
-            (Some("Runtime.executionContextCreated"), Stopped::WithoutItsDocument) => {
+            (Some("Runtime.executionContextCreated"), Stopped::WithoutItsDocument)
+                if of_the_page(event) =>
+            {
                 (Stopped::Yes, true)
             }
             (_, stopped) => (stopped, false),
@@ -703,11 +712,15 @@ mod tests {
         eventually(async || state.lock().await.paused_frame.is_some()).await;
         let freed = || mock.commands_named("Runtime.evaluate");
         for times in 1..=2 {
-            // When its document is replaced
+            // When its document is replaced, and the server's world comes
+            // before the page's (#443)
             emit("Runtime.executionContextsCleared", json!({}));
             emit("Runtime.executionContextsCleared", json!({}));
-            emit("Runtime.executionContextCreated", json!({"context": {}}));
-            // Then the new one is told to pause, in the frame
+            let own = json!({"context": {"auxData": {"isDefault": false, "type": "isolated"}}});
+            emit("Runtime.executionContextCreated", own);
+            let page = json!({"context": {"auxData": {"isDefault": true}}});
+            emit("Runtime.executionContextCreated", page);
+            // Then the new one is told to pause, in the frame, once
             eventually(async || freed().len() == times).await;
             let told = freed().pop().unwrap();
             assert_eq!(told.session_id.as_deref(), Some(frame.as_str()));

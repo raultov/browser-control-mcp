@@ -428,11 +428,19 @@ pub(crate) async fn moved_from(tab: &Tab, before: Option<&str>) -> String {
     }
 }
 
-/// `script.evaluate`'s params for `expression` in the tab.
+/// The world of the document `context` shows that the server's snippets run in
+/// ([`crate::util::js::WORLD`]): a sandbox, which Firefox makes with the first
+/// one and which lasts as long as the document.
+pub(super) fn own_world(context: &str) -> Value {
+    json!({"context": context, "sandbox": crate::util::js::WORLD})
+}
+
+/// `script.evaluate`'s params for `expression`, a snippet of the server's, in
+/// the tab.
 fn evaluate_params(tab: &Tab, expression: &str, ownership: &str) -> Value {
     json!({
         "expression": expression,
-        "target": tab.script_target(),
+        "target": own_world(tab.context_id()),
         "awaitPromise": true,
         "resultOwnership": ownership,
     })
@@ -465,6 +473,14 @@ pub(crate) async fn run_snippet_unless_blocked(
 pub(crate) async fn evaluate(tab: &Tab, expression: &str) -> Result<Value, BackendError> {
     let reply = evaluate_raw(tab, expression, "none").await?;
     outcome(&reply)
+}
+
+/// [`evaluate`] among the page's own scripts: for what the agent's code, which
+/// runs there, reads.
+async fn evaluate_in_page(tab: &Tab, expression: &str) -> Result<Value, BackendError> {
+    let mut params = evaluate_params(tab, expression, "none");
+    params["target"] = tab.script_target();
+    outcome(&command(tab, "script.evaluate", params).await?)
 }
 
 /// How `evaluate_js` runs the agent's code.
@@ -621,7 +637,7 @@ async fn replaced(tab: &Tab, stamp: Option<&str>) {
     let mut wait = Duration::from_millis(50);
     loop {
         tokio::time::sleep(wait).await;
-        if let Ok(now) = evaluate(tab, READ_STAMP).await
+        if let Ok(now) = evaluate_in_page(tab, READ_STAMP).await
             && now.as_str() != Some(stamp)
         {
             return;
@@ -676,36 +692,48 @@ struct Code<'a> {
 const OTHER_DOCUMENT: &str = "browser-control-mcp: not the document the code was sent to";
 
 /// The property of `document` that keeps the document's stamp
-/// ([`STAMP`]). The guard reads it through `document`, which a script
+/// ([`stamping`]). The guard reads it through `document`, which a script
 /// cannot redeclare, by a name no declaration can take: read through
 /// globals (`String(performance.timeOrigin)`), it read the agent's own
 /// function declarations of those names, which a script sets up before
 /// its first statement runs (#280).
 const STAMP_KEY: &str = "browser-control-mcp document";
 
-/// Stamps the document the tab shows, once, with its
-/// `performance.timeOrigin` as text (the same double reads back as the
-/// same text in the page; a number crossing JSON might not), in a property
-/// of `document` that is not enumerable ([`STAMP_KEY`]), and gives the
-/// stamp. Each document has its own: a page restored from the
-/// back-forward cache keeps the one it had.
-pub(crate) const STAMP: &str = "(() => { const d = document, k = 'browser-control-mcp document'; \
-    if (!Object.prototype.hasOwnProperty.call(d, k)) \
-    Object.defineProperty(d, k, { value: String(performance.timeOrigin) }); return d[k]; })()";
+/// Stamps the document the tab shows, once, with `mark`, in a property of
+/// `document` that is not enumerable ([`STAMP_KEY`]), and gives the stamp. Each
+/// document has its own: a page restored from the back-forward cache keeps the
+/// one it had. It names no other global, as the page may have its own (#443:
+/// with a `performance` of the page's, whose `timeOrigin` was the stamp until
+/// then, the code ran without its guard).
+fn stamping(mark: &str) -> String {
+    format!(
+        "(() => {{ const d = document, k = '{STAMP_KEY}', o = {{}}; \
+         if (!o.hasOwnProperty.call(d, k)) o.constructor.defineProperty(d, k, {{ value: '{mark}' }}); return d[k]; }})()"
+    )
+}
+
+/// Whether the evaluation `params` ask for is [`stamping`]'s.
+#[cfg(test)]
+pub(crate) fn stamps(params: &Value) -> bool {
+    let expression = params["expression"].as_str().unwrap_or_default();
+    expression.starts_with(&format!("(() => {{ const d = document, k = '{STAMP_KEY}'"))
+}
 
 /// Reads the stamp of the document the tab shows, without stamping it.
 const READ_STAMP: &str = "document['browser-control-mcp document']";
 
-/// The [`STAMP`] of the document `tab` shows, or `None` when the page
-/// gives none (a privileged page refuses the evaluation).
+/// The stamp of the document `tab` shows ([`stamping`]), or `None` when the
+/// page gives none (a privileged page refuses the evaluation).
 async fn document_stamp(tab: &Tab) -> Option<String> {
-    let stamp = evaluate(tab, STAMP).await.ok()?;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    let mark = now.unwrap_or_default().as_nanos().to_string();
+    let stamp = evaluate_in_page(tab, &stamping(&mark)).await.ok()?;
     let stamp = stamp.as_str()?;
-    let number = |c: char| c.is_ascii_digit() || matches!(c, '.' | 'e' | '+' | '-');
-    (!stamp.is_empty() && stamp.chars().all(number)).then(|| stamp.to_string())
+    let digits = |c: char| c.is_ascii_digit();
+    (!stamp.is_empty() && stamp.chars().all(digits)).then(|| stamp.to_string())
 }
 
-/// `code` that only runs in the document whose [`STAMP`] is `stamp`: a
+/// `code` that only runs in the document whose stamp is `stamp`: a
 /// guard after its head (a hashbang line and the directive prologue,
 /// which only count first) throws [`OTHER_DOCUMENT`] in any other. It
 /// names no global the code could declare. Firefox retries a command a
@@ -1016,12 +1044,8 @@ pub(crate) async fn poll_snippet(
     expression: &str,
     gone: &std::sync::atomic::AtomicU32,
 ) -> Result<Value, CheckError> {
-    let params = json!({
-        "expression": expression,
-        "target": tab.script_target(),
-        "awaitPromise": false,
-        "resultOwnership": "none",
-    });
+    let mut params = evaluate_params(tab, expression, "none");
+    params["awaitPromise"] = json!(false);
     let method = "script.evaluate";
     let stop = |message: String| {
         CheckError::Stop(rust_mcp_sdk::schema::CallToolError::from_message(message))
@@ -1585,7 +1609,7 @@ mod tests {
         mock.bidi().respond_with("script.evaluate", move |params| {
             let wrapped = params["expression"].as_str().unwrap_or_default().starts_with("(async () =>");
             // The agent's code, not the document's stamp read before it
-            if params["expression"] != STAMP {
+            if !stamps(params) {
                 counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             }
             if params["expression"] == "Symbol('x')" {
@@ -1831,13 +1855,13 @@ mod tests {
         super::super::test_support::stop(&handler).await;
     }
 
-    /// A `script.evaluate` responder for a document stamped 1765.5, whose
+    /// A `script.evaluate` responder for a document stamped 17655, whose
     /// other evaluations get `answer`.
     fn stamped(answer: Value) -> impl Fn(&Value) -> Value + Send + Sync + 'static {
         use super::super::test_support::evaluate_success;
-        move |params| match params["expression"].as_str() {
-            Some(STAMP) => evaluate_success(json!({"type": "string", "value": "1765.5"})),
-            _ => answer.clone(),
+        move |params| match stamps(params) {
+            true => evaluate_success(json!({"type": "string", "value": "17655"})),
+            false => answer.clone(),
         }
     }
 
@@ -1852,7 +1876,7 @@ mod tests {
     #[tokio::test]
     async fn the_code_only_runs_in_the_document_it_was_sent_to() {
         use super::super::test_support::{self as ts, evaluate_success};
-        // Given a page whose document is stamped 1765.5
+        // Given a page whose document is stamped 17655
         let mock = bidi_browser_lite::test_support::MockFirefox::start(false)
             .await
             .unwrap();
@@ -1876,7 +1900,7 @@ mod tests {
                 (outcome.map(|_| ()).map_err(|e| e.to_string()), last)
             }
         };
-        let guard = format!("if (document['{STAMP_KEY}'] !== '1765.5') throw '{OTHER_DOCUMENT}';");
+        let guard = format!("if (document['{STAMP_KEY}'] !== '17655') throw '{OTHER_DOCUMENT}';");
         // When evaluate_js runs code, with and without a head
         let (outcome, plain) = sent("1").await;
         assert!(outcome.is_ok(), "{outcome:?}");
@@ -1917,17 +1941,20 @@ mod tests {
         let text = "#!/usr/bin/env node\n40 + 2";
         let prologue = crate::util::js::async_form(text).prologue;
         // When it is guarded
-        let guarded = guarded(Code { text, prologue }, "1765.5");
+        let guarded = guarded(Code { text, prologue }, "17655");
         // Then the hashbang line stays first, the guard after it
-        let guard = format!("if (document['{STAMP_KEY}'] !== '1765.5') throw '{OTHER_DOCUMENT}';");
+        let guard = format!("if (document['{STAMP_KEY}'] !== '17655') throw '{OTHER_DOCUMENT}';");
         assert_eq!(guarded, format!("#!/usr/bin/env node\n{guard}\n\n40 + 2"));
         // And the guard and the stamp keep the stamp under the same key
-        for read in [guard.as_str(), STAMP, READ_STAMP] {
+        let stamping = stamping("17655");
+        for read in [guard.as_str(), &stamping, READ_STAMP] {
             assert!(read.contains(&format!("'{STAMP_KEY}'")), "{read}");
         }
-        // And the guard names no other global
+        // And the guard names no other global, nor the stamp one a page may
+        // have of its own (#443)
         for global in ["performance", "String", "Error"] {
             assert!(!guard.contains(global), "{guard}");
+            assert!(!stamping.contains(global), "{stamping}");
         }
     }
 

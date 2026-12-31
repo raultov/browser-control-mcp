@@ -1,5 +1,6 @@
 use crate::handler::DebuggerState;
-use crate::handler::cdp_domains::debugger::with_script_url;
+use crate::handler::cdp_domains::debugger::{frames::DebuggedFrame, with_script_url};
+use crate::handler::cdp_domains::own_world::{self, LastWorld};
 use crate::handler::cdp_domains::page::leaving::{self, Leaving};
 use crate::handler::debugging::{PauseLocation, Paused};
 use crate::handler::dialogs::{Asked, DialogState, OpenDialog, unless_blocked};
@@ -7,6 +8,7 @@ use crate::handler::interruption::Interruption;
 use cdp_browser_lite::{BrowserClient, CdpClient, CdpResult, EventFilter, Tab, WsResponse};
 use rust_mcp_sdk::schema::CallToolError;
 use serde::Serialize;
+use serde_json::{Value, json};
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
@@ -30,6 +32,8 @@ pub(crate) struct CdpTarget {
     /// one Chrome holds while the tab is on its way to another page
     /// ([`Self::page_answers`]).
     dialog: Option<Arc<Mutex<DialogState>>>,
+    /// The world its last snippet ran in ([`Self::put_snippet`]).
+    world: Arc<LastWorld>,
 }
 
 #[derive(Clone)]
@@ -60,6 +64,7 @@ impl CdpTarget {
             debugger: None,
             frame: None,
             dialog: None,
+            world: Arc::default(),
         }
     }
 
@@ -70,6 +75,7 @@ impl CdpTarget {
             debugger: None,
             frame: None,
             dialog: None,
+            world: Arc::default(),
         }
     }
 
@@ -185,8 +191,8 @@ impl CdpTarget {
     /// Whether the page that answers by `until` is still being parsed; `None`
     /// when none does.
     async fn answers_by(&self, until: Instant) -> Option<bool> {
-        let question = serde_json::json!({"expression": leaving::ASK});
-        let ask = self.routed("Runtime.evaluate", question);
+        let question = json!({"expression": leaving::ASK});
+        let ask = self.routed(EVALUATE, question);
         match tokio::time::timeout_at(until, ask).await {
             Err(_) | Ok(Err(cdp_browser_lite::CdpError::Timeout { .. })) => None,
             Ok(answer) => {
@@ -216,12 +222,10 @@ impl CdpTarget {
         answers.map_err(|leaving| unsent(leaving.unsent(&stopped)))
     }
 
-    /// What is known of the page of the tab's frame of another origin
-    /// `frame_id`, when the server watches it.
-    pub(crate) async fn page_of_frame(&self, frame_id: &str) -> Option<Arc<Mutex<DialogState>>> {
+    /// The tab's frame of another origin `frame_id`, when the server watches it.
+    pub(crate) async fn watched_frame(&self, frame_id: &str) -> Option<DebuggedFrame> {
         let frames = self.debugger.as_ref()?.lock().await.debugged_frames();
-        let frame = frames.into_iter().find(|frame| frame.target_id == frame_id);
-        frame.map(|frame| frame.page)
+        frames.into_iter().find(|frame| frame.target_id == frame_id)
     }
 
     /// The tab's frame of another origin the server watches in `session`.
@@ -275,9 +279,9 @@ impl CdpTarget {
         let mut leaving = self.leaving().await;
         for frame in frames {
             if leaving.is_none()
-                && let Some(page) = self.page_of_frame(frame).await
+                && let Some(frame) = self.watched_frame(frame).await
             {
-                leaving = page.lock().await.leaves.clone();
+                leaving = frame.page.lock().await.leaves.clone();
             }
         }
         match leaving {
@@ -292,7 +296,7 @@ impl CdpTarget {
     /// one that shows a dialog.
     pub(crate) async fn stay(&self) -> Option<Leaving> {
         let leaving = self.leaving().await?;
-        let stop = self.send_raw_command("Page.stopLoading", serde_json::json!({}));
+        let stop = self.send_raw_command("Page.stopLoading", json!({}));
         stop.await.ok()?;
         // Its events may come later, and a question of before stands no more.
         if let Some(state) = &self.dialog
@@ -307,7 +311,20 @@ impl CdpTarget {
     /// runs there, mouse events land there (see `frame_scope`).
     pub(crate) fn in_frame(mut self, route: super::frame_scope::FrameRoute) -> Self {
         self.frame = Some(Arc::new(route));
+        self.world = Arc::default();
         self
+    }
+
+    /// The target with its script commands (see `frame_scope`) in a session of
+    /// their own, attached for the call: what they turn on there, as `CSS`, is
+    /// the call's alone. In the tab's session one of two calls sent at once
+    /// turned it off for the other.
+    pub(crate) async fn apart(&self) -> CdpResult<Self> {
+        let Some(tab) = self.page_tab() else {
+            return Ok(self.clone());
+        };
+        let route = super::frame_scope::FrameRoute::apart(tab, self.frame.as_deref()).await?;
+        Ok(self.clone().in_frame(route))
     }
 
     /// Focuses each `<iframe>` from the page down to the frame of another
@@ -397,13 +414,74 @@ impl CdpTarget {
             .unwrap_or_else(|interruption| Err(interrupted_error(&interruption, method)))
     }
 
+    /// Evaluates a snippet of the server's (`params` as `Runtime.evaluate`
+    /// takes them) in the world the server has in the page ([`own_world`]),
+    /// where none of the page's names is seen, as [`Self::send_raw_command`]
+    /// sends a command. A `Runtime.evaluate` sent by that one runs among the
+    /// page's scripts: only the agent's code does, with what reads its value and
+    /// the little that only they know (`frame_scope::outlined`). So does a
+    /// snippet on the browser connection, while no tab is registered: nothing
+    /// says which frame its page is.
+    pub(crate) async fn evaluate_own(&self, params: Value) -> CdpResult<WsResponse> {
+        let evaluated = self.evaluate_own_interruptible(params).await;
+        evaluated.unwrap_or_else(|stopped| Err(interrupted_error(&stopped, EVALUATE)))
+    }
+
+    /// [`Self::evaluate_own`], or what interrupted it, as
+    /// [`Self::send_interruptible`].
+    pub(crate) async fn evaluate_own_interruptible(
+        &self,
+        params: Value,
+    ) -> Result<CdpResult<WsResponse>, Interruption> {
+        let evaluate = Box::pin(async {
+            match (&self.connection, &self.frame) {
+                (Connection::Client(c), _) => c.send_raw_command(EVALUATE, params).await,
+                (Connection::Tab(t), None) => {
+                    own_world::evaluate(t, t.target_id(), params, &self.world).await
+                }
+                (Connection::Tab(_), Some(frame)) => frame.evaluate_own(params, &self.world).await,
+            }
+        });
+        self.interruptible(EVALUATE, evaluate).await
+    }
+
+    /// The id of the world the server's snippets run in ([`own_world`]) in the
+    /// tab's page, for a command that takes it; `None` when the page does not
+    /// say it.
+    pub(crate) async fn own_world(&self) -> Option<u64> {
+        let tab = self.page_tab()?;
+        let world = Box::pin(own_world::id(tab, tab.target_id()));
+        let asked = self.interruptible("Page.createIsolatedWorld", world);
+        asked.await.ok()?.ok()
+    }
+
+    /// Runs `expression`, a snippet that puts back what an earlier one of the
+    /// call changed in the page ([`Self::put`]): in the world that one ran in,
+    /// when the page cannot answer now.
+    pub(crate) async fn put_snippet(&self, expression: &str) {
+        let mut params = json!({ "expression": expression });
+        if self.leaving().await.is_none() {
+            let done = self.evaluate_own(params.clone()).await;
+            if !done.is_err_and(|error| crate::handler::dialogs::interrupted(&error)) {
+                return;
+            }
+        }
+        match (&self.connection, self.world.id()) {
+            // No snippet ran, so none changed anything.
+            (Connection::Tab(_), None) => return,
+            (_, Some(world)) => params["contextId"] = json!(world),
+            (Connection::Client(_), None) => {}
+        }
+        self.queue_raw_command(EVALUATE, params);
+    }
+
     /// Writes `method` without waiting for its reply, for a page that
     /// cannot answer now (a dialog or a debugger pause blocks it, or its tab
     /// is on its way to another), or may not by when Chrome gets it: Chrome
     /// runs it once a page answers again. No reply slot is kept, so a page
     /// that stays blocked leaks nothing (cdp-lite 0.3.2). Best effort: a
     /// closed connection has nothing to put back.
-    pub(crate) fn queue_raw_command(&self, method: &str, params: serde_json::Value) {
+    pub(crate) fn queue_raw_command(&self, method: &str, params: Value) {
         let _ = match (&self.connection, &self.frame) {
             (Connection::Client(c), _) => c.send_raw_command_no_reply(method, params),
             (Connection::Tab(t), None) => t.send_raw_command_no_reply(method, params),
@@ -419,7 +497,7 @@ impl CdpTarget {
     /// need it, unless a dialog blocks the page or the tab is on its way to
     /// another: Chrome then keeps it until a page answers. Whether it is done,
     /// or kept: `false` when Chrome refused it.
-    pub(crate) async fn put(&self, method: &str, params: serde_json::Value) -> bool {
+    pub(crate) async fn put(&self, method: &str, params: Value) -> bool {
         if self.leaving().await.is_none() {
             match self.send_raw_command(method, params.clone()).await {
                 Ok(_) => return true,
@@ -438,7 +516,8 @@ impl CdpTarget {
             (Connection::Client(c), _) => c.send_raw_command(method, params).await,
             (Connection::Tab(t), None) => t.send_raw_command(method, params).await,
             (Connection::Tab(t), Some(frame)) => {
-                frame.send(t, method, serde_json::to_value(params)?).await
+                let params = serde_json::to_value(params)?;
+                frame.send(t, method, params).await
             }
         }
     }
@@ -460,6 +539,15 @@ impl CdpTarget {
             }
             self.routed(method, params).await
         });
+        self.interruptible(method, send).await
+    }
+
+    /// Runs `send`, which sends `method`, as [`Self::send_interruptible`] says.
+    async fn interruptible<T>(
+        &self,
+        method: &str,
+        send: impl Future<Output = CdpResult<T>>,
+    ) -> Result<CdpResult<T>, Interruption> {
         if !needs_the_page(method) {
             return Ok(send.await);
         }
@@ -483,6 +571,8 @@ impl CdpTarget {
         call: &str,
         work: impl Future<Output = T>,
     ) -> Result<T, Interruption> {
+        // On the heap, as in `send_interruptible`: a wait holds a whole call.
+        let work = Box::pin(work);
         let events = self.interruptions().await;
         self.raced(call, work, events).await
     }
@@ -646,6 +736,9 @@ impl CdpTarget {
     }
 }
 
+/// The command that evaluates a script.
+const EVALUATE: &str = "Runtime.evaluate";
+
 /// A session of a target attached for a call: detached when dropped, so
 /// calls do not pile up sessions in the browser.
 pub(crate) struct Attached(Tab);
@@ -752,7 +845,7 @@ pub(crate) const RENDERER_GONE: &str = "Render process gone.";
 /// its tab closed (`target_closed`, or `Render process gone.`, which Chrome
 /// 156 sends for a page closing itself), not another client taking the
 /// inspector over (`replaced_with_devtools`, `canceled_by_user`).
-pub(crate) fn detached_for_good(params: Option<&serde_json::Value>) -> bool {
+pub(crate) fn detached_for_good(params: Option<&Value>) -> bool {
     let reason = params
         .and_then(|p| p["reason"].as_str())
         .unwrap_or_default();
@@ -853,7 +946,6 @@ fn unsent(message: String) -> cdp_browser_lite::CdpError {
 mod tests {
     use super::*;
     use crate::handler::cdp_domains::tests::make_event;
-    use serde_json::json;
 
     /// `Debugger.paused` at 0-based line 3, column 2 of script 35, without
     /// a URL in the call frame (Chrome 156 leaves it empty).
@@ -938,6 +1030,89 @@ mod tests {
                 .await
                 .is_ok()
         );
+    }
+
+    /// #443: a snippet of the server's runs in its own world of the page, what
+    /// only the page's scripts can say among them, as the agent's code does. A
+    /// dialog refuses the snippet as it does a command, naming the evaluation.
+    #[tokio::test]
+    async fn snippets_run_apart_from_the_pages_scripts() {
+        use crate::handler::cdp_domains::tests::{
+            OWN_WORLD, mock_handler, register_tab_on, spawn_recording_mock,
+        };
+        // Given a tab
+        let mock = spawn_recording_mock().await;
+        let handler = mock_handler(mock.http_port);
+        let session = handler.session(None).await.unwrap();
+        register_tab_on(&session, mock.http_port).await;
+        let target = session.target(None).await.unwrap();
+        mock.clear_commands();
+        // When a snippet and a question to the page's scripts are evaluated
+        crate::handler::snippet_value(&target, "1").await.unwrap();
+        crate::handler::page_value(&target, "2").await.unwrap();
+        // Then only the first is in the server's world
+        let sent = mock.commands_named("Runtime.evaluate");
+        let own = json!({"expression": "1", "returnByValue": true, "contextId": OWN_WORLD});
+        let page = json!({"expression": "2", "returnByValue": true});
+        assert_eq!([&sent[0].params, &sent[1].params], [&own, &page]);
+        // And with a dialog open neither is sent, nor is the world asked for
+        let alert = json!({"type": "alert", "message": "late"});
+        let dialog = session.dialog_state(None).unwrap();
+        dialog.lock().await.open = Some(OpenDialog::from_chrome(&alert));
+        mock.clear_commands();
+        let refused = crate::handler::snippet_value(&target, "1").await;
+        let refused = refused.unwrap_err().to_string();
+        let opened = OpenDialog::from_chrome(&alert).opened_during("Runtime.evaluate");
+        assert_eq!(refused, opened);
+        assert_eq!(target.own_world().await, None);
+        assert!(mock.commands().is_empty(), "{:?}", mock.commands());
+    }
+
+    /// #443: what a call turns on for its session is its own: two calls that
+    /// read styles at once each have one, attached to the tab and detached with
+    /// the call, whose page's events stay the tab's.
+    #[tokio::test]
+    async fn a_call_may_have_a_session_of_its_own() {
+        use crate::handler::cdp_domains::tests::{
+            mock_handler, received, register_tab_on, spawn_recording_mock,
+        };
+        // Given a tab
+        let mock = spawn_recording_mock().await;
+        let handler = mock_handler(mock.http_port);
+        let session = handler.session(None).await.unwrap();
+        register_tab_on(&session, mock.http_port).await;
+        let target = session.target(None).await.unwrap();
+        let tab = target.page_tab().unwrap().clone();
+        mock.clear_commands();
+        // When two calls turn CSS on apart
+        let calls = [target.apart().await.unwrap(), target.apart().await.unwrap()];
+        for apart in &calls {
+            apart
+                .send_raw_command("CSS.enable", json!({}))
+                .await
+                .unwrap();
+            apart
+                .send_raw_command("Page.enable", json!({}))
+                .await
+                .unwrap();
+        }
+        // Then each did in a session of its own, attached to the tab's page
+        let attached = mock.commands_named("Target.attachToTarget");
+        assert_eq!(attached[0].params["targetId"], tab.target_id());
+        let sessions = |method: &str| {
+            let sent = mock.commands_named(method).into_iter();
+            sent.map(|sent| sent.session_id.unwrap())
+                .collect::<Vec<_>>()
+        };
+        let own = sessions("CSS.enable");
+        assert!(own[0] != own[1] && !own.contains(&tab.session_id().to_string()));
+        assert_eq!(
+            sessions("Page.enable"),
+            [tab.session_id(), tab.session_id()]
+        );
+        // which end with the call
+        drop(calls);
+        received(mock, "Target.detachFromTarget", 2).await;
     }
 
     /// #432: an input event and the files of an upload act on the page (what

@@ -50,7 +50,7 @@ pub(crate) async fn ticking<T, F: Future<Output = ()>>(
 /// page of the Chrome `target`.
 pub(crate) async fn value(target: &CdpTarget, snippet: &str) -> Result<Value, CallToolError> {
     let params = json!({"expression": snippet, "awaitPromise": true, "returnByValue": true});
-    let waiting = crate::handler::send_or(target, "Runtime.evaluate", params, "CDP Error");
+    let waiting = crate::handler::snippet_reply(target, params);
     let reply = ticking(waiting, |tick| run(target, tick)).await?;
     crate::handler::snippet_outcome(reply.result.unwrap_or_default())
 }

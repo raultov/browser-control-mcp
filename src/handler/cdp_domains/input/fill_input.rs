@@ -471,9 +471,9 @@ impl FillOps for CdpTarget {
             .is_ok_and(|value| value["status"] == "ready");
         if typing {
             let params = json!({"expression": yielding(), "awaitPromise": true});
-            let yielded = crate::handler::send_unless_blocked(self, "Runtime.evaluate", params);
+            let yielded = self.evaluate_own_interruptible(params);
             let yielded = page_wait::ticking(yielded, |tick| page_wait::run(self, tick));
-            if let Err(blocked) = yielded.await? {
+            if let Err(blocked) = crate::handler::unless_blocked(yielded.await)? {
                 return Ok(Err(blocked));
             }
         }

@@ -2,23 +2,25 @@
 //! rules that apply to an element (`pageStyle.getApplied`) and its
 //! computed values (`getComputed`). The tab's descriptor gives a target of
 //! its own (`getTarget`), detached afterwards, so the debugger's watcher is
-//! left alone. The element is found by the same snippet as on Chrome, run
-//! in that target's console, and handed to the inspector by its content DOM
-//! reference: refs and open shadow roots work as in the other tools.
+//! left alone. The element is found by the same snippet as on Chrome, taken by
+//! that target's console, which evaluates among the page's scripts
+//! (`js::hand_over`), and handed to the inspector by its content DOM reference:
+//! refs and open shadow roots work as in the other tools.
 //!
 //! That target covers the page and its same-origin iframes. A frame of
 //! another origin (`f2e5`) is read through its document's own target, which
 //! only a watcher gives ([`Documents`], #379).
 
+use super::page;
 use super::tools::{ids, target};
 use crate::handler::McpHandler;
 use crate::handler::css_styles::{self, CssStyles, GetCssStylesTool};
-use crate::handler::frames::{InFrame, in_frame};
+use crate::handler::frames::{InFrame, Route, in_frame};
 use bidi_browser_lite::bidi_lite::error::BidiResult;
 use bidi_browser_lite::bidi_lite::rdp::client::TabDescriptor;
 use bidi_browser_lite::bidi_lite::rdp::protocol::RdpPacket;
 use bidi_browser_lite::bidi_lite::rdp::thread::TargetThread;
-use bidi_browser_lite::{Browser, RdpClient};
+use bidi_browser_lite::{Browser, RdpClient, Tab};
 use rust_mcp_sdk::schema::{CallToolError, CallToolRequestParams, CallToolResult};
 use serde_json::{Value, json};
 use tokio::sync::broadcast::{self, error::TryRecvError};
@@ -38,25 +40,24 @@ pub(crate) async fn css_styles(
         .rdp_client()
         .await
         .map_err(|_| CallToolError::from_message(NO_DEBUGGER))?;
-    let context = tab.tab.context_id().to_string();
     let styles = match in_frame(&args.selector) {
         None => {
-            let page = session.url_now(&tab).await;
-            read(&rdp, &context, &page, &args).await
+            let url = session.url_now(&tab).await;
+            read(&rdp, (&tab.tab, &url), &args).await
         }
         Some(inside) => {
-            let owners = owners(&inside, &args.selector, (&session, &id, tab)).await?;
-            read_in_frame(&browser, &context, &owners, &args).await
+            let page = tab.tab.clone();
+            let route = route(&inside, &args.selector, (&session, &id, tab)).await?;
+            read_in_frame(&browser, &page, &route, &args).await
         }
     };
     Ok(args.answer(styles.map_err(CallToolError::from_message)?))
 }
 
-/// The refs of the `<iframe>`s from the page down to the frame that
-/// `selector` is `inside`, each in the document holding it. The frame is
-/// entered as the other tools do, so it answers to its number and one that
-/// is gone fails with their error.
-async fn owners(
+/// The way to the frame that `selector` is `inside`. The frame is entered as
+/// the other tools do, so it answers to its number and one that is gone fails
+/// with their error.
+async fn route(
     inside: &InFrame,
     selector: &str,
     (session, id, tab): (
@@ -64,7 +65,7 @@ async fn owners(
         &str,
         super::session::FirefoxTab,
     ),
-) -> Result<Vec<String>, CallToolError> {
+) -> Result<Route<Tab>, CallToolError> {
     inside.element(selector)?;
     let reader = super::frames::FirefoxFrames { page: tab.tab };
     let frames = crate::handler::frames::TabFrames {
@@ -72,26 +73,24 @@ async fn owners(
         tables: &session.frames,
         tab: id,
     };
-    let route = frames.enter(inside.frame).await?;
-    Ok(route.levels.into_iter().map(|(_, owner)| owner).collect())
+    frames.enter(inside.frame).await
 }
 
-/// The styles through a target of the tab of `context`, detached after.
+/// The styles through a target of `tab`, at `url`, detached after.
 async fn read(
     rdp: &RdpClient,
-    context: &str,
-    page: &str,
+    (tab, url): (&Tab, &str),
     args: &GetCssStylesTool,
 ) -> Result<CssStyles, String> {
-    let descriptor = descriptor_of(rdp.tab_for_context(context).await)?;
+    let descriptor = descriptor_of(rdp.tab_for_context(tab.context_id()).await)?;
     let form = request(rdp, &descriptor.actor, "getTarget", json!({})).await?["frame"].clone();
     let place = Place {
         rdp,
         form: &form,
         documents: &[],
-        url: page,
+        url,
     };
-    let read = read_in(&place, args).await;
+    let read = read_in(&place, tab, args).await;
     if let Some(actor) = form["actor"].as_str() {
         let _ = rdp.request(actor, "detach", json!({})).await;
     }
@@ -105,24 +104,23 @@ fn descriptor_of(found: BidiResult<Option<TabDescriptor>>) -> Result<TabDescript
     found.ok_or_else(|| missing.to_string())
 }
 
-/// The styles of an element in a frame of another origin of the tab of
-/// `context`, `owners` the refs of the `<iframe>`s down to it: each one's
-/// node names the browsing context it shows, and that one's document has a
-/// target of its own.
+/// The styles of an element in a frame of another origin of the tab `page`,
+/// down the `route` to it: the node of each `<iframe>` on the way names the
+/// browsing context it shows, and that one's document has a target of its own.
 async fn read_in_frame(
     browser: &Browser,
-    context: &str,
-    owners: &[String],
+    page: &Tab,
+    route: &Route<Tab>,
     args: &GetCssStylesTool,
 ) -> Result<CssStyles, String> {
-    let documents = Documents::of_tab(browser, context).await?;
+    let documents = Documents::of_tab(browser, page.context_id()).await?;
     let mut place = documents.place(|form| form["isTopLevelTarget"] == true)?;
-    for owner in owners {
-        let (iframe, _) = node_of(&place, owner).await?;
+    for (holder, owner) in &route.levels {
+        let (iframe, _) = node_of(&place, holder.as_ref().unwrap_or(page), owner).await?;
         let shown = &iframe["node"]["browsingContextID"];
         place = documents.place(|form| form["browsingContextID"] == *shown)?;
     }
-    read_in(&place, args).await
+    read_in(&place, &route.frame, args).await
 }
 
 /// How long a request over a connection of [`Documents`] may take.
@@ -236,10 +234,15 @@ impl<'a> Place<'a> {
     }
 }
 
-/// The styles of the element `args` names in `place`.
-async fn read_in(place: &Place<'_>, args: &GetCssStylesTool) -> Result<CssStyles, String> {
+/// The styles of the element `args` names in `place`, the document that `tab`,
+/// the tab or a frame of it, shows.
+async fn read_in(
+    place: &Place<'_>,
+    tab: &Tab,
+    args: &GetCssStylesTool,
+) -> Result<CssStyles, String> {
     let rdp = place.rdp;
-    let (node, inspector) = node_of(place, &args.selector).await?;
+    let (node, inspector) = node_of(place, tab, &args.selector).await?;
     let node_actor = node["node"]["actor"].clone();
     let page_style = request(rdp, inspector, "getPageStyle", json!({})).await?;
     let page_style = page_style["pageStyle"]["actor"]
@@ -260,33 +263,27 @@ async fn read_in(place: &Place<'_>, args: &GetCssStylesTool) -> Result<CssStyles
         label: node_label(&node["node"]),
         ancestors: ancestors(&node),
     };
-    let thread = place.thread();
     let sheets = css_styles::Sheets {
         page: place.url.to_string(),
-        by_id: sheet_urls(&thread, &args.selector, &rules).await,
+        by_id: sheet_urls(tab, &args.selector, &rules).await,
     };
     let mut styles = css_styles::from_firefox(&element, &rules, &computed, &sheets);
-    styles.longhands = longhands(&thread, &styles.to_expand(args)).await?;
+    styles.longhands = longhands(tab, &styles.to_expand(args)).await?;
     Ok(styles)
 }
 
 /// The longhands of `names` as the page expands them (see
 /// `css_styles::longhands_lookup`); nothing is asked for none.
 async fn longhands(
-    thread: &TargetThread,
+    tab: &Tab,
     names: &[String],
 ) -> Result<std::collections::BTreeMap<String, Vec<String>>, String> {
     if names.is_empty() {
         return Ok(Default::default());
     }
-    let evaluation = thread
-        .evaluate(&css_styles::longhands_lookup(names))
-        .await
-        .map_err(|e| format!("Firefox could not expand the shorthands: {e}"))?;
-    if let Some(exception) = &evaluation.exception {
-        return Err(super::grip::thrown(&evaluation.raw, exception));
-    }
-    Ok(css_styles::read_longhands(&evaluation.result))
+    let expanded = page::evaluate(tab, &css_styles::longhands_lookup(names)).await;
+    let expanded = expanded.map_err(|e| format!("Firefox could not expand the shorthands: {e}"))?;
+    Ok(css_styles::read_longhands(&expanded))
 }
 
 /// The URLs of the sheets the rules of `applied` come from, by their
@@ -294,7 +291,7 @@ async fn longhands(
 /// `css_styles::sheet_lookup`, ISSUE-86, #332). Best effort: a sheet not
 /// found is left out (its rules then name the page).
 async fn sheet_urls(
-    thread: &TargetThread,
+    tab: &Tab,
     selector: &str,
     applied: &Value,
 ) -> std::collections::HashMap<String, String> {
@@ -303,10 +300,9 @@ async fn sheet_urls(
         return Default::default();
     }
     let lookup = css_styles::sheet_lookup(&crate::util::js::element(selector), &sheets);
-    let found = thread.evaluate(&lookup).await.ok();
-    let text = found.filter(|f| f.exception.is_none());
-    let text = text.and_then(|f| f.result.as_str().map(str::to_string));
-    let urls = text.and_then(|t| serde_json::from_str::<Value>(&t).ok());
+    let found = page::evaluate(tab, &lookup).await.ok();
+    let text = found.as_ref().and_then(Value::as_str);
+    let urls = text.and_then(|text| serde_json::from_str::<Value>(text).ok());
     let urls = urls
         .as_ref()
         .and_then(Value::as_object)
@@ -316,14 +312,32 @@ async fn sheet_urls(
         .collect()
 }
 
-/// The inspector's form of the element `selector` names in `place`,
-/// `{node, newParents}`, and that inspector.
-async fn node_of<'a>(place: &Place<'a>, selector: &str) -> Result<(Value, &'a str), String> {
+/// The property of the document an element is handed over under starts so: each
+/// call has its own, as another may hand one over before this one is taken.
+const HANDED: &str = "browser-control-mcp element";
+
+/// Takes the element `js::hand_over` left in the document under `key`. It names
+/// no global, as a page may have its own.
+fn taken(key: &str) -> String {
+    format!("(d => {{ const el = d['{key}']; delete d['{key}']; return el; }})(document)")
+}
+
+/// The inspector's form of the element `selector` names in `place`, the
+/// document `tab` shows, `{node, newParents}`, and that inspector.
+async fn node_of<'a>(
+    place: &Place<'a>,
+    tab: &Tab,
+    selector: &str,
+) -> Result<(Value, &'a str), String> {
     let rdp = place.rdp;
-    let expression = crate::util::js::element(selector);
+    let key = crate::handler::cdp_domains::object_group::unique(HANDED);
+    let found = page::evaluate(tab, &crate::util::js::hand_over(selector, &key)).await;
+    if found.map_err(|e| e.to_string())? != true {
+        return Err(css_styles::not_found(selector));
+    }
     let evaluation = place
         .thread()
-        .evaluate(&expression)
+        .evaluate(&taken(&key))
         .await
         .map_err(|e| format!("Firefox could not look for the element: {e}"))?;
     if let Some(exception) = &evaluation.exception {

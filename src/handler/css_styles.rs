@@ -1041,11 +1041,11 @@ const SHEETS_QUIET: std::time::Duration = std::time::Duration::from_millis(50);
 /// Longest wait for the stylesheets `CSS.enable` announces.
 const SHEETS_MAX: std::time::Duration = std::time::Duration::from_secs(1);
 
-/// The styles of the element `selector` names on Chrome; `DOM` and `CSS`
-/// are left disabled, as they were, on every path.
+/// The styles of the element `selector` names on Chrome, read in a session of
+/// the call's own ([`CdpTarget::apart`]), where `DOM` and `CSS` end with it.
 async fn chrome_styles(target: &CdpTarget, selector: &str) -> Result<CssStyles, String> {
     let params = json!({"expression": crate::util::js::element(selector)});
-    let found = command(target, "Runtime.evaluate", params).await?;
+    let found = evaluated(target, params).await?;
     let thrown = found.pointer("/exceptionDetails/exception/description");
     if let Some(thrown) = thrown.and_then(Value::as_str) {
         return Err(thrown.to_string());
@@ -1057,9 +1057,6 @@ async fn chrome_styles(target: &CdpTarget, selector: &str) -> Result<CssStyles, 
         .to_string();
     let read = chrome_read(target, &object).await;
     target.queue_raw_command("Runtime.releaseObject", json!({"objectId": object}));
-    for method in ["CSS.disable", "DOM.disable"] {
-        target.queue_raw_command(method, json!({}));
-    }
     read
 }
 
@@ -1067,13 +1064,16 @@ async fn chrome_styles(target: &CdpTarget, selector: &str) -> Result<CssStyles, 
 async fn chrome_read(target: &CdpTarget, object: &str) -> Result<CssStyles, String> {
     let described = command(target, "DOM.describeNode", json!({"objectId": object})).await?;
     let label = chrome_label(&described["node"]);
-    command(target, "DOM.enable", json!({})).await?;
-    command(target, "DOM.getDocument", json!({"depth": 0})).await?;
-    let requested = command(target, "DOM.requestNode", json!({"objectId": object})).await?;
-    let node = json!({"nodeId": requested["nodeId"]});
+    let apart = target.apart().await;
+    let apart = &apart.map_err(|e| crate::handler::cdp_failure("CDP Error", &e))?;
+    command(apart, "DOM.enable", json!({})).await?;
+    command(apart, "DOM.getDocument", json!({"depth": 0})).await?;
+    let push = json!({"backendNodeIds": [described["node"]["backendNodeId"]]});
+    let pushed = command(apart, "DOM.pushNodesByBackendIdsToFrontend", push).await?;
+    let node = json!({"nodeId": pushed["nodeIds"][0]});
     // Subscribed first: CSS.enable announces the stylesheets loaded.
-    let mut events = target.on_domain("CSS");
-    command(target, "CSS.enable", json!({})).await?;
+    let mut events = apart.on_domain("CSS");
+    command(apart, "CSS.enable", json!({})).await?;
     let (mut sheets, constructed) = stylesheet_urls(&mut events).await;
     if !constructed.is_empty()
         && let Some(url) = document_url(target, object).await
@@ -1081,8 +1081,8 @@ async fn chrome_read(target: &CdpTarget, object: &str) -> Result<CssStyles, Stri
         let named = constructed.into_iter().map(|id| (id, url.clone()));
         sheets.urls.extend(named);
     }
-    let matched = command(target, "CSS.getMatchedStylesForNode", node.clone()).await?;
-    let computed = command(target, "CSS.getComputedStyleForNode", node).await?;
+    let matched = command(apart, "CSS.getMatchedStylesForNode", node.clone()).await?;
+    let computed = command(apart, "CSS.getComputedStyleForNode", node).await?;
     Ok(from_chrome(&label, &matched, &computed, &sheets))
 }
 
@@ -1096,7 +1096,7 @@ async fn chrome_longhands(
         return Ok(BTreeMap::new());
     }
     let params = json!({"expression": longhands_lookup(names), "returnByValue": true});
-    let answer = command(target, "Runtime.evaluate", params).await?;
+    let answer = evaluated(target, params).await?;
     Ok(read_longhands(&answer["result"]["value"]))
 }
 
@@ -1172,6 +1172,19 @@ async fn document_url(target: &CdpTarget, object: &str) -> Option<String> {
 /// `method`'s result, or why Chrome refused it.
 async fn command(target: &CdpTarget, method: &str, params: Value) -> Result<Value, String> {
     let reply = target.send_raw_command(method, params).await;
+    result_of(method, reply)
+}
+
+/// The result of a snippet evaluated as `params` say, or why Chrome refused it.
+async fn evaluated(target: &CdpTarget, params: Value) -> Result<Value, String> {
+    result_of("Runtime.evaluate", target.evaluate_own(params).await)
+}
+
+/// The result `reply`, to `method`, holds, or why Chrome refused it.
+fn result_of(
+    method: &str,
+    reply: cdp_browser_lite::CdpResult<cdp_browser_lite::WsResponse>,
+) -> Result<Value, String> {
     let failure = format!("Chrome refused {method}");
     let reply = reply.map_err(|e| crate::handler::cdp_failure(&failure, &e))?;
     Ok(reply.result.unwrap_or_default())
@@ -1801,9 +1814,12 @@ mod tests {
             json!({"result": {"result": value}})
         });
         mock.respond_with("DOM.describeNode", |_| {
-            json!({"result": {"node": {"localName": "p", "attributes": ["id", "inner", "class", "box"]}}})
+            json!({"result": {"node": {"localName": "p", "backendNodeId": 40, "attributes": ["id", "inner", "class", "box"]}}})
         });
-        mock.respond_with("DOM.requestNode", |_| json!({"result": {"nodeId": 7}}));
+        mock.respond_with(
+            "DOM.pushNodesByBackendIdsToFrontend",
+            |_| json!({"result": {"nodeIds": [7]}}),
+        );
         mock.respond_with("CSS.getMatchedStylesForNode", |_| {
             let rule = json!({"rule": {"origin": "regular", "styleSheetId": "s1",
                 "selectorList": {"text": "#inner", "selectors": [{"text": "#inner", "range": {"startLine": 3, "startColumn": 0}}]},
@@ -1851,42 +1867,45 @@ mod tests {
         assert_eq!(asked["objectId"], "o1");
     }
 
-    /// ISSUE-59 (Chrome): the element is found by the shared snippet, read
-    /// with the CSS domain (its stylesheets' URLs from the sheets announced
-    /// on CSS.enable), and DOM and CSS are disabled again; a selector that
-    /// names nothing fails saying so.
-    #[tokio::test]
-    async fn chrome_reads_the_element_styles() {
+    /// The reply to `get_css_styles` of `selector` in a tab that shows
+    /// [`css_page`], whose rules are of the sheet `http://a/page.html`, and the
+    /// mock that answered.
+    async fn styled(
+        selector: &str,
+    ) -> (
+        Result<String, String>,
+        &'static cdp_browser_lite::test_support::mock_devtools::MockDevTools,
+    ) {
         use crate::handler::cdp_domains::tests::{
-            call, fire_events_after, mock_handler, received, reply_text, spawn_recording_mock,
+            call, fire_events_after, mock_handler, register_tab_on, reply_text,
+            spawn_recording_mock,
         };
         let mock = spawn_recording_mock().await;
         css_page(mock);
         let sheet = json!({"header": {"styleSheetId": "s1", "sourceURL": "http://a/page.html"}});
         fire_events_after(mock, "CSS.enable", vec![("CSS.styleSheetAdded", sheet)]);
         let handler = mock_handler(mock.http_port);
-        let reply = GetCssStylesTool::handle(
-            call("get_css_styles", json!({"selector": "#inner"})),
-            &handler,
-        )
-        .await
-        .unwrap();
-        let text = reply_text(&reply);
-        assert!(
-            text.starts_with("Styles of p#inner.box: 1 matched rule(s)"),
-            "{text}"
-        );
-        assert!(
-            text.contains("\"stylesheet\": \"http://a/page.html\""),
-            "{text}"
-        );
-        assert!(text.contains("\"color\": \"rgb(255, 0, 0)\""), "{text}");
-        assert_eq!(
-            mock.commands_named("DOM.requestNode")[0].params,
-            json!({"objectId": "o1"})
-        );
-        for method in ["CSS.disable", "DOM.disable", "Runtime.releaseObject"] {
-            assert_eq!(received(mock, method, 1).await.len(), 1, "{method}");
+        let session = handler.session(None).await.unwrap();
+        register_tab_on(&session, mock.http_port).await;
+        let asked = call("get_css_styles", json!({ "selector": selector }));
+        let reply = GetCssStylesTool::handle(asked, &handler).await;
+        let text = reply.map(|reply| reply_text(&reply).to_string());
+        (text.map_err(|e| e.to_string()), mock)
+    }
+
+    /// ISSUE-59 (Chrome): the element is found by the shared snippet and read
+    /// with the CSS domain (its stylesheets' URLs from the sheets announced
+    /// on CSS.enable); a selector that names nothing fails saying so.
+    #[tokio::test]
+    async fn chrome_reads_the_element_styles() {
+        let (reply, mock) = styled("#inner").await;
+        let text = reply.unwrap();
+        for part in [
+            "Styles of p#inner.box: 1 matched rule(s)",
+            "\"stylesheet\": \"http://a/page.html\"",
+            "\"color\": \"rgb(255, 0, 0)\"",
+        ] {
+            assert!(text.contains(part), "{part}: {text}");
         }
         // The page is asked for the longhands of what is declared (#318)
         let evaluated = mock.commands_named("Runtime.evaluate");
@@ -1894,14 +1913,32 @@ mod tests {
         assert_eq!(expanded["returnByValue"], true);
         let expression = expanded["expression"].as_str().unwrap_or_default();
         assert!(expression.contains(r#"of ["color"]"#), "{expression}");
-        let error = GetCssStylesTool::handle(
-            call("get_css_styles", json!({"selector": "#nope"})),
-            &handler,
-        )
-        .await
-        .unwrap_err()
-        .to_string();
-        assert_eq!(error, not_found("#nope"));
+        let (error, _) = styled("#nope").await;
+        assert_eq!(error, Err(not_found("#nope")));
+    }
+
+    /// Chrome turns `CSS` and `DOM` on for a session, so each call has one of
+    /// its own, detached after it: in the tab's, one of two calls sent at once
+    /// turned them off for the other. The element, found in the tab's, is named
+    /// there by its backend id.
+    #[tokio::test]
+    async fn chrome_reads_styles_in_a_session_of_the_call() {
+        let (reply, mock) = styled("#inner").await;
+        assert!(reply.is_ok(), "{reply:?}");
+        let asked = |method: &str| mock.commands_named(method).remove(0);
+        assert_eq!(
+            asked("DOM.pushNodesByBackendIdsToFrontend").params,
+            json!({"backendNodeIds": [40]})
+        );
+        let own = asked("CSS.enable").session_id;
+        assert_ne!(own, asked("DOM.describeNode").session_id);
+        for method in ["DOM.enable", "CSS.getMatchedStylesForNode"] {
+            assert_eq!(asked(method).session_id, own, "{method}");
+        }
+        for method in ["Runtime.releaseObject", "Target.detachFromTarget"] {
+            let sent = crate::handler::cdp_domains::tests::received(mock, method, 1).await;
+            assert_eq!(sent.len(), 1, "{method}");
+        }
     }
 
     /// Sheets of a page `page` none of which was found elsewhere.

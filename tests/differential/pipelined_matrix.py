@@ -23,6 +23,7 @@ Exits 1 when a case fails.
 import argparse
 import json
 import os
+import re
 import sys
 import time
 
@@ -381,6 +382,32 @@ def profiles(server, browser, site):
     return all(loads), "load_event_ms %s" % loads
 
 
+def styles(server, browser, site):
+    """The styles of elements asked for at once are each its own, in the page
+    and in a frame of another origin (#443: on Firefox a call took the element
+    another had just found; on Chrome one turned the inspector's CSS off for
+    the others)."""
+    value(server, "(() => { document.body.innerHTML = '%s<iframe src=\"%s\"></iframe>'; return true; })()" % (
+        "".join("<p id=s%d style=color:rgb(%d,0,0)>s</p>" % (k, k) for k in range(BATCH)), site.other_origin("/basic.html")))
+    server.call("wait_for", {"text": "basic", "timeout_ms": 1000})
+    frame = "f1"
+    for _ in range(20):
+        shot = server.call("snapshot", {}).text
+        found = re.search(r"\[frame=(f\d+)\]", shot)
+        if found and "heading" in shot:
+            frame = found[1]
+            break
+        time.sleep(0.1)
+    wanted = [("#s%d" % k, "p#s%d" % k, "rgb(%d, 0, 0)" % k) for k in range(BATCH)]
+    wanted += [("%s >>> %s" % (frame, tag), tag, tag) for tag in ("h1", "p", "body", "html", "title")]
+    wrong = []
+    for _ in range(3):
+        replies = at_once(server, [("get_css_styles", {"selector": selector, "properties": ["color"]}) for selector, _, _ in wanted])
+        wrong += ["%s: %s" % (selector, reply.short(120)) for (selector, element, holds), reply in zip(wanted, replies)
+                  if reply.is_error or not re.match(r"Styles of %s\b" % element, reply.text) or holds not in reply.text]
+    return not wrong, "; ".join(wrong[:3])
+
+
 CASES = {
     "emulate-keys": emulate_keys,
     "emulate-media": emulate_media,
@@ -399,6 +426,7 @@ CASES = {
     "input-order": input_order,
     "evaluate-overlap": evaluate_overlap,
     "profiles": profiles,
+    "styles": styles,
 }
 
 # The cases a browser cannot run, and why: skipped, not failed.
