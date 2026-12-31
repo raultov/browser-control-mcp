@@ -111,6 +111,11 @@ implementation uses its own protocol.
     running beside them changed. `make e2e` uses a copy of the tree: go on
     with the next task while it runs; `target/e2e.log` holds its output so
     far.
+17. **The published issues are a batch.** Asked to resolve them, follow
+    [docs/RESOLVING-ISSUES.md](docs/RESOLVING-ISSUES.md), by which 15 took 5.2
+    hours instead of 15: read them all before you fix one, fix together those
+    that share a mechanism, close them at once, then the review, then one
+    whole run. After a batch, correct there what went another way.
 
 ## Architecture
 
