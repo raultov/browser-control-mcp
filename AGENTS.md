@@ -270,10 +270,12 @@ implementation uses its own protocol.
   missed it (`Interruption::Missed`, an error of the tool's by `gesture::unless_missed`).
   What is left on Chrome of an action that the page got a part of is owed to it, and sent as
   it runs again (`gesture::pay`); an action that is stopped leaves no button, key or drag
-  held. Which of the two comes first, the answer or the word of what blocks the page,
-  is measured (`docs/BEHAVIOUR.md`, "A page that cannot answer"), not taken for granted. A
-  tool that sends an input, or a moment at which the page may block, adds its cell to
-  `tests/differential/blocked_input_matrix.py` in the same commit.
+  held. How much it got of what was on its way is the page's to say (`util::js::inputs_got`,
+  by the windows it shows: a page that the action led to got none of it, and one being left
+  is not asked). Which of the two messages comes first, the answer or the word of what blocks
+  the page, told it on an idle machine and not on a loaded one (`docs/BEHAVIOUR.md`, "A page
+  that cannot answer"). A tool that sends an input, or a moment at which the page may block,
+  adds its cell to `tests/differential/blocked_input_matrix.py` in the same commit.
 - **A document is read through `util::js::NATIVE`.** An element named like
   a property of `document` takes its place (`<img name=body>`, #426), as a
   field takes its form's (#410): a snippet reads a document, and what may

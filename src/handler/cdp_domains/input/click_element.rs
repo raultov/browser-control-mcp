@@ -284,16 +284,20 @@ pub(crate) trait PointCheck {
 }
 
 /// The error of an action the page blocked (`blocked`) as the mouse
-/// reached `place` (`'#a' at`, `the viewport point`) at `(x, y)`, before
-/// the action: nothing was `action`.
+/// reached `place` (`'#a' at`, `the viewport point`) at `(x, y)`, or before it did,
+/// before the action: nothing was `action`.
 pub(crate) fn blocked_reaching(
     blocked: &Interruption,
     place: &str,
     (x, y): (f64, f64),
     action: &str,
 ) -> CallToolError {
+    let when = match blocked {
+        Interruption::Missed(_) => "before",
+        _ => "as",
+    };
     CallToolError::from_message(blocked.after(&format!(
-        "Nothing was {action}: the page blocked as the mouse reached {place} ({x}, {y})"
+        "Nothing was {action}: the page blocked {when} the mouse reached {place} ({x}, {y})"
     )))
 }
 
@@ -538,6 +542,7 @@ fn unreachable(value: &Value, (selector, action): (&str, &str), (x, y): (f64, f6
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::handler::cdp_domains::input::gesture::tests::{asks_the_count, evaluated};
     use crate::handler::cdp_domains::own_world::snippet_of;
     use rust_mcp_sdk::schema::CallToolRequestParams;
     use serde_json::json;
@@ -615,11 +620,11 @@ mod tests {
         // And the element's checks did not run: only the viewport was read,
         // once the page drew (a frame of another origin that had just
         // loaded lost about 1 click in 10 on Chrome 158)
-        let read = mock.commands_named("Runtime.evaluate");
+        let read = evaluated(mock);
         assert_eq!(read.len(), 1);
         let drawn = super::super::point::once_drawn();
-        assert_eq!(snippet_of(&read[0].params), drawn);
-        assert_eq!(read[0].params["awaitPromise"], true);
+        assert_eq!(snippet_of(&read[0]), drawn);
+        assert_eq!(read[0]["awaitPromise"], true);
         // And a point outside the viewport, or a mix, sends no input
         for args in [
             json!({"x": 800, "y": 10}),
@@ -656,9 +661,15 @@ mod tests {
             let mock = crate::handler::cdp_domains::tests::spawn_recording_mock().await;
             let checks = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let counted = checks.clone();
-            mock.respond_with("Runtime.evaluate", move |_| {
+            let check = move |_: &Value| {
                 let n = counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 check_reply(n > 0 && revealed)
+            };
+            mock.respond_with("Runtime.evaluate", move |params| {
+                match asks_the_count(params) {
+                    true => json!({}),
+                    false => check(params),
+                }
             });
             // When it is clicked
             let outcome = click(mock).await;
@@ -696,7 +707,10 @@ mod tests {
         let mock = crate::handler::cdp_domains::tests::spawn_recording_mock().await;
         let checks = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counted = checks.clone();
-        mock.respond_with("Runtime.evaluate", move |_| {
+        mock.respond_with("Runtime.evaluate", move |params| {
+            if asks_the_count(params) {
+                return json!({});
+            }
             let n = counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let value = answers[n.min(answers.len() - 1)].clone();
             json!({"result": {"result": {"type": "object", "value": value}}})
@@ -987,7 +1001,7 @@ mod tests {
                 (json!(16.0), json!(497.0))
             );
         }
-        assert_eq!(mock.commands_named("Runtime.evaluate").len(), 2);
+        assert_eq!(evaluated(mock).len(), 2);
     }
 
     /// ISSUE-7 (Chrome): a double right click with Control sends two
@@ -1127,8 +1141,8 @@ mod tests {
     }
 
     /// A page whose element is at (3, 4), and whose hover handler opens an
-    /// alert as the mouse first arrives.
-    struct HoverAlert(std::cell::Cell<usize>);
+    /// alert as the mouse first arrives, or something else just before (`true`).
+    struct HoverAlert(std::cell::Cell<usize>, bool);
 
     impl PointCheck for HoverAlert {
         async fn check(&self) -> Result<Value, CallToolError> {
@@ -1139,7 +1153,11 @@ mod tests {
             self.0.set(self.0.get() + 1);
             let alert = json!({"type": "alert", "message": "menu"});
             let dialog = crate::handler::dialogs::OpenDialog::from_chrome(&alert);
-            Ok(Some(Interruption::Dialog(dialog)))
+            let opened = Interruption::Dialog(dialog);
+            Ok(Some(match self.1 {
+                true => Interruption::Missed(Box::new(opened)),
+                false => opened,
+            }))
         }
     }
 
@@ -1150,7 +1168,7 @@ mod tests {
     #[tokio::test]
     async fn a_dialog_as_the_mouse_arrives_ends_the_reach() {
         // Given an element whose hover handler opens an alert
-        let page = HoverAlert(std::cell::Cell::new(0));
+        let page = HoverAlert(std::cell::Cell::new(0), false);
         // When the mouse reaches it
         let reached = ready_point(&page, "#m", "clicked").await.unwrap();
         // Then the page was not checked again, and the reach says why
@@ -1172,6 +1190,27 @@ mod tests {
             "{text}"
         );
         assert_ne!(reply.is_error, Some(true));
+    }
+
+    /// #463: an element that the mouse did not reach, as the page blocked before, was
+    /// not hovered either.
+    #[tokio::test]
+    async fn a_dialog_before_the_mouse_arrives_is_why_nothing_was_done() {
+        let page = HoverAlert(std::cell::Cell::new(0), true);
+        for action in ["clicked", "hovered"] {
+            // When the mouse goes to an element of a page that blocked
+            let reached = ready_point(&page, "#m", action).await.unwrap();
+            let done = match action {
+                "hovered" => reached.hovered("#m").map(|(point, _)| point),
+                _ => reached.point("#m", action),
+            };
+            // Then nothing was done
+            let error = done.unwrap_err().to_string();
+            let says = format!(
+                "Nothing was {action}: the page blocked before the mouse reached '#m' at (3, 4). The page opened a JavaScript alert dialog (\"menu\")"
+            );
+            assert!(error.starts_with(&says), "{error}");
+        }
     }
 
     /// ISSUE-1: a click interrupted on the press (a breakpoint in a

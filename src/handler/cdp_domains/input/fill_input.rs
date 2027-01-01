@@ -500,21 +500,7 @@ impl FillOps for CdpTarget {
         text: &str,
         multiline: bool,
     ) -> Result<Option<Interruption>, CallToolError> {
-        let mut typed = false;
-        for c in text.chars() {
-            let (method, events) = typing(c, multiline);
-            let sent = match typed {
-                true => gesture::typed(self, method, events).await?,
-                false => gesture::sent(self, method, events).await?,
-            };
-            match sent {
-                None => typed = true,
-                // The page got what was typed before.
-                Some(Interruption::Missed(by)) if typed => return Ok(Some(*by)),
-                blocked => return Ok(blocked),
-            }
-        }
-        Ok(None)
+        gesture::typed(self, text.chars().map(|c| typing(c, multiline))).await
     }
 }
 
@@ -958,7 +944,7 @@ mod tests {
         let keys = mock.commands_named("Input.dispatchKeyEvent");
         assert_eq!(keys.len(), 12);
         assert_eq!(keys[0].params["text"], "S");
-        assert_eq!(mock.commands_named("Runtime.evaluate").len(), 3);
+        assert_eq!(gesture::tests::evaluated(mock).len(), 3);
     }
 
     /// Where a page blocks a fill (a dialog a handler opens).

@@ -1424,6 +1424,31 @@ pub fn page_frames() -> String {
     format!("(() => {{ {NATIVE} {COMPOSED} {PAGE_WINDOWS} return pageWindows(window).length; }})()")
 }
 
+/// Most elements a page may have for the frames in its shadow roots to be looked for
+/// at each action ([`inputs_got`]): 2 ms for 10 000, 15 for 100 000.
+const FRAME_SCAN_MAX: usize = 20_000;
+
+/// How many presses and releases, of a mouse button or a key, the page got so far:
+/// `{inputs, all, windows}`. `all` says that no window of it was left out (a frame of
+/// another origin, or any in a page too large to look for those in its shadow roots), and
+/// `windows`, when each was made, tells its windows from those of another page, which
+/// counts its own. The browser counts them for each window as it dispatches them,
+/// whatever listens to them (`performance.eventCounts`), and not those that a script
+/// makes.
+pub(crate) fn inputs_got() -> String {
+    format!(
+        "(() => {{ {NATIVE} {COMPOSED} {PAGE_WINDOWS} \
+    let inputs = 0, all = native(document, 'getElementsByTagName')('*').length <= {FRAME_SCAN_MAX}; \
+    const windows = []; \
+    for (const win of all ? pageWindows(window) : [window]) {{ \
+        try {{ const its = win.performance; \
+            for (const kind of ['mousedown', 'mouseup', 'keydown', 'keyup']) inputs += its.eventCounts.get(kind); \
+            windows.push(its.timeOrigin); }} catch (e) {{ all = false; }} \
+    }} \
+    return {{ inputs, all, windows: windows.join() }}; }})()"
+    )
+}
+
 /// The page metrics JavaScript can read without injection (Firefox's
 /// `get_performance_metrics`), named like Chrome's `Performance.getMetrics`
 /// where they mean the same: `Nodes` (the nodes of the documents of the
@@ -1726,6 +1751,7 @@ pub(crate) mod tests {
             dom_query(None, 1, 1),
             page_frames(),
             page_metrics(),
+            inputs_got(),
             crate::util::outline::snapshot(Some("#a"), None, limits, 0),
             crate::util::outline::changes_read(0),
             crate::util::outline::find(Some("x"), None, 0),

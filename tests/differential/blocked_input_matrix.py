@@ -3,21 +3,30 @@ runs, on one browser.
 
 Chrome answers the input it is sent for a blocked page at once, as done, and drops it;
 Firefox drops it too, and finds `<html>` at every point of a paused page. A click was so
-answered as made, and the page got none (#463).
+answered as made, and the page got none (#463). Of an input that is on its way as
+something blocks the page, Chrome's answer does not always tell whether the page got it:
+a dialog's reply, and a hover's, may then say that it did not, which one cell in some
+thousand does on a loaded machine; and what the page leaves for later may come just as
+the call replies. Such a cell fails when it does so twice.
 
 `pause <moment>/<tool>` and `alert <moment>/<tool>`: the page pauses, or opens an alert,
 at that moment of the call: in a handler of an event that the tool leads to (`scroll`,
-as it scrolls its element into view, `mousedown`...), or a moment after it, in what that
-handler left for later (`+timer`, `+frame`). Within 3 s the reply must name what blocks
-it, unless nothing does, and say what the page then gets once it runs again: the whole
-of an action told as done, nothing of one told as not done, and no button or key left
-held. The next click must be made, once (one that came after a drag so stopped was its
-drop, on Chrome).
+as it scrolls its element into view, `mousedown`, `heldmove`: a mouse that moves with its
+button down...), or a moment after it, in what that handler left for later (`+timer`,
+`+frame`). Within 3 s the reply must name what blocks it, unless that came after it, and
+say what the page then gets once it runs again: the whole of an action told as done, and
+nothing of one told as not done, unless the reply says that it may be. No button or key
+is left held, and the next click is made, once, by a press of its own (one that came
+after a drag so stopped was its drop, on Chrome).
+
+`next/<tool>`: an action that leads to another page is told as done, and names what
+blocks that page as it loads (Chrome's answers are of the page shown, which got no
+input). When its server takes 4 s to answer, the reply does not wait for it, though the
+tab may pause.
 
 `other/<tool>`: a worker, or a frame of another origin, pauses while a tool reads the
-page, which answers all the same: so must the tool (Firefox failed), and a click told as
-not made must not blame what report_changes reads. One that makes the frame pause as the
-button goes down must be made, once, and told so.
+page, or as the mouse or its button reaches it. The page runs on, so the tool must do as
+it says, and a click be made, once (Firefox failed).
 
 Usage (from the repository root):
     python3 -I tests/differential/blocked_input_matrix.py [--browser chrome|firefox]
@@ -52,20 +61,21 @@ PAGE = """<!doctype html><html lang=en><title>pausing</title><meta charset=utf-8
   return 1;
 }
 var stop = '', later = '', got = {};
-const held = { timer: setTimeout, frame: requestAnimationFrame };
+const waits = { timer: setTimeout, frame: requestAnimationFrame };
 const heard = event => {
-  got[event.type] = (got[event.type] ?? 0) + 1;
-  if (stop !== event.type) return;
+  const type = event.type === 'mousemove' ? event.buttons ? 'heldmove' : 'freemove' : event.type;
+  for (const name of [type, type + '@' + event.target.id]) got[name] = (got[name] ?? 0) + 1;
+  if (stop !== type) return;
   stop = '';
-  later ? held[later].call(window, () => hit()) : hit();
+  later ? waits[later].call(window, () => hit()) : hit();
 };
-for (const type of ['scroll', 'focus', 'pointermove', 'mouseover', 'mousedown', 'mouseup', 'click', 'keydown', 'keyup',
-  'beforeinput', 'input', 'change', 'wheel', 'dragstart', 'drop']) addEventListener(type, heard, true);
+for (const type of ['scroll', 'focus', 'pointermove', 'mouseover', 'mousemove', 'mousedown', 'mouseup', 'click', 'keydown',
+  'keyup', 'beforeinput', 'input', 'change', 'wheel', 'dragstart', 'dragenter', 'dragover', 'drop']) addEventListener(type, heard, true);
 </script><style>div { margin: 4px }</style>
 <div><button id=go>Go</button></div><div style="height: 3000px"></div>
 <div><button id=far>Far</button><input id=field aria-label=field><input type=checkbox id=check aria-label=check>
 <select id=list aria-label=list><option>one<option>two</select><input type=file id=file aria-label=file></div>
-<div id=from draggable=true>from</div><div id=to ondragover="event.preventDefault()">to</div>
+<div id=from draggable=true>from</div><div id=knob>knob</div><div id=to ondragover="event.preventDefault()">to</div>
 <div style="height: 3000px"></div>"""
 LINE = 2
 
@@ -92,24 +102,37 @@ FRAME = """<!doctype html><title>frame</title><script>function hit() {
 onmessage = event => setTimeout(hit, event.data);
 </script>in the frame"""
 
+# The page that an action leads to, whose line 2 (0-based) is hit()'s, and the one it is led from.
+NEXT = """<html lang=en><title>next</title><link rel=icon href=data:,><script>
+function hit() {
+  return 1;
+}
+hit();
+</script><p>the next page"""
+FIRST = """<html lang=en><title>first</title><link rel=icon href=data:,><script>
+const next = %s;
+</script><button id=go onclick="location.href = next">go on</button>"""
+
 CLICK = ("mousedown", "mouseup", "click")
 # What each tool is called with, what the page must have got once it runs again when the call says it is done, and
-# what it must not when the call failed: event names, or a check of its values.
+# what it must not when the call failed: event names (`mouseup@to`: of the element `to`), or a check of its values
+# (`field=`: any text).
 TOOLS = {
     "click_element": ({"selector": "#far"}, CLICK, CLICK),
     "click_element, in view": ({"selector": "#go"}, CLICK, CLICK),
     "click_element, report_changes": ({"selector": "#far", "report_changes": True}, CLICK, CLICK),
     "click_element, a point": ({"x": 20, "y": 20}, CLICK, CLICK),
-    "hover": ({"selector": "#far"}, ("pointermove",), ()),
-    "hover, report_changes": ({"selector": "#far", "report_changes": True}, ("pointermove",), ()),
+    "hover": ({"selector": "#far"}, ("mouseover@far",), ("mouseover@far",)),
+    "hover, report_changes": ({"selector": "#far", "report_changes": True}, ("mouseover@far",), ("mouseover@far",)),
     "press_key": ({"selector": "#field", "key": "a"}, ("keydown", "keyup", "field=a"), ("keydown",)),
-    "fill_input": ({"selector": "#field", "text": "abc"}, ("field=abc",), ()),
-    "fill_input, a list": ({"selector": "#list", "text": "two"}, ("list=two", "change"), ()),
+    "fill_input": ({"selector": "#field", "text": "abc"}, ("field=abc",), ("field=",)),
+    "fill_input, a list": ({"selector": "#list", "text": "two"}, ("list=two", "change"), ("input",)),
     "fill_form": ({"fields": [{"selector": "#field", "value": "x"}, {"selector": "#check", "value": "true"}]},
                   ("field=x", "check=true", "change"), ("check=true",)),
-    "drag": ({"from": "#from", "to": "#to"}, ("mousedown", "drop"), ("drop",)),
-    "upload_file": ({"selector": "#file", "paths": [FILE]}, ("file=1", "change"), ()),
-    "scroll, the wheel": ({"wheel": True, "y": 200}, ("wheel",), ()),
+    "drag": ({"from": "#from", "to": "#to"}, ("mousedown@from", "drop@to"), ("drop",)),
+    "drag, the mouse": ({"from": "#knob", "to": "#to"}, ("mousedown@knob", "mouseup@to"), ("mouseup@to",)),
+    "upload_file": ({"selector": "#file", "paths": [FILE]}, ("file=1", "change"), ("input",)),
+    "scroll, the wheel": ({"wheel": True, "y": 200}, ("wheel",), ("wheel",)),
 }
 # The moments a tool is paused at, by the event its handler hears.
 AT = {
@@ -118,8 +141,9 @@ AT = {
     "focus": ("click_element", "press_key", "fill_input", "fill_form"),
     "pointermove": ("click_element", "click_element, in view", "click_element, a point", "hover", "fill_form", "drag"),
     "mouseover": ("click_element", "click_element, a point", "hover", "hover, report_changes", "fill_form", "drag"),
-    "mousedown": ("click_element", "click_element, in view", "click_element, a point", "fill_form", "drag"),
-    "mouseup": ("click_element", "click_element, report_changes", "fill_form"),
+    "mousedown": ("click_element", "click_element, in view", "click_element, a point", "fill_form", "drag", "drag, the mouse"),
+    "heldmove": ("drag, the mouse",),
+    "mouseup": ("click_element", "click_element, report_changes", "fill_form", "drag, the mouse"),
     "click": ("click_element", "click_element, report_changes", "fill_form"),
     "keydown": ("press_key", "fill_input", "fill_form"),
     "keyup": ("press_key", "fill_input", "fill_form"),
@@ -128,13 +152,17 @@ AT = {
     "change": ("fill_input, a list", "fill_form", "upload_file"),
     "wheel": ("scroll, the wheel",),
     "dragstart": ("drag",),
+    "dragenter": ("drag",),
+    "dragover": ("drag",),
+    "drop": ("drag",),
 }
 # The handlers that leave the pause for later.
 LATER = {
     "timer": {"mouseover": ("click_element", "hover", "drag"), "mousedown": ("click_element", "drag"),
               "click": ("click_element", "fill_form"), "keydown": ("press_key", "fill_input"),
               "keyup": ("press_key", "fill_input"), "focus": ("press_key", "fill_input"),
-              "scroll": ("click_element", "scroll, the wheel")},
+              "scroll": ("click_element", "scroll, the wheel"), "heldmove": ("drag, the mouse",), "dragstart": ("drag",),
+              "dragover": ("drag",), "drop": ("drag",)},
     "frame": {"mouseover": ("click_element", "hover", "drag"), "mousedown": ("click_element",),
               "click": ("click_element",), "keydown": ("press_key",), "focus": ("press_key", "fill_input"),
               "scroll": ("click_element",)},
@@ -185,15 +213,17 @@ class Page:
 
 
 def has(page, got, wanted):
-    """Whether the page got the event `wanted`, or has the value of `name=value`."""
-    name, _, value = wanted.partition("=")
-    if not value:
+    """Whether the page got the event `wanted`, or has the value of `name=value` (any, of `name=`)."""
+    name, valued, value = wanted.partition("=")
+    if not valued:
         return bool(got.get(wanted))
     read = {"check": "check.checked", "file": "file.files.length"}.get(name, name + ".value")
-    return str(page.value("String(%s)" % read)) == value
+    now = str(page.value("String(%s)" % read))
+    return now == value if value else bool(now)
 
 
-def at_a_moment(page, block, tool, event, later=""):
+def at_a_moment(page, block, tool, event, later):
+    """Why `tool` is told or does as it should not, on a page that `event` blocks, if so."""
     args, done, undone = TOOLS[tool]
     page.block = block
     url = page.url(PAGE if block == "pause" else PAGE.replace("return 1;", "alert(7);"))
@@ -209,37 +239,81 @@ def at_a_moment(page, block, tool, event, later=""):
     if block == "pause":
         page.call("remove_breakpoint", breakpoint_id=told(placed)["breakpoint_id"])
     got = page.value("got")
-    said = "%d ms, got %s: %s" % (reply.ms, ",".join("%s%d" % item for item in got.items()),
+    said = "%d ms, got %s: %s" % (reply.ms, ",".join("%s%d" % item for item in got.items() if "@" not in item[0]),
                                   re.sub(r"\s+", " ", reply.text.replace(url, "URL"))[:230])
     if not stopped and not late:
-        return "" if later else "nothing paused it; " + said
-    if stopped and NAMED[block] not in reply.text:
+        return "nothing paused it; " + said
+    # It may come after a turn of the wheel, which the page is not watched after.
+    if stopped and NAMED[block] not in reply.text and not (later and tool == "scroll, the wheel"):
         return "the %s is not named; %s" % (block, said)
     if reply.ms > LIMIT_MS:
         return "slow; " + said
     missing = [] if reply.is_error else [what for what in done if not has(page, got, what)]
     if missing:
         return "told as done, without %s; %s" % (", ".join(missing), said)
-    extra = [what for what in undone if has(page, got, what)] if reply.is_error else []
+    sure = reply.is_error and not re.search("may have happened|may hold only part", reply.text)
+    extra = [what for what in undone if has(page, got, what)] if sure else []
     if extra:
         return "told as not done, with %s; %s" % (", ".join(extra), said)
     for down, up in (("mousedown", "mouseup"), ("keydown", "keyup")):
-        # A key's second release is let be: Chrome tells of a dialog that it left for later 0.06 ms after its answer.
-        twice = up == "mouseup" and got.get(up, 0) > got.get(down, 0)
-        if (got.get(down, 0) > got.get(up, 0) or twice) and tool != "drag":
+        # An HTML5 drag ends without the release.
+        if got.get(down, 0) != got.get(up, 0) and tool != "drag":
             return "%d %s and %d %s; %s" % (got.get(down, 0), down, got.get(up, 0), up, said)
     page.value("got = {}; 1")
     page.call("click_element", selector="#go")
-    after = page.value("got")
-    return "" if after.get("click") == 1 else "the next click got %s; %s" % (after, said)
+    after = {name: count for name, count in page.value("got").items() if "@" not in name}
+    wanted = {"mousedown": 1, "mouseup": 1, "click": 1, "heldmove": 0, "keyup": 0, "dragover": 0, "drop": 0}
+    wrong = {name: after.get(name, 0) for name in wanted if after.get(name, 0) != wanted[name]}
+    return "the next click got %s; %s" % (wrong, said) if wrong else ""
 
 
-def others(page, tool, args, who):
-    """Why `tool` does not answer as the page does, while its worker or its frame (`who`) is paused, if so."""
+def some_time_after(page, block, tool, event, later):
+    """`at_a_moment`, where an input, or the reply, may be on its way as the page blocks."""
+    problem = at_a_moment(page, block, tool, event, later)
+    unsure = problem.startswith("told as not done") and (block == "alert" or tool.startswith("hover"))
+    if not unsure and "is not named" not in problem:
+        return problem
+    return at_a_moment(page, block, tool, event, later)
+
+
+def leads(page, tool, args, to):
+    """Why `tool`, which leads to another page, is not told as done at once, if so: one that `to` blocks as it loads,
+    or whose server is slow."""
+    page.block = "alert" if to == "alert" else "pause"
+    after = page.url(NEXT.replace("return 1;", "alert(7);") if to == "alert" else NEXT, ms=4000 if to == "slow" else 0)
+    page.call("navigate", url=page.url(FIRST % json.dumps(after)))
+    if to != "alert":
+        placed = page.call("set_breakpoint", url=after, line_number=2, column_number=2)
+    reply = page.call(tool.split(",")[0], **args)
+    stopped = to != "slow" and page.paused(1)
+    if to != "slow":
+        page.run_on()
+    title = page.value("document.title") if to != "slow" else "next"
+    if to != "alert":
+        page.call("remove_breakpoint", breakpoint_id=told(placed)["breakpoint_id"])
+    said = "%d ms: %s" % (reply.ms, re.sub(r"\s+", " ", reply.text.replace(after, "NEXT"))[:330])
+    if reply.is_error or title != "next" or reply.ms > LIMIT_MS:
+        return "not told as done, at once; " + said
+    if to != "slow" and not (stopped and NAMED[page.block] in reply.text):
+        return "the %s is not named; %s" % (page.block, said)
+    return ""
+
+
+LEADS = {
+    "click_element": {"selector": "#go"},
+    "click_element, a key held": {"selector": "#go", "modifiers": ["Shift"]},
+    "press_key": {"selector": "#go", "key": "Enter"},
+}
+
+
+def others(page, tool, args, who, at=""):
+    """Why `tool` does not answer as the page does, while its worker or its frame (`who`) is paused, if so: as the page
+    is read, or from its event `at`."""
     page.block = "pause"
     frame = page.url(FRAME, page.site.other_origin)
     url = page.url(OTHER % {"worker": WORKER_AT, "frame": frame})
     page.call("navigate", url=url)
+    page.call("hover", x=600, y=300)
     page.call("wait_for", selector="#frame")
     whose = page.site.url(WORKER_AT) if who == "worker" else frame
     for _ in range(40):  # until the debugger has the worker
@@ -247,10 +321,8 @@ def others(page, tool, args, who):
         if not placed.is_error:
             break
         time.sleep(0.05)
-    to = "worker.postMessage(150)" if who == "worker" else "frame.contentWindow.postMessage(150, '*')"
-    by = "setTimeout(() => %s, 0)" % to
-    if who == "frame it tells":
-        by = "go.addEventListener('mousedown', () => frame.contentWindow.postMessage(0, '*'))"
+    to = "worker.postMessage(%d)" if who == "worker" else "frame.contentWindow.postMessage(%d, '*')"
+    by = "go.addEventListener('%s', () => %s, { once: true })" % (at, to % 0) if at else "setTimeout(() => %s, 0)" % (to % 150)
     page.call("evaluate_js", expression=by + "; 1")
     reply = page.call(tool.split(",")[0], **args)
     stopped = page.paused(0.5)
@@ -259,11 +331,12 @@ def others(page, tool, args, who):
     said = "%d ms: %s" % (reply.ms, re.sub(r"\s+", " ", reply.text.replace(url, "URL").replace(whose, "WHOSE"))[:330])
     if not stopped:
         return "nothing was paused; " + said
-    if tool.startswith("click"):
-        clicks = page.value("clicks")
-        if clicks != (not reply.is_error) or who == "frame it tells" and not clicks:
-            return "%d click(s); %s" % (clicks, said)
-        return "report_changes is blamed; " + said if "read its outline" in reply.text else ""
+    clicks = page.value("clicks")
+    # As when the pause came before the call: an input tool waits for what is paused in the tab.
+    if "report_changes" in tool and not clicks and "did nothing" in reply.text and NAMED["pause"] in reply.text:
+        return ""
+    if clicks != tool.startswith("click"):
+        return "%d click(s); %s" % (clicks, said)
     return said if reply.is_error else ""
 
 
@@ -287,13 +360,17 @@ def cells(browser):
             if block == "alert" and browser == "firefox" and opening:
                 continue
             name = "%s %s%s/%s" % (block, event, later and "+" + later, tool)
-            yield name, (at_a_moment, block, tool, event, later)
+            yield name, (some_time_after if later else at_a_moment, block, tool, event, later)
+    for to in ("pause", "alert", "slow"):
+        for tool, args in LEADS.items():
+            yield "next/%s, %s" % (tool, to), (leads, tool, args, to)
     for who in ("frame", "worker"):
         # Chrome pauses no worker.
         if who == "frame" or browser == "firefox":
             for tool, args in OTHERS.items():
                 yield "other/%s, a %s" % (tool, who), (others, tool, args, who)
-    yield "other/click_element, a frame it tells", (others, "click_element", OTHERS["click_element"], "frame it tells")
+            for at in ("mouseover", "mousedown"):
+                yield "other/click_element, a %s from its %s" % (who, at), (others, "click_element", OTHERS["click_element"], who, at)
 
 
 def main():

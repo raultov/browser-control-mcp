@@ -673,13 +673,15 @@ hold nothing back (71 cells; 1.21.3 failed 29 on Chrome 158 and 18 on Firefox 16
 with the page paused must say where within 2 s, and a click whether it reached the page
 (48 cells; 1.21.4 failed 4 on Chrome and 7 on Firefox, #463), and
 `blocked_input_matrix.py`: each input tool on a page that a breakpoint, or an `alert`,
-blocks during the call, in a handler of each of 14 events that the tool leads to (the
+blocks during the call, in a handler of each of 18 events that the tool leads to (the
 scroll, the focus, the mouse's arrival, the press, the release, a key...) or in what
 the handler left for later, must answer within 3 s and name what blocks the page. Once
 it runs again the page must have got the whole of an action told as done and nothing of
 one told as not done, no button or key be held, and the next click be one click. A
-worker, or a frame of another origin, that is paused must hold no read of the page (159
-cells on Chrome 158, 142 on Firefox 162; 1.21.4 failed 44 and 24, #463), and
+click, or an Enter, that leads to another page must be told as made when something
+blocks that page as it loads, and answer within 3 s when its server takes 4. A worker,
+or a frame of another origin, that is paused must hold no read of the page (189 cells on
+Chrome 158, 174 on Firefox 162; 1.21.4, each cell alone, failed 61 and 33, #463), and
 `given_matrix.py`: what only a page's scripts know of an element (a handler set
 as a property, a state, a message or a `focus()` that a custom element's class
 gives it, one whose getter throws) must be shown by `snapshot`, and used by
@@ -1067,26 +1069,43 @@ runs:
 Both browsers drop an input for a page that a dialog, or a pause in the
 debugger, blocks, and answer it at once as if it were done (#463: a click was
 told as made, and the page got none). So the server sends none to such a page,
-and the call fails, saying what was not done and what blocks the page. In a tab
-with a breakpoint, or that pauses on exceptions, the page first runs what the call
-led to so far (the scroll of its element into view, its focus, the input before),
-so that what this pauses is known before the next input: 33 ms or so for each.
-When something blocks the page as an input is on its way, the order of the two messages
-tells whether the page got it. Chrome 158 names what blocks the page as it answers an
-input it dropped (from 0.02 ms before to 0.09 ms after), and later for one that the page
-got and whose handler left the block to a timer (from 0.06 ms after a key, 0.2 ms after
-the mouse): on a loaded machine one of 4,320 such actions was taken for the other, and
-left a key down. Firefox 162 says that a dialog opened up to 5 ms after it answers an
-input it dropped, and from 4.5 ms after one that the page got, which tells nothing. Not
-promised on Firefox: that an input sent just as a timer opens a dialog is told as
-dropped.
+and the call fails, saying what was not done and what blocks the page.
+
+Something may also block the page just as an input is on its way (a timer, or what a
+handler left for later). On Chrome the page then says what it got: the browser counts
+the presses and the releases of each window as it dispatches them
+(`performance.eventCounts`), before their handlers run, and not those that a script
+makes; of 240 readings on Chrome 158, also of a paused page, all agreed with what its
+handlers had noted. A paused page is asked at once. One with an open dialog answers once
+it closes, and the reply does not wait for that: it goes by the order of Chrome's
+messages, which tells it nearly always. With 16 browsers at once, of the inputs that
+Chrome answered after it told of an `alert` 63 of 1,392 had reached the page (and all
+204,590 that it answered before), and 55 of 2,119 after it told of a pause, while 138
+that it answered up to 1.7 ms before a pause had not. Not promised, so: that nothing was
+clicked when the reply says so, with a dialog open, of an input that was on its way as it
+opened. What goes to the page afterwards is right all the same, as it is asked first.
+
+Chrome does not count the mouse's moves, a turn of the wheel or the characters that no
+key types: of those, the order is all there is, and one on its way as the page pauses may
+be told as missed and arrive as it runs again (`hover`, `scroll` with `wheel`). Before
+each, in a tab with a breakpoint or that pauses on exceptions, the page runs what the
+call led to so far (the scroll of its element into view, its focus), so that what this
+pauses is known: 33 ms or so. The order is also all there is for an input that goes by a
+viewport point to a frame of another origin, or to any frame of a page of over 20,000
+elements, where looking for them would take too long.
+
+Firefox 162 says that a dialog opened up to 5 ms after it answers an input it dropped,
+and from 4.5 ms after one that the page got, which tells nothing, and its counts come a
+frame later. Not promised on Firefox: that an input sent just as a timer opens a dialog
+is told as dropped.
 
 A page that blocks in the middle of an action (a breakpoint or an `alert` in a
 `mousedown` handler) gets the rest as it runs again: the release, and what is left
 of a double click. Firefox keeps it for then by itself, and Chrome drops it, so the
-server sends it then. The rest of a text is not typed: the fill failed. A drag stopped
-before its drop is given up: Chrome took the next click for its drop, and Firefox
-gave the page that click twice. `blocked_input_matrix.py` holds both browsers.
+server sends it then, unless the page has gone. The rest of a text is not typed: the fill
+failed. Nor is the rest of a drag stopped before its drop: the button goes up where the
+mouse was, as Chrome took the next click for the drop, and Firefox gave the page that
+click twice. `blocked_input_matrix.py` holds both browsers.
 
 A handler can open several dialogs, each as the last one closes:
 `handle_dialog` names the one it closed, and waits up to 200 ms for one

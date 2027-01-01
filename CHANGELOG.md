@@ -25,14 +25,18 @@ from a copy of its code: entries describe the differences from that release.
   `click_element`, `hover`, `drag`, `press_key` and `fill_input` said that they had
   acted, or that something covered the element. They now fail, and name what blocks it.
   `report_changes` also names it when it comes after the action.
-- On Chrome, a page that blocks in the middle of a click, a key or a drag gets the rest
-  of it as it runs again (#463). With a breakpoint or an `alert` in a `mousedown` or a
-  `keydown` handler the button or the key never went up, and the click, told as made,
-  never came. A drag stopped at its `dragstart` took the next click for its drop.
-- On Firefox, a call that meets a breakpoint ends at once (#463): with one in a handler
-  of the mouse's arrival or of the wheel, `click_element`, `hover`, `drag` and `scroll`
-  failed after 10 s, and so did `snapshot` and `find_in_snapshot` with one in what they
-  read. The click after a drag so stopped comes once: the page got two.
+- On Chrome, a page that blocks in the middle of a click or a key gets the rest of it as
+  it runs again (#463). With a breakpoint or an `alert` in a `mousedown` or a `keydown`
+  handler the button or the key never went up, and the click, told as made, never came.
+- A drag that something stops before its drop ends there, with the button up, and says so
+  (#463). On Chrome the next click was its drop, and on Firefox the page got that click
+  twice.
+- On Firefox, a call that meets a breakpoint ends within a second (#463): with one in a
+  handler of the mouse's arrival or of the wheel, `click_element`, `hover`, `drag` and
+  `scroll` failed after 10 s, and so did `snapshot` and `find_in_snapshot` with one in
+  what they read. With the page and a worker of it paused, the first pause was forgotten.
+- On Chrome, `snapshot` and `find_in_snapshot` read a page whose frame of another origin
+  pauses meanwhile (#463): they failed.
 
 ## [1.21.4] - 2027-01-01
 

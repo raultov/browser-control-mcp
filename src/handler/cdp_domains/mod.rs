@@ -401,6 +401,7 @@ pub(crate) mod frame_watch;
 pub mod log;
 pub(crate) mod object_group;
 pub mod performance;
+mod told;
 pub mod tracing;
 
 /// Enables the standard CDP domains on a per-tab session. Errors are ignored:

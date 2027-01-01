@@ -1117,10 +1117,12 @@ pub(crate) async fn ticking<T>(tab: &Tab, running: impl Future<Output = T>) -> T
     page_wait::ticking(running, run).await
 }
 
-/// Lets the page of `tab` run what waits ([`crate::util::js::ran_on`]).
-pub(crate) async fn run_on(tab: &Tab) {
+/// Lets the page of `tab` run what waits ([`crate::util::js::ran_on`]); the dialog that it
+/// opened meanwhile, if any.
+pub(crate) async fn run_on(tab: &Tab) -> Option<Interruption> {
     let running = crate::util::js::ran_on();
-    let _ = ticking(tab, run_snippet(tab, &running)).await;
+    let ran = ticking(tab, run_snippet_unless_blocked(tab, &running)).await;
+    ran.ok()?.err()
 }
 
 /// The viewport point `(x, y)` as BiDi wants it (whole CSS pixels: the
@@ -1184,6 +1186,15 @@ pub(crate) async fn drag_release(
     pointer.push(json!({"type": "pause", "duration": DRAG_STEP_PAUSE.as_millis()}));
     pointer.push(json!({"type": "pointerUp", "button": 0}));
     perform(tab, json!([mouse(0, pointer)])).await
+}
+
+/// [`drag_release`] at `point` in the background, for a page that is blocked: Firefox
+/// drops the move, and the page gets the release there once it runs again.
+pub(crate) fn drag_release_later(tab: &Tab, point: (f64, f64)) {
+    let tab = tab.clone();
+    tokio::spawn(async move {
+        let _ = drag_release(&tab, &[point]).await;
+    });
 }
 
 /// Pointer moves through `path`, each after a [`DRAG_STEP_PAUSE`].

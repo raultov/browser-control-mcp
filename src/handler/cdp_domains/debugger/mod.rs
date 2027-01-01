@@ -140,9 +140,7 @@ fn on_contexts_cleared(st: &mut DebuggerState, number: Option<u32>, frame: Optio
         st.paused_frame = None;
         st.stepping = false;
     }
-    if frame.is_none() {
-        st.owes.clear();
-    }
+    st.owes.forget(frame);
 }
 
 /// Notes the breakpoint by URL that Chrome bound, in the session `frame`
@@ -594,7 +592,7 @@ pub(crate) fn start_debugger_listener_in(
             } else if let Some(script) = parsed_script(&event) {
                 set_breakpoint::bind_at_start(&page, &script, &state, frame.as_deref()).await;
             } else if resumed {
-                gesture::pay(state);
+                gesture::pay(&state);
             }
         }
     };

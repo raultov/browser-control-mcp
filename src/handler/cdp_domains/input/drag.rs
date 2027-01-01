@@ -1,3 +1,5 @@
+use super::click_element::move_mouse;
+use super::gesture::{self, MOUSE};
 use crate::handler::McpHandler;
 use crate::handler::cdp_domains::cdp_target::CdpTarget;
 use crate::handler::interruption::Interruption;
@@ -5,7 +7,7 @@ use rust_mcp_sdk::{
     macros,
     schema::{CallToolError, CallToolRequestParams, CallToolResult},
 };
-use serde_json::json;
+use serde_json::{Value, json};
 
 #[macros::mcp_tool(
     name = "drag",
@@ -72,12 +74,14 @@ pub(crate) fn past_threshold(path: Moves<'_>, start: (f64, f64)) -> (Moves<'_>, 
 /// opened, a pause), and how far the drag got.
 #[derive(Debug)]
 pub(crate) enum DragBlocked {
+    /// Before the button went down.
+    Unpressed(Interruption),
+    /// Before the drop, the mouse at this point: the rest of the drag was
+    /// not sent, and the button goes up there once the page runs again.
+    Stopped((f64, f64), Interruption),
     /// Once the drop was sent (the release, or Firefox's replayed drop):
     /// the drop happened, or happens once the page runs again.
     Dropped(Interruption),
-    /// Before the drop, the mouse at this point: the rest of the drag was
-    /// not sent.
-    Stopped((f64, f64), Interruption),
 }
 
 /// How a drag went.
@@ -92,7 +96,7 @@ pub(crate) struct Dragged<'a> {
 
 /// The reply once the element was dropped, with the drag's note, and what
 /// blocked the page noted (the drop happened). A drag the page blocked
-/// before its drop fails saying where it stopped.
+/// before its drop fails saying where it stopped, if it began.
 pub(crate) fn dragged_reply(
     args: &DragTool,
     dragged: Dragged<'_>,
@@ -111,9 +115,14 @@ pub(crate) fn dragged_reply(
         Some(DragBlocked::Dropped(blocked)) => text = blocked.appended_to(&text),
         Some(DragBlocked::Stopped((x, y), blocked)) => {
             return Err(CallToolError::from_message(blocked.after(&format!(
-                "The drag of '{}' stopped at ({x}, {y}), before its drop on '{}': the page blocked",
+                "The drag of '{}' stopped at ({x}, {y}), before its drop on '{}': the page blocked, and the button goes up there once it runs again",
                 args.from, args.to
             ))));
+        }
+        Some(DragBlocked::Unpressed(blocked)) => {
+            return Err(CallToolError::from_message(blocked.after(
+                "Nothing was dragged: the page blocked before the button went down",
+            )));
         }
     }
     Ok(CallToolResult::text_content(vec![text.into()]))
@@ -194,6 +203,11 @@ impl DragTool {
     }
 }
 
+/// The mouse event `kind` of a drag at `(x, y)`, with `buttons` down.
+fn mouse(kind: &str, (x, y): (f64, f64), buttons: u8) -> Value {
+    json!({"type": kind, "x": x, "y": y, "button": "left", "buttons": buttons, "clickCount": 1})
+}
+
 /// Presses the left button at `start`, moves along [`drag_path`] with it
 /// held and releases it at `end`: Chrome turns these into pointer events
 /// and, over a `draggable` element, into HTML5 drag and drop. The last
@@ -201,46 +215,65 @@ impl DragTool {
 /// the `dragover` by which it takes the drop only with the next move, so a
 /// target smaller than the last step got nothing (a hand on the target
 /// keeps sending them). What blocked the page meanwhile, if anything: the
-/// events after it are not sent (Chrome drops the input sent while a dialog
-/// is open).
+/// moves after it are not sent, as Chrome would drop them, and the button goes up where
+/// the page had the mouse ([`gesture::give_up_drag`]), as it does when a move fails.
 async fn drag_between(
     target: &CdpTarget,
     start: (f64, f64),
     end: (f64, f64),
 ) -> Result<Option<DragBlocked>, CallToolError> {
-    let method = "Input.dispatchMouseEvent";
-    let event = |kind: &str, (x, y): (f64, f64), buttons: u8| json!({"type": kind, "x": x, "y": y, "button": "left", "buttons": buttons, "clickCount": 1});
-    let first = json!({"type": "mouseMoved", "x": start.0, "y": start.1, "button": "none"});
-    // Every move, the first included, comes after a pause, as the release.
-    let held = drag_path(start, end).into_iter().chain([end]);
-    let steps = [
-        (false, first, start),
-        (false, event("mousePressed", start, 1), start),
-    ]
-    .into_iter()
-    .chain(held.map(|point| (true, event("mouseMoved", point, 1), point)))
-    .chain([(true, event("mouseReleased", end, 0), end)]);
-    for (paused, params, at) in steps {
-        match paused {
-            true => tokio::time::sleep(DRAG_STEP_PAUSE).await,
-            false => super::gesture::run_on(target).await,
-        }
-        let released = params["type"] == "mouseReleased";
-        let sending = crate::handler::send_unless_blocked(target, method, params.clone());
-        let Err(blocked) = sending.await? else {
-            continue;
-        };
-        if !released {
-            super::gesture::give_up_drag(target).await;
-            return Ok(Some(DragBlocked::Stopped(at, blocked)));
-        }
-        // Dragged all the way: a page that missed the drop gets it as it runs again.
-        if matches!(blocked, Interruption::Missed(_)) {
-            super::gesture::finish(target, method, [params]).await;
-        }
-        return Ok(Some(DragBlocked::Dropped(blocked)));
+    if let Some(blocked) = pressed(target, start).await? {
+        return Ok(Some(blocked));
     }
-    Ok(None)
+    let mut at = start;
+    // Every move comes after a pause, as the release.
+    for point in drag_path(start, end).into_iter().chain([end]) {
+        tokio::time::sleep(DRAG_STEP_PAUSE).await;
+        let moving = mouse("mouseMoved", point, 1);
+        let moving = crate::handler::send_unless_blocked(target, MOUSE, moving);
+        // As text: the tool error type is not `Send`.
+        let stopped = match moving.await.map_err(|error| error.to_string()) {
+            Ok(Ok(_)) => {
+                at = point;
+                continue;
+            }
+            Ok(Err(blocked)) => blocked,
+            Err(error) => {
+                gesture::give_up_drag(target, at).await;
+                return Err(CallToolError::from_message(error));
+            }
+        };
+        if !matches!(stopped, Interruption::Missed(_)) {
+            at = point;
+        }
+        gesture::give_up_drag(target, at).await;
+        return Ok(Some(DragBlocked::Stopped(at, stopped)));
+    }
+    tokio::time::sleep(DRAG_STEP_PAUSE).await;
+    let release = vec![mouse("mouseReleased", end, 0)];
+    let blocked = gesture::ended(target, MOUSE, release).await?;
+    Ok(blocked.map(DragBlocked::Dropped))
+}
+
+/// Presses the left button at `start`, where the mouse goes first; what blocked the page
+/// by then, if anything.
+async fn pressed(
+    target: &CdpTarget,
+    start: (f64, f64),
+) -> Result<Option<DragBlocked>, CallToolError> {
+    if let Some(blocked) = move_mouse(target, start).await? {
+        return Ok(Some(DragBlocked::Unpressed(blocked)));
+    }
+    let button = (
+        mouse("mousePressed", start, 1),
+        mouse("mouseReleased", start, 0),
+    );
+    let blocked = gesture::pressed(target, MOUSE, button).await?;
+    Ok(blocked.map(|blocked| match blocked {
+        Interruption::Missed(_) => DragBlocked::Unpressed(blocked),
+        // No drag began yet: it is owed the release alone.
+        _ => DragBlocked::Stopped(start, blocked),
+    }))
 }
 
 #[cfg(test)]
@@ -250,7 +283,6 @@ mod tests {
     use crate::handler::cdp_domains::tests::{
         call, mock_handler, reply_text, spawn_recording_mock,
     };
-    use serde_json::Value;
 
     /// A Chrome page where the element to drag is at (10, 20) and the drop
     /// target answers `drop` (the drop-point snippet).
@@ -331,6 +363,63 @@ mod tests {
         assert!(!pressed);
     }
 
+    /// #463: a drag that something stops before its drop has the button go up where the
+    /// page had the mouse, once it runs again: one made with the mouse, which nothing else
+    /// ends, had it held from then on. So has one that fails. One that the page missed
+    /// from the start owes it nothing.
+    #[tokio::test]
+    async fn a_stopped_drag_lets_the_button_go() {
+        use crate::handler::cdp_domains::input::gesture::tests::{
+            By, blocked_at, blocked_at_the, inputs_then,
+        };
+        let released = ["Input.cancelDragging", "mouseReleased"];
+        for by in [By::Pause, By::Alert] {
+            // Given a page that is blocked as it gets the third move of a drag
+            let (mock, handler) = blocked_at_the(4, "mouseMoved", by).await;
+            let session = handler.session(None).await.unwrap();
+            let target = session.target(None).await.unwrap();
+            // When it is dragged, Then it stops where the page had the mouse
+            let dragged = drag_between(&target, (0.0, 0.0), (100.0, 50.0)).await;
+            let Ok(Some(DragBlocked::Stopped(at, Interruption::Missed(_)))) = dragged else {
+                panic!("{by:?}: {dragged:?}");
+            };
+            assert_eq!(at, (20.0, 10.0));
+            // And the button goes up there once it runs again
+            mock.clear_commands();
+            by.end(mock);
+            assert_eq!(inputs_then(mock, 2).await, released, "{by:?}");
+            let up = mock.commands_named(MOUSE).pop().unwrap().params;
+            assert_eq!((&up["x"], &up["y"]), (&json!(20.0), &json!(10.0)));
+
+            // Given one that is blocked before the button goes down, Then it gets nothing
+            let (mock, handler) = blocked_at("mousePressed", by).await;
+            let session = handler.session(None).await.unwrap();
+            let target = session.target(None).await.unwrap();
+            let dragged = drag_between(&target, (0.0, 0.0), (100.0, 50.0)).await;
+            let Ok(Some(DragBlocked::Unpressed(Interruption::Missed(_)))) = dragged else {
+                panic!("{by:?}: {dragged:?}");
+            };
+            mock.clear_commands();
+            by.end(mock);
+            assert!(inputs_then(mock, 1).await.is_empty(), "{by:?}");
+        }
+        // Given a page whose browser refuses a move, Then the button goes up too
+        let mock = spawn_recording_mock().await;
+        mock.respond_with(MOUSE, |params| {
+            match params["buttons"] == 1 && params["x"] != 0.0 {
+                true => json!({"error": {"code": -32000, "message": "no"}}),
+                false => json!({}),
+            }
+        });
+        let handler = mock_handler(mock.http_port);
+        let session = handler.session(None).await.unwrap();
+        let target = session.target(None).await.unwrap();
+        let dragged = drag_between(&target, (0.0, 0.0), (100.0, 50.0)).await;
+        assert!(dragged.unwrap_err().to_string().contains("no"));
+        let sent = inputs_then(mock, 5).await;
+        assert_eq!(sent[sent.len() - 2..], released);
+    }
+
     /// #256: 'from' in a same-origin iframe (reached with `>>>`) and 'to'
     /// in the page are refused as two documents, as the page tells them,
     /// before anything is checked, moved or pressed.
@@ -363,7 +452,7 @@ mod tests {
 
     /// #307's family: a drag whose drop opened a dialog is done and notes
     /// it; one the page blocked before its drop (a dragstart handler's
-    /// dialog) fails saying where it stopped.
+    /// dialog) fails saying where it stopped, or that it did not begin.
     #[test]
     fn a_dialog_during_a_drag_says_how_far_it_got() {
         let args: DragTool = serde_json::from_value(json!({"from": "#a", "to": "#b"})).unwrap();
@@ -383,14 +472,21 @@ mod tests {
             "{}",
             reply_text(&reply)
         );
-        let stopped = DragBlocked::Stopped((5.0, 5.0), alert());
-        let error = dragged_reply(&args, dragged(stopped))
-            .unwrap_err()
-            .to_string();
-        assert!(
-            error.starts_with("The drag of '#a' stopped at (5, 5), before its drop on '#b': the page blocked. The page opened"),
-            "{error}"
-        );
+        for (blocked, says) in [
+            (
+                DragBlocked::Stopped((5.0, 5.0), alert()),
+                "The drag of '#a' stopped at (5, 5), before its drop on '#b': the page blocked, and the button goes up there once it runs again. The page opened",
+            ),
+            (
+                DragBlocked::Unpressed(alert()),
+                "Nothing was dragged: the page blocked before the button went down. The page opened",
+            ),
+        ] {
+            let error = dragged_reply(&args, dragged(blocked))
+                .unwrap_err()
+                .to_string();
+            assert!(error.starts_with(says), "{error}");
+        }
     }
 
     /// ISSUE-30: the path ends on the target, in whole pixels.

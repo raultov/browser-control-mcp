@@ -226,7 +226,7 @@ async fn note_dialogs(
     leaving::note_leaving(&event, tab, &state).await;
     process_dialog_event(&event, &state).await;
     if event.method.as_deref() == Some("Page.javascriptDialogClosed") {
-        gesture::pay(debugger);
+        gesture::pay(&debugger);
     }
 }
 

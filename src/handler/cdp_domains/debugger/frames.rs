@@ -241,7 +241,7 @@ impl DebuggerState {
     }
 
     /// Forgets the frame of `target_id` (detached): its scripts, its
-    /// breakpoint ids, and a pause in it. Gives what it was known by.
+    /// breakpoint ids, a pause in it, and what it is owed. Gives what it was known by.
     pub(crate) fn forget_frame_target(&mut self, target_id: &str) -> Vec<DebuggedFrame> {
         let mut gone = self.debugged_frames();
         gone.retain(|frame| frame.target_id == target_id);
@@ -259,6 +259,7 @@ impl DebuggerState {
                 self.paused_frame = None;
                 self.clear_pause();
             }
+            self.owes.forget(Some(&session));
         }
         gone
     }

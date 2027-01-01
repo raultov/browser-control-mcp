@@ -1,8 +1,9 @@
 use crate::handler::DebuggerState;
-use crate::handler::cdp_domains::debugger::frames::{DebuggedFrame, split_script_id};
+use crate::handler::cdp_domains::debugger::frames::DebuggedFrame;
 use crate::handler::cdp_domains::debugger::with_script_url;
 use crate::handler::cdp_domains::own_world::{self, LastWorld};
 use crate::handler::cdp_domains::page::leaving::{self, Leaving};
+use crate::handler::cdp_domains::told::{Sessions, Told};
 use crate::handler::debugging::{PauseLocation, Paused};
 use crate::handler::dialogs::{Asked, DialogState, OpenDialog, unless_blocked};
 use crate::handler::interruption::Interruption;
@@ -11,9 +12,9 @@ use rust_mcp_sdk::schema::CallToolError;
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::future::Future;
-use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::broadcast::Receiver;
 use tokio::sync::{Mutex, OwnedMutexGuard};
 use tokio::time::Instant;
 use tokio_stream::{Stream, StreamExt};
@@ -36,6 +37,8 @@ pub(crate) struct CdpTarget {
     dialog: Option<Arc<Mutex<DialogState>>>,
     /// The world its last snippet ran in ([`Self::put_snippet`]).
     world: Arc<LastWorld>,
+    /// What its connection tells since its first input ([`Self::sent_input`]).
+    told: Arc<Told>,
 }
 
 #[derive(Clone)]
@@ -61,23 +64,22 @@ impl std::fmt::Debug for CdpTarget {
 impl CdpTarget {
     /// The browser connection.
     pub(crate) fn client(client: CdpClient) -> Self {
-        Self {
-            connection: Connection::Client(client),
-            debugger: None,
-            frame: None,
-            dialog: None,
-            world: Arc::default(),
-        }
+        Self::through(Connection::Client(client))
     }
 
     /// A tab's session.
     pub(crate) fn tab(tab: Tab) -> Self {
+        Self::through(Connection::Tab(tab))
+    }
+
+    fn through(connection: Connection) -> Self {
         Self {
-            connection: Connection::Tab(tab),
+            connection,
             debugger: None,
             frame: None,
             dialog: None,
             world: Arc::default(),
+            told: Arc::default(),
         }
     }
 
@@ -93,9 +95,11 @@ impl CdpTarget {
         self.debugger.clone()
     }
 
-    /// The target without that state, for one that the state itself holds.
+    /// The target without that state, for one that the state itself holds, and without
+    /// what its connection told, which keeps its events.
     pub(crate) fn apart(mut self) -> Self {
         self.debugger = None;
+        self.told = Arc::default();
         self
     }
 
@@ -332,6 +336,7 @@ impl CdpTarget {
     pub(crate) fn in_frame(mut self, route: super::frame_scope::FrameRoute) -> Self {
         self.frame = Some(Arc::new(route));
         self.world = Arc::default();
+        self.told = Arc::default();
         self
     }
 
@@ -648,21 +653,70 @@ impl CdpTarget {
     /// Runs `send`, which sends the page the input `method`, unless a dialog is open
     /// or the tab is paused, as one is that blocked since the call began: Chrome
     /// answers it at once then, as if it were done, and drops it
-    /// ([`Interruption::Missed`]). The tab's state says so before it is sent, and once
-    /// it is answered, for what came just before the call listened, which the task that
-    /// keeps the state had yet to read; `events` say the rest ([`unless_interrupted`]).
+    /// ([`Interruption::Missed`]). What the connection tells from the first input of the
+    /// call on says whether it did, nearly always, in its order ([`Told`]), and the tab's
+    /// state what came just before that, also once it is answered, as the task that keeps
+    /// it may have had yet to read that.
     async fn sent_input<T>(
         &self,
         method: &str,
         send: impl Future<Output = CdpResult<T>>,
         events: EventStream,
     ) -> Result<CdpResult<T>, Interruption> {
-        self.unblocked().await?;
-        let answered = self.raced(method, send, events).await?;
-        if answered.is_ok() {
-            self.unblocked().await?;
+        let of = self.told_by();
+        self.told.listen(|| self.events());
+        if let Some(by) = self.told.so_far(of) {
+            return Err(self.missed(by).await);
         }
-        Ok(answered)
+        self.unblocked().await?;
+        let answered = self.raced(method, self.told.noting(send), events).await?;
+        if answered.is_err() {
+            return Ok(answered);
+        }
+        if let Some(by) = self.told.at_the_answer(of) {
+            return Err(self.missed(by).await);
+        }
+        let state = self.unblocked().await;
+        match self.told.so_far(of) {
+            // It came after the answer: the page got the input.
+            Some(_) => Ok(answered),
+            None => state.map(|()| answered),
+        }
+    }
+
+    /// The events of every session of its connection, from now on.
+    fn events(&self) -> Receiver<WsResponse> {
+        match &self.connection {
+            Connection::Client(client) => client.subscribe(),
+            Connection::Tab(tab) => tab.client().subscribe(),
+        }
+    }
+
+    /// The sessions that tell what blocks what the target acts in.
+    fn told_by(&self) -> Sessions<'_> {
+        Sessions {
+            dialogs: self.page_tab().map(Tab::session_id),
+            pauses: self.scripts_in(),
+        }
+    }
+
+    /// The session that the scripts of what the target acts in run in: its tab's, or
+    /// that of a frame of another origin.
+    pub(crate) fn scripts_in(&self) -> Option<&str> {
+        let tab = self.page_tab()?;
+        let frame = self.frame.as_deref();
+        let session = frame.map_or(tab, |frame| frame.session_of(tab, EVALUATE));
+        Some(session.session_id())
+    }
+
+    /// That the page missed an input as it was blocked `by` something: a pause as the
+    /// tab's state has it, which names the script of a frame's too.
+    async fn missed(&self, by: Interruption) -> Interruption {
+        let by = match (self.kept(by).await, self.paused().await) {
+            (Interruption::Paused(_), Some(Paused(at))) => Interruption::Paused(at),
+            (by, _) => by,
+        };
+        Interruption::Missed(Box::new(by))
     }
 
     /// Fails when the tab's state says that a dialog, or a pause, blocks what the
@@ -788,9 +842,6 @@ impl CdpTarget {
     /// 1 time in 4, to wait 10 s for the command timeout.
     async fn kept(&self, stopped: Interruption) -> Interruption {
         match stopped {
-            Interruption::Missed(by) => {
-                Interruption::Missed(Box::new(Box::pin(self.kept(*by)).await))
-            }
             Interruption::Paused(location) => Interruption::Paused(self.recorded(location).await),
             Interruption::Dialog(opened) => {
                 if let Some(state) = &self.dialog {
@@ -1032,11 +1083,8 @@ fn pause_settle(call: &str) -> Duration {
 /// Runs `command` (CDP `method`, or a tool's whole `call`) unless `events`
 /// (the `Page` and `Debugger` events of its target) announce a dialog, or a
 /// debugger pause that is still there after [`pause_settle`], first: then
-/// that is returned. An input answered all the same was dropped
-/// ([`Interruption::Missed`]): Chrome tells what blocks the page before it answers one
-/// that it drops for it, and after it answers one whose handler left it for later
-/// (measured on Chrome 158, in 90 of each, but for a pause told up to 0.1 ms late in
-/// one of four, see `gesture::run_on`, and an alert on a loaded machine, once in 4,320).
+/// that is returned. An input that is answered all the same may have been dropped, which
+/// [`CdpTarget::sent_input`] tells.
 async fn unless_interrupted<T>(
     command: impl Future<Output = T>,
     mut events: impl Stream<Item = CdpResult<WsResponse>> + Unpin,
@@ -1050,8 +1098,6 @@ async fn unless_interrupted<T>(
         let (by, more) = match unless_blocked(&mut command, &mut events, |e| blocker(e, pauses))
             .await
         {
-            // Both are read at once when Chrome sent them so.
-            Ok(reply) if input => return unless_missed(reply, blocked_by_now(&mut events)),
             Ok(reply) => return Ok(reply),
             Err(Blocker::Dialog(opened)) if input => (Interruption::Dialog(opened), DROPPED_WAIT),
             Err(Blocker::Dialog(opened)) => return Err(Interruption::Dialog(opened)),
@@ -1061,7 +1107,6 @@ async fn unless_interrupted<T>(
         };
         let settle = tokio::time::timeout(more, &mut command);
         return match unless_blocked(settle, &mut events, |e| blocker(e, true)).await {
-            Ok(Ok(reply)) if input => unless_missed(reply, Some(by)),
             Ok(Ok(reply)) => Ok(reply),
             Err(Blocker::Dialog(opened)) => Err(Interruption::Dialog(opened)),
             Err(Blocker::Gone(gone)) => Err(gone),
@@ -1070,39 +1115,6 @@ async fn unless_interrupted<T>(
             Ok(Err(_elapsed)) => Err(by),
         };
     }
-}
-
-/// The `reply` to an input, unless something blocked the page `by` then, which so
-/// missed it. Not a pause in a frame of another origin, whose page runs on.
-fn unless_missed<T>(reply: T, by: Option<Interruption>) -> Result<T, Interruption> {
-    match by {
-        Some(Interruption::Paused(at)) if in_a_frame(at.as_ref()) => Ok(reply),
-        Some(by) => Err(Interruption::Missed(Box::new(by))),
-        None => Ok(reply),
-    }
-}
-
-/// What blocks the page, if `events` told so by now and not that it went on.
-fn blocked_by_now(
-    events: &mut (impl Stream<Item = CdpResult<WsResponse>> + Unpin),
-) -> Option<Interruption> {
-    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
-    let mut by = None;
-    while let std::task::Poll::Ready(Some(event)) = Pin::new(&mut *events).poll_next(&mut context) {
-        match blocker(&event, true) {
-            Some(Blocker::Paused(at)) => by = Some(Interruption::Paused(at)),
-            Some(Blocker::Dialog(opened)) => by = Some(Interruption::Dialog(opened)),
-            Some(Blocker::Resumed) => by = None,
-            _ => {}
-        }
-    }
-    by
-}
-
-/// Whether a pause `at` is a frame's of another origin, whose page runs on.
-fn in_a_frame(at: Option<&PauseLocation>) -> bool {
-    let script = at.and_then(|at| at.script_id.as_deref());
-    script.is_some_and(|id| split_script_id(id).0.is_some())
 }
 
 /// What `work` gives, unless `stopped` is done first.
@@ -1360,54 +1372,75 @@ mod tests {
     }
 
     /// #463: Chrome answers at once, as if it were done, the input that it drops as the
-    /// page is blocked, and says first what blocks it. One whose handler blocked it is
-    /// not answered, and one that left it for later is before Chrome says so. A page
-    /// answers the other commands while it is paused.
+    /// page is blocked, and says first what blocks it. The next one is not sent, until the
+    /// page runs again. What blocks a frame of another origin drops no input of the page.
     #[tokio::test]
     async fn an_input_answered_by_a_blocked_page_was_dropped() {
-        const INPUT: &str = "Input.dispatchMouseEvent";
-        let after = |ms: u64| async move {
-            tokio::time::sleep(Duration::from_millis(ms)).await;
-            Ok(7)
-        };
-        for (told, stopper) in stoppers() {
-            let events = || tokio_stream::iter([Ok(told.clone())]);
-            let missed = Err(Interruption::Missed(Box::new(stopper.clone())));
-            let outcome = |run: Result<CdpResult<u32>, Interruption>| run.map(|it| it.unwrap());
-            // Given a page that is blocked, When an input is answered, Then it was dropped
-            let run = unless_interrupted(after(10), events(), INPUT).await;
-            assert_eq!(outcome(run), missed);
-            // (also when both came by the time that the task reads them)
-            let run = unless_interrupted(std::future::ready(Ok(7)), events(), INPUT).await;
-            assert_eq!(outcome(run), missed);
-            // And one that is not answered is what blocked it
-            let held = std::future::pending::<CdpResult<u32>>();
-            let run = unless_interrupted(held, events(), INPUT).await;
-            assert_eq!(outcome(run), Err(stopper));
-            // And one answered before it was blocked was done
-            let later = Box::pin(async_stream(20, told.clone()));
-            let run = unless_interrupted(after(1), later, INPUT).await;
-            assert_eq!(outcome(run), Ok(7));
+        let ends = ["Debugger.resumed", "Page.javascriptDialogClosed"];
+        for ((told, stopper), end) in stoppers().into_iter().zip(ends) {
+            let missed = Interruption::Missed(Box::new(stopper));
+            two_inputs(&told, end, (None, Err(missed))).await;
+            two_inputs(&told, end, (Some("FRAME"), Ok(()))).await;
         }
-        // And a pause in a frame of another origin drops no input, nor one in the page
-        // the answer to what reads it
-        let frame = json!({"callFrameId": "f1", "url": "", "location": {"scriptId": "2.35", "lineNumber": 3, "columnNumber": 2}});
-        let frame = json!({"reason": "other", "hitBreakpoints": ["bp"], "callFrames": [frame]});
-        let events = tokio_stream::iter([Ok(make_event("Debugger.paused", frame))]);
-        let run = unless_interrupted(after(10), events, INPUT).await;
-        assert_eq!(answered(run), Some(7));
-        let run = unless_interrupted(after(10), tokio_stream::iter([paused()]), EVALUATE).await;
-        assert_eq!(answered(run), Some(7));
     }
 
-    /// A stream of `event`, `ms` from now.
-    fn async_stream(ms: u64, event: WsResponse) -> impl Stream<Item = CdpResult<WsResponse>> {
-        let (tell, told) = tokio::sync::mpsc::channel(1);
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(ms)).await;
-            let _ = tell.send(Ok(event)).await;
-        });
-        tokio_stream::wrappers::ReceiverStream::new(told)
+    /// Of two inputs whose page is blocked while the first is on its way, as the session
+    /// `from` (`None`: the page's) has `told` before its answer, each has this `outcome`,
+    /// and one that comes after the event `end` is made.
+    async fn two_inputs(
+        told: &WsResponse,
+        end: &str,
+        (from, outcome): (Option<&str>, Result<(), Interruption>),
+    ) {
+        use crate::handler::cdp_domains::tests::{
+            mock_handler, register_tab_on, spawn_recording_mock,
+        };
+        const INPUT: &str = "Input.dispatchMouseEvent";
+        // Given a page that is blocked as an input is on its way
+        let mock = spawn_recording_mock().await;
+        let handler = mock_handler(mock.http_port);
+        let session = handler.session(None).await.unwrap();
+        register_tab_on(&session, mock.http_port).await;
+        let target = session.target(None).await.unwrap();
+        let input = async || {
+            let answered = target.send_interruptible(INPUT, json!({})).await;
+            answered.map(|answered| assert!(answered.is_ok()))
+        };
+        let (method, params) = (told.method.as_deref(), told.params.clone());
+        let from = from.or(target.page_tab().map(Tab::session_id));
+        mock.emit(method.unwrap(), params.unwrap(), from);
+        // When it is sent two, Then it got both, or missed them and the second did not go
+        let outcomes = (input().await, input().await);
+        assert_eq!(outcomes, (outcome.clone(), outcome.clone()), "{told:?}");
+        let sent = if outcome.is_ok() { 2 } else { 1 };
+        assert_eq!(mock.commands_named(INPUT).len(), sent, "{told:?}");
+        // And it gets those that come once it runs again
+        mock.emit(end, json!({}), from);
+        let again = async {
+            while input().await.is_err() {
+                tokio::task::yield_now().await;
+            }
+        };
+        let again = tokio::time::timeout(Duration::from_secs(2), again).await;
+        assert!(again.is_ok(), "{told:?}");
+    }
+
+    /// #463: an input that is not answered is what blocked the page, and a page answers
+    /// the other commands while it is paused.
+    #[tokio::test]
+    async fn an_input_that_is_not_answered_blocked_the_page() {
+        for (told, stopper) in stoppers() {
+            let events = tokio_stream::iter([Ok(told)]);
+            let held = std::future::pending::<CdpResult<u32>>();
+            let run = unless_interrupted(held, events, "Input.dispatchMouseEvent").await;
+            assert_eq!(run.unwrap_err(), stopper);
+        }
+        let later = async {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            Ok(7)
+        };
+        let run = unless_interrupted(later, tokio_stream::iter([paused()]), EVALUATE).await;
+        assert_eq!(answered(run), Some(7));
     }
 
     /// #463: what waits for the page to run (for its next frame) is stopped by a pause of

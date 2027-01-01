@@ -104,22 +104,31 @@ pub(crate) fn cdp_modifier_events(held: &[Modifier]) -> (Vec<Value>, Vec<Value>)
 /// Runs `action` (key or mouse events carrying the modifier bits) with
 /// `held` pressed before and released after, on Chrome. When the action
 /// failed or was interrupted the releases go in the background, so no
-/// modifier is left held.
+/// modifier is left held. The page missed the action ([`Interruption::Missed`]) when it
+/// blocked as the keys went down.
 pub(crate) async fn holding(
     target: &CdpTarget,
     held: &[Modifier],
     action: impl Future<Output = Result<Option<Interruption>, CallToolError>>,
 ) -> Result<Option<Interruption>, CallToolError> {
     let method = "Input.dispatchKeyEvent";
-    let (downs, ups) = cdp_modifier_events(held);
+    let (downs, mut ups) = cdp_modifier_events(held);
+    let mut pressed = 0;
     let acting = async {
-        for down in downs {
-            crate::handler::send_or(target, method, down, "CDP Error").await?;
+        // The last key down goes up first.
+        for key in downs.into_iter().zip(ups.iter().rev().cloned()) {
+            match gesture::pressed(target, method, key).await? {
+                None => pressed += 1,
+                // It is owed its release.
+                Some(missed @ Interruption::Missed(_)) => return Ok(Some(missed)),
+                Some(by) => return Ok(Some(Interruption::Missed(Box::new(by)))),
+            }
         }
         action.await
     };
     // As text: the tool error type is not `Send`.
     let acted = acting.await.map_err(|error| error.to_string());
+    let ups = ups.split_off(held.len() - pressed);
     if matches!(acted, Ok(None)) {
         return gesture::ended(target, method, ups).await;
     }
