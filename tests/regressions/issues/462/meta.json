@@ -1,0 +1,10 @@
+{
+ "number": 462,
+ "title": "Chrome: snapshot leaves out a form, or fails for the whole page, when a field is named childNodes, localName, getAttribute or alike",
+ "family": "other",
+ "command": [
+  "repro_form_field_names.py"
+ ],
+ "bug_regex": "BUG chrome field named childNodes",
+ "exit_on_bug": true
+}

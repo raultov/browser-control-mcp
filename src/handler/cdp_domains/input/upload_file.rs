@@ -473,7 +473,7 @@ mod tests {
     async fn chrome_sets_the_files_on_the_element() {
         let mock = crate::handler::cdp_domains::tests::spawn_recording_mock().await;
         mock.respond_with("Runtime.evaluate", |params| {
-            let expression = params["expression"].as_str().unwrap_or_default();
+            let expression = crate::handler::cdp_domains::own_world::snippet_of(params);
             if expression.contains("'not_file'") {
                 json!({"result": {"result": {"type": "object", "value": {"status": "ok", "multiple": false}}}})
             } else if !expression.contains("f.name") {

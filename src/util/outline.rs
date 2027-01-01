@@ -245,10 +245,7 @@ pub(crate) fn element_helpers(floor: u64) -> String {
 /// [`ELEMENT_HELPERS`] (they use its `clean` and `cut`): `selectorOf(el)`,
 /// the shortest id or `tag:nth-of-type` path (at most 5 steps, `host >>>
 /// inner` across open shadow roots), and `snippetOf(el)`, its opening tag
-/// (150 characters at most). For `audit_page` and `get_issues`. A form's
-/// field takes the place of the form's property of its name, so neither
-/// reads one a field is likely called (#410: with one named `children`,
-/// its siblings were not counted; `id` hid the form's own).
+/// (150 characters at most). For `audit_page` and `get_issues`.
 pub(crate) const ELEMENT_LOCATORS: &str = r#"const esc = text => window.CSS && CSS.escape ? CSS.escape(text) : text.replace(/[^\w-]/g, '\\$&');
 const selectorOf = el => {
     const root = el.getRootNode(), all = native(root, 'querySelectorAll'), host = native(root, 'host'), parts = [];

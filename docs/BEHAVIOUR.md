@@ -361,7 +361,7 @@ Values that cannot be handed over: An invalid `Date` has no JSON form (`"descrip
 - accessibility (images without alt, fields, buttons and links without a name, `html lang`, heading order (by the levels `snapshot` gives), duplicate ids, broken `aria-labelledby`/`aria-describedby`, `tabindex` > 0, targets under 24×24 px too close to another, text contrast under WCAG AA), SEO (title, meta description, viewport, vague link text, uncrawlable links, canonical, `noindex`) and best practices (doctype and quirks mode, HTTPS, mixed content, distorted images, console errors)
 - the same script on both browsers
 - an element under an `aria-hidden="true"` or `inert` ancestor is not checked, also across a shadow root or a slot (measured on both browsers with images and buttons in the shadow root of such a host, and slotted into such a part of a shadow root)
-- each failing check lists its first 10 elements with a snapshot ref, a selector, its start tag and a detail (the contrast ratio, the size...), then the ids that passed or did not apply; the selector names the element of the ref also in a form with fields named like its properties (#410: `children` hid the siblings; `form_names_matrix.py`: 37 names, on both browsers; 1.20.0 failed 5 on each)
+- each failing check lists its first 10 elements with a snapshot ref, a selector, its start tag and a detail (the contrast ratio, the size...), then the ids that passed or did not apply; the selector names the element of the ref also in a form with fields named like its properties (#410: `children` hid the siblings; `form_names_matrix.py`)
 - `errors-in-console` counts the errors the current document logged since it was shown, loaded or restored from the back-forward cache: `get_console_logs` keeps the tab's messages across same-site navigations and reloads, and those of an earlier page or of the document before a reload are left out (#323), and so are those a restored page logged before it was left (`get_console_logs` lists them). Chrome reports a document shown (its contexts cleared, then its commit) before its messages: those kept after it count; a restored page logs in `pageshow` before Chrome reports its commit (#327: that error was not counted). Firefox's feeds can deliver the new page's first messages before its commit: those stamped from its navigation's start count, unless the document before logged them; a restored page commits nothing on Firefox, and is told by the top-level document its debugger announces where the navigation goes (without a debugger port, the page before stays the current one). Both browsers report a restored page's earlier messages again: each is listed once. `document_matrix.py` holds 15 ways of getting a document (a load, a reload, another page, another site, a move back or forward to a page restored or loaded again, twice, with an error logged or thrown in `pageshow`) on Chrome 158 and Firefox 162; 1.9.0 failed 5 on each
 - `categories` narrows it
 - a text's background is what is painted under its middle, a layer that is not its ancestor too, and one in an open shadow root, under slotted text or under text in a shadow root (`tests/differential/contrast_matrix.py`: 12 places of the layer, on both browsers; its ancestors' alone for text scrolled out of view or under an element that takes no pointer events)
@@ -642,11 +642,11 @@ to 320 levels of JSON deep must reach the raw tools, and one deeper, or that
 Chrome refuses, must fail within 3 s and leave the actor it came from
 answering (4 cells on each browser; 1.20.1 failed 3 on Chrome and 4 on
 Firefox, #416), and
-`form_names_matrix.py`: a page with a form that holds a field named like a
-property of the form (`id`, `children`, `disabled`...) must be read by
-`snapshot`, `audit_page`, `click_element`, `scroll` and `get_css_styles`
-as with a field of any name, and each selector `audit_page` gives must name
-the element of its ref (37 names; 1.20.0 failed 5 on each browser, #410), and
+`form_names_matrix.py`: a page, and a frame of it and two of another origin, whose
+forms hold a field named like each property a form has (399 on Chrome 158, 365 on
+Firefox 162) must be read by 32 calls of the tools as with fields of any name: what the
+form holds, the form itself, one that is edited and dragged, and one as a value (1.21.4
+failed 15 on Chrome and none on Firefox, #462; 1.20.0 failed on both, #410), and
 `document_names_matrix.py`: a page, a frame of it and two of another origin,
 with an `<img>`, a `<form>`, an `<object>` or an `<embed>` named like each
 property of `document` (an `<iframe>`, like 14 of them), which the browser gives

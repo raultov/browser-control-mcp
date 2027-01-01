@@ -1,151 +1,113 @@
-"""A form with a field named like a property of the form, on one browser.
+"""A form with a field named like each property of a form, on one browser.
 
-A form's field takes the place of the form's own property of that name: in
+A form's field takes the place of the form's own property of its name: in
 `<form><input name="children">`, `form.children` is the input. A script that
 reads such a property of a form reads the field. audit_page counted no
 sibling with a field named `children`, so its selector named another field
-than its ref (#410), and snapshot marked a form `[disabled]` or
-`[required]`, or left it out as inert, for a field named so. Here one page,
-with a form that fails several checks, is read with a field of each name:
-snapshot, audit_page, click_element (its replies name elements), scroll and
-get_css_styles must answer as with a field named `plain`, and each selector
-audit_page gives must name the element of the ref beside it.
+than its ref, and snapshot marked a form `[disabled]` or left it out as inert
+(#410). The 37 names tried then were not all: with `childNodes` snapshot left
+out what the form held, and with `localName` it failed (#462).
+
+Here everything on the page of document_names_matrix.py, and on its frames, is
+in a form with a field for each property a form has, as the browser lists them,
+and each tool must answer as with fields of other names: of what the form holds,
+of the form itself, of one that is edited and dragged, and of a form as a value.
 
 Usage (from the repository root):
     python3 -I tests/differential/form_names_matrix.py [--browser chrome|firefox]
-        [--bin target/debug/browser-control-mcp] [--only name]
-Exits 1 when a cell fails.
+        [--bin target/debug/browser-control-mcp] [--only field:tool] [--names]
+With --names, a tool that answers something else is tried with each name
+alone, to say which one does it. Exits 1 when a cell fails.
 """
 
-import argparse
 import json
 import os
-import re
 import sys
-import threading
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-ROOT = os.path.dirname(os.path.dirname(HERE))
-sys.path.insert(0, os.path.join(ROOT, "tests", "compare"))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from mcp_client import Server  # noqa: E402
+from document_names_matrix import TOOLS, Page, run  # noqa: E402
 
-# The name every other one is compared with, then names fields have and
-# properties the scripts read.
-PLAIN = "plain"
-NAMES = ["id", "children", "type", "title", "name", "value", "disabled", "required", "checked", "selected", "inert",
-         "open", "hidden", "label", "labels", "role", "text", "size", "max", "min", "multiple", "lang", "dir", "style",
-         "draggable", "className", "method", "action", "target", "elements", "length", "parentNode", "nextSibling",
-         "tabIndex", "onclick", "innerText", "textContent"]
+# Every property of a form, those of its prototypes included.
+PROPERTIES = """(() => { const names = new Set();
+for (let of = document.createElement("form"); of; of = Object.getPrototypeOf(of)) Object.getOwnPropertyNames(of).forEach(name => names.add(name));
+return [...names].filter(name => /^\\w+$/.test(name)).sort(); })()"""
 
-# The form has an id, holds an unnamed field and an unnamed button, and is
-# clickable; a layer over its last button covers it.
-PAGE = ("<!doctype html><html lang=en><head><title>t</title><link rel=icon href=data:,></head><body><h1>T</h1>"
-        "<div><form aria-label=First><p>words</p></form>"
-        "<form id=f aria-label=Second><p>words</p><input id=first aria-label=First><input class=unnamed>"
-        "<input name=%s aria-label=Named><button type=button></button>"
-        "<button id=go type=button onclick='window.hits = (window.hits || 0) + 1'>Go</button>"
-        "<div style='position:relative;width:200px'><button type=button id=under>Under</button>"
-        "<form id=over class=top style='position:absolute;inset:0;background:#fff'><input type=hidden name=%s></form>"
-        "</div></form></div></body></html>")
+# A form that is edited and dragged, then one that stays open to the end of the
+# page and holds the rest of it, with a field and a button audit_page names by
+# where they are. Each has the fields.
+FORMS = """<form id=editor class=edited role=textbox aria-label=editor contenteditable draggable=true tabindex=0 style="height: 40px">%(fields)swords</form>
+<form id=form class=whole aria-label=form onsubmit="return false">%(fields)s<div><input class=unnamed><button type=button></button></div>"""
 
 
-def serve():
-    """The page with a field of each name at /<name>."""
-    class Handler(BaseHTTPRequestHandler):
-        def log_message(self, *args):
-            pass
-
-        def do_GET(self):
-            name = self.path.strip("/")
-            page = (PAGE % (name, name)).encode()
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html")
-            self.send_header("Content-Length", str(len(page)))
-            self.end_headers()
-            self.wfile.write(page)
-
-    httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    threading.Thread(target=httpd.serve_forever, daemon=True).start()
-    return httpd
+def fields(_, names, which, __):
+    """The forms of a page: each name has its field, or one of another name as long."""
+    given = {"all": names, "plain": ["z" * len(name) for name in names]}.get(which, [which])
+    return FORMS % {"fields": "".join("<input type=hidden name=%s>" % name for name in given)}
 
 
-def evaluate(server, expression):
-    return json.loads(server.call("evaluate_js", {"expression": expression}).text)["value"]
+class Forms(Page):
+    """What the tools answer of the forms themselves."""
 
+    def told(self, tool, **args):
+        """A reply that is an error on the plain page too."""
+        reply = self.server.call(tool, args)
+        return reply.is_error, reply.text.replace(self.query, "QUERY")
 
-# The snippets `audit_page` and the page give of an element: its opening tag.
-OPENING = "(() => { const el = document.querySelector(%s); return el && el.outerHTML.slice(0, el.outerHTML.indexOf('>') + 1); })()"
+    def the_form(self):
+        """Each tool that is given a selector, on the form that holds the page."""
+        told = [self.call(tool, selector="#form", **more) for tool, more in (
+            ("wait_for", {"timeout_ms": 1500}), ("scroll", {}), ("hover", {}), ("click_element", {}), ("click_element", {"report_changes": True}),
+            ("get_css_styles", {"properties": ["display"], "include_user_agent": True}), ("snapshot", {"depth": 2}), ("capture_screenshot", {}))]
+        told.append(self.told("fill_input", selector="#form", text="typed"))
+        told.append(self.told("press_key", selector="#form", key="x"))
+        told.append(self.told("upload_file", selector="#form", paths=[os.path.abspath(__file__)]))
+        return told + [self.told("fill_form", fields=[{"selector": "#form", "value": "typed"}])]
 
+    def a_change_in_the_form(self):
+        """What a click changes there, as report_changes lists it."""
+        self.value("void (b.onclick = () => { set.textContent = 'changed by the click'; })")
+        told = self.call("click_element", selector="#b", report_changes=True)
+        if self.which == "plain" and "changed by the click" not in told:
+            raise RuntimeError("no change is listed: " + told[:200])
+        return told
 
-def read(server, base, name):
-    """What each tool answers on the page of `name`, without what must
-    differ (the refs, the port, the field's own name), and the selectors
-    of audit_page that name another element."""
-    server.call("navigate", {"url": "%s/%s" % (base, name)})
+    def an_edited_form(self):
+        """One the focus goes to, and the text."""
+        told = [self.call("hover", selector="#editor"), self.call("click_element", selector="#editor")]
+        told += [self.call("fill_input", selector="#editor", text="typed"), self.call("press_key", selector="#editor", key="x")]
+        told.append(self.call("fill_input", selector="#editor", text=" after", append=True))
+        text = "Object.getOwnPropertyDescriptor(Node.prototype, 'textContent').get.call(editor)"
+        return told + [self.value(text), self.value("document.activeElement === editor")]
 
-    def plain(text):
-        return re.sub(r"\be\d+\b", "e", text.replace("/" + name, "/NAME").replace("name=\"%s\"" % name, "name=NAME"))
+    def a_dragged_form(self):
+        return self.call("drag", **{"from": "#editor", "to": "#to"}) + str(self.value("window.dropped"))
 
-    got = {"snapshot": plain(server.call("snapshot", {}).text)}
-    text = server.call("audit_page", {}).text
-    audit = json.JSONDecoder().raw_decode(text[text.index("{"):])[0]
-    failed = [(check["id"], element) for check in audit["failed"] for element in check["elements"] if "selector" in element]
-    got["audit_page"] = plain(json.dumps(audit))
-    wrong = []
-    for check, element in failed:
-        shown = evaluate(server, OPENING % json.dumps(element["selector"]))
-        if shown != element["snippet"]:
-            wrong.append("%s: %s names %s, not %s" % (check, element["selector"], shown, element["snippet"]))
-    for tool, args in (("click_element", {"selector": "#go"}), ("click_element", {"selector": "#under"}),
-                       ("scroll", {"selector": "#f"}),
-                       ("get_css_styles", {"selector": "#f", "properties": ["display"], "include_user_agent": True})):
-        got["%s %s" % (tool, args["selector"])] = plain(server.call(tool, args).text)
-    got["clicks"] = evaluate(server, "window.hits")
-    return got, wrong
+    def selectors_of_audit_page(self):
+        """What each selector it gives names: the element whose opening tag is beside it."""
+        text = self.call("audit_page")
+        audit = json.JSONDecoder().raw_decode(text[text.index("{"):])[0]
+        failed = [(check["id"], element) for check in audit["failed"] for element in check["elements"] if "selector" in element]
+        opening = "(() => { const el = document.querySelector(%s); return el && el.outerHTML.slice(0, el.outerHTML.indexOf('>') + 1); })()"
+        named = [(check, element["selector"], element["snippet"], self.value(opening % json.dumps(element["selector"])))
+                 for check, element in failed if ">>>" not in element["selector"]]
+        wrong = [one for one in named if not one[3] or not one[3].startswith(one[2].rstrip("…"))]
+        if self.which == "plain" and (wrong or len(named) < 3):
+            raise RuntimeError("the selectors are not as thought: %s" % (wrong or named))
+        return named, wrong
+
+    def a_form_as_a_value(self):
+        """As the page's code gives it, and as its console has it."""
+        self.server.call("get_console_logs", {"clear": True})
+        self.value("console.log(form, [editor])")
+        return self.call("evaluate_js", expression="form"), self.call("evaluate_js", expression="({form, list: [editor]})"), self.call("get_console_logs")
 
 
 def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--browser", default="chrome", choices=["chrome", "firefox"])
-    parser.add_argument("--bin", default=os.path.join(ROOT, "target", "debug", "browser-control-mcp"))
-    parser.add_argument("--only", help="a name")
-    parser.add_argument("--visible", action="store_true")
-    args = parser.parse_args()
-
-    command = [args.bin, "--browser", args.browser, "--tool-groups", "perf"] + ([] if args.visible else ["--headless"])
-    httpd = serve()
-    base = "http://127.0.0.1:%d" % httpd.server_port
-    server = Server(command, timeout=120)
-    failures = count = 0
-    try:
-        wanted, _ = read(server, base, PLAIN)
-        for name in [PLAIN] + NAMES:
-            if args.only and args.only != name:
-                continue
-            count += 1
-            try:
-                got, wrong = read(server, base, name)
-                problems = wrong + ["%s: %s" % (key, difference(wanted[key], got[key]))
-                                    for key in wanted if got[key] != wanted[key]]
-            except Exception as error:  # a cell that cannot run is a failure
-                problems = [str(error)[:220]]
-            failures += bool(problems)
-            print("%s %-14s %s" % ("FAIL" if problems else "PASS", name, "; ".join(problems)[:600]), flush=True)
-    finally:
-        server.close()
-        httpd.shutdown()
-    print("Form names matrix (%s): %d cells, %d failure(s)" % (args.browser, count, failures))
+    ours = ["the form", "a change in the form", "an edited form", "a dragged form", "selectors of audit_page", "a form as a value"]
+    browser, names, count, failures = run([({"field": None}, PROPERTIES)], TOOLS + ours, Forms, fields)
+    print("Form names matrix (%s): %d properties, %d cells, %d failure(s)" % (browser, len(names["field"]), count, failures))
     return 1 if failures else 0
-
-
-def difference(wanted, got):
-    """Where two replies part, a little of each."""
-    wanted, got = str(wanted), str(got)
-    at = next((i for i, (a, b) in enumerate(zip(wanted, got)) if a != b), min(len(wanted), len(got)))
-    start = max(0, at - 40)
-    return "%r, not %r" % (got[start:at + 80], wanted[start:at + 80])
 
 
 if __name__ == "__main__":

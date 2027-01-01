@@ -1477,7 +1477,7 @@ pub const PAGE_VITALS: &str = "(() => { \
 pub use super::top_level_await::{async_form, has_top_level_await, with_top_level_await};
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// The Rust sources under `folder`.
@@ -1689,14 +1689,16 @@ mod tests {
         assert!(!INTO_VIEW.contains("setAttribute"));
     }
 
-    /// #426: each snippet declares `native` once: twice does not compile, and
-    /// without it the first read of the document throws.
-    #[test]
-    fn snippets_declare_native_once() {
+    /// The snippets that read a document, or what is in one.
+    pub(crate) fn snippets() -> Vec<String> {
+        use crate::handler::audit::AuditPageTool;
+        use crate::handler::frames::{FrameTables, TabRefs};
         let fill =
             |snippet: fn(&str, &str, FillMode) -> String| snippet("#a", "x", FillMode::Append);
         let limits = crate::util::outline::SNAPSHOT_LIMITS;
-        for snippet in [
+        let audit = serde_json::from_str::<AuditPageTool>("{}");
+        let tables = FrameTables::default();
+        vec![
             scroll_into_view("#a"),
             click_point("#a"),
             element_box("#a", None),
@@ -1724,7 +1726,16 @@ mod tests {
             crate::handler::css_styles::sheet_lookup("document", &[]),
             LOADED.to_string(),
             document_box(),
-        ] {
+            audit.unwrap().snippet(TabRefs::page(&tables, None)),
+            crate::handler::issues::locate_function(0),
+        ]
+    }
+
+    /// #426: each snippet declares `native` once: twice does not compile, and
+    /// without it the first read of the document throws.
+    #[test]
+    fn snippets_declare_native_once() {
+        for snippet in snippets() {
             assert_eq!(snippet.matches(NATIVE).count(), 1, "{snippet}");
         }
     }

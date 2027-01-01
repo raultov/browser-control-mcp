@@ -240,6 +240,7 @@ async fn drag_between(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::handler::cdp_domains::own_world;
     use crate::handler::cdp_domains::tests::{
         call, mock_handler, reply_text, spawn_recording_mock,
     };
@@ -349,7 +350,7 @@ mod tests {
         );
         let checks = mock.commands_named("Runtime.evaluate");
         assert_eq!(checks.len(), 1);
-        let expression = checks[0].params["expression"].as_str().unwrap_or_default();
+        let expression = own_world::snippet_of(&checks[0].params);
         assert!(expression.contains("ownerDocument !== b.ownerDocument"));
         assert!(mock.commands_named("Input.dispatchMouseEvent").is_empty());
     }

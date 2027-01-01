@@ -1191,7 +1191,7 @@ async fn stylesheet_urls(
 /// sheet's rules name it, as an inline `<style>`'s name theirs, and as on
 /// Firefox (#332, `sheet_matrix.py`: Chrome named no sheet).
 async fn document_url(target: &CdpTarget, object: &str) -> Option<String> {
-    let url = own_world::named(concat!(
+    let url = own_world::outgoing(concat!(
         "function () { ",
         native!(),
         " return native(this.ownerDocument, 'URL'); }"

@@ -483,7 +483,7 @@ async fn resolve_elements(
     {
         return;
     }
-    let locate = locate_function(refs.floor());
+    let locate = crate::handler::cdp_domains::own_world::outgoing(&locate_function(refs.floor()));
     let group = crate::handler::cdp_domains::object_group::unique(LOCATE_GROUP);
     let world = target.own_world().await;
     let mut budget = MAX_RESOLVED;
@@ -517,7 +517,7 @@ async fn resolve_elements(
 /// `snapshot` does, and its selector runs from there through each
 /// `<iframe>` (`iframe >>> label`). Up a frame of another origin no page
 /// is reached: such an element has no ref or selector, only its tag.
-fn locate_function(floor: u64) -> String {
+pub(crate) fn locate_function(floor: u64) -> String {
     let helpers = element_helpers(floor);
     format!(
         "function() {{ if (this.nodeType !== 1) return null; {NATIVE} \

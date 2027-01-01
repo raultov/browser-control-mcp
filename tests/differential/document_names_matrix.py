@@ -128,7 +128,7 @@ def named_by(kind, names, which, but):
     return "".join(KINDS[kind] % ("z" * len(name) if which == "plain" else name) for name in given)
 
 
-def serve(names, other=None):
+def serve(names, other=None, named_by=named_by):
     """The site: `/page?kind=<kind>&names=all|plain|<name>&but=<name>`, and `/frame`
     with the same; `names` by kind. The frames of another port are of `other`."""
     class Handler(BaseHTTPRequestHandler):
@@ -351,7 +351,9 @@ def difference(wanted, got):
     return "%r, not %r" % (got[start:at + 90], wanted[start:at + 60])
 
 
-def main():
+def run(groups, tools, page=Page, named_by=named_by):
+    """Tries each of `tools` on a page with names of its own, for each kind of `groups`: some kinds, and
+    the snippet that lists the names they take. Gives the browser, the names by kind, the cells and the failures."""
     parser = argparse.ArgumentParser()
     parser.add_argument("--browser", default="chrome", choices=["chrome", "firefox"])
     parser.add_argument("--bin", default=os.path.join(ROOT, "target", "debug", "browser-control-mcp"))
@@ -362,23 +364,23 @@ def main():
 
     command = [args.bin, "--browser", args.browser, "--tool-groups", "all"] + ([] if args.visible else ["--headless"])
     names = dict(FEW)
-    other = serve(names)
-    httpd = serve(names, other)
+    other = serve(names, named_by=named_by)
+    httpd = serve(names, other, named_by)
     base = "http://127.0.0.1:%d" % httpd.server_port
     server = Server(command, timeout=120)
     failures = count = 0
     kind_wanted, _, tool_wanted = (args.only or "").partition(":")
     try:
         server.call("navigate", {"url": base + "/other"})
-        for kinds, listed in (KINDS, PROPERTIES), (SCRIPTS, GLOBALS):
+        for kinds, listed in groups:
             found = json.loads(server.call("evaluate_js", {"expression": listed}).text)["value"]
             names.update((kind, FEW.get(kind, found)) for kind in kinds)
 
         def read(kind, which, tool):
-            return Page(server, base, args.browser == "firefox", kind, which, tool).read(tool)
+            return page(server, base, args.browser == "firefox", kind, which, tool).read(tool)
 
-        for kind in [*KINDS, *SCRIPTS]:
-            for tool in TOOLS:
+        for kind in [kind for kinds, _ in groups for kind in kinds]:
+            for tool in tools:
                 if (kind_wanted and kind != kind_wanted) or (tool_wanted and tool != tool_wanted):
                     continue
                 count += 1
@@ -396,8 +398,13 @@ def main():
         server.close()
         httpd.shutdown()
         other.shutdown()
+    return args.browser, names, count, failures
+
+
+def main():
+    browser, names, count, failures = run([(KINDS, PROPERTIES), (SCRIPTS, GLOBALS)], TOOLS)
     print("Document names matrix (%s): %d properties, %d globals, %d cells, %d failure(s)" % (
-        args.browser, len(names["img"]), len(names["let"]), count, failures))
+        browser, len(names["img"]), len(names["let"]), count, failures))
     return 1 if failures else 0
 
 

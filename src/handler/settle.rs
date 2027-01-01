@@ -369,7 +369,7 @@ mod tests {
         let mock = spawn_recording_mock().await;
         let reads = AtomicUsize::new(0);
         mock.respond_with("Runtime.evaluate", move |params| {
-            let value = match snippet_of(params) {
+            let value = match snippet_of(params).as_str() {
                 WATCH => json!(true),
                 READ => match reads.fetch_add(1, SeqCst) {
                     0..=2 => json!({"mutations": 2, "quiet_ms": 0.0}),

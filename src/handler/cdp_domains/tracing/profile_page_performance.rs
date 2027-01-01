@@ -920,7 +920,7 @@ mod tests {
         mock.commands()
             .iter()
             .filter(|c| matches!(c.method.as_str(), "Runtime.evaluate" | "Tracing.start"))
-            .map(|c| snippet_of(&c.params).into())
+            .map(|c| snippet_of(&c.params))
             .collect()
     }
 

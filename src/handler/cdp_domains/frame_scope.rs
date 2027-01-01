@@ -200,6 +200,14 @@ impl World {
             Self::Page => "({ get: host => shadows[hosts.indexOf(host)] })",
         }
     }
+
+    /// The function `code` as it is sent to run there.
+    fn function(self, code: &str) -> String {
+        match self {
+            Self::Own => own_world::outgoing(code),
+            Self::Page => own_world::named(code),
+        }
+    }
 }
 
 /// What the object group of the closed shadow roots handed to one outline
@@ -293,7 +301,7 @@ async fn with_roots(
             );
             let call = json!({
                 "objectId": first,
-                "functionDeclaration": own_world::named(&function),
+                "functionDeclaration": world.function(&function),
                 "arguments": roots.iter().map(|id| json!({"objectId": id})).collect::<Vec<_>>(),
                 "returnByValue": true,
                 "silent": world == World::Page,
@@ -1031,7 +1039,7 @@ pub(crate) mod tests {
         assert_eq!(call["objectId"], "N104 in 77");
         // ISSUE-64: not awaited, so a page paused in the debugger answers
         assert!(call.get("awaitPromise").is_none(), "{call}");
-        let declaration = call["functionDeclaration"].as_str().unwrap();
+        let declaration = own_world::snippet_of(&call);
         for part in [
             "const __bcm_closed_roots__ = new Map(",
             "node.getRootNode()",
@@ -1042,7 +1050,8 @@ pub(crate) mod tests {
         }
         // #460: under a name the debugger passes over, on a line of its own
         let name = format!("\n//# sourceURL={}\n", own_world::URL);
-        assert!(declaration.ends_with(&name), "{declaration}");
+        let sent = call["functionDeclaration"].as_str().unwrap();
+        assert!(sent.ends_with(&name), "{sent}");
         assert_eq!(call["silent"], false);
         // #443: in the server's world; what only the page's scripts know was
         // asked in theirs, where the handles are others. #460: what they throw

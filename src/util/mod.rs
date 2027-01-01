@@ -8,6 +8,7 @@ pub mod json;
 #[cfg(test)]
 pub(crate) mod log_capture;
 pub mod outline;
+pub(crate) mod past_fields;
 pub mod sync;
 pub mod text;
 pub mod top_level_await;

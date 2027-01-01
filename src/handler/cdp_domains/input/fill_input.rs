@@ -854,7 +854,7 @@ mod tests {
             "Successfully selected 2 options, one per line of the text, in '#m'."
         );
         let prepare = &mock.commands_named("Runtime.evaluate")[0].params;
-        let expression = prepare["expression"].as_str().unwrap();
+        let expression = snippet_of(prepare);
         assert!(
             expression.contains("const lines = el.multiple ? text.split(/\\r?\\n/)"),
             "{expression}"

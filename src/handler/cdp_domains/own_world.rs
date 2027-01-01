@@ -23,6 +23,7 @@
 //! scripts, which pause as they do for a user. `silent` would hide them too.
 
 use crate::util::js::WORLD;
+use crate::util::past_fields::past_fields;
 use cdp_browser_lite::{CdpError, CdpResult, Tab, WsResponse};
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -37,21 +38,33 @@ pub(crate) fn named(code: &str) -> String {
     format!("{code}\n//# sourceURL={URL}\n")
 }
 
-/// `params` of a `Runtime.evaluate`, whose snippet names itself ([`named`]).
+/// `code` as it is sent to run in the server's world: it reads a form past its
+/// fields ([`past_fields`], #462), and names itself ([`named`]). What runs among
+/// the page's scripts only does the second: the page may have its own of what the
+/// first needs.
+pub(crate) fn outgoing(code: &str) -> String {
+    named(past_fields(code).as_deref().unwrap_or(code))
+}
+
+/// `params` of a `Runtime.evaluate`, whose snippet goes out ([`outgoing`]).
 pub(crate) fn of_a_snippet(mut params: Value) -> Value {
-    let snippet = params["expression"].as_str().map(named);
+    let snippet = params["expression"].as_str().map(outgoing);
     if let Some(snippet) = snippet {
         params["expression"] = json!(snippet);
     }
     params
 }
 
-/// The snippet that `params`, of a `Runtime.evaluate`, run ([`of_a_snippet`]).
+/// The snippet that `params` run, of a `Runtime.evaluate` ([`of_a_snippet`]) or a
+/// `Runtime.callFunctionOn`, as it is written.
 #[cfg(test)]
-pub(crate) fn snippet_of(params: &Value) -> &str {
-    let code = params["expression"].as_str().unwrap_or_default();
-    code.split_once("\n//# sourceURL=")
-        .map_or(code, |(snippet, _)| snippet)
+pub(crate) fn snippet_of(params: &Value) -> String {
+    let code = params["expression"].as_str();
+    let code = code.or(params["functionDeclaration"].as_str());
+    let code = code.unwrap_or_default();
+    let sent = code.split_once("\n//# sourceURL=");
+    let sent = sent.map_or(code, |(snippet, _)| snippet);
+    crate::util::past_fields::as_written(sent).unwrap_or_else(|| sent.to_string())
 }
 
 /// How many times a snippet is sent whose document is replaced between

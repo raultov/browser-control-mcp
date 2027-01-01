@@ -221,11 +221,18 @@ implementation uses its own protocol.
   never a walk of its own: each tool had its own, and each its own bug
   (#267, #286, #290, #291, #311). It compares tags through `tagOf` (#414)
   and skips what a shown element hides of its contents through
-  `shownChildren` (#408; a box or a `Range` does not tell), and reads no
-  property of a form a field may be named as (#410,
-  `form_names_matrix.py`). A tool that reads the tree, or a new
-  place in it, adds its column or row to
+  `shownChildren` (#408; a box or a `Range` does not tell). A tool that
+  reads the tree, or a new place in it, adds its column or row to
   `tests/differential/tree_matrix.py` in the same commit.
+- **A form is read past its fields (Chrome).** A field takes the place of its
+  form's property of its name (`<input name=childNodes>`, #410, #462), in the
+  server's world too. No snippet minds it: as each goes out,
+  `util::past_fields` has it read a form's property where the browser keeps it,
+  so a snippet goes out through `own_world::outgoing` alone, and is written
+  as `x.name`: `x[name]` is not seen. Firefox's sandbox needs none of it. What
+  runs among the page's scripts is sent as it is written, and reads no form. A
+  tool that reads elements adds its cell to
+  `tests/differential/form_names_matrix.py` in the same commit.
 - **A snippet runs apart from the page's scripts.** Every snippet of the
   server's runs in a world of its own (`util::js::WORLD`: an isolated world on
   Chrome, a sandbox on Firefox): among the page's scripts a `class Map` or a

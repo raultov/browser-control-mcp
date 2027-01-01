@@ -10,6 +10,14 @@ from a copy of its code: entries describe the differences from that release.
 
 ## [Unreleased]
 
+### Fixed
+
+- On Chrome, the tools read a form whatever its fields are called (#462). A field takes
+  the place of its form's property of its name, so with one named `childNodes`,
+  `localName` or `parentElement` `snapshot` left out what the form holds or failed,
+  `inspect_dom` and `scroll` failed, and `capture_screenshot` of an element of the form
+  never ended, and left the tab answering nothing.
+
 ## [1.21.4] - 2027-01-01
 
 Fixes only. `pause_on_exceptions` pauses the page at its own code and the agent's, and

@@ -803,7 +803,7 @@ mod tests {
             let after = target.send_raw_command("Page.getNavigationHistory", json!({}));
             after.await.unwrap();
             let sent = mock.commands_named("Runtime.evaluate");
-            let restore = own_world::named(crate::util::js::RESTORE_SCROLL);
+            let restore = own_world::outgoing(crate::util::js::RESTORE_SCROLL);
             let restore = json!({"expression": restore, "contextId": OWN_WORLD});
             let expected = if measured { vec![restore] } else { vec![] };
             let sent: Vec<_> = sent.into_iter().map(|sent| sent.params).collect();
