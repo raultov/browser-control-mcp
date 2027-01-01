@@ -559,8 +559,9 @@ async fn locate_node(
             handle(&resolve).await?
         }
     };
-    let call =
-        json!({"objectId": object.as_str()?, "functionDeclaration": locate, "returnByValue": true});
+    // `silent`: what it reads may be the page's to throw at (#460)
+    let call = json!({"objectId": object.as_str()?, "functionDeclaration": locate,
+        "returnByValue": true, "silent": true});
     let reply = target
         .send_raw_command("Runtime.callFunctionOn", call)
         .await;
@@ -1265,6 +1266,9 @@ mod tests {
             let snippet = located.map(|located| located["snippet"].clone());
             assert_eq!(snippet, (!gone).then(|| json!("<b>")));
             assert_eq!(mock.commands_named("DOM.resolveNode").len(), asked);
+            // And it was read without pausing the page at what it throws (#460)
+            let read = mock.commands_named("Runtime.callFunctionOn");
+            assert!(read.iter().all(|c| c.params["silent"] == true));
         }
     }
 

@@ -198,7 +198,7 @@ impl CdpTarget {
     /// Whether the page that answers by `until` is still being parsed; `None`
     /// when none does.
     async fn answers_by(&self, until: Instant) -> Option<bool> {
-        let question = json!({"expression": leaving::ASK});
+        let question = json!({"expression": leaving::ASK, "silent": true});
         let ask = self.routed(EVALUATE, question);
         match tokio::time::timeout_at(until, ask).await {
             Err(_) | Ok(Err(cdp_browser_lite::CdpError::Timeout { .. })) => None,
@@ -461,7 +461,10 @@ impl CdpTarget {
     ) -> Result<CdpResult<WsResponse>, Interruption> {
         let evaluate = Box::pin(async {
             match (&self.connection, &self.frame) {
-                (Connection::Client(c), _) => c.send_raw_command(EVALUATE, params).await,
+                (Connection::Client(c), _) => {
+                    let snippet = own_world::of_a_snippet(params);
+                    c.send_raw_command(EVALUATE, snippet).await
+                }
                 (Connection::Tab(t), None) => {
                     own_world::evaluate(t, t.target_id(), params, &self.world).await
                 }
@@ -485,13 +488,14 @@ impl CdpTarget {
     /// call changed in the page ([`Self::put`]): in the world that one ran in,
     /// when the page cannot answer now.
     pub(crate) async fn put_snippet(&self, expression: &str) {
-        let mut params = json!({ "expression": expression });
+        let params = json!({ "expression": expression });
         if self.leaving().await.is_none() {
             let done = self.evaluate_own(params.clone()).await;
             if !done.is_err_and(|error| crate::handler::dialogs::interrupted(&error)) {
                 return;
             }
         }
+        let mut params = own_world::of_a_snippet(params);
         match (&self.connection, self.world.id()) {
             // No snippet ran, so none changed anything.
             (Connection::Tab(_), None) => return,
@@ -1078,8 +1082,9 @@ mod tests {
         crate::handler::page_value(&target, "2").await.unwrap();
         // Then only the first is in the server's world
         let sent = mock.commands_named("Runtime.evaluate");
-        let own = json!({"expression": "1", "returnByValue": true, "contextId": OWN_WORLD});
-        let page = json!({"expression": "2", "returnByValue": true});
+        let named = own_world::named("1");
+        let own = json!({"expression": named, "returnByValue": true, "contextId": OWN_WORLD});
+        let page = json!({"expression": "2", "returnByValue": true, "silent": true});
         assert_eq!([&sent[0].params, &sent[1].params], [&own, &page]);
         // And with a dialog open neither is sent, nor is the world asked for
         let alert = json!({"type": "alert", "message": "late"});

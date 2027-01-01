@@ -261,6 +261,7 @@ async fn requests_done(
 mod tests {
     use super::*;
     use crate::handler::NetworkRequest;
+    use crate::handler::cdp_domains::own_world::snippet_of;
 
     fn request(url: &str) -> NetworkRequest {
         NetworkRequest {
@@ -368,7 +369,7 @@ mod tests {
         let mock = spawn_recording_mock().await;
         let reads = AtomicUsize::new(0);
         mock.respond_with("Runtime.evaluate", move |params| {
-            let value = match params["expression"].as_str().unwrap_or_default() {
+            let value = match snippet_of(params) {
                 WATCH => json!(true),
                 READ => match reads.fetch_add(1, SeqCst) {
                     0..=2 => json!({"mutations": 2, "quiet_ms": 0.0}),
@@ -391,7 +392,7 @@ mod tests {
         assert_eq!(reaction.mutations, 3);
         // And each document was watched once, nothing awaited in the page
         let evaluated = mock.commands_named("Runtime.evaluate");
-        let watched = evaluated.iter().filter(|c| c.params["expression"] == WATCH);
+        let watched = evaluated.iter().filter(|c| snippet_of(&c.params) == WATCH);
         assert_eq!(watched.count(), 2);
         assert!(
             evaluated

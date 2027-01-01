@@ -697,6 +697,7 @@ fn blocking_finding(blocking: &Value, totals: &Value) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::handler::cdp_domains::own_world::snippet_of;
 
     fn fixture(text: &str) -> Value {
         serde_json::from_str(text).unwrap()
@@ -803,8 +804,7 @@ mod tests {
             of_chrome(&target, Some(7.5), None).await;
             // Then they were told it
             let sent = mock.commands_named("Runtime.evaluate");
-            let insights = sent.last().unwrap().params["expression"].clone();
-            let insights = insights.as_str().unwrap();
+            let insights = snippet_of(&sent.last().unwrap().params);
             assert!(
                 insights.ends_with(&format!("}})(7.5, {told})")),
                 "{insights}"

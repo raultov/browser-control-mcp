@@ -248,7 +248,8 @@ server only when a sentence of the README is broken too (see the README's
 - code that navigates the page (or closes its tab) while it awaits fails saying so as the new document commits (a page `history.back()` restores from Firefox's back-forward cache commits none: as the tab shows it), the navigation going on, and runs once (measured on both browsers with a reload, an assignment to `location.href`, a form's `submit()`, GET and POST, and `history.back()`, with and without `timeout_ms`; a frame's navigation or a `pushState` meanwhile is not one)
 - Chrome stops a script after 8 s, Firefox cannot (a looping tab is closed with `close_tab`)
 - on Chrome, code for a tab on its way to another page waits for that page, for `timeout_ms` when it is given (10 s from when the tab left when not), and is not run when it does not come (see "A page that cannot answer")
-- on Chrome, the value of code that itself sends the tab to a server is there at once, but for an object: that is read once the server answers, for as long as the code may take, and only its description is left when a page came. When none did (a download, a 204) it is read as any other
+- on Chrome, the value of code that itself sends the tab to a server is there at once, but for an object: that is read once the server answers, for as long as the code may take, and only its description is left when a page came. When none did (a download, a 204) it is read as any other. Of code that closes its tab (`window.close()`) only the description is left too; on Firefox that call fails
+- reading an object runs what it has of its own (a getter, a `toJSON`): what that throws is in the description and pauses nothing (see [pause_on_exceptions](#pause_on_exceptions)); a dialog it opens, or a breakpoint in it, fails the call, which names it
 
 Values that cannot be handed over: An invalid `Date` has no JSON form (`"description": "Invalid Date"` on Chrome; Firefox cannot hand one over, returned or thrown: the call fails saying so, and to return it as text or as a number). A revoked `Proxy`, which throws on any use, cannot be returned on either browser: Chrome reads its `then` as `await` does, and Firefox's serialiser fails on it, so the call fails with that `TypeError` (Firefox's says the value could not be handed over); inside a returned object or array, `JSON.stringify` throws on it, and the value is described with what it threw.
 
@@ -411,6 +412,11 @@ Values that cannot be handed over: An invalid `Date` has no JSON form (`"descrip
 - Firefox pauses only where a value is thrown: `uncaught` on a throw nothing catches (in a `then` callback too, not inside an async function, whose promise takes it), `all` on every throw, and neither on a promise rejected without a throw (`Promise.reject()`, an executor's `reject()`), which Firefox's debugger has no pause for
 - its reply says so (measured on Chrome 158 and Firefox 162)
 - `call_stack` names what was thrown as the browser describes it; `undefined` and `null` are told apart on both (#369)
+- what the server's own code throws, or is thrown by what it reads (a getter of a value, or of an element's class), pauses nothing unless the agent is stepping in it (#460; `exception_matrix.py`). On Chrome its snippets are at a URL of their own, `browser-control-mcp://snippet`, which the debugger passes over (`Debugger.setBlackboxPatterns`: a raw command with other patterns takes that away), and what reads among the page's scripts runs `silent`. Firefox has neither and pauses: the server resumes the page at once, and no tool sees it paused
+- Chrome passes over those snippets only when every debugger of the tab does: with the DevTools open on it, or another client that enabled `Debugger`, a selector that is not valid still pauses it with `all`
+- on Firefox the server asks the paused frame for its stack (`e.stack`), which has the functions it reads with, in the page or in an `<iframe>`. Each such pause takes some 21 ms, 2 of them for that: `snapshot` of a page with 120 elements that throw for two things each takes 5 s, and with 400 it fails after 10 s, the page not paused. Firefox tells 128 calls: what throws deeper than some 120 calls below one of those functions pauses the page, and so does a page that gives `Error.prototype` a `stack` of its own, or cuts its stacks to a few calls (`Error.stackTraceLimit`)
+- a breakpoint, or a `debugger;` once something may pause the page, holds such a getter as any other code: `evaluate_js` and `snapshot` fail naming the pause (`snapshot` on Firefox, after 10 s), and the agent may step in it. With `all`, a step over a line that throws stops at the throw on Firefox, and after it on Chrome
+- Chrome 120, with `all`, pauses in a getter for the `message` or the `stack` of an error that the code returns: the browser reads them itself, as Chrome 158 does not
 
 ## pause_on_load
 
@@ -653,6 +659,15 @@ with a `let`, or with a function, 1.21.2 failed 20 on both, #443). `evaluate_js`
 `evaluate_on_call_frame` read there each kind of value of `value_matrix.py`, made
 before the page took a name, and `get_console_logs` the causes of an error: 1.21.3
 failed those 6 cells on Chrome and 4 on Firefox (#459), and
+`exception_matrix.py`: with `pause_on_exceptions` `uncaught` and `all`, each tool, on a
+page whose elements throw when they are asked and with a selector that is not valid,
+must answer as with `none` and leave nothing paused, three of them also on another
+site, after a crash, in a popup, in an isolated tab and in a frame of another origin,
+while what a handler, a timer or the agent's code throws, and what an element throws to
+them, must pause where it is thrown, and be in the console. An agent that steps in a
+getter the server reads must keep its place, and a pause it ends before it is told must
+hold nothing back (71 cells; 1.21.3 failed 29 on Chrome 158 and 18 on Firefox 162,
+#460), and
 `given_matrix.py`: what only a page's scripts know of an element (a handler set
 as a property, a state, a message or a `focus()` that a custom element's class
 gives it, one whose getter throws) must be shown by `snapshot`, and used by
@@ -850,7 +865,9 @@ objects, arrays, a `Date`, a `Proxy`, class instances, objects with a
 objects nested 150 and 500 levels deep, a `Map`, a cycle and the values
 without a JSON form) must have the `value` the page's own
 `JSON.stringify` gives, or be described, with the same reply on both
-browsers, from `evaluate_js` and, with `--paused`, from
+browsers, from `evaluate_js`, also, with `--pausing`, on a page that pauses on
+every exception, which no value may pause (69 kinds; 1.21.3 failed 40 on each
+browser, #460), and, with `--paused`, from
 `evaluate_on_call_frame` in a frame of a paused page (a revoked `Proxy`
 inside an object, an array, a Map or a Set, an Error, a Map, a Set or a
 typed array whose own getter throws, and a lone surrogate, returned

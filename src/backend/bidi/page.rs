@@ -689,7 +689,8 @@ struct Code<'a> {
 }
 
 /// What [`guarded`] code throws in a document it was not sent to.
-const OTHER_DOCUMENT: &str = "browser-control-mcp: not the document the code was sent to";
+pub(super) const OTHER_DOCUMENT: &str =
+    "browser-control-mcp: not the document the code was sent to";
 
 /// The property of `document` that keeps the document's stamp
 /// ([`stamping`]). The guard reads it through `document`, which a script

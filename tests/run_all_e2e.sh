@@ -91,7 +91,9 @@ echo "Running (the output goes to $log)..."
 # (body_matrix.py),
 # every kind of value evaluate_js returns must have the JSON form the page's
 # own JSON.stringify gives, or be described (value_matrix.py), and so must
-# what evaluate_on_call_frame returns in a paused frame (--paused),
+# what evaluate_on_call_frame returns in a paused frame (--paused) and evaluate_js
+# in a page that pauses on exceptions, which no read may pause (--pausing), nor any
+# tool, as the page's own code and the agent's must (exception_matrix.py),
 # every way a tab gets its document must answer the status the server
 # gave it, or fail naming the page or the proxy that asks for a login, and
 # one asked for hold up no later load (navigation_matrix.py), each way evaluate_js's code navigates
@@ -204,6 +206,7 @@ checks=(
   "pause_matrix.py # ended pauses"
   "frame_point_matrix.py # point clicks in frames"
   "document_names_matrix.py # a page's own names"
+  "exception_matrix.py # what an exception pauses"
   "target_matrix.py --part 1/3 # target matrix 1/3"
   "target_matrix.py --part 2/3 # target matrix 2/3"
   "target_matrix.py --part 3/3 # target matrix 3/3"
@@ -243,6 +246,7 @@ checks=(
   "deep_message_matrix.py # deeply nested messages"
   "value_matrix.py # evaluated values"
   "value_matrix.py --paused # values in a paused frame"
+  "value_matrix.py --pausing # values where exceptions pause"
   "given_matrix.py # what the page's scripts give"
   "headers.py # header redaction"
   "secrets.py # secret masking"

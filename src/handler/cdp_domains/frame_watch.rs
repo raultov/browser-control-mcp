@@ -1203,6 +1203,7 @@ mod tests {
         let frame = frame_session(&watched).await;
         let expected = [
             "Debugger.enable",
+            "Debugger.setBlackboxPatterns",
             "Debugger.setSkipAllPauses",
             "Debugger.setPauseOnExceptions",
             "Debugger.setAsyncCallStackDepth",

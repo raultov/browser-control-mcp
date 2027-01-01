@@ -11,6 +11,7 @@
 //! like the page's (the watcher's breakpoints cover them), and a pause in one
 //! is evaluated, stepped and resumed in its thread.
 
+use super::pauses::States;
 use super::session::{FirefoxSession, FirefoxTab};
 use crate::backend::error::BackendError;
 use crate::handler::cdp_domains::debugger::evaluate_on_call_frame::EvaluateOnCallFrameTool;
@@ -26,7 +27,7 @@ use crate::handler::navigation::NavigationOutcome;
 use crate::handler::{McpHandler, TargetArgs, parse_args};
 use bidi_browser_lite::bidi_lite::error::codes;
 use bidi_browser_lite::bidi_lite::rdp::debugger::{
-    BreakpointLocation, SourceInfo, TargetThread, ThreadState, parse_thread_states,
+    BreakpointLocation, SourceInfo, TargetThread, ThreadState,
 };
 use bidi_browser_lite::bidi_lite::rdp::resources::FrameInfo;
 use bidi_browser_lite::{BidiError, Browser, Debugger};
@@ -34,7 +35,6 @@ use rust_mcp_sdk::schema::{CallToolError, CallToolRequestParams, CallToolResult}
 use serde_json::Value;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
-use tokio_stream::StreamExt;
 
 type ToolResult = Result<CallToolResult, CallToolError>;
 
@@ -69,6 +69,8 @@ pub(crate) struct TabDebugger {
     pub(crate) breakpoints: BreakpointIds<BreakpointLocation>,
     /// Current pause, kept by the state task.
     pub(crate) pause: Arc<StdMutex<Option<PauseInfo>>>,
+    /// Held while the agent steps (that of its [`States`]).
+    stepping: Arc<tokio::sync::Mutex<()>>,
     /// When the tab pauses on exceptions (`pause_on_exceptions`).
     pub(crate) pause_on_exceptions: debugging::PauseOnExceptions,
     /// Where `emulate` sends what BiDi has not (`emulation.rs`).
@@ -137,19 +139,15 @@ pub(crate) fn apply_states(
     }
 }
 
+/// Follows `states`, those of a tab's threads, in `pause`.
 fn spawn_state_task(
-    debugger: &Debugger,
+    mut states: States,
     pause: Arc<StdMutex<Option<PauseInfo>>>,
 ) -> ListenerHandles {
-    // The frames' threads too: each packet comes from its target.
-    let mut states = debugger.on_any_thread_state();
     let mut handles = ListenerHandles::default();
     handles.push(tokio::spawn(async move {
-        while let Some(packet) = states.next().await {
-            if let Ok(packet) = packet {
-                let target = packet.from.as_deref();
-                apply_states(&pause, target, parse_thread_states(&packet));
-            }
+        while let Some((target, state)) = states.next().await {
+            apply_states(&pause, target.as_deref(), vec![state]);
         }
     }));
     handles
@@ -166,7 +164,9 @@ async fn attach(browser: &Browser, tab: &FirefoxTab) -> Result<TabDebugger, Back
         .await
         .map_err(|e| attach_error(&e))?;
     let pause = Arc::new(StdMutex::new(None));
-    let task = spawn_state_task(&debugger, pause.clone());
+    let states = States::of(&debugger);
+    let stepping = states.stepping.clone();
+    let task = spawn_state_task(states, pause.clone());
     let buffers = super::watch::TabBuffers {
         network: tab.network.clone(),
         log: tab.log.clone(),
@@ -183,6 +183,7 @@ async fn attach(browser: &Browser, tab: &FirefoxTab) -> Result<TabDebugger, Back
         context: tab.tab.context_id().to_string(),
         breakpoints: BreakpointIds::default(),
         pause,
+        stepping,
         pause_on_exceptions: debugging::PauseOnExceptions::None,
         emulation: Default::default(),
         _task: task,
@@ -406,7 +407,7 @@ fn rdp_error(request: &str, error: &bidi_browser_lite::BidiError) -> BackendErro
 }
 
 /// Whether Firefox refused a resume or a step because nothing is paused.
-fn not_paused_refusal(error: &BidiError) -> bool {
+pub(super) fn not_paused_refusal(error: &BidiError) -> bool {
     matches!(error, BidiError::ProtocolError { error, .. } if error == "wrongState")
 }
 
@@ -829,7 +830,7 @@ pub(crate) async fn race_blockers<T>(
 
 /// How often a call racing a pause ([`race_pause`]) reads the thread
 /// state the state task keeps.
-const PAUSE_POLL: Duration = Duration::from_millis(25);
+pub(super) const PAUSE_POLL: Duration = Duration::from_millis(25);
 
 /// `set_breakpoint`: Firefox breakpoints are set by URL (spike H17).
 /// `line_number` is 0-based as on Chrome.
@@ -1119,6 +1120,7 @@ async fn step(params: CallToolRequestParams, handler: &McpHandler, step: Step) -
     let location = with_debugger(&session, ids.tab_id.as_deref(), async |entry| {
         let before = current_pause(entry).ok_or_else(not_paused)?;
         let thread = paused_thread(&entry.debugger, Some(&before));
+        let _stepping = entry.stepping.clone().lock_owned().await;
         let (stepping, limit) = match step {
             Step::Over => (thread.step_over().await, "next"),
             Step::Into => (thread.step_into().await, "step"),
@@ -1393,6 +1395,7 @@ pub(crate) async fn resolve_actor(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bidi_browser_lite::bidi_lite::rdp::debugger::parse_thread_states;
     use bidi_browser_lite::bidi_lite::rdp::protocol::RdpPacket;
     use serde_json::json;
 
@@ -2505,6 +2508,35 @@ mod tests {
         assert_eq!(reply["location"]["url"], SCRIPT);
         let step = rdp.wait_for_request("resume", WAIT).await.unwrap();
         assert_eq!(step.params["resumeLimit"]["type"], "next");
+        ts::stop(&handler).await;
+    }
+
+    /// #460 (Firefox): a step says that the agent steps from its command to its end,
+    /// so that the agent is told every pause meanwhile (`pauses.rs`).
+    #[tokio::test]
+    async fn a_step_says_that_the_agent_steps() {
+        // Given a paused tab
+        let (mock, handler) = paused_tab().await;
+        let rdp = mock.rdp().unwrap();
+        rdp.clear_requests();
+        let session = handler.firefox(None).await.unwrap();
+        let entry = session.debuggers.lock().await["tab-1"].clone();
+        let stepping = entry.lock().await.stepping.clone();
+        let says = || stepping.try_lock().is_err();
+        // When the agent steps
+        let mut step = std::pin::pin!(step_over(ts::call("step_over", json!({})), &handler));
+        let mut said = Vec::new();
+        let stepped = std::future::poll_fn(|cx| {
+            let polled = step.as_mut().poll(cx);
+            if polled.is_pending() && rdp.requests().iter().any(|r| r.request_type == "resume") {
+                said.push(says());
+            }
+            polled
+        });
+        stepped.await.unwrap();
+        // Then it said so all along, and no longer does
+        assert!(!said.is_empty() && !said.contains(&false), "{said:?}");
+        assert!(!says());
         ts::stop(&handler).await;
     }
 

@@ -857,6 +857,7 @@ async fn restart_warning(instance_id: &str, session: &BrowserSession) -> String 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::handler::cdp_domains::own_world::snippet_of;
     use crate::handler::cdp_domains::tests::spawn_mock_chrome_server;
     use crate::handler::chrome_instance::MockChromeManager;
     use rust_mcp_sdk::schema::CallToolRequestParams;
@@ -2214,9 +2215,8 @@ pub(crate) mod tests {
                 vec![("Page.frameNavigated", shown)],
             );
             mock.respond_with("Runtime.evaluate", move |params| {
-                let asked = params["expression"].as_str().unwrap_or_default();
                 let page = json!([urls[0], told]);
-                let value = match asked == crate::util::js::DOCUMENT_STATUS {
+                let value = match snippet_of(params) == crate::util::js::DOCUMENT_STATUS {
                     true => page,
                     false => json!(true),
                 };

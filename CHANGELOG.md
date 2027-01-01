@@ -10,6 +10,10 @@ from a copy of its code: entries describe the differences from that release.
 
 ## [Unreleased]
 
+Fixes only. `pause_on_exceptions` pauses the page at its own code and the agent's, and
+no longer at the server's. `evaluate_js` reads a value whatever names the page's
+scripts use, and `snapshot` a page with an element whose `onclick` throws.
+
 ### Fixed
 
 - `evaluate_js` and `evaluate_on_call_frame` read a value on a page whose scripts use a
@@ -17,11 +21,21 @@ from a copy of its code: entries describe the differences from that release.
   described without its size, and with a `class Object` or a `class JSON` no object was
   read, and the value was `null`. On Chrome, a `class Set` also left an uncaught error
   without its causes in `get_console_logs`.
+- `pause_on_exceptions` no longer pauses the page in the server's own code (#460). With
+  `all`, `evaluate_js` of any array or object did: its value was `null`, or the call
+  failed. So did, on Chrome, most tools given a selector that is not valid, and
+  `get_performance_metrics` on a page with a frame of another origin. What a getter or a
+  `toJSON` throws while the server reads a value or an element pauses nothing either:
+  `snapshot`, `find_in_snapshot` and `report_changes` failed on Firefox after 10 s, with
+  `uncaught` too. Everything else that the page's code and the agent's throw pauses it
+  as before.
 - `snapshot`, `find_in_snapshot` and `report_changes` work on a page with a custom
   element whose `onclick` throws (#461): on Firefox they failed with its error, and on
   Chrome they left out every handler and state that only the page's scripts know, of
   all its elements. So they did for one whose class has a `localName` or a
   `shadowRoot` of its own.
+- On Chrome, `evaluate_js` fails when a dialog or a breakpoint keeps it from reading the
+  value, naming it: the value was `null`.
 - On Firefox, `evaluate_js` gives the `elements` of a form, the `options` of a list and a
   `RadioNodeList` the `subtype` they have on Chrome, `array`.
 

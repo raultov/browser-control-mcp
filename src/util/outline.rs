@@ -265,6 +265,10 @@ const selectorOf = el => {
 };
 const snippetOf = el => { const html = el.outerHTML || '', end = html.indexOf('>'); return cut(clean(end > 0 ? html.slice(0, end + 1) : html), 150); };"#;
 
+/// The name of the function an outline asks an element with (`gives`, of
+/// `given_by_the_page`), which tells it in a stack from the page's.
+pub(crate) const ASKER: &str = "browserControlMcpAsksAnElement";
+
 /// What an outline shows of an element that only the page's own scripts know:
 /// a handler set as a property (`el.onclick = f`, #310; React sets one on each
 /// element that has an `onClick`; an attribute's is seen by all), and the
@@ -279,13 +283,14 @@ const snippetOf = el => { const html = el.outerHTML || '', end = html.indexOf('>
 /// element's shadow root (the closed ones Chrome hands over too), and
 /// `gives(el, what)`, nothing where the page's code throws (#461: a getter of
 /// `onclick` that did failed the whole `snapshot` on Firefox, and on Chrome hid
-/// the handlers of every other element). What tells the roots and the places is
+/// the handlers of every other element; named [`ASKER`], as that pauses a page
+/// Firefox debugs, #460). What tells the roots and the places is
 /// the browser's for any element (`plain`), whatever its class has of its own.
 /// It names no global, as a page may have its own.
 macro_rules! given_by_the_page {
     () => {
         r#"const HANDLERS = ['click', 'drop', 'dragover'], STATES = ['disabled', 'required', 'checked', 'selected'], MESSAGE = 'validationMessage';
-const gives = (el, what) => {
+const gives = function browserControlMcpAsksAnElement(el, what) {
     try {
         if (HANDLERS.includes(what)) return typeof el['on' + what] === 'function' && !el.hasAttribute('on' + what);
         if (!native(el, 'localName', plain).includes('-')) return false;
@@ -1188,7 +1193,9 @@ mod tests {
             assert!(asked.contains(needle), "{needle}");
         }
         for needle in [
-            "const gives = (el, what) => {\n    try {\n        if (HANDLERS.includes(what)) return",
+            &format!(
+                "const gives = function {ASKER}(el, what) {{\n    try {{\n        if (HANDLERS.includes(what)) return"
+            ),
             "if (!native(el, 'localName', plain).includes('-')) return false;",
             "flag(box ? el.checked : given(el, 'checked') || el.getAttribute('aria-checked') === 'true', 'checked');",
             "flag((role === 'option' && (el.selected || given(el, 'selected'))) || el.getAttribute('aria-selected') === 'true', 'selected');",

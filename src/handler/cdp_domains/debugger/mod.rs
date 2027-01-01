@@ -9,6 +9,7 @@ pub mod set_breakpoint;
 pub mod step_over;
 
 use crate::handler::cdp_domains::cdp_target::CdpTarget;
+use crate::handler::cdp_domains::own_world;
 use crate::handler::debugging::{self, PauseLocation};
 use crate::handler::{DebuggerState, ScriptInfo, extract_from_value};
 use cdp_browser_lite::WsResponse;
@@ -173,12 +174,13 @@ fn on_script_parsed(
     ) else {
         return;
     };
-    // A script a protocol client created (the server's snippets, the
-    // agent's evaluate_js) has no URL and no stack: not the page's, so not
-    // kept (ISSUE-66). A page's `eval` has the stack that ran it.
+    // A script a protocol client created (the agent's evaluate_js) has no
+    // URL and no stack, and a snippet of the server's its own URL: not the
+    // page's, so not kept (ISSUE-66). A page's `eval` has the stack that ran it.
     let url = extract_from_value(params, "url").unwrap_or_default();
     let stack = params.as_ref().and_then(|p| p.get("stackTrace"));
-    if url.is_empty() && stack.is_none_or(serde_json::Value::is_null) {
+    let unnamed = url.is_empty() && stack.is_none_or(serde_json::Value::is_null);
+    if unnamed || url == own_world::URL {
         return;
     }
     let id = number.map_or_else(
@@ -214,7 +216,8 @@ fn parsed_script(event: &WsResponse) -> Option<ScriptInfo> {
         return None;
     }
     let text = |key: &str| extract_from_value(&event.params, key);
-    let url = text("url").filter(|url| !url.is_empty() && *url != pause_on_load::PAUSE_ON_LOAD_URL);
+    let own = ["", pause_on_load::PAUSE_ON_LOAD_URL, own_world::URL];
+    let url = text("url").filter(|url| !own.contains(url));
     Some(script_info(&event.params, text("hash")?, url?))
 }
 
@@ -503,6 +506,16 @@ pub(crate) async fn sync_pauses(target: &CdpTarget, state: &Arc<Mutex<DebuggerSt
             session.put(method, params.clone()).await;
         }
     }
+}
+
+/// Has the debugger of `session` pass over the server's snippets, known by their
+/// URL (`own_world`): it pauses at nothing they throw (#460) and steps into none.
+/// Chrome keeps it for the pages that come too. Told once, as the debugger is
+/// enabled, and not with the tab's other settings ([`sync_pauses`]): it takes the
+/// place of the patterns an agent may have set since with a raw command.
+pub(crate) async fn pass_over_snippets(session: &CdpTarget) {
+    let patterns = serde_json::json!({ "patterns": [format!("^{}$", own_world::URL)] });
+    session.put("Debugger.setBlackboxPatterns", patterns).await;
 }
 
 /// How deep Chrome records async stacks while the tab is debugged (the
@@ -937,19 +950,23 @@ pub(crate) mod tests {
     /// ISSUE-66 (Chrome): the scripts the server (or the agent's
     /// evaluate_js) creates over CDP, with no URL and no stack, are not
     /// kept: search_scripts neither counts nor searches them. A page's own
-    /// `eval` (no URL, but a stack) and a script with a URL are kept.
+    /// `eval` (no URL, but a stack) and a script with a URL are kept. #460: a
+    /// snippet of the server's, which has a URL of its own, is none of them.
     #[tokio::test]
     async fn the_servers_own_scripts_are_not_kept() {
-        // Given a snippet, a page eval and a script file
+        // Given code of evaluate_js, a page eval, a script file and a snippet
         let state = Arc::new(Mutex::new(DebuggerState::default()));
         let stack = json!({"callFrames": [{"functionName": "onclick", "scriptId": "3", "url": "http://a/", "lineNumber": 0, "columnNumber": 0}]});
         for parsed in [
             json!({"scriptId": "1", "hash": "h1", "url": ""}),
             json!({"scriptId": "2", "hash": "h2", "url": "", "stackTrace": stack}),
             json!({"scriptId": "3", "hash": "h3", "url": "http://a/app.js"}),
+            json!({"scriptId": "4", "hash": "h4", "url": own_world::URL}),
         ] {
             // When Chrome announces them
-            process_debugger_event(&make_event("Debugger.scriptParsed", parsed), &state).await;
+            let event = make_event("Debugger.scriptParsed", parsed.clone());
+            process_debugger_event(&event, &state).await;
+            assert_eq!(parsed_script(&event).is_some(), parsed["scriptId"] == "3");
         }
         // Then only the page's scripts are kept
         let st = state.lock().await;

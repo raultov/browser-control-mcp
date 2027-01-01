@@ -20,6 +20,7 @@ pub(crate) mod lighthouse;
 pub(crate) mod login_prompt;
 pub(crate) mod page;
 pub(crate) mod parent;
+mod pauses;
 pub(crate) mod performance;
 pub(crate) mod proxy;
 pub(crate) mod pump;

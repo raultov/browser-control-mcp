@@ -95,7 +95,8 @@ mod tests {
         let map = read_text(Some("map"));
         let plain = read_text(None);
         // Then READ runs on `_self` with the limit and the subtype
-        assert!(map.starts_with("(function (limit, subtype) {"), "{map}");
+        let reader = format!("(function {}(limit, subtype) {{", evaluation::READER);
+        assert!(map.starts_with(&reader), "{map}");
         assert!(map.ends_with(").call(_self, 100000, \"map\")"), "{map}");
         assert!(plain.ends_with(").call(_self, 100000, null)"), "{plain}");
         assert!(source_text().ends_with(").call(_self)"));

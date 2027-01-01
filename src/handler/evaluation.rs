@@ -105,6 +105,9 @@ pub(crate) async fn until_settled<T, F: Future<Output = T>>(
     }
 }
 
+/// The name of [`READ`], which tells its frame in a stack from the page's.
+pub(crate) const READER: &str = "browserControlMcpReadsAValue";
+
 /// The page function that reads an object result (`this`), called with
 /// [`EVAL_MAX_CHARS`] and the object's Chrome `subtype`. It answers the
 /// JSON text of one of ([`from_read`]):
@@ -134,8 +137,11 @@ pub(crate) async fn until_settled<T, F: Future<Output = T>>(
 /// array, or the length of a list of nodes, is what the last of its prototypes
 /// with that accessor gives, as a subclass may have its own (#264). A list of
 /// nodes is the browser's: one of the page's may have the same tag.
+/// It is named ([`READER`]), and an ordinary value is read without throwing
+/// (#460: a list of nodes was told by what threw for any other value, which
+/// paused the page with `pause_on_exceptions: "all"`).
 pub(crate) const READ: &str = concat!(
-    "function (limit, subtype) { ",
+    "function browserControlMcpReadsAValue(limit, subtype) { ",
     crate::util::js::builtins!(),
     " const wellFormed = json => json.replace(/\\\\(?:\\\\|u(d[89a-f][0-9a-f]{2}))/g, (m, half) => half ? '\\\\ufffd' : m); \
      const answer = read => wellFormed(JSON.stringify(read)); \
@@ -607,10 +613,12 @@ mod tests {
     }
 
     /// #459: with a `class Map` of the page's, a Map was `Map`, without its
-    /// size: what reads a value there names no global of theirs.
+    /// size: what reads a value there names no global of theirs. Its frame is
+    /// told from the page's by its name (#460).
     #[test]
     fn a_value_is_read_without_the_pages_names() {
         crate::util::js::assert_names_no_global(READ);
+        assert!(READ.starts_with(&format!("function {READER}(")), "{READ}");
     }
 
     /// #270: a value nested deeper than any parser's limit (serde_json's

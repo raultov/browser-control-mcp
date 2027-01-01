@@ -519,6 +519,7 @@ impl FillOps for CdpTarget {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::handler::cdp_domains::own_world::snippet_of;
     use rust_mcp_sdk::schema::CallToolRequestParams;
     use serde_json::json;
 
@@ -644,7 +645,7 @@ mod tests {
             .commands()
             .iter()
             .filter_map(|c| match c.method.as_str() {
-                "Runtime.evaluate" if c.params["expression"] == *yielding() => {
+                "Runtime.evaluate" if snippet_of(&c.params) == yielding() => {
                     Some(format!("yield awaited {}", c.params["awaitPromise"]))
                 }
                 "Input.dispatchKeyEvent" => Some("key".to_string()),

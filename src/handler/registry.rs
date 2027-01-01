@@ -1531,6 +1531,7 @@ fn argument_needs(params: &CallToolRequestParams) -> impl Iterator<Item = Capabi
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::handler::cdp_domains::own_world::snippet_of;
     use std::collections::BTreeSet;
 
     fn names(tools: Vec<Tool>) -> BTreeSet<String> {
@@ -1578,7 +1579,7 @@ mod tests {
     /// A page's answer to an evaluation: the settle snippet sees
     /// `mutations`; the click snippet finds the element at (10, 20).
     fn page_reacting(params: &serde_json::Value, mutations: u64) -> serde_json::Value {
-        let expression = params["expression"].as_str().unwrap_or_default();
+        let expression = snippet_of(params);
         let value = if expression.contains("MutationObserver") {
             serde_json::json!(true)
         } else if expression == settle::READ {
@@ -1901,10 +1902,7 @@ mod tests {
             let evaluated = mock.commands_named("Runtime.evaluate");
             let expression =
                 |c: &&cdp_browser_lite::test_support::mock_devtools::RecordedCommand| {
-                    c.params["expression"]
-                        .as_str()
-                        .unwrap_or_default()
-                        .to_string()
+                    snippet_of(&c.params).to_string()
                 };
             let watched = evaluated.iter().filter(|c| expression(c) == settle::WATCH);
             let read = evaluated.iter().filter(|c| expression(c) == settle::READ);
@@ -2008,7 +2006,7 @@ The page reacted (the DOM changed) and settled after ",
             // Given a page in that state, with a button
             let mock = spawn_recording_mock().await;
             mock.respond_with("Runtime.evaluate", move |params| {
-                match params["expression"] == cdp_domains::input::background::PAGE_STATE {
+                match snippet_of(params) == cdp_domains::input::background::PAGE_STATE {
                     true => serde_json::json!({"result": {"result": {"type": "string", "value": state}}}),
                     false => page_reacting(params, 0),
                 }
@@ -2211,7 +2209,7 @@ The page reacted (the DOM changed) and settled after ",
         let session = handler.session(None).await.unwrap();
         let state = session.debugger_state(None).unwrap();
         mock.respond_with("Runtime.evaluate", move |params| {
-            if params["expression"] == settle::READ
+            if snippet_of(params) == settle::READ
                 && let Ok(mut debugger) = state.try_lock()
             {
                 debugger.paused_call_frame_id = Some("f1".into());

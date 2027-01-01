@@ -159,6 +159,7 @@ impl GetPerformanceMetricsTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::handler::cdp_domains::own_world::snippet_of;
     use crate::handler::cdp_domains::tests::{
         call, mock_handler, reply_text, spawn_recording_mock,
     };
@@ -359,7 +360,7 @@ mod tests {
         assert_eq!(reply.content.len(), 1);
         let counted = mock.commands_named("Runtime.evaluate");
         let snippet = crate::util::js::page_frames();
-        assert!(counted.iter().any(|c| c.params["expression"] == snippet));
+        assert!(counted.iter().any(|c| snippet_of(&c.params) == snippet));
         // And when the page throws instead, Frames is left out, saying why
         mock.respond_with("Runtime.evaluate", |_| {
             json!({"result": {"result": {"type": "object"}, "exceptionDetails": {"text": "Uncaught", "exception": {"description": "Error: no"}}}})

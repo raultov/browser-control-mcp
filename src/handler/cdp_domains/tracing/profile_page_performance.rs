@@ -611,6 +611,7 @@ fn long_tasks(events: &[&serde_json::Value], base_ts: f64) -> Vec<LongTask> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::handler::cdp_domains::own_world::snippet_of;
     use serde_json::json;
 
     #[test]
@@ -919,7 +920,7 @@ mod tests {
         mock.commands()
             .iter()
             .filter(|c| matches!(c.method.as_str(), "Runtime.evaluate" | "Tracing.start"))
-            .map(|c| c.params["expression"].as_str().unwrap_or_default().into())
+            .map(|c| snippet_of(&c.params).into())
             .collect()
     }
 
@@ -934,7 +935,7 @@ mod tests {
         // Given a page whose clock reads 1000.5 and whose trace is empty
         let mock = spawn_recording_mock().await;
         mock.respond_with("Runtime.evaluate", |params| {
-            match params["expression"] == insights::CLOCK {
+            match snippet_of(params) == insights::CLOCK {
                 true => json!({"result": {"result": {"type": "number", "value": 1000.5}}}),
                 false => json!({"result": {"result": {"type": "object", "value": {}}}}),
             }
@@ -1095,7 +1096,7 @@ mod tests {
         // Given a page paused in the debugger, which loaded in 12 ms
         let (mock, handler) = traced_page("[]", 1).await;
         mock.respond_with("Runtime.evaluate", |params| {
-            let vitals = params["expression"] == crate::util::js::PAGE_VITALS;
+            let vitals = snippet_of(params) == crate::util::js::PAGE_VITALS;
             let value = match vitals {
                 true => json!({"load_event_ms": 12.0}),
                 false => json!({"dom_size": 5}),

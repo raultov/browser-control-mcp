@@ -427,6 +427,7 @@ async fn add_full_page_clip(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::handler::cdp_domains::own_world::{self, snippet_of};
     use crate::handler::cdp_domains::tests::spawn_mock_chrome_server;
     use crate::handler::chrome_instance::MockChromeManager;
     use rust_mcp_sdk::schema::CallToolRequestParams;
@@ -758,7 +759,7 @@ mod tests {
             let restored = mock
                 .commands_named("Runtime.evaluate")
                 .into_iter()
-                .any(|c| c.params["expression"].as_str() == Some(crate::util::js::RESTORE_SCROLL));
+                .any(|c| snippet_of(&c.params) == crate::util::js::RESTORE_SCROLL);
             assert!(restored);
         }
     }
@@ -802,8 +803,8 @@ mod tests {
             let after = target.send_raw_command("Page.getNavigationHistory", json!({}));
             after.await.unwrap();
             let sent = mock.commands_named("Runtime.evaluate");
-            let restore =
-                json!({"expression": crate::util::js::RESTORE_SCROLL, "contextId": OWN_WORLD});
+            let restore = own_world::named(crate::util::js::RESTORE_SCROLL);
+            let restore = json!({"expression": restore, "contextId": OWN_WORLD});
             let expected = if measured { vec![restore] } else { vec![] };
             let sent: Vec<_> = sent.into_iter().map(|sent| sent.params).collect();
             assert_eq!(sent, expected, "blocked: {blocked}");

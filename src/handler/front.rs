@@ -157,6 +157,7 @@ impl InFront {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::handler::cdp_domains::own_world::snippet_of;
     use crate::handler::chrome_instance::tab_lifecycle::tests::{activated, two_tabs};
     use serde_json::json;
     use std::collections::VecDeque;
@@ -197,7 +198,7 @@ mod tests {
             );
             mock.respond_with("Runtime.evaluate", move |params| {
                 let mut says = says.lock().unwrap();
-                let value = match params["expression"] == PAGE {
+                let value = match snippet_of(params) == PAGE {
                     true => json!({"state": says.pop_front(), "url": "http://a/help"}),
                     false => json!(state),
                 };
@@ -220,7 +221,7 @@ mod tests {
             assert_eq!(note.as_deref(), back.then_some(named), "{tab:?} {state}");
             assert_eq!(activated(mock), vec!["T-page-2"; usize::from(back)]);
             let evaluated = mock.commands_named("Runtime.evaluate");
-            let pages = evaluated.iter().filter(|c| c.params["expression"] == PAGE);
+            let pages = evaluated.iter().filter(|c| snippet_of(&c.params) == PAGE);
             assert_eq!(pages.count(), asked, "{tab:?} {state}");
         }
     }

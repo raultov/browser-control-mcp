@@ -243,6 +243,15 @@ implementation uses its own protocol.
   as Chrome 120 has a world per session (`cdp_domains/own_world.rs`). What reads
   among the page's scripts names no global of theirs (#459): it declares what it
   needs with `util::js::builtins!`, and `assert_names_no_global` holds it.
+- **Nothing of the server's pauses the page.** `pause_on_exceptions` is for the
+  page's code and the agent's (#460). On Chrome a snippet has the URL the debugger
+  passes over (`own_world::named`, given by what runs one), and what reads something
+  among the page's scripts is `silent` (`handler::page_read`); what acts there is
+  not, as Chrome then lists none of the errors it leads to. Firefox pauses at both:
+  `bidi/pauses.rs` resumes what was thrown to a read, which it knows by the name of one
+  of the server's functions in the stack the page tells (`READER`, `ASKER`), so a new
+  way to read the page's own code has such a name, and is told there. A tool adds its
+  cell to `tests/differential/exception_matrix.py` in the same commit.
 - **A document is read through `util::js::NATIVE`.** An element named like
   a property of `document` takes its place (`<img name=body>`, #426), as a
   field takes its form's (#410): a snippet reads a document, and what may

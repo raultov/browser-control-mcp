@@ -783,6 +783,7 @@ fn redact_requests(requests: &mut Requests) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::handler::cdp_domains::own_world::snippet_of;
     use crate::handler::cdp_domains::tests::spawn_mock_chrome_server;
     use crate::handler::{NetworkRequest, WebSocketFrame};
     use rust_mcp_sdk::schema::ContentBlock;
@@ -1213,7 +1214,7 @@ mod tests {
         // Given the frames of two pages
         let mock = spawn_recording_mock().await;
         mock.respond_with("Runtime.evaluate", |params| {
-            assert_eq!(params["expression"], PAGE_START);
+            assert_eq!(snippet_of(params), PAGE_START);
             json!({"result": {"result": {"type": "number", "value": 10_000.0}}})
         });
         let handler = mock_handler(mock.http_port);

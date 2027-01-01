@@ -103,6 +103,7 @@ impl Shown {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::handler::cdp_domains::own_world::snippet_of;
     use std::time::Duration;
 
     /// #305 (Chrome): a page a dialog blocks answers nothing until the
@@ -157,7 +158,7 @@ mod tests {
         // When it is shown for an action, then hidden again
         shown_if_hidden(&target).await.unwrap().hide();
         let state = &mock.commands_named("Runtime.evaluate")[0].params;
-        assert_eq!(state["expression"], PAGE_STATE);
+        assert_eq!(snippet_of(state), PAGE_STATE);
         // Then it was shown, drawn, and both undone in the other order
         let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
         let sent = || -> Vec<String> {

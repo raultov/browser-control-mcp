@@ -2,7 +2,9 @@ use crate::handler::McpHandler;
 use crate::handler::cdp_domains::cdp_target::CdpTarget;
 use crate::handler::cdp_domains::object_group;
 use crate::handler::cdp_domains::page::leaving;
+use crate::handler::dialogs::interrupted;
 use crate::handler::evaluation::{self, Evaluation, Reading};
+use crate::handler::interruption::Interruption;
 use rust_mcp_sdk::{
     macros,
     schema::{CallToolError, CallToolRequestParams, CallToolResult},
@@ -339,7 +341,7 @@ async fn read_outcome(
             // gone once that comes, but not when the server answers with none (a
             // download, a 204), which a call waits for as for a page.
             let read = target.unless_left(awaiting.patience(), read).await;
-            read.unwrap_or_default()
+            read.unwrap_or(Ok(None))?
         }
         _ => None,
     };
@@ -386,25 +388,37 @@ async fn settled(target: &CdpTarget, promise: &Value) -> Result<Value, String> {
 
 /// What [`evaluation::READ`] answers for the remote object `object_id` of
 /// Chrome's `subtype` (one string, however deep the value), or `None` when
-/// it could not run.
+/// it could not run. What the value's own code throws meanwhile (a getter, a
+/// `toJSON`) is part of the answer, so the debugger does not pause at it
+/// (`silent`, #460). A dialog that code opens, or a breakpoint in it, leaves the
+/// value unread, which is an error (it was `null`). So does a page on its way to
+/// another, or gone, as the code may have meant (`window.close()`): the value is
+/// then what Chrome says of it.
 async fn read_in_page(
     target: &CdpTarget,
     object_id: &str,
     subtype: Option<&str>,
-) -> Option<String> {
+) -> Result<Option<String>, String> {
     let params = json!({
         "objectId": object_id,
         "functionDeclaration": evaluation::READ,
         "arguments": [{"value": evaluation::EVAL_MAX_CHARS}, {"value": subtype}],
         "returnByValue": true,
+        "silent": true,
     });
-    let read = target.send_raw_command("Runtime.callFunctionOn", params);
-    let reply = read.await.ok()?.result?;
-    if reply.get("exceptionDetails").is_some() {
-        return None;
-    }
-    let value = reply.get("result")?.get("value")?.as_str()?;
-    Some(value.to_string())
+    let call = "Runtime.callFunctionOn";
+    let read = match target.send_interruptible(call, params).await {
+        Err(Interruption::Closed | Interruption::Crashed) => return Ok(None),
+        Err(stopped) => return Err(stopped.during(call)),
+        // A dialog was open before the read.
+        Ok(Err(error)) if interrupted(&error) && target.leaving().await.is_none() => {
+            return Err(crate::handler::cdp_failure("CDP Error", &error));
+        }
+        Ok(read) => read.ok().and_then(|reply| reply.result),
+    };
+    let read = read.filter(|read| read.get("exceptionDetails").is_none());
+    let value = read.and_then(|read| Some(read.pointer("/result/value")?.as_str()?.to_string()));
+    Ok(value)
 }
 
 #[cfg(test)]
@@ -700,6 +714,8 @@ mod tests {
         let evaluate = &mock.commands_named("Runtime.evaluate")[0].params;
         assert_eq!(evaluate["returnByValue"], false);
         assert_eq!(evaluate["awaitPromise"], true);
+        // #460: the agent's code pauses at what it throws, the read does not
+        assert!(evaluate.get("silent").is_none());
         let group = evaluate["objectGroup"].as_str().unwrap();
         assert!(group.starts_with(GROUP), "{group}");
         let read = &mock.commands_named("Runtime.callFunctionOn")[0].params;
@@ -707,8 +723,92 @@ mod tests {
             (read["objectId"].as_str(), read["returnByValue"].as_bool()),
             (Some("o1"), Some(true))
         );
+        assert_eq!(read["silent"], true);
         let released = received(mock, "Runtime.releaseObjectGroup", 1).await;
         assert_eq!(released[0].params["objectGroup"], group);
+    }
+
+    /// What evaluate_js says of an object whose read does not answer before
+    /// `stop`: a dialog that a getter of it opens, one a timer opened `before`, or
+    /// the end of its page (`gone`).
+    async fn said_of_an_unread_object(stop: &'static str) -> String {
+        use crate::handler::cdp_domains::tests::{make_event, on_own_runtime};
+        use crate::handler::dialogs::OpenDialog;
+        use cdp_browser_lite::test_support::mock_devtools::{MockDevTools, MockWsBehavior};
+        let mock = on_own_runtime(|| MockDevTools::start(MockWsBehavior::StayOpen));
+        let handler = mock_handler(mock.http_port);
+        let session = handler.session(None).await.unwrap();
+        let (dialog, debugger) = (session.dialog_state(None), session.debugger_state(None));
+        let (dialog, debugger) = (dialog.unwrap(), debugger.unwrap());
+        let alert = || OpenDialog::from_chrome(&json!({"type": "alert", "message": "mine"}));
+        let before = (stop == "before").then(|| dialog.clone());
+        mock.respond_with("Runtime.evaluate", move |_| {
+            before.iter().for_each(|dialog| dialog.try_lock().unwrap().open = Some(alert()));
+            json!({"result": {"result": {"type": "object", "className": "Object", "description": "Object", "objectId": "o1"}}})
+        });
+        mock.respond_with("Runtime.callFunctionOn", |_| {
+            std::thread::sleep(Duration::from_secs(3));
+            json!({"result": {"result": {"type": "string", "value": "{\"json\": \"{}\"}"}}})
+        });
+        tokio::spawn(async move {
+            received(mock, "Runtime.callFunctionOn", 1).await;
+            if stop != "gone" {
+                dialog.lock().await.open = Some(alert());
+                return;
+            }
+            let gone = make_event("Inspector.targetCrashed", json!({}));
+            debugger.lock().await.frame_events.announce(gone);
+        });
+        let args = json!({"expression": "odd"});
+        let reply = EvaluateJsTool::handle(call("evaluate_js", args), &handler).await;
+        reply.map_or_else(|error| error.to_string(), |reply| reply_text(&reply))
+    }
+
+    /// #460: a value that a dialog keeps from being read, one of its own code's or
+    /// not, is not read, and the reply says so: it was `null`. One whose page goes
+    /// meanwhile, as its code may have meant (`window.close()`), is what Chrome
+    /// said of it.
+    #[tokio::test]
+    async fn a_value_the_page_keeps_from_being_read_is_an_error() {
+        // Given an object that cannot be read; when evaluate_js evaluates it
+        let (during, before, gone) = tokio::join!(
+            said_of_an_unread_object("during"),
+            said_of_an_unread_object("before"),
+            said_of_an_unread_object("gone"),
+        );
+        // Then it fails with what keeps the value, or describes it
+        for kept in [during, before] {
+            assert!(kept.contains("alert dialog (\"mine\")"), "{kept}");
+        }
+        let gone: Value = serde_json::from_str(&gone).unwrap();
+        let described = json!({"value": null, "type": "object", "description": "Object"});
+        assert_eq!(gone, described);
+    }
+
+    /// #460: an object that code returns as it sends its tab to a server which
+    /// does not answer is not read either, and the reply is what Chrome says of it:
+    /// nothing stopped the code.
+    #[tokio::test]
+    async fn an_object_of_code_that_leaves_its_page_is_described() {
+        // Given code that leaves its page
+        let mock = spawn_recording_mock().await;
+        let handler = mock_handler(mock.http_port);
+        let dialog = handler.session(None).await.unwrap().dialog_state(None);
+        let dialog = dialog.unwrap();
+        mock.respond_with("Runtime.evaluate", move |_| {
+            dialog.try_lock().unwrap().leaves = Some(Leaving::silent("http://b.test/slow"));
+            json!({"result": {"result": {"type": "object", "className": "Object", "description": "Object", "objectId": "o1"}}})
+        });
+        // When evaluate_js runs it
+        let args = json!({"expression": "location = '/slow'; ({a: 1})"});
+        let reply = EvaluateJsTool::handle(call("evaluate_js", args), &handler).await;
+        // Then the object is described
+        let body: Value = serde_json::from_str(&reply_text(&reply.unwrap())).unwrap();
+        assert_eq!(
+            body,
+            json!({"value": null, "type": "object", "description": "Object"})
+        );
+        assert!(mock.commands_named("Runtime.callFunctionOn").is_empty());
     }
 
     /// #275: each evaluation holds its objects in a group of its own and

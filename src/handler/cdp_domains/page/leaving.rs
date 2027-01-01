@@ -80,11 +80,12 @@ const HELD_DOMAINS: [&str; 10] = [
 ];
 
 /// The commands of other domains it holds.
-const HELD_COMMANDS: [&str; 16] = [
+const HELD_COMMANDS: [&str; 17] = [
     "Debugger.disable",
     "Debugger.enable",
     "Debugger.evaluateOnCallFrame",
     "Debugger.setAsyncCallStackDepth",
+    "Debugger.setBlackboxPatterns",
     "Debugger.setPauseOnExceptions",
     "Debugger.setSkipAllPauses",
     "Debugger.stepInto",
@@ -439,6 +440,7 @@ pub(crate) mod tests {
             "Page.getLayoutMetrics",
             "Page.addScriptToEvaluateOnNewDocument",
             "Debugger.evaluateOnCallFrame",
+            "Debugger.setBlackboxPatterns",
             "Debugger.setPauseOnExceptions",
             "Debugger.stepOver",
         ] {
@@ -549,6 +551,8 @@ pub(crate) mod tests {
             tab.sent(),
             ["Runtime.evaluate", "Page.getNavigationHistory"]
         );
+        // Which pauses nothing, as it is asked among its scripts (#460)
+        assert_eq!(tab.mock.commands()[0].params["silent"], true);
     }
 
     /// #442: the page's answer ends the wait, though no event told that the

@@ -15,11 +15,44 @@
 //! it. What a snippet keeps for the next (the refs of `snapshot`) is then the
 //! session's too, so the page of a tab, and that of each of its frames, is asked
 //! in a session that lasts (`frame_scope`).
+//!
+//! A snippet names itself [`URL`], which the debugger is told to pass over
+//! (`debugger::pass_over_snippets`): with `pause_on_exceptions`, what one
+//! throws to the tool that runs it, or catches, paused the page in the server's
+//! code (#460). What it does in the page (an event it sends) runs the page's own
+//! scripts, which pause as they do for a user. `silent` would hide them too.
 
 use crate::util::js::WORLD;
 use cdp_browser_lite::{CdpError, CdpResult, Tab, WsResponse};
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicU64, Ordering};
+
+/// The URL of the server's snippets ([`named`]).
+pub(crate) const URL: &str = "browser-control-mcp://snippet";
+
+/// `code`, a snippet or the function of a `Runtime.callFunctionOn`, which names
+/// itself [`URL`]. Chrome puts a function between parentheses, so the name has a
+/// line of its own.
+pub(crate) fn named(code: &str) -> String {
+    format!("{code}\n//# sourceURL={URL}\n")
+}
+
+/// `params` of a `Runtime.evaluate`, whose snippet names itself ([`named`]).
+pub(crate) fn of_a_snippet(mut params: Value) -> Value {
+    let snippet = params["expression"].as_str().map(named);
+    if let Some(snippet) = snippet {
+        params["expression"] = json!(snippet);
+    }
+    params
+}
+
+/// The snippet that `params`, of a `Runtime.evaluate`, run ([`of_a_snippet`]).
+#[cfg(test)]
+pub(crate) fn snippet_of(params: &Value) -> &str {
+    let code = params["expression"].as_str().unwrap_or_default();
+    code.split_once("\n//# sourceURL=")
+        .map_or(code, |(snippet, _)| snippet)
+}
 
 /// How many times a snippet is sent whose document is replaced between
 /// Chrome's answer with its world and the snippet itself, which did not run
@@ -55,10 +88,10 @@ pub(crate) async fn id(session: &Tab, frame: &str) -> CdpResult<u64> {
 pub(crate) async fn evaluate(
     session: &Tab,
     frame: &str,
-    mut params: Value,
+    params: Value,
     last: &LastWorld,
 ) -> CdpResult<WsResponse> {
-    let mut attempt = 1;
+    let (mut params, mut attempt) = (of_a_snippet(params), 1);
     loop {
         let world = id(session, frame).await?;
         last.0.store(world, Ordering::Relaxed);
@@ -119,8 +152,10 @@ mod tests {
         assert_eq!(asked[1].session_id.as_deref(), Some(tab.session_id()));
         // And they ran there
         let ran = mock.commands_named("Runtime.evaluate");
-        let params = json!({"expression": "1", "returnByValue": true, "contextId": OWN_WORLD});
+        let named = "1\n//# sourceURL=browser-control-mcp://snippet\n";
+        let params = json!({"expression": named, "returnByValue": true, "contextId": OWN_WORLD});
         assert_eq!(ran.last().unwrap().params, params);
+        assert_eq!(snippet_of(&params), "1");
         assert_eq!(last.id(), Some(OWN_WORLD));
     }
 

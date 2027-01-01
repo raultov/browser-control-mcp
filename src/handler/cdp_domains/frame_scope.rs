@@ -110,8 +110,8 @@ impl FrameScope {
     }
 
     /// `Runtime.evaluate` with `params` among the scripts of the frame's page:
-    /// on its document object when it has one (`expression`, `returnByValue`
-    /// and `awaitPromise` are kept; the answer has the same shape).
+    /// on its document object when it has one (`expression`, `returnByValue`,
+    /// `awaitPromise` and `silent` are kept; the answer has the same shape).
     async fn evaluate(&self, params: Value) -> CdpResult<WsResponse> {
         self.page_first("Runtime.evaluate").await?;
         let Some(InProcess { document, .. }) = &self.in_process else {
@@ -126,6 +126,7 @@ impl FrameScope {
             "functionDeclaration": format!("function() {{ return (\n{expression}\n); }}"),
             "returnByValue": params["returnByValue"].as_bool().unwrap_or(false),
             "awaitPromise": params["awaitPromise"].as_bool().unwrap_or(false),
+            "silent": params["silent"].as_bool().unwrap_or(false),
         });
         self.session
             .send_raw_command("Runtime.callFunctionOn", call)
@@ -148,10 +149,15 @@ impl FrameScope {
 
     /// [`Self::value`], in `world`.
     async fn value_in(&self, world: World, expression: &str) -> Result<Value, CallToolError> {
-        let params = json!({"expression": expression, "returnByValue": true});
         let reply = match world {
-            World::Own => self.evaluate_own(params, &LastWorld::default()).await,
-            World::Page => self.evaluate(params).await,
+            World::Own => {
+                let params = json!({"expression": expression, "returnByValue": true});
+                self.evaluate_own(params, &LastWorld::default()).await
+            }
+            World::Page => {
+                let params = crate::handler::page_read(expression);
+                self.evaluate(params).await
+            }
         };
         crate::handler::snippet_outcome(reply.map_err(failure)?.result.unwrap_or_default())
     }
@@ -280,15 +286,17 @@ async fn with_roots(
     let outcome = match roots.first() {
         None => scope.value_in(world, expression).await,
         Some(first) => {
+            let function = format!(
+                "function (...nodes) {{ const shadows = nodes.map(node => node.getRootNode()).filter(shadow => shadow.mode === 'closed'), hosts = shadows.map(shadow => shadow.host); \
+                 const __bcm_closed_roots__ = {}; return (\n{expression}\n); }}",
+                world.closed_roots()
+            );
             let call = json!({
                 "objectId": first,
-                "functionDeclaration": format!(
-                    "function (...nodes) {{ const shadows = nodes.map(node => node.getRootNode()).filter(shadow => shadow.mode === 'closed'), hosts = shadows.map(shadow => shadow.host); \
-                     const __bcm_closed_roots__ = {}; return (\n{expression}\n); }}",
-                    world.closed_roots()
-                ),
+                "functionDeclaration": own_world::named(&function),
                 "arguments": roots.iter().map(|id| json!({"objectId": id})).collect::<Vec<_>>(),
                 "returnByValue": true,
+                "silent": world == World::Page,
             });
             match scope.send("Runtime.callFunctionOn", call).await {
                 Ok(reply) => crate::handler::snippet_outcome(reply.result.unwrap_or_default()),
@@ -890,7 +898,7 @@ pub(crate) mod tests {
         let sent = mock.commands_named("Runtime.evaluate");
         let snippet = sent
             .iter()
-            .find(|c| c.params["expression"] == "SNIPPET")
+            .find(|c| own_world::snippet_of(&c.params) == "SNIPPET")
             .unwrap();
         assert_eq!(snippet.params["returnByValue"], true);
         assert_ne!(snippet.params["awaitPromise"], true);
@@ -1032,12 +1040,18 @@ pub(crate) mod tests {
         ] {
             assert!(declaration.contains(part), "{part}: {declaration}");
         }
+        // #460: under a name the debugger passes over, on a line of its own
+        let name = format!("\n//# sourceURL={}\n", own_world::URL);
+        assert!(declaration.ends_with(&name), "{declaration}");
+        assert_eq!(call["silent"], false);
         // #443: in the server's world; what only the page's scripts know was
-        // asked in theirs, where the handles are others
+        // asked in theirs, where the handles are others. #460: what they throw
+        // to it pauses nothing
         let asked = &mock.commands_named("Runtime.callFunctionOn")[0].params;
         let declaration = asked["functionDeclaration"].as_str().unwrap();
         assert!(declaration.contains(&outline::given()), "{declaration}");
         assert_eq!(asked["objectId"], "N104 in 7");
+        assert_eq!(asked["silent"], true);
         let released = received(mock, "Runtime.releaseObjectGroup", 2).await;
         assert_eq!(released.len(), 2);
         assert!(mock.commands_named("DOM.describeNode").is_empty());
@@ -1127,7 +1141,7 @@ pub(crate) mod tests {
     /// The outlines the mock ran, without what they were told.
     fn outlines(mock: &cdp_browser_lite::test_support::mock_devtools::MockDevTools) -> Vec<String> {
         let ran = mock.commands_named("Runtime.evaluate").into_iter();
-        let ran = ran.map(|ran| ran.params["expression"].as_str().unwrap().to_string());
+        let ran = ran.map(|ran| own_world::snippet_of(&ran.params).to_string());
         ran.filter(|ran| ran.contains("OUTLINE")).collect()
     }
 
@@ -1172,7 +1186,10 @@ pub(crate) mod tests {
         );
         // Given the frame, whose document is `DOC`
         mock.respond_with("Runtime.callFunctionOn", move |params| {
-            assert_eq!(params["objectId"], "DOC");
+            assert_eq!(
+                (&params["objectId"], &params["silent"]),
+                (&json!("DOC"), &json!(true))
+            );
             json!({"result": {"result": {"type": "object", "value": given}}})
         });
         let frame = FrameScope {
@@ -1285,7 +1302,7 @@ pub(crate) mod tests {
         let mock = crate::handler::cdp_domains::tests::spawn_recording_mock().await;
 
         mock.respond_with("Runtime.evaluate", move |params| {
-            let expression = params["expression"].as_str().unwrap_or_default();
+            let expression = own_world::snippet_of(params);
             let value = if params.get("returnByValue").is_none() {
                 json!({"type": "object", "objectId": "IFRAME"})
             } else if expression == crate::util::js::pointer_seen() {

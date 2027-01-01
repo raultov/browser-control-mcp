@@ -1441,13 +1441,23 @@ pub(crate) async fn snippet_value(
     snippet_outcome(reply.result.unwrap_or_default())
 }
 
-/// The value of `expression` evaluated among the scripts of the page: for the
-/// little that only they are told, by a page or by Chrome.
+/// The `Runtime.evaluate` params of `expression`, which reads something among
+/// the scripts of the page. What they throw to it (a getter of theirs) is for
+/// it to catch, not for the debugger to pause at: hence `silent` (#460). Chrome
+/// lists nothing of what such a call throws, so what acts on the page, whose
+/// errors the console must show, is not run so.
+pub(crate) fn page_read(expression: &str) -> serde_json::Value {
+    serde_json::json!({"expression": expression, "returnByValue": true, "silent": true})
+}
+
+/// The value of `expression` evaluated among the scripts of the page
+/// ([`page_read`]): for the little that only they are told, by a page or by
+/// Chrome.
 pub(crate) async fn page_value(
     target: &cdp_domains::cdp_target::CdpTarget,
     expression: &str,
 ) -> std::result::Result<serde_json::Value, CallToolError> {
-    let params = serde_json::json!({"expression": expression, "returnByValue": true});
+    let params = page_read(expression);
     let reply = send_or(target, "Runtime.evaluate", params, "CDP Error").await?;
     snippet_outcome(reply.result.unwrap_or_default())
 }
@@ -1905,6 +1915,7 @@ impl BrowserSession {
         let _ = client
             .send_raw_command("Debugger.enable", cdp_browser_lite::NoParams)
             .await;
+        cdp_domains::debugger::pass_over_snippets(&target).await;
         cdp_domains::debugger::sync_pauses(&target, &self.debugger_state).await;
         self.fallback_page
             .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -3702,6 +3713,17 @@ mod tests {
                 "Browser.getVersion",
                 "Debugger.enable"
             ]
+        );
+        // And the debugger was told once to pass over the server's snippets,
+        // which have their name on this connection too (#460)
+        let told = mock.commands_named("Debugger.setBlackboxPatterns");
+        assert_eq!(told.len(), 1);
+        let target = session.target(None).await.unwrap();
+        snippet_value(&target, "1").await.unwrap();
+        let snippet = &mock.commands_named("Runtime.evaluate")[0].params;
+        assert_eq!(
+            snippet["expression"],
+            cdp_domains::own_world::named("1").as_str()
         );
     }
 

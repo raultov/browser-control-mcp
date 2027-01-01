@@ -10,6 +10,7 @@ pub mod press_key;
 pub mod upload_file;
 
 use crate::handler::cdp_domains::cdp_target::CdpTarget;
+use crate::handler::cdp_domains::own_world;
 use crate::handler::interruption::Blockable;
 use crate::util::js::{OWN_FOCUS, TO_FOCUS, once_focused};
 use rust_mcp_sdk::schema::CallToolError;
@@ -94,7 +95,9 @@ async fn focus_held_in(target: &CdpTarget, group: &str) -> Option<Blockable<()>>
     let resolve = json!({"backendNodeId": node, "objectGroup": group});
     let resolved = target.send_raw_command("DOM.resolveNode", resolve).await;
     let element = handle(resolved.ok()?, "/object/objectId")?;
-    let call = json!({"objectId": element, "functionDeclaration": "function () { this.focus(); }"});
+    // Named, as a `focus` of the page's that is no function throws here (#460)
+    let focus = own_world::named("function () { this.focus(); }");
+    let call = json!({"objectId": element, "functionDeclaration": focus});
     let method = "Runtime.callFunctionOn";
     let focused = crate::handler::send_unless_blocked(target, method, call).await;
     Some(focused.ok()?.map(|_| ()))
@@ -103,6 +106,7 @@ async fn focus_held_in(target: &CdpTarget, group: &str) -> Option<Blockable<()>>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::handler::cdp_domains::own_world::snippet_of;
     use crate::handler::cdp_domains::tests::{
         OWN_WORLD, mock_handler, register_tab_on, spawn_recording_mock,
     };
@@ -120,7 +124,7 @@ mod tests {
                 true if runs.fetch_add(1, Ordering::SeqCst) == 0 => json!({"status": first}),
                 _ => json!({"status": "focused"}),
             };
-            let element = params["expression"] == TO_FOCUS && params["contextId"] == OWN_WORLD;
+            let element = snippet_of(params) == TO_FOCUS && params["contextId"] == OWN_WORLD;
             match element {
                 true => json!({"result": {"result": {"type": "object", "objectId": "own.77.1"}}}),
                 false => json!({"result": {"result": {"type": "object", "value": value}}}),
@@ -154,11 +158,12 @@ mod tests {
             assert_eq!(found.ok().unwrap()["status"], "focused");
             let ran = mock.commands_named("Runtime.evaluate");
             let times = |snippet: &str| {
-                let ran = ran.iter().filter(|ran| ran.params["expression"] == snippet);
+                let ran = ran.iter().filter(|ran| snippet_of(&ran.params) == snippet);
                 ran.count()
             };
             assert_eq!((times(&focus), times(&once_focused(&focus))), (1, called));
-            let own = json!({"objectId": "page.1.1", "functionDeclaration": "function () { this.focus(); }"});
+            let own = own_world::named("function () { this.focus(); }");
+            let own = json!({"objectId": "page.1.1", "functionDeclaration": own});
             let calls = mock.commands_named("Runtime.callFunctionOn");
             assert_eq!(calls.len(), called);
             assert!(calls.iter().all(|call| call.params == own), "{calls:?}");

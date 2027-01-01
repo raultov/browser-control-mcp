@@ -306,10 +306,12 @@ pub(crate) mod tests {
         let debugger = sent.iter().filter(|c| c.method.starts_with("Debugger."));
         let sent: Vec<_> = debugger.map(|c| (c.method.as_str(), &c.params)).collect();
         assert_eq!(sent[0].0, "Debugger.enable");
+        let own = json!({"patterns": ["^browser-control-mcp://snippet$"]});
+        assert_eq!(sent[1], ("Debugger.setBlackboxPatterns", &own));
         let skip = json!({"skip": false});
-        assert_eq!(sent[1], ("Debugger.setSkipAllPauses", &skip));
+        assert_eq!(sent[2], ("Debugger.setSkipAllPauses", &skip));
         let all = json!({"state": "all"});
-        assert_eq!(sent[2], ("Debugger.setPauseOnExceptions", &all));
+        assert_eq!(sent[3], ("Debugger.setPauseOnExceptions", &all));
     }
 
     /// What a debugger tool sets while Chrome is being told how a tab that
@@ -433,6 +435,7 @@ pub(crate) async fn enable_tab_domains(
     // skipped until one is set (`DebuggerState::skips_pauses`), which a tool
     // may have done by now on a popup slow to answer.
     let target = cdp_target::CdpTarget::tab(tab.clone());
+    debugger::pass_over_snippets(&target).await;
     debugger::sync_pauses(&target, debugger_state).await;
     let enable_res = tab.send_raw_command("WebMCP.enable", NoParams).await;
     let availability = if enable_res.is_ok() {

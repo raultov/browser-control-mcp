@@ -8,6 +8,7 @@
 //! are worked out here (neither browser marks them).
 
 use crate::handler::cdp_domains::cdp_target::CdpTarget;
+use crate::handler::cdp_domains::own_world;
 use crate::util::js::{COMPOSED, NATIVE, native};
 use rust_mcp_sdk::{
     macros,
@@ -1190,8 +1191,12 @@ async fn stylesheet_urls(
 /// sheet's rules name it, as an inline `<style>`'s name theirs, and as on
 /// Firefox (#332, `sheet_matrix.py`: Chrome named no sheet).
 async fn document_url(target: &CdpTarget, object: &str) -> Option<String> {
-    let params = json!({"objectId": object, "returnByValue": true,
-        "functionDeclaration": concat!("function () { ", native!(), " return native(this.ownerDocument, 'URL'); }")});
+    let url = own_world::named(concat!(
+        "function () { ",
+        native!(),
+        " return native(this.ownerDocument, 'URL'); }"
+    ));
+    let params = json!({"objectId": object, "returnByValue": true, "functionDeclaration": url});
     let answer = command(target, "Runtime.callFunctionOn", params)
         .await
         .ok()?;
@@ -1891,6 +1896,9 @@ mod tests {
         );
         let asked = &mock.commands_named("Runtime.callFunctionOn")[0].params;
         assert_eq!(asked["objectId"], "o1");
+        // #460: under the name the debugger passes over
+        let asked = asked["functionDeclaration"].as_str().unwrap();
+        assert!(asked.contains(own_world::URL), "{asked}");
     }
 
     /// The reply to `get_css_styles` of `selector` in a tab that shows

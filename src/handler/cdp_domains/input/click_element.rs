@@ -549,6 +549,7 @@ fn unreachable(value: &Value, (selector, action): (&str, &str), (x, y): (f64, f6
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::handler::cdp_domains::own_world::snippet_of;
     use rust_mcp_sdk::schema::CallToolRequestParams;
     use serde_json::json;
 
@@ -628,7 +629,7 @@ mod tests {
         let read = mock.commands_named("Runtime.evaluate");
         assert_eq!(read.len(), 1);
         let drawn = super::super::point::once_drawn();
-        assert_eq!(read[0].params["expression"], drawn);
+        assert_eq!(snippet_of(&read[0].params), drawn);
         assert_eq!(read[0].params["awaitPromise"], true);
         // And a point outside the viewport, or a mix, sends no input
         for args in [

@@ -24,9 +24,14 @@ protocol (its debugger's grips, which preview an object: ten properties, a
 long string's start), where the same kinds had `value: null` or a part of
 the value.
 
+With --pausing the page has pause_on_exceptions `all`: what reads a value is the
+server's, so nothing it throws or is thrown (by a getter of the value's, by
+`JSON.stringify`) may pause the page, nor change the reply. Any array or object
+did (#460).
+
 Usage (from the repository root):
     python3 -I tests/differential/value_matrix.py [--browser chrome|firefox]
-        [--bin target/debug/browser-control-mcp] [--only kind] [--paused]
+        [--bin target/debug/browser-control-mcp] [--only kind] [--paused | --pausing]
 Exits 1 when a cell fails.
 """
 
@@ -195,6 +200,14 @@ def thrown(reply):
     return reply
 
 
+def left_paused(server):
+    """Whether the page is paused; it goes on then."""
+    left = not server.call("call_stack").is_error
+    while left and "was not paused" not in server.call("resume").text:
+        pass
+    return left
+
+
 def evaluate(server, expression, tool="evaluate_js"):
     reply = server.call(tool, {"expression": expression}, timeout=30)
     if reply.is_error:
@@ -234,19 +247,25 @@ def main():
     parser.add_argument("--bin", default=os.path.join(ROOT, "target", "debug", "browser-control-mcp"))
     parser.add_argument("--only", help="a kind")
     parser.add_argument("--paused", action="store_true", help="through evaluate_on_call_frame, on a paused page")
+    parser.add_argument("--pausing", action="store_true", help="on a page that pauses on every exception")
     parser.add_argument("--visible", action="store_true")
     args = parser.parse_args()
 
     command = [args.bin, "--browser", args.browser] + ([] if args.visible else ["--headless"])
     tool = "evaluate_on_call_frame" if args.paused else "evaluate_js"
     site = Site()
-    server = Server(command + (["--tool-groups", "debug"] if args.paused else []), timeout=120)
+    server = Server(command + (["--tool-groups", "debug"] if args.paused or args.pausing else []), timeout=120)
     failures = count = 0
     try:
         if args.paused:
             pause(server, site)
         else:
             server.call("navigate", {"url": site.url("/basic.html")})
+        if args.pausing:
+            server.call("pause_on_exceptions", {"state": "all"})
+            server.call("evaluate_js", {"expression": "nope"})
+            if not left_paused(server):
+                raise RuntimeError("the page does not pause on exceptions")
         for kind, expression, wanted in cells(server, tool):
             if args.only and args.only != kind:
                 continue
@@ -261,6 +280,8 @@ def main():
                 ok, detail = thrown(got) == expected, "got %s, wanted %s" % (json.dumps(got)[:260], json.dumps(expected)[:260])
             except Exception as error:  # a cell that cannot run is a failure
                 ok, detail = False, str(error)[:220]
+            if args.pausing and left_paused(server):
+                ok, detail = False, "the page was paused; " + detail
             failures += not ok
             print("%s %-26s %s" % ("PASS" if ok else "FAIL", kind, "" if ok else detail), flush=True)
         if args.paused:
@@ -268,7 +289,8 @@ def main():
     finally:
         server.close()
         site.stop()
-    print("Value matrix (%s, %s): %d cells, %d failure(s)" % (args.browser, tool, count, failures))
+    print("Value matrix (%s, %s%s): %d cells, %d failure(s)" % (
+        args.browser, tool, ", pausing" if args.pausing else "", count, failures))
     return 1 if failures else 0
 
 

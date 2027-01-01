@@ -1,0 +1,10 @@
+{
+ "number": 460,
+ "title": "evaluate_js of an array or object pauses the page in the server's own code with pause_on_exceptions 'all'",
+ "family": "other",
+ "command": [
+  "repro_pause_all_eval.py"
+ ],
+ "bug_regex": "BUG (chrome|firefox) state all \\| evaluate_js \\[1, 2\\]: .*paused by an exception: True",
+ "exit_on_bug": true
+}

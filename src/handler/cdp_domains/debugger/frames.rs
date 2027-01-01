@@ -338,6 +338,7 @@ pub(crate) async fn prepare_frame(frame: &Tab, state: &Arc<Mutex<DebuggerState>>
             .collect();
         (settings, by_url)
     };
+    super::pass_over_snippets(&CdpTarget::tab(frame.clone())).await;
     for (method, params) in settings {
         let _ = frame.send_raw_command(method, params).await;
     }
