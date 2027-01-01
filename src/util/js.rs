@@ -38,7 +38,7 @@ pub(crate) use slice_text;
 /// [`slice_text`] as a constant, for snippets built with `format!`.
 pub(crate) const SLICE_TEXT: &str = slice_text!();
 
-/// Declares `native(node, name)`: the property `name` of `node` as the
+/// Declares `native(node, name, like)`: the property `name` of `node` as the
 /// browser defines it, a method ready to be called, and `viewOf(node)`: the
 /// window of the node's document. An `<img>`, a `<form>`, an `<iframe>`, an
 /// `<embed>` or an `<object>` takes, by its `name`, the place of a property
@@ -50,11 +50,13 @@ pub(crate) const SLICE_TEXT: &str = slice_text!();
 /// `tests/differential/document_names_matrix.py` tries every name. Each
 /// snippet declares it once. It names no global, as the few snippets that run
 /// among the page's scripts (see [`WORLD`]) declare it too: `super` reads the
-/// property from the prototype given, as `Reflect.get` does.
+/// property from the prototype given, as `Reflect.get` does. Those are of the
+/// node `like`, if given: what a custom element's class puts in the place of a
+/// property of every element is on its own.
 macro_rules! native {
     () => {
-        "const native = (node, name) => { \
-         const value = ({ __proto__: ({}).constructor.getPrototypeOf(node), read() { return super[name]; } }).read.call(node); \
+        "const native = (node, name, like) => { \
+         const value = ({ __proto__: ({}).constructor.getPrototypeOf(like || node), read() { return super[name]; } }).read.call(node); \
          return typeof value === 'function' ? value.bind(node) : value; }; \
          const viewOf = node => native(native(node, 'ownerDocument'), 'defaultView');"
     };

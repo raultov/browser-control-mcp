@@ -1,0 +1,10 @@
+{
+ "number": 461,
+ "title": "Firefox: snapshot fails on a page with a custom element whose onclick getter throws",
+ "family": "other",
+ "command": [
+  "repro_snapshot_getter.py"
+ ],
+ "bug_regex": "BUG firefox /getter snapshot: error \\| Error: mine",
+ "exit_on_bug": true
+}

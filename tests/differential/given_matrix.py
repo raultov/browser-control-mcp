@@ -46,8 +46,18 @@ SHOWN = {
     "label": ("<label for=face>Email</label><x-face id=face role=textbox></x-face>", 'textbox "Email"'),
     "nothing": ("<x-plain role=button>plain</x-plain>", 'button "plain"'),
 }
-# In a page of its own: up to 1.21.2 one such element failed the whole snapshot.
-THROWS = {"throws": ("<x-throws role=button>throws</x-throws>", 'button "throws"')}
+# In a page of its own, as one element that throws when it is asked may cost more
+# than itself: up to 1.21.2 a state that did failed the whole snapshot, and in 1.21.3
+# so did an `onclick` on Firefox, which on Chrome hid the handlers of all the others
+# (#461). So did, on Chrome, one whose class has its own `localName` or `shadowRoot`.
+THROWS = {
+    "throws": ("<x-throws role=button>throws</x-throws>", 'button "throws"'),
+    "all-throw": ("<x-grim role=checkbox aria-invalid=true>grim</x-grim>", 'checkbox "grim" [invalid]'),
+    "its-root": ("<x-veiled></x-veiled>", 'clickable "deep"'),
+    "its-name": ("<x-named role=button>named</x-named>", 'button "named" [disabled]'),
+    "no-role": ("<x-grim><button>inside</button></x-grim>", 'button "inside"'),
+    **{what: SHOWN[what] for what in ("handler", "drop", "disabled", "checked", "message")},
+}
 CONTENT = "".join(html for html, _ in SHOWN.values()) + """<x-host id=host role=textbox aria-label=host tabindex=0></x-host>
 <x-host role=textbox aria-label=asking></x-host><x-editor role=textbox aria-label=asker tabindex=0 style='display: block; width: 100px; height: 30px'></x-editor>
 <x-editor role=textbox aria-label=editor tabindex=0 style='display: block; width: 100px; height: 30px'></x-editor>"""
@@ -60,6 +70,17 @@ own('x-off', { get disabled() { return true; } }); own('x-must', { get required(
 own('x-box', { type: 'checkbox', checked: true }); own('x-other', { type: 'other', checked: true });
 own('x-opt', { get selected() { return true; } }); own('x-bad', { get validationMessage() { return 'Too short'; } });
 own('x-plain', {}); own('x-throws', { get disabled() { throw new Error('not yet'); } });
+const grim = { get() { throw new Error('never'); } };
+own('x-grim', Object.defineProperties({}, { onclick: grim, ondrop: grim, ondragover: grim, disabled: grim, required: grim,
+    checked: grim, selected: grim, validationMessage: grim, type: grim, localName: grim, shadowRoot: grim }));
+customElements.define('x-veiled', class extends HTMLElement {
+    constructor() {
+        super(); const root = this.attachShadow({ mode: 'open' }); root.innerHTML = '<div>deep</div>';
+        root.firstChild.onclick = () => {};
+    }
+    get localName() {} get shadowRoot() { return 'none of yours'; }
+});
+customElements.define('x-named', class extends HTMLElement { get localName() { return 'Ann'; } get disabled() { return true; } });
 class Host extends HTMLElement {
     connectedCallback() {
         if (this.inner) return;
@@ -90,7 +111,7 @@ PLACES = {
     "other-port": "<iframe src='http://127.0.0.1:%(other)d/inner' width=600 height=600></iframe>",
     "open-root": rooted("open"),
     "closed-root": rooted("closed"),
-    "throwing": SCRIPT + THROWS["throws"][0] + "<button>editor</button>",
+    "throwing": SCRIPT + "".join(html for html, _ in THROWS.values()) + "<button>editor</button><script>made(document);</script>",
 }
 # Firefox gives a closed shadow root to nobody.
 GAPS = {("firefox", "closed-root"): "Firefox gives no closed shadow root"}

@@ -654,9 +654,11 @@ gives it, one whose getter throws) must be shown by `snapshot`, and used by
 `press_key` and `fill_input`, in the page, in a frame of its origin, of another
 host and of another port, in an open shadow root and, on Chrome, in a closed one,
 also when a dialog that `focus()` opened stopped a call before
-(91 cells on Chrome, 76 on Firefox; 1.21.2, which read it in the page, failed 7
-and 6: the `<label>` of a custom element, and the getter that throws, which
-failed the whole snapshot), and
+(100 cells on Chrome, 85 on Firefox; 1.21.2, which read it in the page, failed 7
+and 6 of those it had: the `<label>` of a custom element, and the getter that throws,
+which failed the whole snapshot; 1.21.3 failed 7 and 10 of a page with an element that
+throws for each thing it is asked, and two with a `shadowRoot` or a `localName` of
+their own, #461), and
 `route_type_matrix.py`: a `mock_route` narrowed to a kind of request
 (`Image`, `Script`, `Fetch` or `XHR`) must fail the loads of that kind
 alone, counting each, let another kind fall through to an older route,

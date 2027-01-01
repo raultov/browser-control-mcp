@@ -277,26 +277,32 @@ const snippetOf = el => { const html = el.outerHTML || '', end = html.indexOf('>
 /// by their places among all those of each document and shadow root, which both
 /// go through alike (`everyRoot`). Declares that, `shadowOf(node)`, an
 /// element's shadow root (the closed ones Chrome hands over too), and
-/// `gives(el, what)`. It names no global, as a page may have its own.
+/// `gives(el, what)`, nothing where the page's code throws (#461: a getter of
+/// `onclick` that did failed the whole `snapshot` on Firefox, and on Chrome hid
+/// the handlers of every other element). What tells the roots and the places is
+/// the browser's for any element (`plain`), whatever its class has of its own.
+/// It names no global, as a page may have its own.
 macro_rules! given_by_the_page {
     () => {
         r#"const HANDLERS = ['click', 'drop', 'dragover'], STATES = ['disabled', 'required', 'checked', 'selected'], MESSAGE = 'validationMessage';
 const gives = (el, what) => {
-    if (HANDLERS.includes(what)) return typeof el['on' + what] === 'function' && !el.hasAttribute('on' + what);
-    if (!el.localName.includes('-')) return false;
     try {
+        if (HANDLERS.includes(what)) return typeof el['on' + what] === 'function' && !el.hasAttribute('on' + what);
+        if (!native(el, 'localName', plain).includes('-')) return false;
         if (what === MESSAGE) return typeof el[what] === 'string' && el[what].slice(0, 500);
         return el[what] === true && (what !== 'checked' || ['checkbox', 'radio'].includes(el.type));
     } catch (e) { return false; }
 };
-const shadowOf = node => node.shadowRoot || (typeof __bcm_closed_roots__ !== 'undefined' && __bcm_closed_roots__.get(node));
+const closedOf = node => typeof __bcm_closed_roots__ !== 'undefined' && __bcm_closed_roots__.get(node);
+const shadowOf = node => node.shadowRoot || closedOf(node);
+const plain = native(document, 'documentElement');
 const everyRoot = () => {
     const roots = [];
     const go = root => {
         const inside = native(root, 'querySelectorAll')('*'); roots.push(inside);
         for (const el of inside) {
-            const shadow = shadowOf(el); if (shadow) go(shadow);
-            if (el.localName !== 'iframe' && el.localName !== 'frame') continue;
+            const shadow = native(el, 'shadowRoot', plain) || closedOf(el); if (shadow) go(shadow);
+            if (!['iframe', 'frame'].includes(native(el, 'localName', plain))) continue;
             let doc = null; try { doc = el.contentDocument; } catch (e) {}
             if (doc) go(doc);
         }
@@ -317,7 +323,7 @@ pub(crate) fn given() -> String {
         "(() => {{ {NATIVE} {shared} const ALL = [...HANDLERS, ...STATES, MESSAGE]; \
          return everyRoot().map(inside => {{ const told = [inside.length]; \
          for (let i = 0; i < inside.length; i++) {{ let gave = null; \
-             for (const what of inside[i].localName.includes('-') ? ALL : HANDLERS) {{ \
+             for (const what of native(inside[i], 'localName', plain).includes('-') ? ALL : HANDLERS) {{ \
                  const value = gives(inside[i], what); if (value) (gave = gave || {{}})[what] = value; }} \
              if (gave) told.push([i, gave]); }} \
          return told; }}); }})()"
@@ -1167,10 +1173,22 @@ mod tests {
 
     /// #443: what a custom element's class gives it is told as a control's own
     /// (its states, the message of a field the page rejects), and its labels are
-    /// those whose control it is.
+    /// those whose control it is. #461: what throws as it is asked gives nothing,
+    /// an `onclick` too, and a class with a `localName` or a `shadowRoot` of its
+    /// own hides nothing of the others: the page is asked for the browser's.
     #[test]
     fn a_custom_element_shows_what_its_class_gives() {
+        let asked = given();
         for needle in [
+            "const shadow = native(el, 'shadowRoot', plain) || closedOf(el); if (shadow) go(shadow);",
+            "if (!['iframe', 'frame'].includes(native(el, 'localName', plain))) continue;",
+            "for (const what of native(inside[i], 'localName', plain).includes('-') ? ALL : HANDLERS)",
+        ] {
+            assert!(asked.contains(needle), "{needle}");
+        }
+        for needle in [
+            "const gives = (el, what) => {\n    try {\n        if (HANDLERS.includes(what)) return",
+            "if (!native(el, 'localName', plain).includes('-')) return false;",
             "flag(box ? el.checked : given(el, 'checked') || el.getAttribute('aria-checked') === 'true', 'checked');",
             "flag((role === 'option' && (el.selected || given(el, 'selected'))) || el.getAttribute('aria-selected') === 'true', 'selected');",
             "return el[what] === true && (what !== 'checked' || ['checkbox', 'radio'].includes(el.type));",

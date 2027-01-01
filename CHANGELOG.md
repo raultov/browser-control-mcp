@@ -10,6 +10,14 @@ from a copy of its code: entries describe the differences from that release.
 
 ## [Unreleased]
 
+### Fixed
+
+- `snapshot`, `find_in_snapshot` and `report_changes` work on a page with a custom
+  element whose `onclick` throws (#461): on Firefox they failed with its error, and on
+  Chrome they left out every handler and state that only the page's scripts know, of
+  all its elements. So they did for one whose class has a `localName` or a
+  `shadowRoot` of its own.
+
 ## [1.21.3] - 2026-12-31
 
 Fixes only. The tools work on a page whose scripts use a browser's name for something
