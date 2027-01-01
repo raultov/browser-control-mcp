@@ -813,6 +813,8 @@ enum Replayed {
     NotAccepted,
     /// The page cancelled the `dragstart`: there was no drag.
     Refused,
+    /// Something blocked the page before its end, which comes as it runs again.
+    Halted,
 }
 
 impl Replayed {
@@ -838,6 +840,9 @@ fn replayed_note(replayed: Replayed) -> String {
         }
         Replayed::Refused => {
             return "nothing was dropped: the page cancelled the drag (a dragstart handler called preventDefault), and the mouse moved to the target and was released there.".into();
+        }
+        Replayed::Halted => {
+            return "the page blocked before the drag ended: what is left of it, its drop too, comes as the page runs again.".into();
         }
     };
     format!(
@@ -1140,10 +1145,7 @@ impl OnTab<'_> {
     /// Presses on `from` at `start` and drags to `end` ([`Self::drag`]):
     /// how a replayed HTML5 drag ended (`None`: not replayed), and what
     /// blocked the page meanwhile (a dialog a drag handler opened, a pause), if
-    /// anything. A replay that is blocked runs to its end, the drop included,
-    /// once the page runs again, and the button goes up then. The
-    /// look for the drag comes once the mouse is far enough from the press
-    /// for Firefox to have started one ([`past_threshold`]).
+    /// anything.
     async fn drag_between(
         &self,
         from: &str,
@@ -1155,14 +1157,39 @@ impl OnTab<'_> {
         page::run_snippet(self.tab, &crate::util::js::drag_arm(from)).await?;
         // Where the mouse is until the release.
         let held = first.last().copied().unwrap_or(start);
-        let pressing = page::drag_press(self.tab, start, first);
-        match self.input(pressing).await? {
-            None => {}
-            Some(missed @ Interruption::Missed(_)) => {
-                return Ok((None, Some(DragBlocked::Unpressed(missed))));
-            }
-            Some(blocked) => return Ok((None, Some(self.let_go(held, blocked)))),
+        match self.drag_pressed(start, first, held).await? {
+            None => self.drag_on(held, rest, end).await,
+            blocked => Ok((None, blocked)),
         }
+    }
+
+    /// Presses at `start` and moves through `first`, to `held`: how far the drag got when
+    /// something blocked the page meanwhile.
+    async fn drag_pressed(
+        &self,
+        start: (f64, f64),
+        first: &[(f64, f64)],
+        held: (f64, f64),
+    ) -> Result<Option<DragBlocked>, BackendError> {
+        let pressing = page::drag_press(self.tab, start, first);
+        Ok(match self.input(pressing).await? {
+            None => None,
+            Some(missed @ Interruption::Missed(_)) => Some(DragBlocked::Unpressed(missed)),
+            Some(blocked) => Some(self.let_go(held, blocked)),
+        })
+    }
+
+    /// Goes on with a drag whose button is down at `held`, through `rest` to
+    /// `end` ([`Self::drag_between`]). The look for an HTML5 drag comes once the
+    /// mouse is far enough from the press for Firefox to have started one
+    /// ([`past_threshold`]). A replay that is blocked runs to its end, the drop
+    /// included, once the page runs again, and the button goes up then.
+    async fn drag_on(
+        &self,
+        held: (f64, f64),
+        rest: &[(f64, f64)],
+        end: (f64, f64),
+    ) -> Result<(Option<Replayed>, Option<DragBlocked>), BackendError> {
         let replay = crate::util::js::html5_drag(rest, DRAG_STEP_PAUSE.as_millis());
         let replaying = page::run_snippet_unless_blocked(self.tab, &replay);
         let replaying = page::ticking(self.tab, replaying);
@@ -1170,7 +1197,7 @@ impl OnTab<'_> {
             Ok(answer) => answer,
             Err(blocked) => {
                 page::drag_release_later(self.tab, end);
-                return Ok((None, Some(DragBlocked::Dropped(blocked))));
+                return Ok((Some(Replayed::Halted), Some(DragBlocked::Dropped(blocked))));
             }
         };
         let replayed = Replayed::of(&answer);
@@ -3337,39 +3364,69 @@ mod tests {
         ts::stop(&handler).await;
     }
 
+    /// Has the page of `mock`, which answers nothing more, pause as it is sent `command`.
+    async fn pauses_at(mock: &MockFirefox, command: &str) {
+        mock.bidi().stop_replying();
+        mock.bidi().clear_commands();
+        let sent = mock.bidi().wait_for_command(command, ts::WAIT).await;
+        sent.unwrap();
+        // The race asks where the tab is paused before it listens for a pause.
+        tokio::time::sleep(debugger::PAUSE_POLL * 2).await;
+        mock.rdp().unwrap().pause("breakpoint", None);
+    }
+
+    /// What `on` says when it reads its page for a `reading` and that pauses.
+    async fn said_as_it_reads(on: &OnTab<'_>, reading: &str) -> String {
+        if reading == "a field" {
+            return match FillOps::prepare(on, "the field").await.unwrap() {
+                Err(paused) => paused.after("It was not readied"),
+                Ok(ready) => panic!("{ready}"),
+            };
+        }
+        if reading == "a snippet" {
+            let snippet = page::run_snippet(on.tab, "1");
+            return on.read("drag", snippet).await.unwrap_err().to_string();
+        }
+        let check = PointOnTab {
+            on,
+            expression: "1".into(),
+            action: "dragged",
+        };
+        check.check().await.unwrap_err().to_string()
+    }
+
     /// #463 (Firefox): a page that pauses while a tool reads it is why nothing is done: an
     /// element is not looked for under the mouse, as Firefox finds `<html>` at every point
     /// of a paused page, and a field that it pauses in as it is readied got no text.
     #[tokio::test]
     async fn a_page_that_pauses_as_it_is_read_is_why_nothing_was_done() {
-        // Given a tab whose page answers nothing more
-        let mock = ts::firefox_with_debugger().await;
-        drag_page(&mock, json!(false));
-        let handler = ts::handler(&mock);
-        let input = InputTab::of(&handler, ids(&None, &None), None);
-        let input = input.await.unwrap();
-        let on = input.on();
-        mock.bidi().stop_replying();
-        // When it pauses as its field is readied
-        let filling = FillOps::prepare(&on, "the field");
-        let pausing = async {
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            mock.rdp().unwrap().pause("breakpoint", None);
-        };
-        let (prepared, ()) = tokio::join!(filling, pausing);
-        // Then the fill is told so
-        assert!(matches!(prepared, Ok(Err(Interruption::Paused(_)))));
-        // And an element that is looked for then is not told as covered
-        let checking = PointOnTab {
-            on: &on,
-            expression: "1".into(),
-            action: "dragged",
-        };
-        let error = checking.missed(&debugger::held(on.session, (on.id, on.tab)).await.unwrap());
-        let says =
-            "Nothing was dragged: the page paused before it. The page paused in the debugger";
-        assert!(error.to_string().starts_with(says), "{error}");
-        ts::stop(&handler).await;
+        let paused = "The page paused in the debugger";
+        let missed = "Nothing was dragged: the page paused before it.";
+        for (reading, answers, says) in [
+            ("a point", true, missed),
+            ("a point", false, missed),
+            ("a snippet", false, paused),
+            ("a field", false, paused),
+        ] {
+            // Given a tab whose page is paused and answers, or pauses as it is read
+            let mock = ts::firefox_with_debugger().await;
+            drag_page(&mock, json!(false));
+            let handler = ts::handler(&mock);
+            let input = InputTab::of(&handler, ids(&None, &None), None);
+            let input = input.await.unwrap();
+            let on = input.on();
+            // When it is read for an action
+            let said = if answers {
+                mock.rdp().unwrap().pause("breakpoint", None);
+                debugger::until_paused(on.session, on.id).await;
+                said_as_it_reads(&on, reading).await
+            } else {
+                let pausing = pauses_at(&mock, "script.evaluate");
+                tokio::join!(said_as_it_reads(&on, reading), pausing).0
+            };
+            // Then it says that the page paused, and that nothing was done
+            assert!(said.contains(says) && said.contains(paused), "{said}");
+        }
     }
 
     /// Answers the snippets of a page with `value`, and has a dialog open on `tab` from
@@ -3501,8 +3558,8 @@ mod tests {
                 assert!(bidi.commands_named("input.performActions").is_empty());
                 continue;
             }
-            bidi.wait_for_command("input.releaseActions", ts::WAIT)
-                .await;
+            let up = bidi.wait_for_command("input.releaseActions", ts::WAIT);
+            assert!(up.await.is_some(), "{answer}");
             let sent = pointer_actions(&mock);
             let target = json!({"type": "pointerMove", "x": 110, "y": 220, "origin": "viewport"});
             let (ups, there) = (
@@ -3522,6 +3579,57 @@ mod tests {
             );
         }
         ts::stop(&handler).await;
+    }
+
+    /// #463 (Firefox): a pause ends a drag as a dialog does: the button goes up where the
+    /// mouse is when the press paused the page. What a script replays goes on once the page
+    /// runs again, and the reply says so: the button goes up at the target then.
+    #[tokio::test]
+    async fn a_drag_that_pauses_lets_the_button_go() {
+        let (start, held, end) = ((10.0, 20.0), (20.0, 40.0), (110.0, 220.0));
+        for replayed in [false, true] {
+            // Given a tab that pauses as the button goes down, or as its drag is replayed
+            let mock = ts::firefox_with_debugger().await;
+            let handler = ts::handler(&mock);
+            let input = InputTab::of(&handler, ids(&None, &None), None);
+            let input = input.await.unwrap();
+            let on = input.on();
+            // When it is dragged
+            let (ended, blocked) = if replayed {
+                let left = [(60.0, 120.0), end];
+                let pausing = pauses_at(&mock, "script.evaluate");
+                let (dragged, ()) = tokio::join!(on.drag_on(held, &left, end), pausing);
+                dragged.unwrap()
+            } else {
+                let pausing = pauses_at(&mock, "input.performActions");
+                let pressing = on.drag_pressed(start, std::slice::from_ref(&held), held);
+                let (pressed, ()) = tokio::join!(pressing, pausing);
+                (None, pressed.unwrap())
+            };
+            // Then it says how far that got
+            let blocked = blocked.unwrap();
+            let paused = match &blocked {
+                DragBlocked::Stopped(at, by) if !replayed && *at == held => by,
+                DragBlocked::Dropped(by) if replayed => by,
+                other => panic!("{other:?}"),
+            };
+            assert!(matches!(paused, Interruption::Paused(_)), "{paused:?}");
+            assert_eq!(ended, replayed.then_some(Replayed::Halted));
+            // And the button goes up
+            let up = match replayed {
+                true => "input.performActions",
+                false => "input.releaseActions",
+            };
+            let up = mock.bidi().wait_for_command(up, ts::WAIT).await;
+            assert!(up.is_some(), "{replayed}");
+            let sent = pointer_actions(&mock);
+            let ups = sent.iter().filter(|action| action["type"] == "pointerUp");
+            assert_eq!(ups.count() == 1, replayed, "{sent:?}");
+            let target = json!({"type": "pointerMove", "x": 110, "y": 220, "origin": "viewport"});
+            assert_eq!(sent.contains(&target), replayed, "{sent:?}");
+        }
+        let note = replayed_note(Replayed::Halted);
+        assert!(note.contains("its drop too, comes as the page runs again"));
     }
 
     /// #401 (Firefox): a drag whose dragstart the page cancelled drops

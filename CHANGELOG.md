@@ -30,11 +30,16 @@ from a copy of its code: entries describe the differences from that release.
   handler the button or the key never went up, and the click, told as made, never came.
 - A drag that something stops before its drop ends there, with the button up, and says so
   (#463). On Chrome the next click was its drop, and on Firefox the page got that click
-  twice.
+  twice. An HTML5 drag on Firefox, which a script makes, goes on to its drop once the page
+  runs again, and the reply says that.
 - On Firefox, a call that meets a breakpoint ends within a second (#463): with one in a
   handler of the mouse's arrival or of the wheel, `click_element`, `hover`, `drag` and
   `scroll` failed after 10 s, and so did `snapshot` and `find_in_snapshot` with one in
-  what they read. With the page and a worker of it paused, the first pause was forgotten.
+  what they read.
+- On Firefox, a tab whose page and a worker, or a frame, of it are paused at once keeps
+  both pauses (#463): the first was forgotten. A step stays in its thread, and `resume`
+  says where the tab is still paused. So it does for a service worker that was paused as
+  the tab went to another page, which nothing could resume.
 - On Chrome, `snapshot` and `find_in_snapshot` read a page whose frame of another origin
   pauses meanwhile (#463): they failed.
 

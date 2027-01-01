@@ -31,15 +31,27 @@ use tokio::sync::Mutex;
 /// The command of every mouse event.
 pub(crate) const MOUSE: &str = "Input.dispatchMouseEvent";
 
+/// The command of every key.
+const KEYS: &str = "Input.dispatchKeyEvent";
+
 /// Ends the HTML5 drag that the mouse is in.
 const CANCEL_DRAG: &str = "Input.cancelDragging";
 
 /// What a tab's page is owed, in the order it goes.
 #[derive(Default)]
 pub(crate) struct Debts {
-    owed: VecDeque<Gesture>,
-    /// Held while they are sent, one after the other.
+    owed: VecDeque<Debt>,
+    /// The number of the last one.
+    last: u64,
+    /// Held while they are paid, one after the other.
     paying: Arc<Mutex<()>>,
+}
+
+/// What is left of an action, and the number that tells it from others.
+#[derive(Clone)]
+struct Debt {
+    number: u64,
+    left: Gesture,
 }
 
 impl Debts {
@@ -47,11 +59,32 @@ impl Debts {
     /// page): the document they were for is gone, and another is in its place.
     pub(crate) fn forget(&mut self, frame: Option<&str>) {
         let owed = &mut self.owed;
-        owed.retain(|owed| frame.is_some() && owed.target.scripts_in() != frame);
+        owed.retain(|debt| frame.is_some() && debt.left.target.scripts_in() != frame);
+    }
+
+    fn add(&mut self, left: Gesture) {
+        self.last += 1;
+        let number = self.last;
+        self.owed.push_back(Debt { number, left });
+    }
+
+    /// Keeps what is `left` of the debt of that `number` once it was paid, if anything; one
+    /// that was forgotten meanwhile stays so.
+    fn paid(&mut self, number: u64, left: Option<Gesture>) {
+        let Some(at) = self.owed.iter().position(|debt| debt.number == number) else {
+            return;
+        };
+        match left {
+            Some(left) => self.owed[at].left = left,
+            None => {
+                self.owed.remove(at);
+            }
+        }
     }
 }
 
 /// The inputs of an action, or of a part of it, that go to a page by one command.
+#[derive(Clone)]
 pub(crate) struct Gesture {
     /// Where they go: without the debugger state of its tab, which holds it, once they
     /// are owed.
@@ -60,30 +93,51 @@ pub(crate) struct Gesture {
     events: Vec<Value>,
     /// Whether they end what the page got before, and so go also when it got none of them.
     ends: bool,
-    /// What the page had got before them, when it counts them.
-    before: Option<Count>,
+    /// What the page had got when the call began to send them, if it says so.
+    before: Option<Arc<Count>>,
+    /// How many of the call's it got since then and before these, as the keys of a text.
+    earlier: usize,
     /// How many of them it got, by what is known.
     got: usize,
 }
 
 /// What a page says that it got ([`inputs_got`]).
-#[derive(Clone, serde::Deserialize)]
+#[derive(serde::Deserialize)]
 struct Count {
-    /// How many presses and releases.
-    inputs: u64,
-    /// Whether none of its windows was left out.
+    events: Events,
+    /// Whether the input goes to no window that the page cannot read.
     all: bool,
     /// Which windows it has.
     windows: String,
 }
 
+/// How many of each event a page got.
+#[derive(serde::Deserialize)]
+struct Events {
+    pointerdown: u64,
+    pointerup: u64,
+    drop: u64,
+    dragend: u64,
+    keydown: u64,
+    keyup: u64,
+}
+
 impl Count {
-    /// How many it got since `before`, when they went to the same windows: a page that
-    /// they led to, which may be shown by now, got none of them.
+    /// How many inputs it got since `before`, when they went to the same windows: a page
+    /// that they led to, which may be shown by now, got none of them.
     fn since(&self, before: &Self) -> Option<usize> {
-        let more = self.inputs.checked_sub(before.inputs)?;
-        let more = more.try_into().ok()?;
-        (self.windows == before.windows).then_some(more)
+        let (now, then) = (&self.events, &before.events);
+        // The release that drops what an HTML5 drag holds gives one of these, or both, and
+        // no `pointerup`.
+        let dropped = now.drop.checked_sub(then.drop)?;
+        let dropped = dropped.max(now.dragend.checked_sub(then.dragend)?);
+        let got = dropped
+            + now.pointerdown.checked_sub(then.pointerdown)?
+            + now.pointerup.checked_sub(then.pointerup)?
+            + now.keydown.checked_sub(then.keydown)?
+            + now.keyup.checked_sub(then.keyup)?;
+        let got = got.try_into().ok()?;
+        (self.windows == before.windows).then_some(got)
     }
 }
 
@@ -100,6 +154,11 @@ const ALONE: Place = Place {
     last: true,
 };
 
+/// How many times in a row a page may say that it got less than Chrome did of what it is
+/// owed before it is let be: what blocks it each time as that is sent ends the payment
+/// until it runs again, so it does not get here.
+const TRIES: usize = 3;
+
 impl Gesture {
     fn of(target: &CdpTarget, method: &'static str, events: Vec<Value>) -> Self {
         Self {
@@ -108,6 +167,7 @@ impl Gesture {
             events,
             ends: false,
             before: None,
+            earlier: 0,
             got: 0,
         }
     }
@@ -132,7 +192,7 @@ impl Gesture {
     /// Asks the page how many it got before them, if it counts them.
     async fn counted(mut self) -> Self {
         if self.is_counted() {
-            self.before = count(&self.target).await.ok().flatten();
+            self.before = self.count().await.ok().flatten().map(Arc::new);
         }
         self
     }
@@ -147,19 +207,35 @@ impl Gesture {
         if paid { self.counted().await } else { self }
     }
 
+    /// What the page got so far of the mouse, or of the keyboard; `None` when it does not
+    /// tell, as one that the tab is leaving for another: only that one would answer, once its
+    /// server does. Fails while a dialog blocks it.
+    async fn count(&self) -> Blockable<Option<Count>> {
+        if let Some(open) = self.target.open_dialog().await {
+            return Err(Interruption::Dialog(open));
+        }
+        let snippet = inputs_got(self.method != MOUSE);
+        let counting = crate::handler::snippet_unless_blocked(&self.target, &snippet);
+        match of_the_page_shown(&self.target, counting).await {
+            Some(Ok(Ok(value))) => Ok(serde_json::from_value(value).ok()),
+            Some(Ok(Err(blocked))) => Err(blocked),
+            Some(Err(_)) | None => Ok(None),
+        }
+    }
+
     /// How many of them the page got: as it counts them, or by what Chrome said where it
-    /// does not see them all (they went to a frame of another origin, maybe), or another
-    /// page is shown by now. Fails while a dialog blocks it.
+    /// cannot (they went to a frame of another origin), or another page is shown by now.
+    /// Fails while a dialog blocks it.
     async fn reached(&self) -> Blockable<usize> {
         let Some(before) = &self.before else {
             return Ok(self.got);
         };
-        let Some(now) = count(&self.target).await? else {
+        let Some(now) = self.count().await? else {
             return Ok(self.got);
         };
-        let all = now.all;
-        let counted = now.since(before);
-        let counted = counted.filter(|n| *n <= self.events.len() && (all || *n > self.got));
+        // One that did not get all that came before these got none of them.
+        let counted = now.since(before).map(|n| n.saturating_sub(self.earlier));
+        let counted = counted.filter(|n| *n <= self.events.len() && (now.all || *n > self.got));
         Ok(counted.unwrap_or(self.got))
     }
 
@@ -225,11 +301,42 @@ impl Gesture {
         }))
     }
 
+    /// Sends what the page is owed of them, one by one, as it says after each whether it got
+    /// it: Chrome does not for sure, of one that is on its way as something blocks the page
+    /// again (the next step of the debugger, a second dialog). Whether it is owed some
+    /// still, as that does.
+    async fn pays(&mut self) -> bool {
+        let following = Place {
+            first: false,
+            last: false,
+        };
+        let mut tries = 0;
+        loop {
+            let got = match self.reached().await {
+                // It says so once its dialog closes.
+                Err(_) => return true,
+                // It missed the action: none of it goes.
+                Ok(0) if !self.ends => return false,
+                Ok(got) => got,
+            };
+            tries = if got < self.got { tries + 1 } else { 0 };
+            self.got = got;
+            if got >= self.events.len() || tries == TRIES {
+                return false;
+            }
+            match self.send(got + 1, following).await {
+                Err(_) => return false,
+                Ok(Some(_)) if self.got == got => return true,
+                Ok(_) => {}
+            }
+        }
+    }
+
     /// Leaves them for when the page runs again.
     async fn owe(mut self) {
         let state = self.target.debugger().unwrap_or_default();
         self.target = self.target.apart();
-        state.lock().await.owes.owed.push_back(self);
+        state.lock().await.owes.add(self);
         pay(&state);
     }
 }
@@ -237,22 +344,6 @@ impl Gesture {
 /// Whether `event` lets go of a button or a key.
 fn is_release(event: &Value) -> bool {
     matches!(event["type"].as_str(), Some("mouseReleased" | "keyUp"))
-}
-
-/// What the page of `target` got so far; `None` when it does not tell, as one that the
-/// tab is leaving for another: only that one would answer, once its server does. Fails
-/// while a dialog blocks it.
-async fn count(target: &CdpTarget) -> Blockable<Option<Count>> {
-    if let Some(open) = target.open_dialog().await {
-        return Err(Interruption::Dialog(open));
-    }
-    let snippet = inputs_got();
-    let counting = crate::handler::snippet_unless_blocked(target, &snippet);
-    match of_the_page_shown(target, counting).await {
-        Some(Ok(Ok(value))) => Ok(serde_json::from_value(value).ok()),
-        Some(Ok(Err(blocked))) => Err(blocked),
-        Some(Err(_)) | None => Ok(None),
-    }
 }
 
 /// What `work` asks the page of `target`, unless the tab is leaving it for another, or
@@ -330,33 +421,87 @@ pub(crate) async fn ended(
 /// typed then, only the key that was down goes up.
 pub(crate) async fn typed(
     target: &CdpTarget,
-    keys: impl Iterator<Item = (&'static str, Vec<Value>)>,
+    text: impl Iterator<Item = (&'static str, Vec<Value>)> + Clone,
 ) -> Result<Option<Interruption>, CallToolError> {
-    let mut keys = keys.peekable();
-    let (mut asked, mut before, mut first) = (false, None, true);
+    let mut keys = text.clone().peekable();
+    let (mut asked, mut before, mut earlier, mut first) = (false, None, 0, true);
+    let mut stopped = None;
     while let Some((method, events)) = keys.next() {
         let all = events.len();
         let mut gesture = Gesture::of(target, method, events);
-        if gesture.is_counted() {
-            gesture = match asked {
-                true => Gesture { before, ..gesture },
-                false => gesture.begun().await,
-            };
-            asked = true;
-            before = gesture.before.clone().map(|before| Count {
-                inputs: before.inputs + all as u64,
-                ..before
-            });
+        let counted = gesture.is_counted();
+        if counted {
+            if !asked {
+                before = gesture.clone().begun().await.before;
+                asked = true;
+            }
+            gesture.before = before.clone();
+            gesture.earlier = earlier;
+            earlier += all;
         }
         let last = keys.peek().is_none();
         match gesture.go(all, Place { first, last }).await? {
             None => first = false,
-            // The page got what was typed before.
-            Some(Interruption::Missed(by)) if !first => return Ok(Some(*by)),
+            // The page got what was typed before, or some of it.
+            Some(Interruption::Missed(by)) if !first => {
+                stopped = Some(*by);
+                break;
+            }
             blocked => return Ok(blocked),
         }
+        if last && !counted {
+            run_on(target).await;
+            let paused = target.paused_here().await;
+            stopped = paused.map(|Paused(at)| Interruption::Paused(at));
+        }
     }
-    Ok(None)
+    if let (Some(_), Some(before)) = (&stopped, before) {
+        let_up(target, text, before).await;
+    }
+    Ok(stopped)
+}
+
+/// Has the key of a `text` go up that something blocked the page at, when that is known
+/// only as a later character is sent ([`typed`]): Chrome answered those between as done.
+/// `before` is what the page had got before the text.
+async fn let_up(
+    target: &CdpTarget,
+    text: impl Iterator<Item = (&'static str, Vec<Value>)>,
+    before: Arc<Count>,
+) {
+    let asking = Gesture::of(target, KEYS, Vec::new());
+    let now = asking.count().await.ok().flatten();
+    let got = now.and_then(|now| now.since(&before));
+    if let Some(mut down) = got.and_then(|got| key_down(target, text, got)) {
+        down.before = Some(before);
+        down.owe().await;
+    }
+}
+
+/// The key of a `text` that a page which `got` so many of its inputs has down, if any.
+fn key_down(
+    target: &CdpTarget,
+    text: impl Iterator<Item = (&'static str, Vec<Value>)>,
+    mut got: usize,
+) -> Option<Gesture> {
+    let mut earlier = 0;
+    for (method, events) in text {
+        let all = events.len();
+        let key = Gesture::of(target, method, events);
+        if !key.is_counted() {
+            continue;
+        }
+        if got < all {
+            return (got > 0).then_some(Gesture {
+                earlier,
+                got,
+                ..key
+            });
+        }
+        got -= all;
+        earlier += all;
+    }
+    None
 }
 
 /// Ends the drag that something stopped as it blocked the page, with the button held at
@@ -429,37 +574,24 @@ async fn paid(tab: Weak<Mutex<DebuggerState>>) -> bool {
 /// Sends the first of what a tab's page is owed: whether there was one, and is not
 /// owed still.
 async fn pays_one(state: &Arc<Mutex<DebuggerState>>) -> bool {
-    let Some(mut owed) = state.lock().await.owes.owed.pop_front() else {
+    let first = state.lock().await.owes.owed.front().cloned();
+    let Some(Debt { number, mut left }) = first else {
         return false;
     };
-    owed.target = owed.target.apart().with_debugger(Arc::clone(state));
-    if owed.method == CANCEL_DRAG {
+    left.target = left.target.apart().with_debugger(Arc::clone(state));
+    if left.method == CANCEL_DRAG {
         // There is none to end until its `dragstart` handler, which something blocked,
         // returns.
-        ran_on(&owed.target).await;
+        ran_on(&left.target).await;
     }
-    if owed.ends && owed.got == 0 && owed.before.is_none() {
-        owed = owed.counted().await;
+    if left.ends && left.got == 0 && left.before.is_none() {
+        left = left.counted().await;
     }
-    let all = owed.events.len();
-    let following = Place {
-        first: false,
-        last: false,
-    };
-    let blocked = match owed.reached().await {
-        Ok(0) if !owed.ends => return true,
-        Ok(got) => {
-            owed.got = got;
-            matches!(owed.send(all, following).await, Ok(Some(_)))
-        }
-        Err(_) => true,
-    };
-    let left = blocked && owed.got < all;
-    if left {
-        owed.target = owed.target.apart();
-        state.lock().await.owes.owed.push_front(owed);
-    }
-    !left
+    let owed = left.pays().await;
+    left.target = left.target.apart();
+    let mut state = state.lock().await;
+    state.owes.paid(number, owed.then_some(left));
+    !owed
 }
 
 #[cfg(test)]
@@ -476,11 +608,11 @@ pub(crate) mod tests {
     use crate::handler::dialogs::{DialogState, OpenDialog};
     use cdp_browser_lite::BrowserClient;
     use cdp_browser_lite::test_support::mock_devtools::MockDevTools;
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
+    use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
     use std::time::Duration;
 
     /// What blocks a page, as its tab's state tells it, and the event that ends it.
-    #[derive(Clone, Copy, Debug)]
+    #[derive(Clone, Copy, Debug, PartialEq)]
     pub(crate) enum By {
         Pause,
         Alert,
@@ -519,7 +651,15 @@ pub(crate) mod tests {
 
     /// Whether `params`, of a `Runtime.evaluate`, ask a page how many inputs it got.
     pub(crate) fn asks_the_count(params: &Value) -> bool {
-        own_world::snippet_of(params) == inputs_got()
+        let asked = own_world::snippet_of(params);
+        asked == inputs_got(false) || asked == inputs_got(true)
+    }
+
+    /// The answer of a page that got `inputs`, `all` of them in the `windows` it can read.
+    fn counts(inputs: u64, all: bool, windows: &str) -> Value {
+        let events = json!({"pointerdown": inputs, "pointerup": 0, "drop": 0, "dragend": 0, "keydown": 0, "keyup": 0});
+        let count = json!({"events": events, "all": all, "windows": windows});
+        json!({"result": {"result": {"type": "object", "value": count}}})
     }
 
     /// What `mock` was asked to evaluate, but how many inputs it got.
@@ -757,131 +897,207 @@ pub(crate) mod tests {
     #[derive(Clone, Copy, Debug)]
     struct Met {
         by: By,
-        /// The type of the input.
+        /// The type of the input, or [`ANY`].
         at: &'static str,
+        /// How many of them come before it.
+        after: usize,
         /// Whether the page got it all the same, as of some that were on their way.
         got: bool,
-        /// Whether it is told of only once the page is asked something.
-        late: bool,
+        when: Told,
         /// Whether the page sees what gets its inputs.
         seen: bool,
     }
 
+    /// When the tab is told of what blocks its page.
+    #[derive(Clone, Copy, Debug)]
+    enum Told {
+        Now,
+        /// Once the page is asked something.
+        Late,
+        /// Not at all: the page runs on at once, as from a step to the next.
+        Never,
+    }
+
+    /// An input of any type.
+    const ANY: &str = "any";
+
     impl Met {
         /// One that is told at once, by a page that counts its inputs.
         fn told(by: By, at: &'static str, got: bool) -> Self {
-            let (late, seen) = (false, true);
             Self {
                 by,
                 at,
+                after: 0,
                 got,
-                late,
-                seen,
+                when: Told::Now,
+                seen: true,
             }
         }
     }
 
-    /// A page that counts its inputs, and is blocked once, as `met` says.
+    /// A page that counts its inputs, and is blocked as each of `mets` says, one after
+    /// the other.
     struct Counting {
-        met: Met,
+        mets: std::sync::Mutex<VecDeque<Met>>,
+        seen: bool,
         debugger: Arc<Mutex<DebuggerState>>,
         dialog: Arc<Mutex<DialogState>>,
         count: AtomicU64,
-        over: AtomicBool,
-        untold: AtomicBool,
+        /// The types of those it got.
+        got: std::sync::Mutex<Vec<String>>,
+        /// What blocks it that is not told yet.
+        untold: std::sync::Mutex<Option<By>>,
     }
 
     impl Counting {
         fn blocked(&self) -> bool {
             let paused = self.debugger.try_lock().unwrap();
             let paused = paused.paused_call_frame_id.is_some();
-            paused || self.untold.load(SeqCst) || self.dialog.try_lock().unwrap().open.is_some()
+            let untold = self.untold.lock().unwrap().is_some();
+            paused || untold || self.dialog.try_lock().unwrap().open.is_some()
+        }
+
+        /// What blocks it at the input `params`, if something does.
+        fn meets(&self, params: &Value) -> Option<Met> {
+            self.mets.lock().unwrap().pop_front_if(|met| {
+                let there = (met.at == ANY || params["type"] == met.at) && !self.blocked();
+                let more = met.after;
+                met.after -= usize::from(there && more > 0);
+                there && more == 0
+            })
         }
 
         /// It gets an input.
         fn gets(&self, params: &Value) -> Value {
-            let Met { by, at, got, .. } = self.met;
-            let blocks = params["type"] == at && !self.over.swap(true, SeqCst);
-            let dropped = self.blocked() || (blocks && !got);
-            self.count.fetch_add(u64::from(!dropped), SeqCst);
-            match blocks && self.met.late {
-                true => self.untold.store(true, SeqCst),
-                false if blocks => by.block(&self.debugger, &self.dialog),
-                false => {}
+            let blocks = self.meets(params);
+            let dropped = self.blocked() || blocks.is_some_and(|met| !met.got);
+            if !dropped {
+                // It counts no text that no key types.
+                let kind = params["type"].as_str();
+                self.count.fetch_add(u64::from(kind.is_some()), SeqCst);
+                let kind = kind.unwrap_or(INSERTED).to_string();
+                self.got.lock().unwrap().push(kind);
+            }
+            match blocks.map(|met| (met.when, met.by)) {
+                Some((Told::Now, by)) => by.block(&self.debugger, &self.dialog),
+                Some((Told::Late, by)) => *self.untold.lock().unwrap() = Some(by),
+                Some((Told::Never, _)) | None => {}
             }
             json!({})
         }
 
         /// It is asked something.
         fn says(&self, params: &Value) -> Value {
-            if self.untold.swap(false, SeqCst) {
-                self.met.by.block(&self.debugger, &self.dialog);
+            if let Some(by) = self.untold.lock().unwrap().take() {
+                by.block(&self.debugger, &self.dialog);
             }
             if !asks_the_count(params) {
                 return json!({});
             }
-            let Met { seen, .. } = self.met;
-            let inputs = if seen { self.count.load(SeqCst) } else { 40 };
-            let count = json!({"inputs": inputs, "all": seen, "windows": "1"});
-            json!({"result": {"result": {"type": "object", "value": count}}})
+            let inputs = if self.seen {
+                self.count.load(SeqCst)
+            } else {
+                40
+            };
+            counts(inputs, self.seen, "1")
         }
     }
 
-    /// A Chrome tab with a breakpoint whose page is blocked as `met` says, and its handler.
-    async fn counting(met: Met) -> (&'static MockDevTools, crate::handler::McpHandler, CdpTarget) {
+    /// A Chrome tab with a breakpoint whose page is blocked as `mets` say, and its handler.
+    async fn counting(
+        mets: &[Met],
+    ) -> (&'static MockDevTools, crate::handler::McpHandler, CdpTarget) {
         let mock = spawn_recording_mock().await;
         let handler = mock_handler(mock.http_port);
         let session = handler.session(None).await.unwrap();
         let target = session.target(None).await.unwrap();
+        counts_on(mock, &session, mets).await;
+        (mock, handler, target)
+    }
+
+    /// Has the page of `mock`, in a tab of `session`, be blocked as `mets` say.
+    async fn counts_on(
+        mock: &MockDevTools,
+        session: &crate::handler::BrowserSession,
+        mets: &[Met],
+    ) -> Arc<Counting> {
         let page = Arc::new(Counting {
-            met,
+            mets: std::sync::Mutex::new(mets.iter().copied().collect()),
+            seen: mets.iter().all(|met| met.seen),
             debugger: session.debugger_state(None).unwrap(),
             dialog: session.dialog_state(None).unwrap(),
             count: AtomicU64::new(40),
-            over: AtomicBool::new(false),
-            untold: AtomicBool::new(false),
+            got: std::sync::Mutex::default(),
+            untold: std::sync::Mutex::new(None),
         });
         let breakpoints = &mut page.debugger.lock().await.breakpoints;
         breakpoints.add(Default::default());
-        for method in [MOUSE, "Input.dispatchKeyEvent"] {
+        for method in [MOUSE, "Input.dispatchKeyEvent", INSERTED] {
             let page = Arc::clone(&page);
             mock.respond_with(method, move |params| page.gets(params));
         }
         let says = Arc::clone(&page);
         mock.respond_with("Runtime.evaluate", move |params| says.says(params));
         mock.clear_commands();
-        (mock, handler, target)
+        Arc::clone(&page)
     }
 
     const PRESS: &str = "mousePressed";
     const RELEASE: &str = "mouseReleased";
+    /// The command of a character that no key types.
+    const INSERTED: &str = "Input.insertText";
 
     /// What blocks a page as it is clicked, and the [`Met`] of it: (at, whether the page
-    /// got that, told late, seen); then whether it is told as missed, and what goes as the
-    /// page runs again.
+    /// got that, when it is told, seen); then whether it is told as missed, and what goes as
+    /// the page runs again.
     type HowMuch = (
         By,
-        (&'static str, bool, bool, bool),
+        (&'static str, bool, Told, bool),
         bool,
         &'static [&'static str],
     );
     const HOW_MUCH: [HowMuch; 13] = [
-        (By::Pause, (PRESS, true, false, true), false, &[RELEASE]),
-        (By::Pause, (PRESS, false, false, true), true, &[]),
-        (By::Pause, (RELEASE, true, false, true), false, &[]),
-        (By::Pause, (RELEASE, false, false, true), false, &[RELEASE]),
+        (By::Pause, (PRESS, true, Told::Now, true), false, &[RELEASE]),
+        (By::Pause, (PRESS, false, Told::Now, true), true, &[]),
+        (By::Pause, (RELEASE, true, Told::Now, true), false, &[]),
+        (
+            By::Pause,
+            (RELEASE, false, Told::Now, true),
+            false,
+            &[RELEASE],
+        ),
         // Told once all of it was answered
-        (By::Pause, (PRESS, false, true, true), true, &[]),
-        (By::Pause, (PRESS, true, true, true), false, &[RELEASE]),
-        (By::Pause, (RELEASE, false, true, true), false, &[RELEASE]),
+        (By::Pause, (PRESS, false, Told::Late, true), true, &[]),
+        (
+            By::Pause,
+            (PRESS, true, Told::Late, true),
+            false,
+            &[RELEASE],
+        ),
+        (
+            By::Pause,
+            (RELEASE, false, Told::Late, true),
+            false,
+            &[RELEASE],
+        ),
         // In a frame that the page does not see: as Chrome says
-        (By::Pause, (PRESS, false, false, false), true, &[]),
-        (By::Pause, (RELEASE, false, false, false), false, &[RELEASE]),
+        (By::Pause, (PRESS, false, Told::Now, false), true, &[]),
+        (
+            By::Pause,
+            (RELEASE, false, Told::Now, false),
+            false,
+            &[RELEASE],
+        ),
         // So is the reply with a dialog, and not what goes
-        (By::Alert, (PRESS, true, false, true), true, &[RELEASE]),
-        (By::Alert, (PRESS, false, false, true), true, &[]),
-        (By::Alert, (RELEASE, true, false, true), false, &[]),
-        (By::Alert, (RELEASE, false, false, true), false, &[RELEASE]),
+        (By::Alert, (PRESS, true, Told::Now, true), true, &[RELEASE]),
+        (By::Alert, (PRESS, false, Told::Now, true), true, &[]),
+        (By::Alert, (RELEASE, true, Told::Now, true), false, &[]),
+        (
+            By::Alert,
+            (RELEASE, false, Told::Now, true),
+            false,
+            &[RELEASE],
+        ),
     ];
 
     /// #463: of the inputs that are on their way as something blocks a page, Chrome says
@@ -890,14 +1106,14 @@ pub(crate) mod tests {
     /// does not wait for. So the button does not stay down, nor goes up twice.
     #[tokio::test]
     async fn the_page_says_how_much_of_an_action_it_got() {
-        for (by, (at, got, late, seen), missed, then) in HOW_MUCH {
+        for (by, (at, got, when, seen), missed, then) in HOW_MUCH {
             // Given a page that something blocks as it is clicked
             let met = Met {
-                late,
+                when,
                 seen,
                 ..Met::told(by, at, got)
             };
-            let (mock, _handler, target) = counting(met).await;
+            let (mock, _handler, target) = counting(&[met]).await;
             // When it is, Then it is told as missed, or not
             let stopped = press_and_release(&target, (1.0, 2.0), &ClickOptions::default())
                 .await
@@ -926,7 +1142,7 @@ pub(crate) mod tests {
             (By::Pause, false),
         ] {
             let met = Met::told(by, "mousePressed", got);
-            let (mock, _handler, target) = counting(met).await;
+            let (mock, _handler, target) = counting(&[met]).await;
             let button = ("mousePressed", "mouseReleased");
             let button = (json!({"type": button.0}), json!({"type": button.1}));
             let stopped = pressed(&target, MOUSE, button).await.unwrap();
@@ -951,7 +1167,7 @@ pub(crate) mod tests {
         for (breaks, each, waits) in [(false, 1, 0), (true, 2, 1)] {
             // Given a page, with a breakpoint or without one
             let met = Met::told(By::Pause, "", true);
-            let (mock, _handler, target) = counting(met).await;
+            let (mock, _handler, target) = counting(&[met]).await;
             if !breaks {
                 let state = target.debugger().unwrap();
                 state.lock().await.breakpoints = Default::default();
@@ -977,13 +1193,284 @@ pub(crate) mod tests {
         }
     }
 
+    /// What a page is owed goes until it gets it, once, when something blocks it again just
+    /// as that is sent: the next step of the debugger, a second dialog of its handler.
+    #[tokio::test]
+    async fn what_a_page_is_owed_goes_until_it_gets_it() {
+        for (by, got, when) in [
+            (By::Pause, false, Told::Now),
+            (By::Pause, false, Told::Late),
+            (By::Pause, true, Told::Now),
+            (By::Alert, false, Told::Now),
+            (By::Alert, true, Told::Now),
+        ] {
+            // Given a page that is owed a release
+            let again = Met {
+                when,
+                ..Met::told(by, RELEASE, got)
+            };
+            let (mock, _handler, target) = counting(&[Met::told(by, PRESS, true), again]).await;
+            let once = ClickOptions::default();
+            press_and_release(&target, (1.0, 2.0), &once).await.unwrap();
+            // When something blocks it again as that is sent
+            by.end(mock);
+            assert_eq!(inputs_then(mock, 2).await, [PRESS, RELEASE], "{again:?}");
+            // Then it goes again as it runs on, if the page did not get it
+            by.end(mock);
+            let all = if got { 2 } else { 3 };
+            let all = [PRESS, RELEASE, RELEASE][..all].to_vec();
+            assert_eq!(inputs_then(mock, 3).await, all, "{again:?}");
+            let owed = target.debugger().unwrap();
+            assert!(owed.lock().await.owes.owed.is_empty(), "{again:?}");
+        }
+    }
+
+    /// What blocks a page as it gets one of the first inputs of an action, and again as it
+    /// gets the rest: every way for it.
+    fn every_met() -> Vec<Vec<Met>> {
+        let (pause, alert) = (By::Pause, By::Alert);
+        // (by, whether the page got the input, when it is told)
+        let ways = [
+            (pause, true, Told::Now),
+            (pause, false, Told::Now),
+            (pause, true, Told::Late),
+            (pause, false, Told::Late),
+            (alert, true, Told::Now),
+            (alert, false, Told::Now),
+        ];
+        let met = |(by, got, when), after| Met {
+            after,
+            when,
+            ..Met::told(by, ANY, got)
+        };
+        let firsts = ways.iter().flat_map(|&way| (0..4).map(move |at| (way, at)));
+        firsts
+            .flat_map(|(way, at)| {
+                let first = met(way, at);
+                let again = ways.into_iter().filter(move |again| again.0 == way.0);
+                let again = again.chain([(way.0, false, Told::Never)]);
+                let twice = again.map(move |again| vec![first, met(again, 0)]);
+                std::iter::once(vec![first]).chain(twice)
+            })
+            .collect()
+    }
+
+    /// Ends what blocks `page` each time, until it is owed nothing and runs.
+    async fn run_to_the_end(mock: &MockDevTools, page: &Counting) {
+        let over = async {
+            loop {
+                let paused = page.debugger.lock().await.paused_call_frame_id.is_some();
+                let open = page.dialog.lock().await.open.is_some();
+                match (paused, open) {
+                    (true, _) => By::Pause.end(mock),
+                    (_, true) => By::Alert.end(mock),
+                    _ if page.debugger.lock().await.owes.owed.is_empty() => break,
+                    _ => {}
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        let over = tokio::time::timeout(Duration::from_secs(5), over).await;
+        over.expect("blocked, or owed something, for ever");
+    }
+
+    /// What the page is done, the inputs of it, and those of each part that it may get
+    /// alone: a key held for a click that it misses, the first characters of a text.
+    type Whole = (
+        &'static str,
+        &'static [&'static str],
+        &'static [&'static [&'static str]],
+    );
+    const TYPED: [&str; 2] = ["keyDown", "keyUp"];
+    const WHOLES: [Whole; 4] = [
+        ("clicked twice", &[PRESS, RELEASE, PRESS, RELEASE], &[]),
+        (
+            "clicked, a key held",
+            &["rawKeyDown", PRESS, RELEASE, "keyUp"],
+            &[&["rawKeyDown", "keyUp"]],
+        ),
+        ("typed a\t into", &["keyDown", "keyUp", INSERTED], &[&TYPED]),
+        (
+            "typed a\tbc into",
+            &[
+                "keyDown", "keyUp", INSERTED, "keyDown", "keyUp", "keyDown", "keyUp",
+            ],
+            &[
+                &TYPED,
+                &["keyDown", "keyUp", INSERTED],
+                &["keyDown", "keyUp", INSERTED, "keyDown", "keyUp"],
+            ],
+        ),
+    ];
+
+    /// Does to the page of `target` what `action` names ([`WHOLES`]).
+    async fn act(target: &CdpTarget, action: &str) -> Option<Interruption> {
+        let clicks = |count| ClickOptions {
+            count,
+            ..ClickOptions::default()
+        };
+        let text = action.strip_prefix("typed ");
+        if let Some(text) = text.and_then(|typed| typed.strip_suffix(" into")) {
+            return target.type_text(text, false).await.unwrap();
+        }
+        let (point, twice) = ((1.0, 2.0), action == "clicked twice");
+        if twice {
+            return press_and_release(target, point, &clicks(2)).await.unwrap();
+        }
+        let once = clicks(1);
+        let held = [super::super::keys::Modifier::Shift];
+        let clicking = press_and_release(target, point, &once);
+        let clicked = super::super::keys::holding(target, &held, clicking).await;
+        clicked.unwrap()
+    }
+
+    /// What a page that something blocks as each of `all` says gets of the actions of
+    /// [`WHOLES`], which is so for [`a_page_gets_the_whole_of_an_action_or_none`].
+    async fn gets_wholes(all: Vec<Vec<Met>>) {
+        let mock = spawn_recording_mock().await;
+        let handler = mock_handler(mock.http_port);
+        let session = handler.session(None).await.unwrap();
+        let target = session.target(None).await.unwrap();
+        for (mets, (action, whole, parts)) in all.iter().flat_map(|it| WHOLES.map(|of| (it, of))) {
+            // Given a page that something blocks as it gets an action
+            let page = counts_on(mock, &session, mets).await;
+            // When it is clicked, or typed into
+            let stopped = act(&target, action).await;
+            let at_once = page.got.lock().unwrap().clone();
+            run_to_the_end(mock, &page).await;
+            // Then it got all of it, or nothing, or what it may get alone
+            let got = page.got.lock().unwrap().clone();
+            let case = format!("{action}, {mets:?}: {stopped:?}, {got:?}");
+            let part = got.is_empty() || parts.iter().any(|part| got == *part);
+            assert!(got == whole || part, "{case}");
+            // And it is told so: of a text that stopped, that it may hold a part
+            let typed = action.starts_with("typed");
+            let told = match &stopped {
+                None => at_once == whole,
+                Some(Interruption::Missed(_)) if typed => got.is_empty(),
+                Some(Interruption::Missed(_)) => got != whole,
+                Some(_) => typed || got == whole,
+            };
+            let asked = mets.iter().all(|met| met.by == By::Pause);
+            assert!(told || stopped.is_some() && !asked, "{case}");
+        }
+    }
+
+    /// #463: a page gets the whole of an action, in its order and once, or none of it,
+    /// whatever blocks it at any of its inputs, and again as it gets the rest: of a text,
+    /// its first characters. So a button, or a key, never stays down. And when it is a
+    /// pause, which the page is asked at once, the reply says which.
+    #[tokio::test]
+    async fn a_page_gets_the_whole_of_an_action_or_none() {
+        let mets = every_met();
+        let some = mets.chunks(mets.len().div_ceil(24));
+        futures_util::future::join_all(some.map(|some| gets_wholes(some.to_vec()))).await;
+    }
+
+    /// A page that says each time that it got less than Chrome answered is let be after
+    /// some tries, and one for which Chrome refuses what it is owed after one; they are
+    /// owed nothing more.
+    #[tokio::test]
+    async fn a_page_that_never_gets_what_it_is_owed_is_let_be() {
+        for (answer, tries) in [
+            (json!({}), TRIES),
+            (
+                json!({"error": {"code": -32000, "message": "interrupted"}}),
+                1,
+            ),
+        ] {
+            // Given a page that is owed a release, and counts none
+            let (mock, _handler, target) = counting(&[Met::told(By::Pause, PRESS, true)]).await;
+            let once = ClickOptions::default();
+            press_and_release(&target, (1.0, 2.0), &once).await.unwrap();
+            mock.respond_with(MOUSE, move |_| answer.clone());
+            mock.clear_commands();
+            // When it runs again, Then it is sent that so many times
+            By::Pause.end(mock);
+            assert_eq!(inputs_then(mock, tries + 1).await, vec![RELEASE; tries]);
+            let state = target.debugger().unwrap();
+            assert!(state.lock().await.owes.owed.is_empty());
+        }
+    }
+
+    /// A page that counts more than it was sent, as a person clicks there too, says nothing
+    /// of an action: Chrome's answers stand.
+    #[tokio::test]
+    async fn a_count_past_what_was_sent_says_nothing() {
+        let (mock, _handler, target) = counting(&[]).await;
+        let events = vec![json!({"type": PRESS}), json!({"type": RELEASE})];
+        let gesture = Gesture::of(&target, MOUSE, events).counted().await;
+        for (more, got) in [(0, 0), (1, 1), (2, 2), (3, 1)] {
+            let counted = move |_: &Value| counts(40 + more, true, "1");
+            mock.respond_with("Runtime.evaluate", counted);
+            let gesture = Gesture {
+                got: 1,
+                ..gesture.clone()
+            };
+            assert_eq!(gesture.reached().await, Ok(got), "{more}");
+        }
+    }
+
+    /// What a page counts of an input is one, whatever it gets of it: of the release that
+    /// drops what an HTML5 drag holds no `pointerup`, and a `drop` only where it is taken.
+    #[test]
+    fn an_input_counts_once_whatever_tells_of_it() {
+        let count = |more: &[(&str, u64)], windows: &str| -> Count {
+            let mut events = json!({"pointerdown": 5, "pointerup": 5, "drop": 5, "dragend": 5, "keydown": 5, "keyup": 5});
+            for (kind, more) in more {
+                events[kind] = json!(5 + more);
+            }
+            let count = json!({"events": events, "all": true, "windows": windows});
+            serde_json::from_value(count).unwrap()
+        };
+        let before = count(&[], "1");
+        for (more, inputs) in [
+            (&[("pointerdown", 1), ("pointerup", 1)][..], 2),
+            (&[("keydown", 2), ("keyup", 1)], 3),
+            (&[("drop", 1)], 1),
+            (&[("drop", 1), ("dragend", 1)], 1),
+            (&[("dragend", 1)], 1),
+            (&[], 0),
+        ] {
+            assert_eq!(count(more, "1").since(&before), Some(inputs), "{more:?}");
+            // And what another page counts says nothing of it
+            assert_eq!(count(more, "2").since(&before), None, "{more:?}");
+        }
+        assert_eq!(before.since(&count(&[("keyup", 1)], "1")), None);
+    }
+
+    /// What a document is owed is forgotten with it also as it is being paid: the button
+    /// would go up in the next one.
+    #[tokio::test]
+    async fn a_debt_forgotten_as_it_is_paid_stays_so() {
+        // Given a page that is owed a release, and goes as it is sent that, for another
+        // that something blocks
+        let (mock, _handler, target) = counting(&[Met::told(By::Pause, PRESS, true)]).await;
+        let once = ClickOptions::default();
+        press_and_release(&target, (1.0, 2.0), &once).await.unwrap();
+        let state = target.debugger().unwrap();
+        let goes = Arc::clone(&state);
+        mock.respond_with(MOUSE, move |_| {
+            let mut tab = goes.try_lock().unwrap();
+            tab.owes.forget(None);
+            tab.paused_call_frame_id = Some("f2".into());
+            json!({})
+        });
+        By::Pause.end(mock);
+        assert_eq!(inputs_then(mock, 2).await, [PRESS, RELEASE]);
+        // When that one runs on, Then nothing goes to it
+        By::Pause.end(mock);
+        assert_eq!(inputs_then(mock, 3).await, [PRESS, RELEASE]);
+        assert!(state.lock().await.owes.owed.is_empty());
+    }
+
     /// What a page is owed goes before the next action begins: its inputs would count as
     /// those of that one, and the button go down twice.
     #[tokio::test]
     async fn an_action_begins_once_what_is_owed_went() {
         // Given a paused page that is owed a release
         let met = Met::told(By::Pause, "mousePressed", true);
-        let (mock, _handler, target) = counting(met).await;
+        let (mock, _handler, target) = counting(&[met]).await;
         let once = ClickOptions::default();
         let click = || press_and_release(&target, (1.0, 2.0), &once);
         assert!(click().await.unwrap().is_some());
@@ -1021,7 +1508,7 @@ pub(crate) mod tests {
         for by in [By::Pause, By::Alert] {
             // Given a page whose click leads to another, which something blocks
             let met = Met::told(by, "", true);
-            let (mock, handler, target) = counting(met).await;
+            let (mock, handler, target) = counting(&[met]).await;
             let states = (target.debugger().unwrap(), dialog_of(&handler).await);
             let shown = Arc::new(AtomicU64::new(1));
             let next = Arc::clone(&shown);
@@ -1034,9 +1521,7 @@ pub(crate) mod tests {
                 json!({})
             });
             mock.respond_with("Runtime.evaluate", move |_| {
-                let windows = shown.load(SeqCst).to_string();
-                let count = json!({"inputs": 0, "all": true, "windows": windows});
-                json!({"result": {"result": {"type": "object", "value": count}}})
+                counts(0, true, &shown.load(SeqCst).to_string())
             });
             // When it is clicked, Then the page got the click
             let clicked = press_and_release(&target, (1.0, 2.0), &ClickOptions::default()).await;
@@ -1056,7 +1541,7 @@ pub(crate) mod tests {
         // Given a tab with a breakpoint whose page goes on to another as it is clicked, and
         // answers nothing from then on
         let met = Met::told(By::Pause, "", true);
-        let (mock, handler, target) = counting(met).await;
+        let (mock, handler, target) = counting(&[met]).await;
         let dialog = dialog_of(&handler).await;
         mock.respond_with(MOUSE, move |params| {
             if params["type"] == RELEASE {

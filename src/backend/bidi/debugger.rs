@@ -88,7 +88,8 @@ pub(crate) type SharedDebugger = Arc<tokio::sync::Mutex<TabDebugger>>;
 
 /// The pauses of the threads of a tab, the last one last: its page, each of its frames of
 /// another origin and each of its workers pause by themselves. The tools act on the last
-/// one, and on the one before once that has ended.
+/// one, and on the one before once that has ended. A thread that is stepped through has
+/// its pause last ([`next_pause`]), whatever else paused meanwhile.
 #[derive(Default)]
 struct Pauses(StdMutex<Vec<PauseInfo>>);
 
@@ -100,6 +101,21 @@ impl Pauses {
     fn kept(&self) -> MutexGuard<'_, Vec<PauseInfo>> {
         let kept = self.0.lock();
         kept.unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Makes `pause` the one the tools act on.
+    fn act_on(&self, pause: &PauseInfo) {
+        let mut kept = self.kept();
+        if let Some(at) = kept.iter().position(|kept| kept == pause) {
+            kept[at..].rotate_left(1);
+        }
+    }
+
+    /// Forgets `pause`, which Firefox refused to end as not paused: it went
+    /// unannounced, and keeping it would block input tools (as
+    /// `forget_refused_pause` on Chrome).
+    fn forget(&self, pause: &PauseInfo) {
+        self.kept().retain(|kept| kept != pause);
     }
 }
 
@@ -434,11 +450,11 @@ fn live_pauses(debugger: &Debugger, pauses: &Pauses) -> Vec<PauseInfo> {
     live
 }
 
-/// Forgets `refused`, the pause kept when Firefox refused to end it as not
-/// paused: it went unannounced, and keeping it would block input tools (as
-/// `forget_refused_pause` on Chrome).
-fn forget_pause(pauses: &Pauses, refused: Option<&PauseInfo>) {
-    pauses.kept().retain(|pause| Some(pause) != refused);
+/// The pause the tab is in once the thread of `ended` went on from it: that of another
+/// of its threads.
+fn pause_left(entry: &TabDebugger, ended: Option<&PauseInfo>) -> Option<PauseInfo> {
+    let live = live_pauses(&entry.debugger, &entry.pauses);
+    live.into_iter().rfind(|pause| Some(pause) != ended)
 }
 
 fn not_paused() -> BackendError {
@@ -610,17 +626,20 @@ pub(crate) async fn until_paused(session: &FirefoxSession, id: &str) {
     }
 }
 
-/// Waits up to `limit` for the tab to be in a pause that `is_next`.
+/// Waits up to `limit` for the tab to be in a pause that `is_next`, which the tools act
+/// on from then on.
 async fn next_pause(
     entry: &TabDebugger,
     is_next: impl Fn(&PauseInfo) -> bool,
     limit: Duration,
-) -> Option<PauseLocation> {
+) -> Option<PauseInfo> {
     let deadline = tokio::time::Instant::now() + limit;
     while tokio::time::Instant::now() < deadline {
         tokio::time::sleep(PAUSE_POLL).await;
-        if let Some(now) = current_pause(entry).filter(&is_next) {
-            return pause_location(&entry.debugger, &now).await;
+        let live = live_pauses(&entry.debugger, &entry.pauses);
+        if let Some(next) = live.into_iter().rfind(&is_next) {
+            entry.pauses.act_on(&next);
+            return Some(next);
         }
     }
     None
@@ -675,29 +694,27 @@ pub(crate) struct Replacing<'a> {
 
 /// [`unless_paused`] for a `call` that replaces the document of tab `on`:
 /// a navigation, a history step, a reload. A pause kept from before it was
-/// in the replaced document: once the call succeeds it is forgotten, as
-/// the thread's resumed state can come after the reply and input tools
-/// would refuse to run meanwhile (ISSUE-83). A pause of the new document
-/// is another one (its own `seq`) and is kept, unless the server runs with
-/// `--local` and that page is not local (a redirect's target): see
-/// [`paused_while_loading`].
+/// in the replaced document, unless it is a service worker's: once the call
+/// succeeds it is forgotten, as the thread's resumed state can come after
+/// the reply and input tools would refuse to run meanwhile (ISSUE-83). A
+/// pause of the new document is another one (its own `seq`) and is kept,
+/// unless the server runs with `--local` and that page is not local (a
+/// redirect's target): see [`paused_while_loading`].
 pub(crate) async fn unless_paused_replacing(
     session: &FirefoxSession,
     on: Replacing<'_>,
     call: &str,
     operation: impl std::future::Future<Output = Result<NavigationOutcome, BackendError>>,
 ) -> Result<NavigationOutcome, BackendError> {
-    let found = session.debuggers.lock().await.get(on.id).cloned();
-    let pauses = match found {
-        Some(shared) => shared.lock().await.pauses.clone(),
-        None => Arc::default(),
-    };
-    let before = pauses.kept().clone();
+    let threads = Threads::of(session, (on.id, None)).await;
+    let before = threads.as_ref().map(|all| all.pauses.kept().clone());
     let outcome = match race_pause(session, on.id, operation).await {
         Ok(outcome) => outcome?,
         Err(paused) => return Err(paused_while_loading(session, on, &paused, call).await),
     };
-    pauses.kept().retain(|pause| !before.contains(pause));
+    if let Some((threads, before)) = threads.zip(before) {
+        threads.replaced(&before);
+    }
     Ok(outcome)
 }
 
@@ -868,6 +885,18 @@ impl Threads {
             pauses: entry.pauses.clone(),
             runs,
         })
+    }
+
+    /// Forgets the pauses of `before`, when another document took the place of the tab's.
+    /// Its service workers go on, paused.
+    fn replaced(&self, before: &[PauseInfo]) {
+        let services = self.debugger.service_worker_targets();
+        let goes_on = |pause: &PauseInfo| {
+            let mut services = services.iter();
+            services.any(|worker| Some(&worker.actor) == pause.target.as_ref())
+        };
+        let mut kept = self.pauses.kept();
+        kept.retain(|pause| !before.contains(pause) || goes_on(pause));
     }
 
     /// The last pause of one of them.
@@ -1228,35 +1257,56 @@ pub(crate) async fn remove_breakpoint(
     Ok(debugging::removed(&args.breakpoint_id))
 }
 
-/// `resume`: reports a pause that follows right away (another breakpoint).
+/// Has the thread of the last pause go on as `go` asks, and gives that pause (`None` for
+/// one that is not known yet, of the tab's own thread). Firefox refuses for a thread that
+/// runs already: its pause is forgotten, and the one before it is the last.
+async fn gone_on(
+    entry: &TabDebugger,
+    go: impl AsyncFn(&TargetThread) -> Result<(), BidiError>,
+) -> Result<Option<PauseInfo>, BidiError> {
+    loop {
+        let pause = current_pause(entry);
+        let went = go(&paused_thread(&entry.debugger, pause.as_ref())).await;
+        match (went, pause) {
+            (Err(refused), Some(pause)) if not_paused_refusal(&refused) => {
+                entry.pauses.forget(&pause);
+                if current_pause(entry).is_none() {
+                    return Err(refused);
+                }
+            }
+            (went, pause) => return went.map(|()| pause),
+        }
+    }
+}
+
+/// `resume`: reports a pause that follows right away (another breakpoint), or that
+/// another thread of the tab is in since before.
 pub(crate) async fn resume(params: CallToolRequestParams, handler: &McpHandler) -> ToolResult {
     let ids: TargetArgs = parse_args(params)?;
     let session = handler.firefox(ids.instance_id.as_deref()).await?;
     let location = with_debugger(&session, ids.tab_id.as_deref(), async |entry| {
-        let before = current_pause(entry);
-        match paused_thread(&entry.debugger, before.as_ref())
-            .resume()
-            .await
-        {
-            Ok(()) => {}
+        let known = entry.pauses.kept().iter().map(|pause| pause.seq).max();
+        let ended = match gone_on(entry, TargetThread::resume).await {
+            Ok(ended) => ended,
             // Nothing paused: the same answer as Chrome (ISSUE-66).
-            Err(e) if not_paused_refusal(&e) => {
-                forget_pause(&entry.pauses, before.as_ref());
-                return Ok(None);
-            }
+            Err(e) if not_paused_refusal(&e) => return Ok(None),
             Err(e) => return Err(rdp_error("resume", &e)),
-        }
-        // Also that of another thread, from before.
-        let is_next = |now: &PauseInfo| Some(now) != before.as_ref();
-        Ok(Some(
-            next_pause(entry, is_next, debugging::RESUME_WAIT).await,
-        ))
+        };
+        let is_next = |now: &PauseInfo| Some(now.seq) > known;
+        let next = next_pause(entry, is_next, debugging::RESUME_WAIT).await;
+        let now = next.or_else(|| pause_left(entry, ended.as_ref()));
+        Ok(Some(located_pause(entry, now).await))
     })
     .await?;
     match location {
         Some(location) => Ok(debugging::resumed(location.as_ref())),
         None => Ok(debugging::nothing_to_resume()),
     }
+}
+
+/// Where `pause` is, if there is one.
+async fn located_pause(entry: &TabDebugger, pause: Option<PauseInfo>) -> Option<PauseLocation> {
+    pause_location(&entry.debugger, &pause?).await
 }
 
 /// `step_over`: steps, then reports where the thread stopped (0-based).
@@ -1275,36 +1325,50 @@ pub(crate) async fn step_out(params: CallToolRequestParams, handler: &McpHandler
 }
 
 /// Steps the paused thread (`resumeLimit` `next`, `step` or `finish`), then
-/// reports where it stopped (0-based). A step that did not stop leaves
-/// nothing armed ([`disarmed`]).
+/// reports where it stopped (0-based; see [`stopped_again`]).
 async fn step(params: CallToolRequestParams, handler: &McpHandler, step: Step) -> ToolResult {
     let ids: TargetArgs = parse_args(params)?;
     let session = handler.firefox(ids.instance_id.as_deref()).await?;
     let location = with_debugger(&session, ids.tab_id.as_deref(), async |entry| {
-        let before = current_pause(entry).ok_or_else(not_paused)?;
-        let thread = paused_thread(&entry.debugger, Some(&before));
+        current_pause(entry).ok_or_else(not_paused)?;
         let _stepping = entry.stepping.clone().lock_owned().await;
         let (stepping, limit) = match step {
-            Step::Over => (thread.step_over().await, "next"),
-            Step::Into => (thread.step_into().await, "step"),
-            Step::Out => (thread.step_out().await, "finish"),
+            Step::Over => (gone_on(entry, TargetThread::step_over).await, "next"),
+            Step::Into => (gone_on(entry, TargetThread::step_into).await, "step"),
+            Step::Out => (gone_on(entry, TargetThread::step_out).await, "finish"),
         };
-        match stepping {
-            Ok(()) => {}
-            Err(e) if not_paused_refusal(&e) => {
-                forget_pause(&entry.pauses, Some(&before));
-                return Err(not_paused());
-            }
+        let before = match stepping {
+            Ok(before) => before.ok_or_else(not_paused)?,
+            Err(e) if not_paused_refusal(&e) => return Err(not_paused()),
             Err(e) => return Err(rdp_error(&format!("resume {limit}"), &e)),
-        }
-        let is_next = |now: &PauseInfo| now.seq > before.seq;
-        match next_pause(entry, is_next, debugging::STEP_WAIT).await {
-            Some(location) => Ok(Some(location)),
-            None => Ok(disarmed(entry, &thread, &before).await),
-        }
+        };
+        let now = stopped_again(entry, &before, debugging::STEP_WAIT).await;
+        Ok(located_pause(entry, now).await)
     })
     .await?;
     Ok(debugging::stepped(step, location.as_ref()))
+}
+
+/// Where the thread that was stepped from `before` stops within `limit`, whatever other
+/// one pauses meanwhile; or any, once its own is gone with its document. A step that did
+/// not stop leaves nothing armed ([`disarm`]), and the tab where another thread is paused,
+/// if one is.
+async fn stopped_again(
+    entry: &TabDebugger,
+    before: &PauseInfo,
+    limit: Duration,
+) -> Option<PauseInfo> {
+    let thread = paused_thread(&entry.debugger, Some(before));
+    let its_own = |now: &PauseInfo| {
+        let target = before.target.as_deref();
+        let gone = target.is_some_and(|target| entry.debugger.thread_of(target).is_none());
+        now.seq > before.seq && (now.target == before.target || gone)
+    };
+    let next = next_pause(entry, its_own, limit).await;
+    if next.is_none() {
+        disarm(entry, &thread).await;
+    }
+    next.or_else(|| pause_left(entry, Some(before)))
 }
 
 /// Ends a step that did not stop within its wait, so the thread runs with
@@ -1313,32 +1377,21 @@ async fn step(params: CallToolRequestParams, handler: &McpHandler, step: Step) -
 /// `onEnterFrame` hook), which caught the next `evaluate_js` after the
 /// step answered `paused: false` (#283). An `interrupt` pauses the idle
 /// thread, dropping its stepping hooks, and a `resume` without a limit
-/// lets it run again. When a pause came meanwhile (Firefox answers the
-/// `interrupt` without its type), that pause is reported instead.
-async fn disarmed(
-    entry: &TabDebugger,
-    thread: &TargetThread,
-    before: &PauseInfo,
-) -> Option<PauseLocation> {
+/// lets it run again. A thread that paused meanwhile stays so (Firefox
+/// answers the `interrupt` without its type).
+async fn disarm(entry: &TabDebugger, thread: &TargetThread) {
     let interrupt = serde_json::json!({ "when": null });
     let client = entry.debugger.client();
     let reply = client
         .request(thread.thread_actor(), "interrupt", interrupt)
         .await;
-    match reply {
-        Ok(packet) if packet.r#type.as_deref() == Some("interrupt") => {
-            let _ = thread.resume().await;
-            None
-        }
-        _ => match current_pause(entry).filter(|now| now.seq > before.seq) {
-            Some(now) => pause_location(&entry.debugger, &now).await,
-            None => None,
-        },
+    if reply.is_ok_and(|packet| packet.r#type.as_deref() == Some("interrupt")) {
+        let _ = thread.resume().await;
     }
 }
 
 /// Whether a pause's `why` is that of an `interrupt` sent to pause the
-/// thread at once: the server's own ([`disarmed`]), resumed at once, so
+/// thread at once: the server's own ([`disarm`]), resumed at once, so
 /// not a pause the tab keeps ([`apply_states`]).
 fn interrupted_at_once(why: &Value) -> bool {
     why["type"] == "interrupted" && why["onNext"] != true
@@ -1715,8 +1768,8 @@ mod tests {
                 location: None,
                 seq: 0,
             };
-            // When the step's wait ended without a pause
-            let stopped = disarmed(&entry, &thread, &before).await;
+            // When the step's wait ends without a pause
+            let stopped = stopped_again(&entry, &before, PAUSE_POLL).await;
             // Then the thread was interrupted at once
             assert_eq!(stopped, None);
             let interrupt = rdp.wait_for_request("interrupt", WAIT).await.unwrap();
@@ -2911,6 +2964,56 @@ mod tests {
         }
     }
 
+    /// #463 (Firefox): a service worker outlives the document that another replaces, and so
+    /// does its pause: forgotten, no `resume` ended it, and it answered no page any more.
+    #[tokio::test]
+    async fn a_navigation_keeps_the_pause_of_a_service_worker() {
+        // Given a tab whose page is paused, and its service worker, and a worker
+        let mock = ts::firefox_with_debugger().await;
+        mock.bidi().respond_with(
+            "browsingContext.navigate",
+            |_| json!({"navigation": "n1", "url": "http://127.0.0.1:8/page"}),
+        );
+        let rdp = mock.rdp().unwrap();
+        let handler = ts::handler(&mock);
+        search_scripts(ts::call("search_scripts", json!({"query": ""})), &handler)
+            .await
+            .unwrap();
+        let session = handler.firefox(None).await.unwrap();
+        let shared = session.debuggers.lock().await["tab-1"].clone();
+        let service = rdp.add_service_worker("http://localhost:8765/sw.js");
+        let worker = rdp.add_worker("http://localhost:8765/dw.js");
+        for target in [&service, &worker] {
+            let paused = json!({"state": "paused", "why": {"type": "breakpoint"}});
+            rdp.emit_target_resources(target, "thread-state", vec![paused]);
+            let entry = shared.lock().await;
+            while current_pause(&entry).is_none_or(|now| now.target.as_ref() != Some(target)) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+        rdp.pause("breakpoint", None);
+        {
+            let entry = shared.lock().await;
+            paused_at(&entry, &entry.debugger.thread_actor()).await;
+        }
+        // When another document takes the page's place
+        let args = json!({"url": "http://127.0.0.1:8/page"});
+        let navigating = super::super::tools::navigate(ts::call("navigate", args), &handler);
+        navigating.await.unwrap();
+        // Then the service worker alone is paused, and resume goes to it
+        let entry = shared.lock().await;
+        let left = live_pauses(&entry.debugger, &entry.pauses);
+        let left: Vec<_> = left.into_iter().filter_map(|pause| pause.target).collect();
+        assert_eq!(left, std::slice::from_ref(&service));
+        let thread = entry.debugger.thread_of(&service).unwrap();
+        drop(entry);
+        resume(ts::call("resume", json!({})), &handler)
+            .await
+            .unwrap();
+        assert_eq!(went_on(rdp), [thread.thread_actor()]);
+        ts::stop(&handler).await;
+    }
+
     /// RDP-09: search_scripts keeps Chrome's query language.
     #[tokio::test]
     async fn search_scripts_keeps_query_language() {
@@ -3165,6 +3268,43 @@ mod tests {
         ts::stop(&handler).await;
     }
 
+    /// #463 (Firefox): a dialog that the page opens as it runs what an input led to, after
+    /// Firefox answered that, is told.
+    #[tokio::test]
+    async fn a_dialog_that_an_input_led_to_is_told() {
+        // Given a tab with a breakpoint, which opens a dialog once it got an input
+        let mock = ts::firefox_with_debugger().await;
+        let handler = ts::handler(&mock);
+        set_breakpoint(breakpoint(0, None), &handler).await.unwrap();
+        let session = handler.firefox(None).await.unwrap();
+        let (id, tab) = session.tab(None).await.unwrap();
+        mock.bidi().respond_with("script.evaluate", |_| {
+            ts::evaluate_success(ts::remote(&json!(true)))
+        });
+        let (gets, got) = tokio::sync::oneshot::channel();
+        let acting = async {
+            mock.bidi().clear_commands();
+            mock.bidi().stop_replying();
+            gets.send(()).unwrap();
+            Ok(None)
+        };
+        let opening = async {
+            got.await.unwrap();
+            let context = tab.tab.context_id();
+            let opened = json!({"context": context, "type": "alert", "message": "7"});
+            let opened = vec![("browsingContext.userPromptOpened", opened)];
+            ts::tell_during(&mock, "script.evaluate", opened).await;
+        };
+        // When it is sent one
+        let (raced, ()) = tokio::join!(race_input(&session, (&id, &tab.tab), acting), opening);
+        // Then the dialog is what blocks it, and the input was not missed
+        let blocked = raced.unwrap();
+        assert!(
+            matches!(&blocked, Some(Interruption::Dialog(open)) if open.message == "7"),
+            "{blocked:?}"
+        );
+    }
+
     /// #463 (Firefox): each thread of a tab pauses by itself. A page runs on beside a
     /// worker of its own that is paused, or a frame of another origin, and so does the
     /// frame beside the worker. The tab is paused where the last one stopped, and once
@@ -3217,40 +3357,188 @@ mod tests {
         ts::stop(&handler).await;
     }
 
-    /// A step says where its thread stops, and not where another is paused since before;
-    /// a resume says that the tab still is, there.
+    /// What the thread of `target` announces as it pauses, at the line 2 (RDP's) of `source`.
+    fn paused_in(target: &str, source: &str) -> Value {
+        let process = target.split("//").next().unwrap();
+        let top = json!({"actor": format!("{process}//frame1"), "type": "call",
+            "where": {"actor": source, "line": 2, "column": 16}});
+        json!({"state": "paused", "why": {"type": "breakpoint"}, "frame": top})
+    }
+
+    /// The threads asked to go on, in order.
+    fn went_on(rdp: &bidi_browser_lite::test_support::MockRdp) -> Vec<String> {
+        let asked = rdp.requests().into_iter();
+        let asked = asked.filter(|request| request.request_type == "resume");
+        asked.map(|request| request.to).collect()
+    }
+
+    /// The actor of the thread that `pause` is in.
+    fn whose(entry: &TabDebugger, pause: &PauseInfo) -> String {
+        let thread = paused_thread(&entry.debugger, Some(pause));
+        thread.thread_actor().to_string()
+    }
+
+    /// Waits until the last pause of the tab of `entry` is in `thread`.
+    async fn paused_at(entry: &TabDebugger, thread: &str) -> PauseInfo {
+        let deadline = std::time::Instant::now() + WAIT;
+        loop {
+            assert!(std::time::Instant::now() < deadline, "not paused there");
+            match current_pause(entry) {
+                Some(now) if whose(entry, &now) == thread => return now,
+                _ => tokio::time::sleep(Duration::from_millis(5)).await,
+            }
+        }
+    }
+
+    /// #463 (Firefox): the agent steps in one thread, also when another pauses right after
+    /// that one stopped, where no step of it did. Once it has the first run again the tab is
+    /// paused in the other, and the reply says so.
     #[tokio::test]
-    async fn a_step_is_not_told_as_the_pause_of_another_thread() {
-        // Given a tab whose page is paused, and then a worker of it
+    async fn a_step_stays_in_its_thread() {
+        // Given a tab whose page is paused, and a frame of it that pauses as it is stepped
         let mock = ts::firefox_with_debugger().await;
         let rdp = mock.rdp().unwrap();
         let handler = ts::handler(&mock);
-        search_scripts(ts::call("search_scripts", json!({"query": ""})), &handler)
-            .await
-            .unwrap();
-        let worker = rdp.add_worker("http://localhost:8765/dw.js");
+        let (frame, source) = tab_with_a_frame(&mock, &handler).await;
         let session = handler.firefox(None).await.unwrap();
         rdp.pause("breakpoint", None);
         wait_paused(&session, "tab-1").await;
-        let paused = json!({"state": "paused", "why": {"type": "breakpoint"}});
-        rdp.emit_target_resources(&worker, "thread-state", vec![paused]);
-        let shared = session.debuggers.lock().await["tab-1"].clone();
-        let entry = shared.lock().await;
-        while current_pause(&entry).unwrap().target.as_ref() != Some(&worker) {
-            tokio::time::sleep(Duration::from_millis(5)).await;
+        let (page, inner) = {
+            let entry = session.debuggers.lock().await["tab-1"].clone();
+            let debugger = entry.lock().await.debugger.clone();
+            (debugger.thread(), debugger.thread_of(&frame).unwrap())
+        };
+        let paused = paused_in(&frame, &source);
+        let pausing = async {
+            rdp.wait_for_request("resume", WAIT).await.unwrap();
+            rdp.emit_target_resources(&frame, "thread-state", vec![paused]);
+        };
+        let over = || step_over(ts::call("step_over", json!({})), &handler);
+        let on = || resume(ts::call("resume", json!({})), &handler);
+        let at = |reply: &ToolResult| {
+            let reply = ts::json_of(reply.as_ref().unwrap());
+            (
+                reply["paused"] == true,
+                reply["location"]["url"].as_str().map(str::to_string),
+            )
+        };
+        let (here, there) = (Some(SCRIPT.to_string()), Some(FRAME_SCRIPT.to_string()));
+        // When it is stepped, twice, Then it is where the page stops
+        let (stepped, ()) = tokio::join!(over(), pausing);
+        assert_eq!(at(&stepped), (true, here.clone()));
+        assert_eq!(at(&over().await), (true, here));
+        // And as it runs again the tab is paused in the frame, until that does too
+        assert_eq!(at(&on().await), (true, there));
+        assert_eq!(at(&on().await), (false, None));
+        let page = page.thread_actor().to_string();
+        let asked = [
+            page.clone(),
+            page.clone(),
+            page,
+            inner.thread_actor().into(),
+        ];
+        assert_eq!(went_on(rdp), asked);
+        ts::stop(&handler).await;
+    }
+
+    /// What stops in a tab as its page is stepped, by the name of the `moment`: a frame of
+    /// it first, as `paused` tells, unless "it stops" alone, and the page, or the next one.
+    async fn stops(
+        rdp: &bidi_browser_lite::test_support::MockRdp,
+        moment: &str,
+        (frame, paused): (&str, Value),
+    ) {
+        if moment != "it stops" {
+            rdp.emit_target_resources(frame, "thread-state", vec![paused]);
+            tokio::time::sleep(PAUSE_POLL * 4).await;
         }
-        let stepped = current_pause(&entry).unwrap();
-        // When the worker runs again
-        let runs = json!({"state": "resumed"});
-        rdp.emit_target_resources(&worker, "thread-state", vec![runs]);
-        let other = |now: &PauseInfo| *now != stepped;
-        let newer = |now: &PauseInfo| now.seq > stepped.seq;
-        let wait = Duration::from_millis(200);
-        next_pause(&entry, other, wait).await;
-        // Then the tab is paused in another thread, where no step of this one stopped
-        let now = current_pause(&entry).unwrap();
-        assert!(other(&now) && !newer(&now), "{now:?}");
-        drop(entry);
+        if moment == "the next page is" {
+            rdp.navigate();
+        }
+        if moment != "only another is paused" {
+            rdp.pause("breakpoint", None);
+        }
+    }
+
+    /// #463 (Firefox): a step is over once its own thread stops, and not as another one
+    /// pauses; it says where that is when its own does not stop, and where the next page is
+    /// when it led there.
+    #[tokio::test]
+    async fn a_step_is_over_as_its_own_thread_stops() {
+        let moments = [
+            "it stops",
+            "it stops after another",
+            "only another is paused",
+            "the next page is",
+        ];
+        for moment in moments {
+            // Given a tab whose page goes on from a pause, and a frame of it
+            let mock = ts::firefox_with_debugger().await;
+            let rdp = mock.rdp().unwrap();
+            let handler = ts::handler(&mock);
+            let (frame, source) = tab_with_a_frame(&mock, &handler).await;
+            let session = handler.firefox(None).await.unwrap();
+            let shared = session.debuggers.lock().await["tab-1"].clone();
+            let entry = shared.lock().await;
+            let page = entry.debugger.thread_actor();
+            let inner = entry.debugger.thread_of(&frame).unwrap();
+            rdp.pause("breakpoint", None);
+            let before = paused_at(&entry, &page).await;
+            rdp.emit_resources("thread-state", vec![json!({"state": "resumed"})]);
+            // When something stops as it is stepped
+            let stopping = stops(rdp, moment, (&frame, paused_in(&frame, &source)));
+            let limit = match moment {
+                "only another is paused" => PAUSE_POLL * 8,
+                _ => WAIT,
+            };
+            let since = std::time::Instant::now();
+            let (stopped, ()) = tokio::join!(stopped_again(&entry, &before, limit), stopping);
+            let at_once = since.elapsed() < limit;
+            // Then it is where its own thread does, or that page's, or else the other
+            assert_eq!(at_once, moment != "only another is paused", "{moment}");
+            let stopped = whose(&entry, &stopped.unwrap());
+            let wanted = match moment {
+                "only another is paused" => inner.thread_actor().to_string(),
+                _ => entry.debugger.thread_actor(),
+            };
+            assert_eq!(stopped, wanted, "{moment}");
+            assert_eq!(stopped == page, moment.starts_with("it stops"));
+            drop(entry);
+            ts::stop(&handler).await;
+        }
+    }
+
+    /// #463 (Firefox): of a tab with two threads paused, a `resume` that Firefox refuses for
+    /// the last, as that one runs already, goes to the other.
+    #[tokio::test]
+    async fn a_resume_refused_for_a_thread_goes_to_the_one_before() {
+        // Given a tab whose frame is paused, and its page for the server alone
+        let mock = ts::firefox_with_debugger().await;
+        let rdp = mock.rdp().unwrap();
+        let handler = ts::handler(&mock);
+        let (frame, source) = tab_with_a_frame(&mock, &handler).await;
+        let session = handler.firefox(None).await.unwrap();
+        let shared = session.debuggers.lock().await["tab-1"].clone();
+        let (page, inner) = {
+            let entry = shared.lock().await;
+            let inner = entry.debugger.thread_of(&frame).unwrap();
+            let inner = inner.thread_actor().to_string();
+            let paused = paused_in(&frame, &source);
+            rdp.emit_target_resources(&frame, "thread-state", vec![paused]);
+            paused_at(&entry, &inner).await;
+            rdp.pause("breakpoint", None);
+            paused_at(&entry, &entry.debugger.thread_actor()).await;
+            (entry.debugger.thread_actor(), inner)
+        };
+        let refusal = json!({"from": page, "error": "wrongState",
+            "message": "Can't resume when debuggee isn't paused. Current state is 'running'"});
+        rdp.emit_before_reply("resume", refusal);
+        // When it is resumed
+        let reply = resume(ts::call("resume", json!({})), &handler).await;
+        // Then the frame is
+        let reply = ts::text(&reply.unwrap());
+        assert!(!reply.contains(debugging::NOTHING_TO_RESUME), "{reply}");
+        assert_eq!(went_on(rdp), [page, inner]);
         ts::stop(&handler).await;
     }
 
@@ -3578,13 +3866,14 @@ mod tests {
         let refused = last(&pause);
         assert!(refused.is_some());
         // When Firefox refuses to end it, Then it is forgotten
-        forget_pause(&pause, refused.as_ref());
+        let refused = refused.unwrap();
+        pause.forget(&refused);
         assert_eq!(last(&pause), None);
         // When another came before the refusal, Then that one is kept
         announce(Some("frame"));
         let later = last(&pause);
         assert!(later.is_some());
-        forget_pause(&pause, refused.as_ref());
+        pause.forget(&refused);
         assert_eq!(last(&pause), later);
     }
 

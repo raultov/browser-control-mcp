@@ -389,6 +389,7 @@ Values that cannot be handed over: An invalid `Date` has no JSON form (`"descrip
 - a `url` without a scheme (`app.js`, `js/app.js`) names the loaded script whose URL ends with it (several: refused, naming them)
 - with none loaded, Chrome binds it to each such script that loads, as it does with a `urlRegex` (measured on Chrome 158: `late.js` set before any script loaded paused in `/x/late.js`, then in `/y/late.js` loaded after it, #320), and Firefox refuses it
 - Firefox: by URL only (no `script_id` / `script_hash`), and it also binds in the scripts of the tab's dedicated and service workers and pauses them (`call_stack`, `evaluate_on_call_frame`, the steps and `resume` act on the paused worker; `pause_on_exceptions` covers them too)
+- Firefox: the page, a frame of another origin and a worker of it each pause by themselves. With several paused, the tools act on the last that stopped, and on the one before once that runs again, which `resume` tells. A step stays in its thread, whatever stops beside it (#463: it could give the place of another). A service worker paused as the tab goes to another page stays so, and `resume` ends it there too: 1.21.4 forgot it, and the worker answered no page any more (Firefox 162)
 - Firefox: `resolved` counts a script its thread lists before the watcher announces it, as the column does: right after `navigate`, about half the replies said a loaded script was not loaded (`resolved: false`), and it paused (Firefox 162, #343)
 - Firefox: set before its script loads, a breakpoint pauses at that exact column or never, and its breakpoint list refuses one without a column (`Breakpoints expect to have column number`, Firefox 162): `column_number: 0` on an indented line never paused, where Chrome pauses at the first breakable column from there (#371). The reply says so, and setting it again once the script is loaded finds the column
 - Chrome pauses no worker
@@ -1076,7 +1077,10 @@ handler left for later). On Chrome the page then says what it got: the browser c
 the presses and the releases of each window as it dispatches them
 (`performance.eventCounts`), before their handlers run, and not those that a script
 makes; of 240 readings on Chrome 158, also of a paused page, all agreed with what its
-handlers had noted. A paused page is asked at once. One with an open dialog answers once
+handlers had noted. What counts is `pointerdown`, `pointerup`, `keydown` and `keyup`, and
+`drop` or `dragend` for the release that drops what an HTML5 drag holds: a page that
+cancels `pointerdown`, as sliders do, gets no `mousedown` nor `mouseup`. A paused page is
+asked at once. One with an open dialog answers once
 it closes, and the reply does not wait for that: it goes by the order of Chrome's
 messages, which tells it nearly always. With 16 browsers at once, of the inputs that
 Chrome answered after it told of an `alert` 63 of 1,392 had reached the page (and all
@@ -1090,9 +1094,9 @@ key types: of those, the order is all there is, and one on its way as the page p
 be told as missed and arrive as it runs again (`hover`, `scroll` with `wheel`). Before
 each, in a tab with a breakpoint or that pauses on exceptions, the page runs what the
 call led to so far (the scroll of its element into view, its focus), so that what this
-pauses is known: 33 ms or so. The order is also all there is for an input that goes by a
-viewport point to a frame of another origin, or to any frame of a page of over 20,000
-elements, where looking for them would take too long.
+pauses is known: 33 ms or so. The order is also all there is for an input that the page
+passes to a frame of another origin: a click at a viewport point over it, a key with the
+focus in it.
 
 Firefox 162 says that a dialog opened up to 5 ms after it answers an input it dropped,
 and from 4.5 ms after one that the page got, which tells nothing, and its counts come a
@@ -1102,10 +1106,13 @@ is told as dropped.
 A page that blocks in the middle of an action (a breakpoint or an `alert` in a
 `mousedown` handler) gets the rest as it runs again: the release, and what is left
 of a double click. Firefox keeps it for then by itself, and Chrome drops it, so the
-server sends it then, unless the page has gone. The rest of a text is not typed: the fill
-failed. Nor is the rest of a drag stopped before its drop: the button goes up where the
-mouse was, as Chrome took the next click for the drop, and Firefox gave the page that
-click twice. `blocked_input_matrix.py` holds both browsers.
+server sends it then, unless the page has gone: one by one, asking the page after each,
+as it may block again at once (at the next step of the debugger). The rest of a text is
+not typed: the fill failed. Nor is the rest of a drag stopped before its drop: the button
+goes up where the mouse was, as Chrome took the next click for the drop, and Firefox gave
+the page that click twice. An HTML5 drag on Firefox, which a script replays, is not
+stopped: it goes on to its drop as the page runs again, and the reply says so.
+`blocked_input_matrix.py` holds both browsers.
 
 A handler can open several dialogs, each as the last one closes:
 `handle_dialog` names the one it closed, and waits up to 200 ms for one

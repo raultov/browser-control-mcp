@@ -1424,28 +1424,40 @@ pub fn page_frames() -> String {
     format!("(() => {{ {NATIVE} {COMPOSED} {PAGE_WINDOWS} return pageWindows(window).length; }})()")
 }
 
-/// Most elements a page may have for the frames in its shadow roots to be looked for
-/// at each action ([`inputs_got`]): 2 ms for 10 000, 15 for 100 000.
-const FRAME_SCAN_MAX: usize = 20_000;
-
-/// How many presses and releases, of a mouse button or a key, the page got so far:
-/// `{inputs, all, windows}`. `all` says that no window of it was left out (a frame of
-/// another origin, or any in a page too large to look for those in its shadow roots), and
-/// `windows`, when each was made, tells its windows from those of another page, which
-/// counts its own. The browser counts them for each window as it dispatches them,
-/// whatever listens to them (`performance.eventCounts`), and not those that a script
-/// makes.
-pub(crate) fn inputs_got() -> String {
+/// What the page got so far of the mouse, or of the keyboard (`of_keys`):
+/// `{events, all, windows}`. `events` has how many of each of the events that tell of a
+/// press, of its release, of the release that drops what an HTML5 drag holds (`drop` only
+/// where it is taken), and of a key. The browser counts them for each window as it
+/// dispatches them, before they are heard (`performance.eventCounts`), and not those that
+/// a script makes. Not `mousedown`, nor `mouseup`: a page that cancels `pointerdown` gets
+/// neither, nor does a disabled control. `all` says that none goes to a window that the
+/// page cannot read: the element under the mouse, or the focused one, is no frame of
+/// another origin. `windows`, when each was made, tells its windows from those of another
+/// page, which counts its own.
+pub(crate) fn inputs_got(of_keys: bool) -> String {
     format!(
-        "(() => {{ {NATIVE} {COMPOSED} {PAGE_WINDOWS} \
-    let inputs = 0, all = native(document, 'getElementsByTagName')('*').length <= {FRAME_SCAN_MAX}; \
-    const windows = []; \
-    for (const win of all ? pageWindows(window) : [window]) {{ \
+        "(() => {{ {NATIVE} \
+    const windows = new Set(); let all = true; \
+    const add = win => {{ if (!windows.has(win)) {{ windows.add(win); for (let i = 0; i < win.length; i++) add(win[i]); }} }}; \
+    const enter = root => {{ \
+        const at = {of_keys} ? [native(root, 'activeElement')] : native(root, 'querySelectorAll')(':hover'); \
+        for (const el of at) {{ \
+            if (!el) continue; \
+            if (el.shadowRoot) enter(el.shadowRoot); \
+            if (!['iframe', 'frame', 'object', 'embed'].includes(el.localName)) continue; \
+            const shown = el.contentWindow; let doc = null; \
+            try {{ doc = shown && shown.document; }} catch (e) {{}} \
+            if (doc) {{ add(shown); enter(doc); }} else all = false; \
+        }} \
+    }}; \
+    add(window); enter(document); \
+    const events = {{ pointerdown: 0, pointerup: 0, drop: 0, dragend: 0, keydown: 0, keyup: 0 }}, made = []; \
+    for (const win of windows) {{ \
         try {{ const its = win.performance; \
-            for (const kind of ['mousedown', 'mouseup', 'keydown', 'keyup']) inputs += its.eventCounts.get(kind); \
-            windows.push(its.timeOrigin); }} catch (e) {{ all = false; }} \
+            for (const kind of Object.keys(events)) events[kind] += its.eventCounts.get(kind); \
+            made.push(its.timeOrigin); }} catch (e) {{}} \
     }} \
-    return {{ inputs, all, windows: windows.join() }}; }})()"
+    return {{ events, all, windows: made.join() }}; }})()"
     )
 }
 
@@ -1751,7 +1763,8 @@ pub(crate) mod tests {
             dom_query(None, 1, 1),
             page_frames(),
             page_metrics(),
-            inputs_got(),
+            inputs_got(false),
+            inputs_got(true),
             crate::util::outline::snapshot(Some("#a"), None, limits, 0),
             crate::util::outline::changes_read(0),
             crate::util::outline::find(Some("x"), None, 0),
