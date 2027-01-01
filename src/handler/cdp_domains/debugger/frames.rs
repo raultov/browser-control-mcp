@@ -9,8 +9,9 @@
 //! `evaluate_on_call_frame` then go, and is announced to whoever waits on
 //! the tab ([`FrameEvents`]), also for frames that attached meanwhile.
 
+use super::with_script_url;
 use crate::handler::cdp_domains::cdp_target::CdpTarget;
-use crate::handler::debugging::resolve_script_url;
+use crate::handler::debugging::{CallStack, PauseLocation, PausedFrame, resolve_script_url};
 use crate::handler::dialogs::DialogState;
 use crate::handler::{DebuggerState, ScriptInfo};
 use cdp_browser_lite::{CdpResult, Tab, WsResponse};
@@ -196,32 +197,58 @@ pub(crate) fn in_frame(mut event: WsResponse, number: u32) -> WsResponse {
     event
 }
 
+/// A stream of a tab's events.
+pub(crate) trait Events: Stream<Item = CdpResult<WsResponse>> + Unpin + Send {}
+
+impl<S: Stream<Item = CdpResult<WsResponse>> + Unpin + Send> Events for S {}
+
 /// The `Debugger` events of the tab of `target`, and the pauses and
 /// resumes of its debugged frames (`frames`, from [`FrameEvents`]).
 pub(crate) fn debugger_events(
     target: &CdpTarget,
     frames: broadcast::Receiver<WsResponse>,
-) -> impl Stream<Item = CdpResult<WsResponse>> + Unpin + Send + use<> {
+) -> impl Events + use<> {
     let frames = BroadcastStream::new(frames).filter_map(|event| event.ok().map(Ok));
     target.on_domain("Debugger").merge(frames)
 }
 
-/// Where the pause of `target`'s tab is (the tab, or a frame), how many
-/// pauses its state had recorded (`DebuggerState::pauses_recorded`, for
-/// `wait_for_pause`), and its `Debugger` events from now on (see
-/// [`debugger_events`]), subscribed before a command that ends the pause:
-/// the next one can come before the reply.
-pub(crate) async fn paused_with_events(
+/// A tab about to go on from its pause.
+pub(crate) struct Going<E> {
+    /// Where that is: its page, or a frame.
+    pub(crate) thread: CdpTarget,
+    /// The session of that frame; `None` for the page.
+    pub(crate) frame: Option<String>,
+    /// How many pauses its state had recorded (`DebuggerState::pauses_recorded`).
+    pub(crate) recorded: u64,
+    /// Its `Debugger` events from then on (see [`debugger_events`]), subscribed
+    /// before a command that ends the pause: the next one can come before the reply.
+    pub(crate) events: E,
+}
+
+/// What the tab of `target` is before it goes on.
+pub(crate) async fn going_on(
     target: &CdpTarget,
     state: &Arc<Mutex<DebuggerState>>,
-) -> (
-    CdpTarget,
-    u64,
-    impl Stream<Item = CdpResult<WsResponse>> + Unpin + Send + use<>,
-) {
+) -> Going<impl Events + use<>> {
     let state = state.lock().await;
-    let events = debugger_events(target, state.frame_events.subscribe());
-    (state.paused_target(target), state.pauses_recorded, events)
+    Going {
+        thread: state.paused_target(target),
+        frame: state.paused_frame.clone(),
+        recorded: state.pauses_recorded,
+        events: debugger_events(target, state.frame_events.subscribe()),
+    }
+}
+
+/// A pause of a thread of the tab, its page or a frame, while the tools act on that of
+/// another: what `DebuggerState` keeps of the one that they act on.
+pub(crate) struct EarlierPause {
+    /// The session of its frame; `None` for the page.
+    frame: Option<String>,
+    call_frame_id: String,
+    number: u64,
+    at: Option<PauseLocation>,
+    stack: Option<CallStack>,
+    frames: Vec<PausedFrame>,
 }
 
 impl DebuggerState {
@@ -255,10 +282,7 @@ impl DebuggerState {
                     .natives
                     .retain(|(in_session, _)| in_session.as_deref() != Some(&session));
             }
-            if self.paused_frame.as_deref() == Some(&session) {
-                self.paused_frame = None;
-                self.clear_pause();
-            }
+            self.end_pause(Some(&session));
             self.owes.forget(Some(&session));
         }
         gone
@@ -318,10 +342,120 @@ impl DebuggerState {
 
     /// Where the kept pause is: the tab's `target`, or the frame paused.
     pub(crate) fn paused_target(&self, target: &CdpTarget) -> CdpTarget {
-        self.paused_frame
-            .as_ref()
+        self.thread_of(self.paused_frame.as_deref(), target)
+    }
+
+    /// Where the thread of `frame` is: the tab's `target` for the page (`None`).
+    fn thread_of(&self, frame: Option<&str>, target: &CdpTarget) -> CdpTarget {
+        frame
             .and_then(|session| self.frames.get(session))
             .map_or_else(|| target.clone(), DebuggedFrame::target)
+    }
+
+    /// Each thread of the tab that is paused, the last one first, and where (its script
+    /// named from the tab's parsed scripts).
+    pub(crate) fn paused_threads(
+        &self,
+        target: &CdpTarget,
+    ) -> Vec<(CdpTarget, Option<PauseLocation>)> {
+        let kept = self.paused_call_frame_id.as_ref();
+        let kept = kept.map(|_| (&self.paused_frame, &self.paused_at));
+        let earlier = self.earlier_pauses.iter().rev();
+        let all = kept
+            .into_iter()
+            .chain(earlier.map(|it| (&it.frame, &it.at)));
+        let named = |(frame, at): (&Option<String>, &Option<PauseLocation>)| {
+            let at = at.clone().map(|at| with_script_url(at, self));
+            (self.thread_of(frame.as_deref(), target), at)
+        };
+        all.map(named).collect()
+    }
+
+    /// Where a thread other than that of `frame` is paused, as [`Self::paused_threads`]
+    /// says it: the last one, if several.
+    pub(crate) fn paused_beside(&self, frame: Option<&str>) -> Option<PauseLocation> {
+        let at = match self.paused_frame.as_deref() == frame {
+            true => self.earlier_pauses.last()?.at.clone(),
+            false => self.paused_at.clone(),
+        };
+        at.map(|at| with_script_url(at, self))
+    }
+
+    /// The number of the pause that the thread of `frame` is in, if it is paused.
+    pub(crate) fn number_of_pause(&self, frame: Option<&str>) -> Option<u64> {
+        if self.paused_call_frame_id.is_some() && self.paused_frame.as_deref() == frame {
+            return Some(self.pause_number);
+        }
+        let mut earlier = self.earlier_pauses.iter();
+        let its_own = earlier.find(|pause| pause.frame.as_deref() == frame);
+        its_own.map(|pause| pause.number)
+    }
+
+    /// Takes the kept pause, if any.
+    fn take_pause(&mut self) -> Option<EarlierPause> {
+        Some(EarlierPause {
+            call_frame_id: self.paused_call_frame_id.take()?,
+            frame: self.paused_frame.take(),
+            number: self.pause_number,
+            at: self.paused_at.take(),
+            stack: self.paused_stack.take(),
+            frames: std::mem::take(&mut self.paused_frames),
+        })
+    }
+
+    /// Makes `pause` the kept one.
+    fn keep_pause(&mut self, pause: EarlierPause) {
+        self.paused_call_frame_id = Some(pause.call_frame_id);
+        self.paused_frame = pause.frame;
+        self.pause_number = pause.number;
+        self.paused_at = pause.at;
+        self.paused_stack = pause.stack;
+        self.paused_frames = pause.frames;
+    }
+
+    /// Makes room for the pause that the thread of `frame` (`None`: the page) is in now: the
+    /// kept one, of another thread, waits for it to end.
+    pub(crate) fn set_aside(&mut self, frame: Option<&str>) {
+        let others = |pause: &EarlierPause| pause.frame.as_deref() != frame;
+        self.earlier_pauses.retain(others);
+        let kept = self.take_pause().filter(others);
+        self.earlier_pauses.extend(kept);
+    }
+
+    /// Ends the pause of the thread of `frame` (`None`: the page), which runs on or is gone.
+    /// The last of those of the others is kept then.
+    pub(crate) fn end_pause(&mut self, frame: Option<&str>) {
+        let others = |pause: &EarlierPause| pause.frame.as_deref() != frame;
+        self.earlier_pauses.retain(others);
+        if self.paused_frame.as_deref() == frame {
+            self.clear_pause();
+            if let Some(last) = self.earlier_pauses.pop() {
+                self.keep_pause(last);
+            }
+        }
+    }
+
+    /// Keeps the pause of the thread of `frame`, if it is in one, before those of the others.
+    pub(crate) fn act_on(&mut self, frame: Option<&str>) {
+        let mut earlier = self.earlier_pauses.iter();
+        if let Some(at) = earlier.position(|pause| pause.frame.as_deref() == frame) {
+            let its_own = self.earlier_pauses.remove(at);
+            let kept = self.take_pause();
+            self.earlier_pauses.extend(kept);
+            self.keep_pause(its_own);
+        }
+    }
+
+    /// Ends the pause that `going` was to go on from, as Chrome says that it is not paused.
+    /// Whether the tab is paused still, in another of its threads or since.
+    pub(crate) fn runs_already<E>(&mut self, going: &Going<E>) -> bool {
+        let frame = going.frame.as_deref();
+        if self.number_of_pause(frame) <= Some(going.recorded) {
+            self.end_pause(frame);
+        }
+        let paused = self.paused_call_frame_id.is_some();
+        self.stepping &= paused;
+        paused
     }
 }
 
@@ -423,8 +557,9 @@ mod tests {
     };
     use crate::handler::cdp_domains::event_pump::ListenerHandles;
     use crate::handler::cdp_domains::tests::{
-        call, make_event, mock_handler, reply_text, spawn_recording_mock,
+        call, make_event, mock_handler, register_tab_on, reply_text, spawn_recording_mock,
     };
+    use cdp_browser_lite::BrowserClient;
     use cdp_browser_lite::test_support::mock_devtools::MockDevTools;
 
     /// A handler on the mock whose tab debugs one frame of another origin
@@ -433,21 +568,25 @@ mod tests {
         let mock = spawn_recording_mock().await;
         let handler = mock_handler(mock.http_port);
         let address = format!("127.0.0.1:{}", mock.http_port);
-        let browser =
-            cdp_browser_lite::BrowserClient::connect(&address, std::time::Duration::from_secs(2))
-                .await
-                .unwrap();
-        let frame = browser.attach("T-frame").await.unwrap();
-        let session = frame.session_id().to_string();
-        let state = handler
-            .session(None)
-            .await
-            .unwrap()
-            .debugger_state(None)
-            .unwrap();
-        let frame = state.lock().await.register_frame("T-frame", frame);
-        assert_eq!(frame.number, 1);
+        let browser = BrowserClient::connect(&address, std::time::Duration::from_secs(2));
+        let browser = browser.await.unwrap();
+        let session = handler.session(None).await.unwrap();
+        let state = session.debugger_state(None).unwrap();
+        let (number, session) = debug_frame(&browser, "T-frame", &state).await;
+        assert_eq!(number, 1);
         (mock, handler, session)
+    }
+
+    /// Has the tab of `state` debug its frame `target`: the number and the session id of it.
+    async fn debug_frame(
+        browser: &BrowserClient,
+        target: &str,
+        state: &Arc<Mutex<DebuggerState>>,
+    ) -> (u32, String) {
+        let frame = browser.attach(target).await.unwrap();
+        let session = frame.session_id().to_string();
+        let frame = state.lock().await.register_frame(target, frame);
+        (frame.number, session)
     }
 
     /// The session ids the mock received `method` on.
@@ -530,12 +669,14 @@ mod tests {
             json!({"callFrameId": "c1", "url": "", "location": {"scriptId": "7", "lineNumber": 1}});
         let paused = make_event("Debugger.paused", json!({"callFrames": [call_frame]}));
         let cleared = make_event("Runtime.executionContextsCleared", json!({}));
+        let resumed = make_event("Debugger.resumed", json!({}));
         let is_paused = async || state.lock().await.paused_call_frame_id.is_some();
         // Given the tab paused, when the frame's contexts are cleared
         process_debugger_event_in(&paused, &state, None).await;
         process_debugger_event_in(&cleared, &state, Some(&frame)).await;
         // Then the tab's pause is kept
         assert!(is_paused().await);
+        process_debugger_event_in(&resumed, &state, None).await;
         // Given the frame paused, when its contexts are cleared
         process_debugger_event_in(&paused, &state, Some(&frame)).await;
         process_debugger_event_in(&cleared, &state, Some(&frame)).await;
@@ -547,6 +688,406 @@ mod tests {
         // Then its pause is forgotten too (the frame went with the page)
         assert!(!is_paused().await);
         assert!(state.lock().await.paused_frame.is_none());
+    }
+
+    /// A `Debugger.paused` at `line` of script 7, in the call frame `c<line>`.
+    fn pause_at(line: u32) -> Value {
+        let frame = json!({"callFrameId": format!("c{line}"), "url": "",
+            "location": {"scriptId": "7", "lineNumber": line}});
+        json!({"reason": "other", "callFrames": [frame]})
+    }
+
+    /// The line of the kept pause, and the session of its frame, once all that the state
+    /// has of it agrees.
+    fn kept(state: &DebuggerState) -> Option<(u32, Option<String>)> {
+        let line = state.paused_at.as_ref()?.line;
+        let id = format!("c{line}");
+        assert_eq!(state.paused_call_frame_id.as_ref(), Some(&id));
+        assert_eq!(state.paused_frames[0].id, id);
+        let stack = state.paused_stack.as_ref().unwrap();
+        assert_eq!(stack.frames[0].location.line, line);
+        Some((line, state.paused_frame.clone()))
+    }
+
+    const PAUSED: &str = "Debugger.paused";
+    const RESUMED: &str = "Debugger.resumed";
+    const CLEARED: &str = "Runtime.executionContextsCleared";
+
+    /// The debugger of a tab with a breakpoint and two frames of another origin. Its threads
+    /// are the page (0) and each of these (1, 2).
+    struct Threads {
+        state: Arc<Mutex<DebuggerState>>,
+        sessions: [Option<String>; 3],
+    }
+
+    impl Threads {
+        async fn start() -> Self {
+            let mock = spawn_recording_mock().await;
+            let address = format!("127.0.0.1:{}", mock.http_port);
+            let browser = BrowserClient::connect(&address, std::time::Duration::from_secs(2));
+            let browser = browser.await.unwrap();
+            let state = Arc::<Mutex<DebuggerState>>::default();
+            let breakpoint = ChromeBreakpoint::on_tab("b");
+            state.lock().await.breakpoints.add(breakpoint);
+            let first = debug_frame(&browser, "T-1", &state).await.1;
+            let second = debug_frame(&browser, "T-2", &state).await.1;
+            let sessions = [None, Some(first), Some(second)];
+            Self { state, sessions }
+        }
+
+        /// Has each of `threads` pause, one after the other: the n-th one at the line n.
+        async fn paused(threads: &[usize]) -> Self {
+            let tab = Self::start().await;
+            for (line, thread) in (1..).zip(threads) {
+                tab.tell(PAUSED, pause_at(line), *thread).await;
+            }
+            tab
+        }
+
+        async fn tell(&self, method: &str, params: Value, thread: usize) {
+            let (event, of) = (make_event(method, params), self.sessions[thread].as_deref());
+            process_debugger_event_in(&event, &self.state, of).await;
+        }
+
+        /// Where the tab is paused, as the tools act on it, and the thread.
+        async fn acts_on(&self) -> Option<(u32, usize)> {
+            let state = self.state.lock().await;
+            let (line, session) = kept(&state)?;
+            // The pauses are numbered in their order, as the lines are.
+            assert_eq!(state.pause_number, u64::from(line));
+            let thread = self.sessions.iter().position(|of| *of == session);
+            Some((line, thread.unwrap()))
+        }
+
+        /// The line where each thread is paused, if it is.
+        async fn lines(&self) -> [Option<u64>; 3] {
+            let state = self.state.lock().await;
+            let of = |thread: usize| state.number_of_pause(self.sessions[thread].as_deref());
+            [of(0), of(1), of(2)]
+        }
+    }
+
+    /// #463: the page and its frames pause each by itself. The tools act on the last one that
+    /// did, and on the other once that one runs on, or its document or the frame is gone: a
+    /// tab kept one pause alone, so nothing had the other run again.
+    #[tokio::test]
+    async fn each_thread_keeps_its_pause() {
+        let detached = "detached";
+        // (the two threads that pause in turn, what ends the pause of which, the one that
+        // is left paused, and whether the agent still steps, which it did in the last)
+        let cases = [
+            ([0, 1], (RESUMED, 1), Some(0), true),
+            ([0, 1], (RESUMED, 0), Some(1), true),
+            ([1, 0], (RESUMED, 0), Some(1), true),
+            ([1, 0], (RESUMED, 1), Some(0), true),
+            ([1, 2], (RESUMED, 2), Some(1), true),
+            ([0, 1], (CLEARED, 1), Some(0), false),
+            ([1, 0], (CLEARED, 1), Some(0), true),
+            ([1, 2], (CLEARED, 2), Some(1), false),
+            ([0, 1], (detached, 1), Some(0), true),
+            ([1, 0], (detached, 1), Some(0), true),
+            // Its frames go with the page
+            ([0, 1], (CLEARED, 0), None, false),
+            ([1, 0], (CLEARED, 0), None, false),
+            ([1, 2], (CLEARED, 0), None, false),
+        ];
+        for case in cases {
+            // Given a tab with two threads paused
+            let (threads, (ends, of), left, steps) = case;
+            let tab = Threads::paused(&threads).await;
+            tab.state.lock().await.stepping = true;
+            assert_eq!(tab.acts_on().await, Some((2, threads[1])), "{case:?}");
+            // When one of the two pauses ends
+            match ends {
+                "detached" => drop(tab.state.lock().await.forget_frame_target("T-1")),
+                _ => tab.tell(ends, json!({}), of).await,
+            }
+            // Then the tools act on the other, and on none once that one runs too
+            let line = |thread| if thread == threads[0] { 1 } else { 2 };
+            let paused = left.map(|left| (line(left), left));
+            assert_eq!(tab.acts_on().await, paused, "{case:?}");
+            assert_eq!(tab.state.lock().await.stepping, steps, "{case:?}");
+            tab.tell(RESUMED, json!({}), left.unwrap_or(0)).await;
+            assert_eq!(tab.acts_on().await, None, "{case:?}");
+            assert_eq!(tab.lines().await, [None; 3], "{case:?}");
+        }
+    }
+
+    /// #463: with several threads paused, the tools act on each in its turn, the last one
+    /// first, and another is named beside each. One that is stepped goes before the rest, and
+    /// one that pauses again, with no word that it ran, has that pause alone.
+    #[tokio::test]
+    async fn paused_threads_have_their_turn() {
+        // Given a tab whose threads are all paused
+        let all = async || Threads::paused(&[0, 1, 2]).await;
+        let tab = all().await;
+        assert_eq!(tab.lines().await, [Some(1), Some(2), Some(3)]);
+        let beside = async |thread: usize| {
+            let state = tab.state.lock().await;
+            let at = state.paused_beside(tab.sessions[thread].as_deref());
+            at.map(|at| at.line)
+        };
+        assert_eq!((beside(2).await, beside(1).await), (Some(2), Some(3)));
+        // When each runs on, Then the one before it is next
+        tab.tell(RESUMED, json!({}), 2).await;
+        assert_eq!(tab.acts_on().await, Some((2, 1)));
+        tab.tell(RESUMED, json!({}), 1).await;
+        assert_eq!(tab.acts_on().await, Some((1, 0)));
+        assert_eq!((beside(1).await, beside(0).await), (Some(1), None));
+        // When the first is stepped, Then the others come after it
+        let tab = all().await;
+        tab.state.lock().await.act_on(None);
+        assert_eq!(tab.acts_on().await, Some((1, 0)));
+        assert_eq!(tab.lines().await, [Some(1), Some(2), Some(3)]);
+        tab.tell(RESUMED, json!({}), 0).await;
+        assert_eq!(tab.acts_on().await, Some((3, 2)));
+        // When one pauses once more
+        for (threads, left) in [
+            (vec![0, 1, 0], [Some(3), Some(2), None]),
+            (vec![0, 0], [Some(2), None, None]),
+        ] {
+            let tab = Threads::paused(&threads).await;
+            assert_eq!(tab.lines().await, left);
+            let paused = left.iter().flatten().count();
+            assert_eq!(tab.state.lock().await.earlier_pauses.len() + 1, paused);
+            tab.tell(RESUMED, json!({}), 0).await;
+            let paused = left[1].map(|_| (2, 1));
+            assert_eq!(tab.acts_on().await, paused, "{threads:?}");
+        }
+    }
+
+    /// A tab with a breakpoint and a frame of another origin, both listened to over its
+    /// connection, as the browser's events come in one order. Its page is paused at the line 1.
+    struct PausedTab {
+        mock: &'static MockDevTools,
+        handler: crate::handler::McpHandler,
+        state: Arc<Mutex<DebuggerState>>,
+        /// The sessions of its page and of the frame.
+        page: String,
+        frame: String,
+        _listening: ListenerHandles,
+    }
+
+    impl PausedTab {
+        async fn start() -> Self {
+            let mock = spawn_recording_mock().await;
+            let handler = mock_handler(mock.http_port);
+            let session = handler.session(None).await.unwrap();
+            register_tab_on(&session, mock.http_port).await;
+            let target = session.target(None).await.unwrap();
+            let state = session.debugger_state(None).unwrap();
+            let breakpoint = ChromeBreakpoint::on_tab("b");
+            state.lock().await.breakpoints.add(breakpoint);
+            let page = target.page_tab().unwrap();
+            let browser = BrowserClient::from_client(page.client().clone());
+            let (_, frame) = debug_frame(&browser, "T-frame", &state).await;
+            let inner = CdpTarget::tab(state.lock().await.frames[&frame].tab.clone());
+            let mut listening = ListenerHandles::default();
+            for (target, of) in [(&target, None), (&inner, Some(frame.clone()))] {
+                listening.push(start_debugger_listener_in(target, state.clone(), of));
+            }
+            let page = page.session_id().to_string();
+            let tab = Self {
+                mock,
+                handler,
+                state,
+                page,
+                frame,
+                _listening: listening,
+            };
+            tab.pauses(1, &tab.page).await;
+            tab
+        }
+
+        /// Has the thread of `session` pause at `line`, until the tools act on that.
+        async fn pauses(&self, line: u32, session: &str) {
+            self.mock.emit(PAUSED, pause_at(line), Some(session));
+            self.acts_on(line).await;
+        }
+
+        /// Waits until the pause that the tools act on is at `line`.
+        async fn acts_on(&self, line: u32) {
+            let at = async || kept(&*self.state.lock().await).map(|(line, _)| line);
+            eventually(async || at().await == Some(line)).await;
+        }
+
+        /// What it is before a command has it go on.
+        async fn going_on(&self) -> Going<impl Events + use<>> {
+            let session = self.handler.session(None).await.unwrap();
+            let target = session.target(None).await.unwrap();
+            going_on(&target, &self.state).await
+        }
+    }
+
+    /// The line that the reply of `tool` says the tab is paused at, if it is.
+    async fn stopped_at(handler: &crate::handler::McpHandler, tool: &str) -> Option<u64> {
+        use crate::handler::cdp_domains::debugger::{resume::ResumeTool, step_over::StepOverTool};
+        let params = call(tool, json!({}));
+        let reply = match tool {
+            "resume" => ResumeTool::handle(params, handler).await,
+            _ => StepOverTool::handle(params, handler).await,
+        };
+        let text = reply_text(&reply.unwrap());
+        let told: Value = serde_json::from_str(&text[text.find('{').unwrap()..]).unwrap();
+        assert_eq!(told["paused"] == true, told["location"].is_object());
+        told["location"]["line_number"].as_u64()
+    }
+
+    /// #463: a step is over as its own thread stops, though another one pauses before, and
+    /// the next one is in that thread too. The reply says where the other is paused when its
+    /// own does not stop, and so does that of `resume`.
+    #[tokio::test]
+    async fn a_step_stays_in_its_thread() {
+        for stops in [Some(3), None] {
+            // Given a tab whose page is paused, and a frame that pauses as that is stepped
+            let tab = PausedTab::start().await;
+            let (mock, handler) = (tab.mock, &tab.handler);
+            let (page, frame) = (tab.page.clone(), tab.frame.clone());
+            mock.respond_with("Debugger.stepOver", move |_| {
+                mock.emit(RESUMED, json!({}), Some(&page));
+                let first = mock.commands_named("Debugger.stepOver").len() == 1;
+                let beside = first.then_some((9, &frame));
+                let pauses = beside.into_iter().chain(stops.map(|line| (line, &page)));
+                pauses.for_each(|(line, of)| mock.emit(PAUSED, pause_at(line), Some(of)));
+                json!({})
+            });
+            // When it is stepped, Then it is where the page stops, or else the frame
+            let told = stopped_at(handler, "step_over").await;
+            assert_eq!(told, Some(stops.unwrap_or(9).into()));
+            resumes(mock);
+            if stops.is_some() {
+                // And so the next step is the page's, until it runs again
+                assert_eq!(stopped_at(handler, "step_over").await, Some(3));
+                let stepped = sessions_of(mock, "Debugger.stepOver");
+                assert_eq!(stepped, [Some(tab.page.clone()), Some(tab.page.clone())]);
+                assert_eq!(stopped_at(handler, "resume").await, Some(9));
+            }
+            assert_eq!(stopped_at(handler, "resume").await, None);
+            let resumed = sessions_of(mock, "Debugger.resume");
+            assert_eq!(resumed.last(), Some(&Some(tab.frame.clone())));
+        }
+    }
+
+    /// #463: a step answers once the tab has the pause of its own thread, where the tools act
+    /// then, though another one paused since, or before the tab had that.
+    #[tokio::test]
+    async fn a_step_is_over_in_its_own_thread() {
+        const LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
+        // Given a tab whose page stops as it is stepped, and then its frame does
+        let tab = PausedTab::start().await;
+        let mut going = tab.going_on().await;
+        tab.mock.emit(RESUMED, json!({}), Some(&tab.page));
+        tab.mock.emit(PAUSED, pause_at(2), Some(&tab.page));
+        tab.pauses(3, &tab.frame).await;
+        // When the step is over, Then the tools act on the page
+        let stopped = going.stopped_again(LIMIT, &tab.state).await;
+        assert_eq!(stopped.map(|at| at.line), Some(2));
+        assert_eq!(kept(&*tab.state.lock().await), Some((2, None)));
+
+        // Given one whose page stops, which the tab reads only once it has that of the frame
+        let (_mock, handler, frame) = handler_with_frame().await;
+        let session = handler.session(None).await.unwrap();
+        let state = session.debugger_state(None).unwrap();
+        let breakpoint = ChromeBreakpoint::on_tab("b");
+        state.lock().await.breakpoints.add(breakpoint);
+        let paused = |line| make_event(PAUSED, pause_at(line));
+        process_debugger_event_in(&paused(1), &state, None).await;
+        let mut going = Going {
+            thread: session.target(None).await.unwrap(),
+            frame: None,
+            recorded: 1,
+            events: tokio_stream::iter([Ok(paused(3))]),
+        };
+        process_debugger_event_in(&paused(2), &state, Some(&frame)).await;
+        let later = state.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            process_debugger_event_in(&make_event(RESUMED, json!({})), &later, None).await;
+            process_debugger_event_in(&paused(3), &later, None).await;
+        });
+        // When the step is over, Then the tab has that pause
+        let stopped = going.stopped_again(LIMIT, &state).await;
+        assert_eq!(stopped.map(|at| at.line), Some(3));
+        assert_eq!(kept(&*state.lock().await), Some((3, None)));
+    }
+
+    /// Has the thread that is asked to resume do so.
+    fn resumes(mock: &'static MockDevTools) {
+        mock.respond_with("Debugger.resume", move |_| {
+            let asked = mock.commands_named("Debugger.resume").pop().unwrap();
+            mock.emit(RESUMED, json!({}), asked.session_id.as_deref());
+            json!({})
+        });
+    }
+
+    /// Has Chrome refuse `method` for the thread of `runs`, which is not paused, and any other
+    /// go on, to stop at the line 3 when that is a step.
+    fn refuses(mock: &'static MockDevTools, method: &'static str, runs: String) {
+        mock.respond_with(method, move |_| {
+            let asked = mock.commands_named(method).pop().unwrap().session_id;
+            if asked.as_ref() == Some(&runs) {
+                let refusal = "Can only perform operation while paused.";
+                return json!({"error": {"code": -32000, "message": refusal}});
+            }
+            mock.emit(RESUMED, json!({}), asked.as_deref());
+            if method == "Debugger.stepOver" {
+                let step = json!({"reason": "step", "callFrames": pause_at(3)["callFrames"]});
+                mock.emit(PAUSED, step, asked.as_deref());
+            }
+            json!({})
+        });
+    }
+
+    /// #463: of a tab with two threads paused, what Chrome refuses for the last, as that one
+    /// runs already, goes to the other. A step is the agent's there too: its pause is kept.
+    #[tokio::test]
+    async fn what_is_refused_for_a_thread_goes_to_the_one_before() {
+        for (tool, method) in [
+            ("resume", "Debugger.resume"),
+            ("step_over", "Debugger.stepOver"),
+        ] {
+            // Given a tab whose page is paused, and its frame for the server alone
+            let tab = PausedTab::start().await;
+            let (mock, frame) = (tab.mock, &tab.frame);
+            tab.pauses(2, frame).await;
+            refuses(mock, method, frame.clone());
+            // When it is called
+            let told = stopped_at(&tab.handler, tool).await;
+            // Then the page goes on, and the frame is paused no more
+            let stops = (tool == "step_over").then_some(3);
+            assert_eq!(told, stops.map(u64::from), "{tool}");
+            let asked = sessions_of(mock, method);
+            let in_turn = [Some(frame.clone()), Some(tab.page.clone())];
+            assert_eq!(asked, in_turn, "{tool}");
+            let left = kept(&*tab.state.lock().await);
+            assert_eq!(left, stops.map(|line| (line, None)), "{tool}");
+        }
+    }
+
+    /// Of two calls sent at once to go on, the second is refused for a thread that the first
+    /// had run: it ends that pause alone, and neither that of another thread, which is the
+    /// last by then, nor one that came since.
+    #[tokio::test]
+    async fn a_refusal_ends_no_other_pause() {
+        for since in [None, Some(3)] {
+            // Given a tab whose page and frame are paused, and two calls that read that
+            let tab = PausedTab::start().await;
+            let (mock, frame) = (tab.mock, &tab.frame);
+            tab.pauses(2, frame).await;
+            let second = tab.going_on().await;
+            // When the first has the frame run on, which may pause again
+            mock.emit(RESUMED, json!({}), Some(frame));
+            if let Some(line) = since {
+                mock.emit(PAUSED, pause_at(line), Some(frame));
+            }
+            let last = since.unwrap_or(1);
+            tab.acts_on(last).await;
+            // Then the refusal of the second ends nothing, and the tab is paused still
+            let mut state = tab.state.lock().await;
+            assert!(state.runs_already(&second));
+            assert_eq!(kept(&state), Some((last, since.map(|_| frame.clone()))));
+            assert_eq!(state.earlier_pauses.len(), since.iter().count());
+        }
     }
 
     /// ISSUE-36: a detached frame's scripts go, and its late events are

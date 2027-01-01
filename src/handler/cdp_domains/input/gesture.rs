@@ -603,11 +603,12 @@ pub(crate) mod tests {
     use crate::handler::cdp_domains::own_world;
     use crate::handler::cdp_domains::page::leaving::Leaving;
     use crate::handler::cdp_domains::tests::{
-        call, make_event, mock_handler, register_tab_on, spawn_recording_mock,
+        OWN_WORLD, call, make_event, mock_handler, on_own_runtime, register_tab_on,
+        spawn_recording_mock,
     };
     use crate::handler::dialogs::{DialogState, OpenDialog};
     use cdp_browser_lite::BrowserClient;
-    use cdp_browser_lite::test_support::mock_devtools::MockDevTools;
+    use cdp_browser_lite::test_support::mock_devtools::{MockDevTools, MockWsBehavior};
     use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
     use std::time::Duration;
 
@@ -1567,5 +1568,38 @@ pub(crate) mod tests {
             !after.iter().any(|c| c.method == "Runtime.evaluate"),
             "{after:?}"
         );
+    }
+
+    /// Nor is a tab waited for that starts on its way just as it is asked: Chrome holds the
+    /// question for the page to come.
+    #[tokio::test]
+    async fn a_page_that_leaves_as_it_is_asked_is_not_waited_for() {
+        const HELD: Duration = Duration::from_secs(4);
+        // Given a tab with a breakpoint that leaves its page as that is asked what it got
+        // of a click
+        let mock = on_own_runtime(|| MockDevTools::start(MockWsBehavior::StayOpen));
+        let world = |_: &_| json!({ "executionContextId": OWN_WORLD });
+        mock.respond_with("Page.createIsolatedWorld", world);
+        let handler = mock_handler(mock.http_port);
+        let session = handler.session(None).await.unwrap();
+        let target = session.target(None).await.unwrap();
+        let state = session.debugger_state(None).unwrap();
+        state.lock().await.breakpoints.add(Default::default());
+        let dialog = session.dialog_state(None).unwrap();
+        mock.respond_with("Runtime.evaluate", move |params| {
+            if asks_the_count(params) && !mock.commands_named(MOUSE).is_empty() {
+                let to = Leaving::left("http://slow.test/", Duration::ZERO);
+                let mut page = std::iter::repeat_with(|| dialog.try_lock()).flatten();
+                page.next().unwrap().leaves = Some(to);
+                std::thread::sleep(HELD);
+            }
+            counts(0, true, "1")
+        });
+        // When it is clicked
+        let since = std::time::Instant::now();
+        let clicked = press_and_release(&target, (1.0, 2.0), &ClickOptions::default()).await;
+        // Then the click is made, without that answer
+        assert!(clicked.unwrap().is_none());
+        assert!(since.elapsed() < HELD, "{:?}", since.elapsed());
     }
 }

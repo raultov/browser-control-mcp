@@ -276,6 +276,14 @@ implementation uses its own protocol.
   the page, told it on an idle machine and not on a loaded one (`docs/BEHAVIOUR.md`, "A page
   that cannot answer"). A tool that sends an input, or a moment at which the page may block,
   adds its cell to `tests/differential/blocked_input_matrix.py` in the same commit.
+- **Each thread of a tab pauses by itself.** Its page, each frame of another origin and, on
+  Firefox, each worker: the tab keeps the pause of each (`EarlierPause` in
+  `debugger/frames.rs`, `Pauses` in `bidi/debugger.rs`), the tools act on the last one, and
+  what ends one ends that one alone. So what asks for a pause says whose: of what the call
+  acts in (`paused_here`), of the thread that is stepped (`stopped_again`), or any. A tab
+  that kept one forgot the others, and its page stayed stopped for good (#463). A thread
+  that may pause adds its `both` cells to `tests/differential/blocked_input_matrix.py` in
+  the same commit.
 - **A document is read through `util::js::NATIVE`.** An element named like
   a property of `document` takes its place (`<img name=body>`, #426), as a
   field takes its form's (#410): a snippet reads a document, and what may

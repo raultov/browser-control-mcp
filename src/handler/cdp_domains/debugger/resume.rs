@@ -32,22 +32,16 @@ impl ResumeTool {
             state.pause_on_load_script.take()
         };
         let target = session.target(ids.tab_id.clone()).await?;
-        let (paused, recorded, mut events) =
-            super::frames::paused_with_events(&target, &debugger_state).await;
         // Before resuming: a page `debugger;` right after must not stop it.
         super::sync_pauses(&target, &debugger_state).await;
-        let params = serde_json::json!({});
-        let failure = "Failed to resume execution";
-        // As text: the error type is not `Send` across the awaits below.
-        let resumed = crate::handler::send_or(&paused, "Debugger.resume", params, failure)
-            .await
-            .map_err(|e| e.to_string());
-        if let Err(e) = resumed {
-            return refused(e, pause_script, &target, &debugger_state).await;
-        }
+        let command = ("Debugger.resume", "Failed to resume execution");
+        let going = match super::gone_on(&target, &debugger_state, command).await {
+            Ok(going) => going,
+            Err(e) => return refused(e, pause_script, &target, &debugger_state).await,
+        };
         remove_pause_script(&target, pause_script).await;
-        let watch = (debugging::RESUME_WAIT, recorded);
-        let location = super::wait_for_pause(&mut events, watch, &debugger_state).await;
+        let wait = debugging::RESUME_WAIT;
+        let location = going.next_pause(wait, &debugger_state).await;
         Ok(debugging::resumed(location.as_ref()))
     }
 }
@@ -63,11 +57,8 @@ async fn refused(
     state: &std::sync::Arc<tokio::sync::Mutex<crate::handler::DebuggerState>>,
 ) -> Result<CallToolResult, CallToolError> {
     match pause_script {
-        // Nothing paused, nothing pending: the same answer as Firefox, and
-        // a kept pause Chrome no longer has is forgotten (ISSUE-83).
-        None if super::forget_refused_pause(&error, state).await => {
-            Ok(debugging::nothing_to_resume())
-        }
+        // Nothing paused, nothing pending: the same answer as Firefox.
+        None if error.contains(super::NOT_PAUSED_REFUSAL) => Ok(debugging::nothing_to_resume()),
         None => Err(CallToolError::from_message(error)),
         // Not paused yet (the reload has not reached it): the script stays
         // pending, so the pause still comes and the next resume removes it.

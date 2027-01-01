@@ -389,7 +389,8 @@ Values that cannot be handed over: An invalid `Date` has no JSON form (`"descrip
 - a `url` without a scheme (`app.js`, `js/app.js`) names the loaded script whose URL ends with it (several: refused, naming them)
 - with none loaded, Chrome binds it to each such script that loads, as it does with a `urlRegex` (measured on Chrome 158: `late.js` set before any script loaded paused in `/x/late.js`, then in `/y/late.js` loaded after it, #320), and Firefox refuses it
 - Firefox: by URL only (no `script_id` / `script_hash`), and it also binds in the scripts of the tab's dedicated and service workers and pauses them (`call_stack`, `evaluate_on_call_frame`, the steps and `resume` act on the paused worker; `pause_on_exceptions` covers them too)
-- Firefox: the page, a frame of another origin and a worker of it each pause by themselves. With several paused, the tools act on the last that stopped, and on the one before once that runs again, which `resume` tells. A step stays in its thread, whatever stops beside it (#463: it could give the place of another). A service worker paused as the tab goes to another page stays so, and `resume` ends it there too: 1.21.4 forgot it, and the worker answered no page any more (Firefox 162)
+- The page and a frame of another origin each pause by themselves, and so does a worker on Firefox. With several paused, the tools act on the last that stopped, and on the one before once that runs again, which `resume` tells. A step stays in its thread, whatever stops beside it. 1.21.4 kept the last pause alone: once resumed it said that the tab ran, and the page, or its frame, stayed stopped for good (#463)
+- Firefox: a service worker paused as the tab goes to another page stays so, and `resume` ends it there too: 1.21.4 forgot it, and the worker answered no page any more (Firefox 162, #463)
 - Firefox: `resolved` counts a script its thread lists before the watcher announces it, as the column does: right after `navigate`, about half the replies said a loaded script was not loaded (`resolved: false`), and it paused (Firefox 162, #343)
 - Firefox: set before its script loads, a breakpoint pauses at that exact column or never, and its breakpoint list refuses one without a column (`Breakpoints expect to have column number`, Firefox 162): `column_number: 0` on an indented line never paused, where Chrome pauses at the first breakable column from there (#371). The reply says so, and setting it again once the script is loaded finds the column
 - Chrome pauses no worker
@@ -413,6 +414,7 @@ Values that cannot be handed over: An invalid `Date` has no JSON form (`"descrip
 - Chrome's `uncaught` also pauses on an unhandled promise rejection (reason `promise_rejection`), and its `all` on every rejection
 - Firefox pauses only where a value is thrown: `uncaught` on a throw nothing catches (in a `then` callback too, not inside an async function, whose promise takes it), `all` on every throw, and neither on a promise rejected without a throw (`Promise.reject()`, an executor's `reject()`), which Firefox's debugger has no pause for
 - its reply says so (measured on Chrome 158 and Firefox 162)
+- `none` while the page is paused leaves it there, and the steps go on stopping. On Chrome a tab with nothing left to pause at skips its pauses (`Debugger.setSkipAllPauses`), and that of a step was skipped with them: on 1.21.4 the page ran on (Chrome 158, found with #463)
 - `call_stack` names what was thrown as the browser describes it; `undefined` and `null` are told apart on both (#369)
 - what the server's own code throws, or is thrown by what it reads (a getter of a value, or of an element's class), pauses nothing unless the agent is stepping in it (#460; `exception_matrix.py`). On Chrome its snippets are at a URL of their own, `browser-control-mcp://snippet`, which the debugger passes over (`Debugger.setBlackboxPatterns`: a raw command with other patterns takes that away), and what reads among the page's scripts runs `silent`. Firefox has neither and pauses: the server resumes the page at once, and no tool sees it paused
 - Chrome passes over those snippets only when every debugger of the tab does: with the DevTools open on it, or another client that enabled `Debugger`, a selector that is not valid still pauses it with `all`
@@ -674,15 +676,17 @@ hold nothing back (71 cells; 1.21.3 failed 29 on Chrome 158 and 18 on Firefox 16
 with the page paused must say where within 2 s, and a click whether it reached the page
 (48 cells; 1.21.4 failed 4 on Chrome and 7 on Firefox, #463), and
 `blocked_input_matrix.py`: each input tool on a page that a breakpoint, or an `alert`,
-blocks during the call, in a handler of each of 18 events that the tool leads to (the
+blocks during the call, in a handler of each of 21 events that the tool leads to (the
 scroll, the focus, the mouse's arrival, the press, the release, a key...) or in what
 the handler left for later, must answer within 3 s and name what blocks the page. Once
 it runs again the page must have got the whole of an action told as done and nothing of
-one told as not done, no button or key be held, and the next click be one click. A
+one told as not done, no button or key be held, and the next click be one click, also
+when the handler is gone through step by step. A
 click, or an Enter, that leads to another page must be told as made when something
 blocks that page as it loads, and answer within 3 s when its server takes 4. A worker,
-or a frame of another origin, that is paused must hold no read of the page (189 cells on
-Chrome 158, 174 on Firefox 162; 1.21.4, each cell alone, failed 61 and 33, #463), and
+or a frame of another origin, that is paused must hold no read of the page, and when the
+page is paused too each must go on in its turn (205 cells on Chrome 158, 192 on Firefox
+162; 1.21.4, each cell alone, failed 72 and 42, #463), and
 `given_matrix.py`: what only a page's scripts know of an element (a handler set
 as a property, a state, a message or a `focus()` that a custom element's class
 gives it, one whose getter throws) must be shown by `snapshot`, and used by

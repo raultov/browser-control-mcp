@@ -48,14 +48,14 @@ impl PauseOnLoadTool {
         install_script(&target, &debugger_state).await?;
 
         // Subscribed first: the pause can come before the reload's reply.
-        let (_, recorded, mut events) =
-            super::frames::paused_with_events(&target, &debugger_state).await;
+        let mut before = super::frames::going_on(&target, &debugger_state).await;
         send_or(&target, "Page.reload", json!({}), "CDP Page.reload error").await?;
-        let paused = match load_pause(&mut events).await {
+        let paused = match load_pause(&mut before.events).await {
             Some(at) => {
                 // Answered once the tab's state holds it, for a call_stack
                 // right after (ISSUE-94).
-                super::recorded_or_warn(&debugger_state, recorded).await;
+                let recorded = before.recorded;
+                super::recorded_or_warn(&debugger_state, |st| st.pauses_recorded > recorded).await;
                 Some(super::with_script_url(at, &*debugger_state.lock().await))
             }
             None => None,
@@ -94,12 +94,7 @@ async fn install_script(
 /// pause_on_load's when it is in the injected script: its
 /// `Debugger.scriptParsed` (with [`PAUSE_ON_LOAD_URL`]) comes on `events`
 /// first, so this does not depend on the listener having recorded it.
-async fn load_pause(
-    events: &mut (
-             impl tokio_stream::Stream<Item = cdp_browser_lite::CdpResult<cdp_browser_lite::WsResponse>>
-             + Unpin
-         ),
-) -> Option<PauseLocation> {
+async fn load_pause(events: &mut impl super::Events) -> Option<PauseLocation> {
     let mut injected = Vec::new();
     // The pause, or `None` from the closure for any other event; a pause
     // without a location ends the wait without one.

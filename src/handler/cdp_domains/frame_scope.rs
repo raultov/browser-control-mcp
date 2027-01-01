@@ -1475,24 +1475,37 @@ pub(crate) mod tests {
         let entered = crate::handler::resolve_target_at(&handler, None, None, Some("f1e5"));
         let frame = entered.await.unwrap();
         assert!(page.paused_here().await.is_none());
+        let (of_the_page, of_the_frame) = (vec![None], vec![paused_frame.clone()]);
         for (paused, one) in [
-            (None, false),
-            (paused_frame.clone(), false),
-            (None, true),
-            (paused_frame, true),
+            (of_the_page.clone(), false),
+            (of_the_frame.clone(), false),
+            (of_the_page, true),
+            (of_the_frame, true),
+            // Each by itself (#463)
+            (vec![None, paused_frame.clone()], false),
+            (vec![paused_frame.clone(), None], false),
         ] {
-            // When one of them is paused
-            let of_the_frame = paused.is_some();
+            // When one of them is paused, or one after the other
             one_process.store(one, std::sync::atomic::Ordering::SeqCst);
-            state.lock().await.paused_call_frame_id = Some("c1".into());
-            state.lock().await.paused_frame = paused;
+            for thread in &paused {
+                let mut state = state.lock().await;
+                state.set_aside(thread.as_deref());
+                state.paused_call_frame_id = Some("c1".into());
+                state.paused_frame.clone_from(thread);
+            }
             // Then that one is held, and the other with it in one process
             let held = [&page, &frame].map(CdpTarget::paused_here);
             let [page, frame] = held;
             assert_eq!(
                 (page.await.is_some(), frame.await.is_some()),
-                (one || !of_the_frame, one || of_the_frame)
+                (
+                    one || paused.contains(&None),
+                    one || paused.contains(&paused_frame)
+                )
             );
+            for thread in &paused {
+                state.lock().await.end_pause(thread.as_deref());
+            }
         }
     }
 

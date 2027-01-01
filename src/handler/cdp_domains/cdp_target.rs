@@ -404,17 +404,26 @@ impl CdpTarget {
         Some(Paused(location.map(|at| with_script_url(at, &state))))
     }
 
-    /// [`Self::paused`], when that holds what the target acts in: the page, or a
-    /// frame of another origin. Each runs on while the other is paused, unless
+    /// Where what the target acts in is stopped in the debugger, if it is: the page,
+    /// or a frame of another origin. Each runs on while the other is paused, unless
     /// Chrome has both in one process, as it does two frames of a site.
     pub(crate) async fn paused_here(&self) -> Option<Paused> {
-        let paused = self.paused().await?;
+        let state = self.debugger.as_ref()?;
         let tab = Self {
             frame: None,
             ..self.clone()
         };
-        let there = tab.paused_target().await.isolate().await;
-        (self.isolate().await == there).then_some(paused)
+        let threads = state.lock().await.paused_threads(&tab);
+        if threads.is_empty() {
+            return None;
+        }
+        let here = self.isolate().await;
+        for (thread, at) in threads {
+            if thread.isolate().await == here {
+                return Some(Paused(at));
+            }
+        }
+        None
     }
 
     /// The id of the JavaScript isolate the target acts in, one for each process

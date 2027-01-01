@@ -14,6 +14,7 @@ use crate::handler::cdp_domains::own_world;
 use crate::handler::debugging::{self, PauseLocation};
 use crate::handler::{DebuggerState, ScriptInfo, extract_from_value};
 use cdp_browser_lite::WsResponse;
+use frames::{Events, Going};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
@@ -30,19 +31,26 @@ fn position(params: &Option<serde_json::Value>, key: &str) -> i32 {
 /// How Chrome refuses a resume or a step when nothing is paused.
 pub(crate) const NOT_PAUSED_REFUSAL: &str = "Can only perform operation while paused";
 
-/// Forgets the tab's kept pause when Chrome refused `error` (a resume's or
-/// a step's) as not paused: the pause went without a `Debugger.resumed`,
-/// and keeping it would block input tools (ISSUE-83). Returns whether it
-/// was that refusal.
-pub(crate) async fn forget_refused_pause(error: &str, state: &Arc<Mutex<DebuggerState>>) -> bool {
-    let refused = error.contains(NOT_PAUSED_REFUSAL);
-    if refused {
-        let mut state = state.lock().await;
-        state.clear_pause();
-        state.paused_frame = None;
-        state.stepping = false;
+/// Has the last of the tab's threads that paused go on by the command `method`. Chrome
+/// refuses it for one that runs already: its pause went without a `Debugger.resumed`, and
+/// keeping it would block input tools (ISSUE-83), so it is forgotten, and the one before it
+/// is the last. Fails as `failure` says, with the text of the error, whose type is not `Send`.
+async fn gone_on(
+    target: &CdpTarget,
+    state: &Arc<Mutex<DebuggerState>>,
+    (method, failure): (&str, &str),
+) -> Result<Going<impl Events + use<>>, String> {
+    loop {
+        let going = frames::going_on(target, state).await;
+        let sent = crate::handler::send_or(&going.thread, method, serde_json::json!({}), failure);
+        let Err(refused) = sent.await.map_err(|e| e.to_string()) else {
+            return Ok(going);
+        };
+        let forgets = refused.contains(NOT_PAUSED_REFUSAL);
+        if !forgets || !state.lock().await.runs_already(&going) {
+            return Err(refused);
+        }
     }
-    refused
 }
 
 /// [`process_debugger_event_in`] for an event of the tab.
@@ -91,10 +99,7 @@ pub(crate) async fn process_debugger_event_in(
         }
         Some("Runtime.executionContextsCleared") => on_contexts_cleared(&mut st, number, frame),
         Some("Debugger.paused") => on_paused(&event.params, &mut st, frame),
-        Some("Debugger.resumed") if st.paused_frame.as_deref() == frame => {
-            st.clear_pause();
-            st.paused_frame = None;
-        }
+        Some("Debugger.resumed") => st.end_pause(frame),
         _ => {}
     }
     let paused_or_resumed = matches!(method, Some("Debugger.paused" | "Debugger.resumed"));
@@ -135,11 +140,14 @@ fn on_contexts_cleared(st: &mut DebuggerState, number: Option<u32>, frame: Optio
         .retain(|id, _| frames::split_script_id(id).0 != number);
     st.pause_on_load_sources
         .retain(|id| frames::split_script_id(id).0 != number);
-    if frame.is_none() || st.paused_frame.as_deref() == frame {
+    if frame.is_none() {
+        st.earlier_pauses.clear();
         st.clear_pause();
-        st.paused_frame = None;
+    }
+    if st.paused_frame.as_deref() == frame {
         st.stepping = false;
     }
+    st.end_pause(frame);
     st.owes.forget(frame);
 }
 
@@ -234,7 +242,9 @@ fn on_paused(params: &Option<serde_json::Value>, st: &mut DebuggerState, frame: 
         .and_then(|first| first.get("callFrameId"))
         .and_then(|id| id.as_str());
     if let Some(call_frame_id) = first {
+        st.set_aside(frame);
         st.pauses_recorded += 1;
+        st.pause_number = st.pauses_recorded;
         st.paused_call_frame_id = Some(call_frame_id.to_string());
         st.paused_at = params.as_ref().and_then(pause_location);
         st.paused_frame = frame.map(str::to_string);
@@ -422,24 +432,47 @@ pub(crate) fn with_script_url(mut location: PauseLocation, state: &DebuggerState
     location
 }
 
-/// Waits up to `limit` for the next `Debugger.paused` on `events` (see
-/// `frames::debugger_events`), then for `state` to record it (past the
-/// `recorded` pauses it had when `events` subscribed, see
-/// [`pause_recorded`]); its script is named from `state`'s parsed scripts.
-pub(crate) async fn wait_for_pause(
-    events: &mut (impl tokio_stream::Stream<Item = cdp_browser_lite::CdpResult<WsResponse>> + Unpin),
-    (limit, recorded): (std::time::Duration, u64),
-    state: &Arc<Mutex<DebuggerState>>,
-) -> Option<PauseLocation> {
-    let location = next_pause(events, limit).await?;
-    recorded_or_warn(state, recorded).await;
-    Some(with_script_url(location, &*state.lock().await))
+impl<E: Events> Going<E> {
+    /// Waits up to `limit` for the tab to pause again, in any of its threads, and for
+    /// `state` to record it (see [`pause_recorded`]); its script is named from `state`'s
+    /// parsed scripts. Without one, where another of its threads is paused since before.
+    async fn next_pause(
+        mut self,
+        limit: std::time::Duration,
+        state: &Arc<Mutex<DebuggerState>>,
+    ) -> Option<PauseLocation> {
+        let Some(next) = next_pause(&mut self.events, limit, |_| true).await else {
+            return state.lock().await.paused_beside(self.frame.as_deref());
+        };
+        recorded_or_warn(state, |st| st.pauses_recorded > self.recorded).await;
+        Some(with_script_url(next, &*state.lock().await))
+    }
+
+    /// [`Self::next_pause`] for a step: of the thread that was stepped alone, whatever
+    /// other one pauses meanwhile, and the tools act on it from then on.
+    async fn stopped_again(
+        &mut self,
+        limit: std::time::Duration,
+        state: &Arc<Mutex<DebuggerState>>,
+    ) -> Option<PauseLocation> {
+        let session = self
+            .thread
+            .page_tab()
+            .map(cdp_browser_lite::Tab::session_id);
+        let its_own = |event: &WsResponse| event.session_id.as_deref() == session;
+        let location = next_pause(&mut self.events, limit, its_own).await?;
+        let frame = self.frame.as_deref();
+        recorded_or_warn(state, |st| st.number_of_pause(frame) > Some(self.recorded)).await;
+        let mut state = state.lock().await;
+        state.act_on(frame);
+        Some(with_script_url(location, &state))
+    }
 }
 
 /// [`pause_recorded`], logging when the wait hit its limit (the tool
 /// answers anyway: the pause it saw is real).
-async fn recorded_or_warn(state: &Arc<Mutex<DebuggerState>>, recorded: u64) {
-    if !pause_recorded(state, recorded).await {
+async fn recorded_or_warn(state: &Arc<Mutex<DebuggerState>>, has: impl Fn(&DebuggerState) -> bool) {
+    if !pause_recorded(state, has).await {
         tracing::warn!("the debugger listener did not record a pause within {PAUSE_RECORD_WAIT:?}");
     }
 }
@@ -447,19 +480,22 @@ async fn recorded_or_warn(state: &Arc<Mutex<DebuggerState>>, recorded: u64) {
 /// The most a tool waits for the tab's state to record a pause it saw.
 const PAUSE_RECORD_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
 
-/// Waits (at most [`PAUSE_RECORD_WAIT`]) for the tab's `state` to record
-/// a pause after the `recorded` it had when the tool subscribed: the tool
+/// Waits (at most [`PAUSE_RECORD_WAIT`]) until the tab's `state` `has` a
+/// pause after those it had when the tool subscribed: the tool
 /// saw the pause on its own subscription, the debugger listener runs
 /// apart, and a call right after the tool's answer (call_stack,
 /// evaluate_on_call_frame) read the state before the listener recorded
 /// the pause, or the previous one (ISSUE-94). A tab that skips its pauses
 /// records none: no wait. `false` when the wait hit its limit.
-async fn pause_recorded(state: &Arc<Mutex<DebuggerState>>, recorded: u64) -> bool {
+async fn pause_recorded(
+    state: &Arc<Mutex<DebuggerState>>,
+    has: impl Fn(&DebuggerState) -> bool,
+) -> bool {
     let deadline = tokio::time::Instant::now() + PAUSE_RECORD_WAIT;
     loop {
         {
             let st = state.lock().await;
-            if st.pauses_recorded > recorded || st.drops_pauses() {
+            if has(&st) || st.drops_pauses() {
                 return true;
             }
         }
@@ -470,26 +506,23 @@ async fn pause_recorded(state: &Arc<Mutex<DebuggerState>>, recorded: u64) -> boo
     }
 }
 
-/// The next `Debugger.paused` on `events` within `limit`.
+/// The next `Debugger.paused` on `events` within `limit`, of those that are `wanted`.
 async fn next_pause(
-    events: &mut (impl tokio_stream::Stream<Item = cdp_browser_lite::CdpResult<WsResponse>> + Unpin),
+    events: &mut impl Events,
     limit: std::time::Duration,
+    wanted: impl Fn(&WsResponse) -> bool,
 ) -> Option<PauseLocation> {
-    use tokio_stream::StreamExt;
-    let pause = async {
-        while let Some(event) = events.next().await {
-            let Ok(event) = event else { continue };
-            if event.method.as_deref() == Some("Debugger.paused") {
-                return event.params.as_ref().and_then(pause_location);
-            }
-        }
-        None
+    let paused = |event: cdp_browser_lite::CdpResult<WsResponse>| {
+        let event = event.ok()?;
+        let is_one = event.method.as_deref() == Some("Debugger.paused") && wanted(&event);
+        is_one.then(|| event.params.as_ref().and_then(pause_location))
     };
-    tokio::time::timeout(limit, pause).await.ok().flatten()
+    let next = crate::handler::navigation::first_of(events, limit, paused);
+    next.await.flatten()
 }
 
 /// Tells Chrome whether to skip every pause (`Debugger.setSkipAllPauses`)
-/// from the tab's state (see `DebuggerState::skips_pauses`), in the tab and
+/// from the tab's state (see `DebuggerState::drops_pauses`), in the tab and
 /// its debugged frames. Best effort: an older Chrome without the command
 /// keeps pausing. One call at a time for a tab, each reading the state in
 /// its turn: the settings read as a slow popup is enabled went out after
@@ -525,10 +558,10 @@ pub(crate) async fn pass_over_snippets(session: &CdpTarget) {
 const ASYNC_STACK_DEPTH: u32 = 16;
 
 /// The commands telling a debugger session how the tab pauses: whether it
-/// skips every pause, on which exceptions it pauses, and how deep async
-/// stacks go (ISSUE-67).
+/// skips every pause, a step's too, on which exceptions it pauses, and how
+/// deep async stacks go (ISSUE-67).
 pub(crate) fn pause_settings(state: &DebuggerState) -> [(&'static str, serde_json::Value); 3] {
-    let skip = state.skips_pauses();
+    let skip = state.drops_pauses();
     let depth = if skip { 0 } else { ASYNC_STACK_DEPTH };
     let exceptions = state.pause_on_exceptions.as_str();
     [
@@ -580,7 +613,7 @@ pub(crate) fn start_debugger_listener_in(
             }
             let resumed = event.method.as_deref() == Some("Debugger.resumed");
             if process_debugger_event_in(&event, &state, frame.as_deref()).await {
-                if state.lock().await.skips_pauses() {
+                if state.lock().await.drops_pauses() {
                     let skip = serde_json::json!({ "skip": true });
                     let _ = page
                         .send_raw_command("Debugger.setSkipAllPauses", skip)
@@ -1088,7 +1121,7 @@ pub(crate) mod tests {
         });
         // When the tool waits for it
         let started = std::time::Instant::now();
-        let done = pause_recorded(&state, recorded).await;
+        let done = pause_recorded(&state, |st| st.pauses_recorded > recorded).await;
         // Then it waited for the new one, not the one held, well before the limit
         assert!(done);
         assert!(started.elapsed() >= std::time::Duration::from_millis(50));
@@ -1107,12 +1140,12 @@ pub(crate) mod tests {
             .breakpoints
             .add(frames::ChromeBreakpoint::on_tab("b"));
         let started = std::time::Instant::now();
-        assert!(!pause_recorded(&state, 0).await);
+        assert!(!pause_recorded(&state, |st| st.pauses_recorded > 0).await);
         assert!(started.elapsed() >= PAUSE_RECORD_WAIT);
         let skipping = Arc::new(Mutex::new(DebuggerState::default()));
         assert!(skipping.lock().await.skips_pauses());
         let started = std::time::Instant::now();
-        assert!(pause_recorded(&skipping, 0).await);
+        assert!(pause_recorded(&skipping, |st| st.pauses_recorded > 0).await);
         assert!(started.elapsed() < std::time::Duration::from_millis(50));
     }
 

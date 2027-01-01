@@ -89,6 +89,8 @@ pub(crate) struct DebuggerState {
     /// (Chrome's call frame ids repeat from one pause to the next, so they
     /// cannot tell a new pause from the previous one; ISSUE-94).
     pub pauses_recorded: u64,
+    /// Which of them the kept one is, counting from 1.
+    pub(crate) pause_number: u64,
     /// Where the kept pause stopped (`Debugger.paused`'s top frame).
     pub paused_at: Option<debugging::PauseLocation>,
     /// The session of the frame of another origin the kept pause is in;
@@ -116,6 +118,10 @@ pub(crate) struct DebuggerState {
     /// frames, for `evaluate_on_call_frame`'s `frame_index` and `scope`.
     pub paused_stack: Option<debugging::CallStack>,
     pub paused_frames: Vec<debugging::PausedFrame>,
+    /// The pauses of the tab's other threads, the last one last: its page and each
+    /// of its frames of another origin pause by themselves. The tools act on the
+    /// kept one, and on these in their turn (`Self::end_pause`).
+    pub(crate) earlier_pauses: Vec<cdp_domains::debugger::frames::EarlierPause>,
     /// When the tab pauses on exceptions (`pause_on_exceptions`).
     pub pause_on_exceptions: debugging::PauseOnExceptions,
     /// The agent stepped since the last `resume`: the pause a step brings
@@ -153,9 +159,10 @@ impl DebuggerState {
         self.skips_pauses() && !self.stepping
     }
 
-    /// Forgets the kept pause (the thread resumed, or its frame is gone).
+    /// Forgets the kept pause.
     pub(crate) fn clear_pause(&mut self) {
         self.paused_call_frame_id = None;
+        self.paused_frame = None;
         self.paused_at = None;
         self.paused_stack = None;
         self.paused_frames.clear();

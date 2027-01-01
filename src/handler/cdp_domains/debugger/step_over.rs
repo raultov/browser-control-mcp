@@ -79,33 +79,32 @@ async fn step(
     let ids: crate::handler::TargetArgs = crate::handler::parse_args(params)?;
     let session = handler.session(ids.instance_id.clone()).await?;
     let state = session.debugger_state(ids.tab_id.clone())?;
-    {
+    let skips = {
         let mut state = state.lock().await;
         if state.paused_call_frame_id.is_none() {
             return Err(CallToolError::from_message(debugging::NOT_PAUSED));
         }
         state.stepping = true;
-    }
+        state.skips_pauses()
+    };
     let target = session.target(ids.tab_id.clone()).await?;
-    let (paused, recorded, mut events) = super::frames::paused_with_events(&target, &state).await;
-    let params = serde_json::json!({});
+    if skips {
+        // With nothing left to pause at, Chrome may skip the pause of a step too.
+        super::sync_pauses(&target, &state).await;
+    }
     let failure = format!("Failed to run {}", step.cdp_method());
-    // As text: the error type is not `Send` across the await below.
-    let sent = crate::handler::send_or(&paused, step.cdp_method(), params, &failure)
-        .await
-        .map_err(|e| e.to_string());
-    if let Err(e) = sent {
-        let message = match super::forget_refused_pause(&e, &state).await {
-            true => debugging::NOT_PAUSED.to_string(),
-            false => e,
-        };
-        return Err(CallToolError::from_message(message));
-    }
-    let watch = (debugging::STEP_WAIT, recorded);
-    let location = super::wait_for_pause(&mut events, watch, &state).await;
-    if location.is_none() {
-        ended_running(&target, &state).await;
-    }
+    let gone = super::gone_on(&target, &state, (step.cdp_method(), &failure)).await;
+    let mut going = gone.map_err(|e| match e.contains(super::NOT_PAUSED_REFUSAL) {
+        true => CallToolError::from_message(debugging::NOT_PAUSED),
+        false => CallToolError::from_message(e),
+    })?;
+    let location = match going.stopped_again(debugging::STEP_WAIT, &state).await {
+        Some(location) => Some(location),
+        None => {
+            ended_running(&target, &state).await;
+            state.lock().await.paused_beside(going.frame.as_deref())
+        }
+    };
     Ok(debugging::stepped(step, location.as_ref()))
 }
 
@@ -248,8 +247,49 @@ mod tests {
                 _ => "The debugger was not paused",
             };
             assert!(text.starts_with(expected), "{name}: {text}");
-            // And the pause is forgotten
-            assert!(state.lock().await.paused_call_frame_id.is_none(), "{name}");
+            // And the pause is forgotten, and the step is over
+            let state = state.lock().await;
+            assert!(state.paused_call_frame_id.is_none(), "{name}");
+            assert!(!state.stepping, "{name}");
+        }
+    }
+
+    /// Found with #463 (Chrome): a tab that is left with nothing to pause at while it is
+    /// paused (`pause_on_exceptions` off, its last breakpoint removed) skips its pauses,
+    /// and Chrome then skipped that of a step too: the page ran on.
+    #[tokio::test]
+    async fn a_step_stops_in_a_tab_that_skips_its_pauses() {
+        use crate::handler::cdp_domains::tests::{call, mock_handler, spawn_recording_mock};
+        for skips in [true, false] {
+            // Given a paused tab, with a breakpoint left or not
+            let mock = spawn_recording_mock().await;
+            let handler = mock_handler(mock.http_port);
+            let session = handler.session(None).await.unwrap();
+            session.target(None).await.unwrap();
+            let state = session.debugger_state(None).unwrap();
+            state.lock().await.paused_call_frame_id = Some("f1".into());
+            if !skips {
+                let breakpoint = super::super::frames::ChromeBreakpoint::on_tab("b");
+                state.lock().await.breakpoints.add(breakpoint);
+            }
+            mock.clear_commands();
+            // When it is stepped
+            StepOverTool::handle(call("step_over", json!({})), &handler)
+                .await
+                .unwrap();
+            // Then Chrome is told to pause before it is, when it did not, and as the tab
+            // pauses otherwise once the step is over
+            let told = mock.commands().into_iter();
+            let told = told.filter_map(|command| match command.method.as_str() {
+                "Debugger.setSkipAllPauses" => Some(command.params["skip"].to_string()),
+                "Debugger.stepOver" => Some("step".to_string()),
+                _ => None,
+            });
+            let wanted = match skips {
+                true => vec!["false", "step", "true"],
+                false => vec!["step", "false"],
+            };
+            assert_eq!(told.collect::<Vec<_>>(), wanted);
         }
     }
 
