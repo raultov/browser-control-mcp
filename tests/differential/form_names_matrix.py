@@ -35,10 +35,12 @@ PROPERTIES = """(() => { const names = new Set();
 for (let of = document.createElement("form"); of; of = Object.getPrototypeOf(of)) Object.getOwnPropertyNames(of).forEach(name => names.add(name));
 return [...names].filter(name => /^\\w+$/.test(name)).sort(); })()"""
 
-# A form that is edited and dragged, then one that stays open to the end of the
-# page and holds the rest of it, with a field and a button audit_page names by
-# where they are. Each has the fields.
+# A form that is edited and dragged, one that is the first thing in a closed shadow
+# root (the page's scripts are asked for the root by it), then one that stays open to
+# the end of the page and holds the rest of it, with a field and a button audit_page
+# names by where they are. Each has the fields.
 FORMS = """<form id=editor class=edited role=textbox aria-label=editor contenteditable draggable=true tabindex=0 style="height: 40px">%(fields)swords</form>
+<div><template shadowrootmode=closed><form>%(fields)s<button type=button>in a closed form</button></form></template></div>
 <form id=form class=whole aria-label=form onsubmit="return false">%(fields)s<div><input class=unnamed><button type=button></button></div>"""
 
 
@@ -100,11 +102,12 @@ class Forms(Page):
 
     def sizes_of_images(self):
         """What the insights say of the file of an image, which the page's scripts are asked for, on a page where
-        another is in a form with one of the names alone: with all of them, one hid what another did."""
+        another is in a form with one of the names alone (with all of them, one hid what another did): `localName`,
+        or with --names each."""
         self.value("""(() => { const canvas = document.createElement('canvas'), one = document.createElement('form');
 canvas.width = canvas.height = 1000; one.innerHTML = '<input type=hidden name=%s><img>';
 window.big = document.createElement('img'); big.width = big.height = 50; big.srcset = canvas.toDataURL() + ' 2x';
-b.before(one, big); return 1; })()""" % ("z" * 9 if self.which == "plain" else "localName"))
+b.before(one, big); return 1; })()""" % {"plain": "z" * 9, "all": "localName"}.get(self.which, self.which))
         until = time.monotonic() + 5
         while not self.value("big.complete && big.naturalWidth") and time.monotonic() < until:
             time.sleep(0.02)

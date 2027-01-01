@@ -39,9 +39,9 @@ pub(crate) fn named(code: &str) -> String {
 }
 
 /// `code` as it is sent to run in the server's world: it reads a form past its
-/// fields ([`past_fields`], #462), and names itself ([`named`]). What runs among
-/// the page's scripts only does the second: the page may have its own of what the
-/// first needs.
+/// fields ([`past_fields`], #462), and names itself ([`named`]). What is written to
+/// run among the page's scripts only does the second, and reads what may be a form
+/// with `js::NATIVE`: the page may have its own of what the first needs.
 pub(crate) fn outgoing(code: &str) -> String {
     named(past_fields(code).as_deref().unwrap_or(code))
 }

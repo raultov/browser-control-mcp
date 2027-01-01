@@ -646,9 +646,9 @@ Firefox, #416), and
 `form_names_matrix.py`: a page, and a frame of it and two of another origin, whose
 forms hold a field named like each property a form has (399 on Chrome 158, 365 on
 Firefox 162) must be read by the tools as with fields of any name: what the form holds,
-the form itself, one that is edited and dragged, the images in one, and one as a value
-(33 cells; 1.21.4 failed 16 on Chrome and none on Firefox, #462; 1.20.0 failed on both,
-#410), and
+the form itself, one in a closed shadow root, one that is edited and dragged, the images
+in one, and one as a value (33 cells; 1.21.4, each cell alone, failed 16 on Chrome and
+none on Firefox, #462; 1.20.0 failed on both, #410), and
 `document_names_matrix.py`: a page, a frame of it and two of another origin,
 with an `<img>`, a `<form>`, an `<object>` or an `<embed>` named like each
 property of `document` (an `<iframe>`, like 14 of them), which the browser gives

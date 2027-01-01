@@ -45,12 +45,14 @@ const MEASURES: [&str; 8] = [
     "bottom", "height", "left", "length", "rect", "right", "top", "width",
 ];
 
-/// How V8 tells a read in what it throws (`bcmPast(...).focus is not a function`).
-const THROWN: &str = "bcmPast(...)";
+/// How V8 tells a read in what it throws: `bcmPast(...).focus is not a function`,
+/// `bcmPast.children is not iterable`.
+const THROWN: [&str; 2] = ["bcmPast(...)", "bcmPast"];
 
 /// `thrown`, what a snippet threw, without what this module put in it.
 pub(crate) fn as_thrown(thrown: &str) -> String {
-    thrown.replace(THROWN, "element")
+    let [called, named] = THROWN;
+    thrown.replace(called, "element").replace(named, "element")
 }
 
 /// `code`, a snippet or the function of a `Runtime.callFunctionOn`, reading a
@@ -212,13 +214,21 @@ mod tests {
     /// it is rewritten (an XML element has no `focus`).
     #[test]
     fn what_a_snippet_throws_names_the_element() {
-        let thrown = "TypeError: bcmPast(...).focus is not a function\n    at <anonymous>:1:9";
-        let details = serde_json::json!({"exception": {"description": thrown}});
-        let outcome = crate::handler::snippet_outcome(serde_json::json!({
-            "exceptionDetails": details
-        }));
-        let error = outcome.unwrap_err().to_string();
-        assert_eq!(error, "TypeError: element.focus is not a function");
+        for (thrown, told) in [
+            (
+                "bcmPast(...).focus is not a function",
+                "element.focus is not a function",
+            ),
+            ("bcmPast.x is not iterable", "element.x is not iterable"),
+        ] {
+            let thrown = format!("TypeError: {thrown}\n    at <anonymous>:1:9");
+            let details = serde_json::json!({"exception": {"description": thrown}});
+            let outcome = crate::handler::snippet_outcome(serde_json::json!({
+                "exceptionDetails": details
+            }));
+            let error = outcome.unwrap_err().to_string();
+            assert_eq!(error, format!("TypeError: {told}"));
+        }
     }
 
     /// #462: every snippet is an expression that can be rewritten, and the

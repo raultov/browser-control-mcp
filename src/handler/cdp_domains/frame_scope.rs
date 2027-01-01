@@ -295,7 +295,7 @@ async fn with_roots(
         None => scope.value_in(world, expression).await,
         Some(first) => {
             let function = format!(
-                "function (...nodes) {{ const shadows = nodes.map(node => node.getRootNode()).filter(shadow => shadow.mode === 'closed'), hosts = shadows.map(shadow => shadow.host); \
+                "function (...nodes) {{ {NATIVE} const shadows = nodes.map(node => native(node, 'getRootNode')()).filter(shadow => shadow.mode === 'closed'), hosts = shadows.map(shadow => shadow.host); \
                  const __bcm_closed_roots__ = {}; return (\n{expression}\n); }}",
                 world.closed_roots()
             );
@@ -1042,7 +1042,7 @@ pub(crate) mod tests {
         let declaration = own_world::snippet_of(&call);
         for part in [
             "const __bcm_closed_roots__ = new Map(",
-            "node.getRootNode()",
+            "native(node, 'getRootNode')()",
             "shadow.mode === 'closed'",
             "OUTLINE_EXPRESSION",
         ] {

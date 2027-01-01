@@ -13,10 +13,11 @@ from a copy of its code: entries describe the differences from that release.
 ### Fixed
 
 - On Chrome, the tools read a form whatever its fields are called (#462). A field takes
-  the place of its form's property of its name: with one named `childNodes` `snapshot`
-  left out what the form holds, with `localName` it failed, as `inspect_dom` did with
-  `shadowRoot`, and with `parentElement` `scroll` and `capture_screenshot` of an element
-  of the form never ended, and left the tab answering nothing.
+  the place of its form's property of its name: with one named `childNodes` or
+  `shadowRoot` `snapshot` left out what the form holds, with `localName` it failed, as
+  `inspect_dom` did with `shadowRoot` and `scroll` with `getBoundingClientRect`, and with
+  `parentElement` `scroll` and `capture_screenshot` of an element of the form never
+  ended, and left the tab answering nothing.
 - The input tools no longer tell as done what the page did not get (#463). A page that a
   breakpoint or a dialog blocks gets no input, though the browser answers that it did.
   When something blocked the page during the call and before the input (a handler of the
