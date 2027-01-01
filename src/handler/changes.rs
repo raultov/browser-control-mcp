@@ -13,7 +13,7 @@
 
 use crate::backend::BrowserKind;
 use crate::handler::frames::TabRefs;
-use crate::handler::{McpHandler, TargetArgs};
+use crate::handler::{McpHandler, TargetArgs, debugging, registry};
 use crate::util::outline::CHANGES_MAX_CHARS;
 use rust_mcp_sdk::schema::CallToolRequestParams;
 use serde_json::Value;
@@ -58,40 +58,51 @@ pub(crate) struct Watch {
 
 /// Reads the outline of the page `params` address when the call asks for
 /// its changes (`report_changes: true`); `None` when it does not, and the
-/// call then pays nothing.
+/// call then pays nothing. Fails, for the call not to act, when that read
+/// paused the page in code of the page's that it runs (a getter, #463): Chrome
+/// drops an input sent then, and Firefox finds no element at any point.
 pub(crate) async fn watch(
     handler: &McpHandler,
     browser: BrowserKind,
     params: &CallToolRequestParams,
-) -> Option<Watch> {
-    let arguments = params.arguments.as_ref()?;
-    if arguments.get("report_changes").and_then(Value::as_bool) != Some(true) {
-        return None;
+) -> Result<Option<Watch>, String> {
+    let argument = |key: &str| params.arguments.as_ref()?.get(key);
+    if argument("report_changes").and_then(Value::as_bool) != Some(true) {
+        return Ok(None);
     }
-    let ids = |key: &str| {
-        arguments
-            .get(key)
-            .and_then(Value::as_str)
-            .map(str::to_string)
-    };
+    let id = |key: &str| argument(key)?.as_str().map(str::to_string);
     let ids = TargetArgs {
-        instance_id: ids("instance_id"),
-        tab_id: ids("tab_id"),
+        instance_id: id("instance_id"),
+        tab_id: id("tab_id"),
     };
     let before = read(handler, browser, &ids).await;
-    Some(Watch { ids, before })
+    match registry::paused_at(handler, browser, &ids).await {
+        Some(paused) => Err(debugging::paused_outline(&params.name, &paused)),
+        None => Ok(Some(Watch { ids, before })),
+    }
 }
 
 impl Watch {
     /// Reads the outline again, the action done and the page settled: the
     /// block the reply adds ([`block`]). A first read that failed or was
-    /// cut is compared with nothing: the page is not read again.
+    /// cut is compared with nothing: the page is not read again. What blocks
+    /// the page is named when it was this read that met it, in code of the
+    /// page's that it runs (#463): the reply says what the action met.
     pub(crate) async fn changes(self, handler: &McpHandler, browser: BrowserKind) -> String {
+        let blocker = || registry::tab_blocker(handler, browser, &self.ids);
+        let told = blocker().await.is_some();
         let after = match &self.before {
             Some(before) if !before.truncated => read(handler, browser, &self.ids).await,
             _ => None,
         };
-        block(self.before.as_ref(), after.as_ref())
+        let met = match after {
+            None if !told => blocker().await,
+            _ => None,
+        };
+        match met {
+            Some(met) => format!("{HEAD}: not compared. {met}"),
+            None => block(self.before.as_ref(), after.as_ref()),
+        }
     }
 }
 
@@ -134,7 +145,9 @@ async fn firefox_read(handler: &McpHandler, ids: &TargetArgs) -> Option<Value> {
     let refs = TabRefs::page(&session.frames, Some(&id));
     let expression = crate::util::outline::changes_read(refs.floor());
     let reading = bidi::page::run_snippet(&tab.tab, &expression);
-    let value = tokio::time::timeout(READ_LIMIT, reading).await.ok()?.ok()?;
+    let reading = bidi::debugger::race_pause(&session, &id, reading);
+    let value = tokio::time::timeout(READ_LIMIT, reading).await.ok()?;
+    let value = value.ok()?.ok()?;
     refs.saw(&value);
     Some(value)
 }
@@ -349,11 +362,8 @@ mod tests {
             serde_json::json!({"selector": "#b", "report_changes": false}),
         ] {
             let params = call("click_element", arguments);
-            assert!(
-                watch(&handler, BrowserKind::Chrome, &params)
-                    .await
-                    .is_none()
-            );
+            let watched = watch(&handler, BrowserKind::Chrome, &params).await;
+            assert!(matches!(watched, Ok(None)));
         }
         assert!(mock.commands_named("Runtime.evaluate").is_empty());
     }

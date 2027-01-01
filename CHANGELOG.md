@@ -17,6 +17,13 @@ from a copy of its code: entries describe the differences from that release.
   `localName` or `parentElement` `snapshot` left out what the form holds or failed,
   `inspect_dom` and `scroll` failed, and `capture_screenshot` of an element of the form
   never ended, and left the tab answering nothing.
+- `click_element` and `hover` with `report_changes` say where the page paused when the
+  outline that they read pauses it at a breakpoint (#463). Before the action, they do
+  nothing: Firefox said that something covered the element, and Chrome that it was
+  clicked, which it was not. After it, the reply names what blocks the page, a dialog
+  too.
+- On Firefox, `snapshot` and `find_in_snapshot` fail at once when the page pauses at a
+  breakpoint as they read it: they did after 10 s.
 
 ## [1.21.4] - 2027-01-01
 

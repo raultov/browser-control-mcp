@@ -1,0 +1,10 @@
+{
+ "number": 463,
+ "title": "Firefox: click_element with report_changes says the element is covered when the page is paused at a breakpoint",
+ "family": "other",
+ "command": [
+  "repro_breakpoint_in_getter.py"
+ ],
+ "bug_regex": "BUG firefox click: error \\| page paused: True \\| Element '#go' does not get the pointer",
+ "exit_on_bug": true
+}

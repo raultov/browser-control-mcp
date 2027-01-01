@@ -257,7 +257,10 @@ implementation uses its own protocol.
   not, as Chrome then lists none of the errors it leads to. Firefox pauses at both:
   `bidi/pauses.rs` resumes what was thrown to a read, which it knows by the name of one
   of the server's functions in the stack the page tells (`READER`, `ASKER`), so a new
-  way to read the page's own code has such a name, and is told there. A tool adds its
+  way to read the page's own code has such a name, and is told there. A breakpoint is
+  the agent's, and holds the page whoever runs that code: a tool that reads it ends as
+  the page pauses, and says where (`unless_paused`, `CdpTarget::reading`), and one that
+  acts after such a read asks first whether it paused the page (#463). A tool adds its
   cell to `tests/differential/exception_matrix.py` in the same commit.
 - **A document is read through `util::js::NATIVE`.** An element named like
   a property of `document` takes its place (`<img name=body>`, #426), as a

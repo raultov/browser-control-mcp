@@ -192,6 +192,7 @@ server only when a sentence of the README is broken too (see the README's
 - `report_changes: true` (also on `hover`) adds to the reply the `snapshot` lines that changed while the call ran: `+` a new line, with its ref, `-` one that is gone, `none` when nothing changed
 - the two outlines are compared without refs and without any field's value
 - past 20 lines or 2 000 characters it says to call `snapshot`, and it says the outlines were not compared when the page navigated, when a dialog or a pause blocks it, or when its outline is over 500 000 characters
+- each outline runs what the page's elements answer with (a getter of a custom element's class). A breakpoint in it that the first one meets ends the call before the action, and would at each such call: the reply names it, and says to call without `report_changes`. Chrome 158 drops the input sent to a page paused so, and Firefox 162 says that `<html>` is at every point of it (#463)
 - the lines are what changed during the call, whatever changed them (a timer of the page's too), in the top document, its open shadow roots and same-origin iframes (not in a frame of another origin, nor in a closed shadow root)
 - the two reads take longer the larger the page is
 - Firefox asks a person, in a window of its own, before a page it takes as secure (one of `127.0.0.1` too) sends a form to an `http` site, and before a `reload` sends again the form that gave the page. No tool can answer it, and headless nobody sees it: on Firefox 162 the click, and each input after it, failed after 10 s, `navigate` to a page that sends the form as it loads took 30 s, and `reload` answered `Page reloaded.` after 10 s without reloading. A Firefox the server launches has the preferences that ask set not to (`security.warn_submit_secure_to_insecure`, `dom.confirm_repost.testing.always_accept`), and does as Chrome; one it attached to keeps its own (#428, `navigation_matrix.py` `unasked/`: 6 cells)
@@ -415,7 +416,7 @@ Values that cannot be handed over: An invalid `Date` has no JSON form (`"descrip
 - what the server's own code throws, or is thrown by what it reads (a getter of a value, or of an element's class), pauses nothing unless the agent is stepping in it (#460; `exception_matrix.py`). On Chrome its snippets are at a URL of their own, `browser-control-mcp://snippet`, which the debugger passes over (`Debugger.setBlackboxPatterns`: a raw command with other patterns takes that away), and what reads among the page's scripts runs `silent`. Firefox has neither and pauses: the server resumes the page at once, and no tool sees it paused
 - Chrome passes over those snippets only when every debugger of the tab does: with the DevTools open on it, or another client that enabled `Debugger`, a selector that is not valid still pauses it with `all`
 - on Firefox the server asks the paused frame for its stack (`e.stack`), which has the functions it reads with, in the page or in an `<iframe>`. Each such pause takes some 21 ms, 2 of them for that: `snapshot` of a page with 120 elements that throw for two things each takes 5 s, and with 400 it fails after 10 s, the page not paused. Firefox tells 128 calls: what throws deeper than some 120 calls below one of those functions pauses the page, and so does a page that gives `Error.prototype` a `stack` of its own, or cuts its stacks to a few calls (`Error.stackTraceLimit`)
-- a breakpoint, or a `debugger;` once something may pause the page, holds such a getter as any other code: `evaluate_js` and `snapshot` fail naming the pause (`snapshot` on Firefox, after 10 s), and the agent may step in it. With `all`, a step over a line that throws stops at the throw on Firefox, and after it on Chrome
+- a breakpoint, or a `debugger;` once something may pause the page, holds such a getter as any other code: `evaluate_js`, `snapshot` and `find_in_snapshot` fail at once naming the pause, and the agent may step in it. With `all`, a step over a line that throws stops at the throw on Firefox, and after it on Chrome
 - Chrome 120, with `all`, pauses in a getter for the `message` or the `stack` of an error that the code returns: the browser reads them itself, as Chrome 158 does not
 
 ## pause_on_load
@@ -667,7 +668,9 @@ while what a handler, a timer or the agent's code throws, and what an element th
 them, must pause where it is thrown, and be in the console. An agent that steps in a
 getter the server reads must keep its place, and a pause it ends before it is told must
 hold nothing back (71 cells; 1.21.3 failed 29 on Chrome 158 and 18 on Firefox 162,
-#460), and
+#460). With a breakpoint in what the elements are asked, each tool whose reply comes
+with the page paused must say where within 2 s, and a click whether it reached the page
+(48 cells; 1.21.4 failed 4 on Chrome and 7 on Firefox, #463), and
 `given_matrix.py`: what only a page's scripts know of an element (a handler set
 as a property, a state, a message or a `focus()` that a custom element's class
 gives it, one whose getter throws) must be shown by `snapshot`, and used by

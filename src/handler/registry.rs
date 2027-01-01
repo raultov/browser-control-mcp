@@ -5,6 +5,7 @@
 use super::McpHandler;
 use super::TargetArgs;
 use super::cdp_domains;
+use super::changes::Watch;
 use super::chrome_instance;
 use super::debugging::{self, Paused};
 use super::downloads::{ACTION_WAIT, DownloadState};
@@ -574,14 +575,8 @@ async fn act(
     }
     let showing = Showing::before(handler, browser, &ids).await;
     let before = network_before(handler, browser, ids).await;
-    // The outline before the action, for a call that asks what changed:
-    // read with the instance's input held, as the one after.
-    let watch = super::changes::watch(handler, browser, &params).await;
-    // The error as text: the tool error type is not `Send`, and the page
-    // is hidden again whatever the outcome.
-    let ran = run(entry, browser, params, handler)
-        .await
-        .map_err(|e| e.to_string());
+    // The page is hidden again whatever the outcome.
+    let (ran, watch) = watched(entry, browser, params, handler).await;
     let outcome = match (ran, before) {
         (Ok(result), Some(before)) => Ok(settled(handler, before, result).await),
         (ran, _) => ran,
@@ -594,6 +589,24 @@ async fn act(
     let mut result = outcome.map_err(CallToolError::from_message)?;
     append_notes(&mut result, None, instead.into_iter().chain(changes));
     Ok(result)
+}
+
+/// Runs an input tool (`entry`) once the outline before it was read, for a call
+/// that asks what changed ([`Watch`]): with the instance's input held, as the one
+/// after. The error as text: the tool error type is not `Send`.
+async fn watched(
+    entry: &ToolEntry,
+    browser: BrowserKind,
+    params: CallToolRequestParams,
+    handler: &McpHandler,
+) -> (Result<CallToolResult, String>, Option<Watch>) {
+    match super::changes::watch(handler, browser, &params).await {
+        Ok(watch) => {
+            let ran = run(entry, browser, params, handler).await;
+            (ran.map_err(|e| e.to_string()), watch)
+        }
+        Err(paused) => (Err(paused), None),
+    }
 }
 
 /// Runs `entry`'s implementation for `browser`. A call that failed because
@@ -639,7 +652,7 @@ fn unanswered(
 /// knows: a JavaScript dialog is open on it, it crashed, it is paused in the
 /// debugger, or its tab is on its way to another. `None` when it knows nothing
 /// of the kind (a script that keeps the page busy looks the same from here).
-async fn tab_blocker(
+pub(super) async fn tab_blocker(
     handler: &McpHandler,
     browser: BrowserKind,
     ids: &TargetArgs,
@@ -1429,7 +1442,11 @@ async fn paused_target(
 }
 
 /// Where the tab `ids` address is paused in the debugger, if it is.
-async fn paused_at(handler: &McpHandler, browser: BrowserKind, ids: &TargetArgs) -> Option<Paused> {
+pub(super) async fn paused_at(
+    handler: &McpHandler,
+    browser: BrowserKind,
+    ids: &TargetArgs,
+) -> Option<Paused> {
     match browser {
         BrowserKind::Chrome => {
             let (instance, tab) = (ids.instance_id.clone(), ids.tab_id.clone());
@@ -2158,6 +2175,138 @@ The page reacted (the DOM changed) and settled after ",
         assert!(!steps.contains(&"outline"), "{steps:?}");
     }
 
+    /// The pause of a Chrome tab at cart.js:3, as its debugger state keeps it.
+    fn paused_at_cart(debugger: &mut crate::handler::DebuggerState) {
+        debugger.paused_call_frame_id = Some("f1".into());
+        debugger.paused_at = Some(debugging::PauseLocation {
+            url: Some("http://a/cart.js".into()),
+            script_id: None,
+            line: 3,
+            column: 2,
+        });
+    }
+
+    /// A page's answers to a click that asks for the changes, whose outlines read
+    /// alike but for number `pausing` (from 0): it pauses the page at cart.js:3.
+    fn pausing_at_outline(
+        pausing: usize,
+        state: Arc<Mutex<crate::handler::DebuggerState>>,
+    ) -> impl Fn(&serde_json::Value) -> serde_json::Value {
+        use serde_json::json;
+        let reads = std::sync::atomic::AtomicUsize::new(0);
+        move |params| {
+            if !params["expression"].to_string().contains("outline-read") {
+                return page_reacting(params, 0);
+            }
+            let read = reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            match state.try_lock() {
+                Ok(mut debugger) if read == pausing => {
+                    paused_at_cart(&mut debugger);
+                    json!({"error": {"code": -32000, "message": "held"}})
+                }
+                _ => {
+                    let value = json!({"same": true, "lines": [], "truncated": false});
+                    json!({"result": {"result": {"type": "object", "value": value}}})
+                }
+            }
+        }
+    }
+
+    /// #463 (Chrome): the outline read before a click runs the page's own code (a
+    /// getter of a custom element's class). When that pauses the page, the click is
+    /// not sent, which Chrome would drop, and the reply names the pause; when the
+    /// read after the click pauses it, the click is told as done, and the pause named.
+    #[tokio::test]
+    async fn a_pause_an_outline_meets_is_named() {
+        use crate::handler::cdp_domains::tests::{mock_handler, reply_text, spawn_recording_mock};
+        let at = "The page paused in the debugger at http://a/cart.js line 3, column 2 (0-based)";
+        let before = format!(
+            "{at} as report_changes read its outline, before the action: click_element did nothing. Inspect the paused frame with evaluate_on_call_frame, continue with resume or step_over, and call it again without report_changes."
+        );
+        let after = format!(
+            "Outline changes observed during this call: not compared. {at}: inspect the paused frame with evaluate_on_call_frame, then continue with resume or step_over."
+        );
+        for (pausing, sent) in [(0, 0), (1, 3)] {
+            // Given a page that the first outline, or the second, pauses
+            let mock = spawn_recording_mock().await;
+            let handler = mock_handler(mock.http_port);
+            let session = handler.session(None).await.unwrap();
+            let state = session.debugger_state(None).unwrap();
+            mock.respond_with("Runtime.evaluate", pausing_at_outline(pausing, state));
+            // When it is clicked asking for the changes
+            let args = serde_json::json!({"selector": "#b", "report_changes": true});
+            let reply = call(&handler, params("click_element", args)).await;
+            // Then the pause is named, and the mouse was used only after a whole read
+            let mouse = mock.commands_named("Input.dispatchMouseEvent").len();
+            assert_eq!(mouse, sent, "{reply:?}");
+            let said = reply.map(|reply| reply_text(&reply));
+            match said.map_err(|error| error.to_string()) {
+                Err(error) => assert_eq!((pausing, error), (0, before.clone())),
+                Ok(text) => {
+                    assert!(text.starts_with("Successfully clicked"), "{text}");
+                    assert!(text.ends_with(&after), "{text}");
+                }
+            }
+        }
+    }
+
+    /// #463 (Firefox): a call whose outline runs code of the page's that pauses it
+    /// fails at once, naming the pause. A click was sent: a paused page says that
+    /// `<html>` is at every point, so it failed after 1.6 s as if something covered the
+    /// element. A snapshot waited 10 s for its answer.
+    #[tokio::test]
+    async fn a_pause_an_outline_meets_ends_the_call_on_firefox() {
+        use crate::backend::bidi::test_support as ts;
+        use serde_json::json;
+        for (tool, args, says) in [
+            (
+                "click_element",
+                json!({"selector": "#go", "report_changes": true}),
+                "as report_changes read its outline, before the action: click_element did nothing.",
+            ),
+            ("snapshot", json!({}), "while running snapshot"),
+            (
+                "find_in_snapshot",
+                json!({"text": "Go"}),
+                "while running find_in_snapshot",
+            ),
+        ] {
+            // Given a tab with a breakpoint, in code that the outline runs
+            let mock = ts::firefox_with_debugger().await;
+            let mut handler = ts::started(&mock).await;
+            handler.tool_groups = vec![ToolGroup::Debug];
+            let point = json!({"url": "http://a/app.js", "line_number": 0, "column_number": 0});
+            let set = call(&handler, params("set_breakpoint", point)).await;
+            set.unwrap();
+            mock.bidi().clear_commands();
+            mock.bidi().stop_replying();
+            let paused = async {
+                let outline = mock.bidi().wait_for_command("script.evaluate", ts::WAIT);
+                let script = outline.await.unwrap().params["expression"].to_string();
+                assert!(script.contains(crate::util::outline::ASKER), "{script}");
+                mock.rdp().unwrap().pause("breakpoint", None);
+            };
+            // When a tool that reads the outline is called
+            let start = std::time::Instant::now();
+            let (reply, ()) = tokio::join!(call(&handler, params(tool, args)), paused);
+            // Then it fails at once, naming the pause, and no input was sent
+            let (error, took) = (reply.unwrap_err().to_string(), start.elapsed());
+            assert!(
+                error.starts_with("The page paused in the debugger at ") && error.contains(says),
+                "{error}"
+            );
+            assert!(
+                took < std::time::Duration::from_millis(1400),
+                "{tool}: {took:?}"
+            );
+            assert!(
+                mock.bidi()
+                    .commands_named("input.performActions")
+                    .is_empty()
+            );
+        }
+    }
+
     /// ISSUE-65 (Chrome): a handler that pauses in the debugger after an
     /// async step (an `await`, a timer), while the page is being watched
     /// to settle, ends the watch at once and the reply notes the pause, as
@@ -2212,13 +2361,7 @@ The page reacted (the DOM changed) and settled after ",
             if snippet_of(params) == settle::READ
                 && let Ok(mut debugger) = state.try_lock()
             {
-                debugger.paused_call_frame_id = Some("f1".into());
-                debugger.paused_at = Some(crate::handler::debugging::PauseLocation {
-                    url: Some("http://a/cart.js".into()),
-                    script_id: None,
-                    line: 3,
-                    column: 2,
-                });
+                paused_at_cart(&mut debugger);
             }
             page_reacting(params, 0)
         });

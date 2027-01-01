@@ -513,14 +513,13 @@ pub(crate) async fn snapshot(params: CallToolRequestParams, handler: &McpHandler
     let (session, id, tab) = target(handler, &ids(&args.instance_id, &args.tab_id)).await?;
     let frames = super::frames::FirefoxFrames { page: tab.tab };
     let (selector, depth) = (args.selector.as_deref(), args.depth);
-    let outcome = crate::handler::frames::TabFrames {
+    let of = crate::handler::frames::TabFrames {
         reader: &frames,
         tables: &session.frames,
         tab: &id,
-    }
-    .snapshot(selector, depth)
-    .await?;
-    args.reply(&outcome)
+    };
+    let outline = of.snapshot(selector, depth);
+    args.reply(&unless_paused(&session, &id, "snapshot", outline).await?)
 }
 
 /// `find_in_snapshot`: the same search and reply as on Chrome.
@@ -533,14 +532,13 @@ pub(crate) async fn find_in_snapshot(
     let (session, id, tab) = target(handler, &ids(&args.instance_id, &args.tab_id)).await?;
     let frames = super::frames::FirefoxFrames { page: tab.tab };
     let search = (args.text.as_deref(), args.regex.as_deref());
-    let outcome = crate::handler::frames::TabFrames {
+    let of = crate::handler::frames::TabFrames {
         reader: &frames,
         tables: &session.frames,
         tab: &id,
-    }
-    .find(search)
-    .await?;
-    args.reply(&outcome)
+    };
+    let found = of.find(search);
+    args.reply(&unless_paused(&session, &id, "find_in_snapshot", found).await?)
 }
 
 /// `scroll`: the same JavaScript and reply as on Chrome.

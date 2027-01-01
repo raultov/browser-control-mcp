@@ -589,6 +589,15 @@ pub(crate) fn paused_input(tool: &str, paused: &Paused) -> String {
     )
 }
 
+/// Why input `tool` did not act: the outline that `report_changes` reads first ran
+/// code of the page's that paused it. It would at each such call.
+pub(crate) fn paused_outline(tool: &str, paused: &Paused) -> String {
+    let at = paused.0.as_ref().map(PauseLocation::at).unwrap_or_default();
+    format!(
+        "The page paused in the debugger{at} as report_changes read its outline, before the action: {tool} did nothing. Inspect the paused frame with evaluate_on_call_frame, continue with resume or step_over, and call it again without report_changes."
+    )
+}
+
 /// Why `get_css_styles` did not run on a page paused in the debugger (Chrome).
 pub(crate) fn paused_styles(paused: &Paused) -> String {
     let at = paused.0.as_ref().map(PauseLocation::at).unwrap_or_default();

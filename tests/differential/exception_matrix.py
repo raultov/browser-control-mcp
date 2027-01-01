@@ -23,6 +23,10 @@ nothing of what comes next.
 
 `log/...`: an error of the page's that a tool led to is in its console.
 
+`breakpoint/<tool>...`: a breakpoint holds the page's code whoever runs it, so one in
+what the elements are asked pauses the page in the tools that ask them. Their reply says
+where it paused, at once, and a click says whether it reached the page (#463).
+
 Usage (from the repository root):
     python3 -I tests/differential/exception_matrix.py [--browser chrome|firefox]
         [--bin target/debug/browser-control-mcp] [--only cell] [--visible]
@@ -197,6 +201,29 @@ LOGS = {
 }
 
 
+# The page, whose elements answer, all of them through this line.
+ANSWERS = "  return what;"
+CALM = PAGE.replace("{ throw new Error('mine: ' + what); };", "{\n%s\n};" % ANSWERS, 1)
+CALM += "<script>var clicks = 0; addEventListener('click', () => clicks++, true)</script>"
+# The tools that ask the elements, with what the breakpoint waits for, if anything: the outline that
+# is read after the click is the second.
+ASKS = {
+    "snapshot": ("snapshot", {}),
+    "find_in_snapshot": ("find_in_snapshot", {"text": "Ok"}),
+    "click_element, report_changes": ("click_element", {"selector": "#ok", "report_changes": True}),
+    "hover, report_changes": ("hover", {"selector": "#ok", "report_changes": True}),
+    "evaluate_js": ("evaluate_js", {"expression": "asks()"}),
+    "click_element, its second outline": ("click_element", {"selector": "#ok", "report_changes": True}, "clicks"),
+}
+
+
+def told(reply):
+    """The JSON a reply has after its first line."""
+    if "{" not in reply.text:
+        raise RuntimeError("no JSON: " + reply.short(160))
+    return json.loads(reply.text[reply.text.index("{"):])
+
+
 class Page:
     """The page, loaded anew for each call, on a server of its own."""
 
@@ -269,7 +296,7 @@ class Page:
             return None
         while "was not paused" not in self.server.call("resume", tab).text:
             pass
-        frames = json.loads(stack.text[stack.text.index("{"):])["frames"]
+        frames = told(stack)["frames"]
         return [frame.get("function_name") for frame in frames]
 
 
@@ -328,9 +355,9 @@ def steps(page):
         page.server.call("evaluate_js", {"expression": "steps"}, timeout=60)
         at = []
         for _ in range(4):
-            step = page.server.call("step_over").text
-            at.append(json.loads(step[step.index("{"):])["location"] if "{" in step else None)
-        bound = json.loads(reply.text[reply.text.index("{"):])["breakpoint_id"]
+            step = page.server.call("step_over")
+            at.append(told(step)["location"] if "{" in step.text else None)
+        bound = told(reply)["breakpoint_id"]
         page.server.call("remove_breakpoint", {"breakpoint_id": bound})
         page.paused(0)
         if not all(at):
@@ -363,6 +390,25 @@ def logs(page, tool, args, message):
     return logged.short(160)
 
 
+def names_the_pause(page, tool, args, condition=None, asks=True):
+    """Why the reply does not say that a breakpoint in what the elements are asked paused the page, and
+    where, if so; or why nothing was paused, when it `asks` them."""
+    url = page.site.url(page.path(CALM % {"other": page.site.other_origin("/basic.html")}))
+    page.server.call("navigate", {"url": url})
+    line = CALM.split(ANSWERS)[0].count("\n")
+    placed = page.server.call("set_breakpoint", {"url": url, "line_number": line, **({"condition": condition} if condition else {})})
+    reply = page.server.call(tool, args, timeout=60)
+    stopped = page.paused(0)
+    page.server.call("remove_breakpoint", {"breakpoint_id": told(placed)["breakpoint_id"]})
+    named = "paused in the debugger at %s line %d" % (url, line) in reply.text
+    if bool(stopped) != named or asks and not stopped:
+        return "paused in %s: %s" % ((stopped or [None])[0], reply.text.replace(url, "URL")[:200])
+    clicks = json.loads(page.server.call("evaluate_js", {"expression": "clicks"}).text)["value"]
+    if stopped and bool(clicks) == reply.is_error or reply.ms > 2000 and named:
+        return "%d ms, %d click(s): %s" % (reply.ms, clicks, reply.text.replace(url, "URL")[:160])
+    return ""
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--browser", default="chrome", choices=["chrome", "firefox"])
@@ -377,6 +423,8 @@ def main():
     cells["step/in a getter that a read runs"] = steps
     cells.update({"over/" + name: lambda page, end=end: over(page, end) for name, end in OVER.items()})
     cells.update({"log/" + name: lambda page, call=call: logs(page, *call) for name, call in LOGS.items()})
+    cells.update({"breakpoint/" + name: lambda page, call=call: names_the_pause(page, *call, asks=False) for name, call in TOOLS.items()})
+    cells.update({"breakpoint/" + name: lambda page, call=call: names_the_pause(page, *call) for name, call in ASKS.items()})
     site = Site()
     # Where upload_file reads and save_pdf writes, wherever this is run from
     roots = [arg for root in (ROOT, tempfile.gettempdir()) for arg in ("--upload-root", root)]
