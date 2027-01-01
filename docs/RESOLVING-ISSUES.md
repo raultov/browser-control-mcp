@@ -30,6 +30,18 @@ Read the text and the comments of every issue in one step (`gh issue view`), and
 save their reproductions. Each must show its bug with the published version, whose
 binary is kept: it is the "before" of every check from here on.
 
+The alerts of the repository's "Security and quality" tab, when they are asked for
+too, are one group more (`gh api 'repos/{owner}/{repo}/code-scanning/alerts?state=open'`).
+GitHub closes them once the fix is on `master`, but the same CodeQL says here, in two
+minutes, whether it will: the bundle of the version they name is in the releases of
+`github/codeql-action`, and `tree` is a `git archive` of the branch.
+
+```sh
+codeql database create db --language=javascript --source-root=tree
+codeql database analyze db --format=sarif-latest --output=alerts.sarif \
+    codeql/javascript-queries:codeql-suites/javascript-code-scanning.qls
+```
+
 ### 2. Group them by mechanism
 
 The 15 were eight groups: six issues of `profile_page_performance`, two of a page
@@ -71,6 +83,9 @@ CARGO_TARGET_DIR=$PWD/target/wt-build git -C target/wt rebase --exec 'make check
 git worktree remove --force target/wt; rm -rf target/wt-build
 ```
 
+It stops at a commit that fails: amend that one there, and go on with
+`GIT_EDITOR=true git -C target/wt rebase --continue`.
+
 Then the group left for the end goes through steps 3 and 4.
 
 ### 5. Have it reviewed
@@ -84,6 +99,13 @@ Then the group left for the end goes through steps 3 and 4.
   second found five defects and the third two; six of those seven were in the fixes
   of the round before.
 - Read again what you fixed after the last round, before step 6: it had one more.
+- A fix that tells two things apart by how they look is where a review finds most:
+  three rounds in a row found in #460 what Firefox took for the server's and was the
+  page's, or the other way round. What ended it was to ask for what tells them (the
+  whole stack, which the page itself gives), not a fourth rule.
+- Reading the code does not show what depends on timing. A probe that makes calls at
+  random, on a page that throws all the time, found in two minutes what four rounds had
+  not: a question that nobody answered held back every pause of the tab for 10 s.
 
 ### 6. Run it all, once
 
