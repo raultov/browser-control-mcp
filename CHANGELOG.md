@@ -17,13 +17,21 @@ from a copy of its code: entries describe the differences from that release.
   left out what the form holds, with `localName` it failed, as `inspect_dom` did with
   `shadowRoot`, and with `parentElement` `scroll` and `capture_screenshot` of an element
   of the form never ended, and left the tab answering nothing.
-- `click_element` and `hover` with `report_changes` say where the page paused when the
-  outline that they read pauses it at a breakpoint (#463). Before the action, they do
-  nothing: Firefox said that something covered the element, and Chrome that it was
-  clicked, which it was not. After it, the reply names what blocks the page, a dialog
-  too.
-- On Firefox, `snapshot` and `find_in_snapshot` fail at once when the page pauses at a
-  breakpoint as they read it: they did after 10 s.
+- The input tools no longer tell as done what the page did not get (#463). A page that a
+  breakpoint or a dialog blocks gets no input, though the browser answers that it did.
+  When something blocked the page during the call and before the input (a handler of the
+  element's `scroll`, `focus` or `mouseover`, a timer, or what `report_changes` reads),
+  `click_element`, `hover`, `drag`, `press_key` and `fill_input` said that they had
+  acted, or that something covered the element. They now fail, and name what blocks it.
+  `report_changes` also names it when it comes after the action.
+- On Chrome, a page that blocks in the middle of a click, a key or a drag gets the rest
+  of it as it runs again (#463). With a breakpoint or an `alert` in a `mousedown` or a
+  `keydown` handler the button or the key never went up, and the click, told as made,
+  never came. A drag stopped at its `dragstart` took the next click for its drop.
+- On Firefox, a call that meets a breakpoint ends at once (#463): with one in a handler
+  of the mouse's arrival or of the wheel, `click_element`, `hover`, `drag` and `scroll`
+  failed after 10 s, and so did `snapshot` and `find_in_snapshot` with one in what they
+  read. The click after a drag so stopped comes once: the page got two.
 
 ## [1.21.4] - 2027-01-01
 

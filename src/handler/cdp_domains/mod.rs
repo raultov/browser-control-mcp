@@ -466,7 +466,7 @@ pub(crate) fn start_tab_listeners(
         init_script,
     } = states;
     handles.push(debugger::start_debugger_listener(&target, dbg.clone()));
-    for handle in page::start_dialog_listener(&target, dialog) {
+    for handle in page::start_dialog_listener(&target, dialog, dbg.clone()) {
         handles.push(handle);
     }
     handles.push(network::start_network_listener(&target, net.clone()));

@@ -128,6 +128,8 @@ pub(crate) struct DebuggerState {
     /// the later tells the settings as both left them
     /// (`cdp_domains::debugger::sync_pauses`).
     pub(crate) telling_pauses: Arc<Mutex<()>>,
+    /// The inputs the tab's page is owed once it runs again.
+    pub(crate) owes: cdp_domains::input::gesture::Debts,
     /// Held by the call that has the tab's `DOM` and `CSS` on
     /// (`CdpTarget::styles_turn`).
     pub(crate) reading_styles: Arc<Mutex<()>>,
@@ -2038,7 +2040,8 @@ impl BrowserSession {
                 self.webmcp_state.clone(),
             ));
         }
-        for handle in cdp_domains::page::start_dialog_listener(target, self.dialog_state.clone()) {
+        let (dialog, debugger) = (self.dialog_state.clone(), self.debugger_state.clone());
+        for handle in cdp_domains::page::start_dialog_listener(target, dialog, debugger) {
             handles.push(handle);
         }
         handles

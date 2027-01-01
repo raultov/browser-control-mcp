@@ -33,6 +33,7 @@ use bidi_browser_lite::bidi_lite::rdp::resources::FrameInfo;
 use bidi_browser_lite::{BidiError, Browser, Debugger};
 use rust_mcp_sdk::schema::{CallToolError, CallToolRequestParams, CallToolResult};
 use serde_json::Value;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
@@ -200,10 +201,8 @@ async fn attach(browser: &Browser, tab: &FirefoxTab) -> Result<TabDebugger, Back
 /// `shouldPauseOnDebuggerStatement`; breakpoints and steps are unaffected).
 /// Best effort: an older Firefox without the option keeps pausing.
 async fn sync_pauses(entry: &TabDebugger) {
-    let pause = !entry.breakpoints.is_empty()
-        || entry.pause_on_exceptions != debugging::PauseOnExceptions::None;
     let params = serde_json::json!({
-        "configuration": { "shouldPauseOnDebuggerStatement": pause }
+        "configuration": { "shouldPauseOnDebuggerStatement": pauses(entry) }
     });
     let debugger = &entry.debugger;
     let actor = debugger.thread_configuration_actor();
@@ -647,6 +646,25 @@ pub(crate) async fn unless_paused<T, E: From<BackendError>>(
         .unwrap_or_else(|paused| Err(BackendError::InvalidArgument(paused.during(call)).into()))
 }
 
+/// [`unless_paused`] for `reading`, a `call` that only reads the page: a pause
+/// that is not in what the read runs (a worker's, a frame's, what a timer left)
+/// holds it no longer than [`READ_WAIT`].
+pub(crate) async fn unless_held<T, E: From<BackendError>>(
+    session: &FirefoxSession,
+    id: &str,
+    call: &str,
+    reading: impl std::future::Future<Output = Result<T, E>>,
+) -> Result<T, E> {
+    let reading = std::pin::pin!(reading);
+    race_pause_for(session, id, (reading, READ_WAIT))
+        .await
+        .unwrap_or_else(|paused| Err(BackendError::InvalidArgument(paused.during(call)).into()))
+}
+
+/// How long a read has to end once its tab paused: a page paused in the debugger
+/// answers what is asked of it, unless it is what was asked that it is paused in.
+const READ_WAIT: Duration = Duration::from_secs(1);
+
 /// The tab whose document a navigation, a history step or a reload
 /// replaces ([`unless_paused_replacing`]).
 #[derive(Clone, Copy)]
@@ -770,6 +788,16 @@ pub(crate) async fn race_pause<T>(
     id: &str,
     operation: impl std::future::Future<Output = T>,
 ) -> Result<T, Interruption> {
+    let operation = std::pin::pin!(operation);
+    race_pause_for(session, id, (operation, Duration::ZERO)).await
+}
+
+/// [`race_pause`], `operation` having some time more to end once the tab paused.
+async fn race_pause_for<T>(
+    session: &FirefoxSession,
+    id: &str,
+    (mut operation, more): (Pin<&mut impl std::future::Future<Output = T>>, Duration),
+) -> Result<T, Interruption> {
     let found = session.debuggers.lock().await.get(id).cloned();
     let Some(shared) = found else {
         return Ok(operation.await);
@@ -788,11 +816,68 @@ pub(crate) async fn race_pause<T>(
             }
         }
     };
-    tokio::select! {
+    let location = tokio::select! {
         biased;
-        outcome = operation => Ok(outcome),
-        location = paused => Err(Interruption::Paused(location)),
+        outcome = operation.as_mut() => return Ok(outcome),
+        location = paused => location,
+    };
+    let ended = tokio::time::timeout(more, operation).await;
+    ended.map_err(|_| Interruption::Paused(location))
+}
+
+/// Runs `acting`, which sends `tab`, or a frame of it, an input, and says what
+/// blocked the page before it answered, if anything: also a pause. Nothing is sent
+/// to a page that is blocked already, as one is that a dialog or a pause blocked
+/// since the call began ([`Interruption::Missed`]): Firefox drops it, answering as if
+/// it were done (measured on Firefox 162). Where something may pause the page, what
+/// the call led to so far runs first (the scroll of its element into view, its focus),
+/// or it would pause it as the input comes, and so does after it what the input led
+/// to, as the thread's state is told apart from the answer. A dialog that opens as
+/// the input is sent is not told from one that the input opened: Firefox says so up
+/// to 5 ms after the answer then, and 4.5 ms after at the least otherwise.
+pub(crate) async fn race_input(
+    session: &FirefoxSession,
+    (id, tab): (&str, &bidi_browser_lite::Tab),
+    acting: impl std::future::Future<Output = Result<Option<Interruption>, BackendError>>,
+) -> Result<Option<Interruption>, BackendError> {
+    let running_on = may_pause(session, id).await;
+    let run_on = async || {
+        if running_on {
+            let _ = race_pause(session, id, super::page::run_on(tab)).await;
+        }
+        let paused = paused(session, Some(id)).await;
+        paused.map(|Paused(at)| Interruption::Paused(at))
+    };
+    let by = match run_on().await {
+        Some(paused) => Some(paused),
+        None => session.open_dialog(id).await.map(Interruption::Dialog),
+    };
+    if let Some(by) = by {
+        return Ok(Some(Interruption::Missed(Box::new(by))));
     }
+    let blocked = match race_pause(session, id, acting).await {
+        Ok(acted) => acted?,
+        Err(paused) => Some(paused),
+    };
+    Ok(match blocked {
+        Some(blocked) => Some(blocked),
+        None => run_on().await,
+    })
+}
+
+/// Whether something may pause tab `id` of `session`, by itself or by what a call
+/// leads to.
+async fn may_pause(session: &FirefoxSession, id: &str) -> bool {
+    let found = session.debuggers.lock().await.get(id).cloned();
+    match found {
+        Some(shared) => pauses(&*shared.lock().await),
+        None => false,
+    }
+}
+
+/// Whether the tab of `entry` has a breakpoint, or pauses on exceptions.
+fn pauses(entry: &TabDebugger) -> bool {
+    !entry.breakpoints.is_empty() || entry.pause_on_exceptions != debugging::PauseOnExceptions::None
 }
 
 /// Runs `operation` on tab `id` unless the tab pauses in the debugger or
@@ -2952,6 +3037,52 @@ mod tests {
             panic!("not ended by the dialog");
         };
         assert_eq!(opened.message, "Sure?");
+    }
+
+    /// #463 (Firefox): a page that a pause, or a dialog, blocks is sent no input, which
+    /// Firefox would drop and answer as if it were done.
+    #[tokio::test]
+    async fn a_blocked_page_is_sent_no_input() {
+        // Given a tab with a breakpoint
+        let mock = ts::firefox_with_debugger().await;
+        let handler = ts::handler(&mock);
+        set_breakpoint(breakpoint(0, None), &handler).await.unwrap();
+        let session = handler.firefox(None).await.unwrap();
+        let (id, tab) = session.tab(None).await.unwrap();
+        let input = async || {
+            let acting = async {
+                crate::backend::bidi::page::command(&tab.tab, "input.performActions", json!({}))
+                    .await?;
+                Ok(None)
+            };
+            race_input(&session, (&id, &tab.tab), acting).await.unwrap()
+        };
+        mock.bidi().respond_with("script.evaluate", |_| {
+            ts::evaluate_success(ts::remote(&json!(true)))
+        });
+        // When it is sent an input as it runs, Then it gets it, and what it waited for
+        // runs before it and after
+        assert_eq!(input().await, None);
+        let sent = mock.bidi().commands();
+        let sent: Vec<&str> = sent.iter().map(|c| c.method.as_str()).collect();
+        let ran = "script.evaluate";
+        assert!(
+            sent.ends_with(&[ran, "input.performActions", ran]),
+            "{sent:?}"
+        );
+        // And with a dialog open, or paused, it is sent none
+        let alert = json!({"type": "alert", "message": "7"});
+        let alert = crate::handler::dialogs::OpenDialog::from_firefox(&alert);
+        tab.dialog.lock().await.open = Some(alert.clone());
+        let missed = |by| Some(Interruption::Missed(Box::new(by)));
+        assert_eq!(input().await, missed(Interruption::Dialog(alert)));
+        tab.dialog.lock().await.open = None;
+        mock.rdp().unwrap().pause("breakpoint", None);
+        wait_paused(&session, &id).await;
+        let paused = paused(&session, None).await.unwrap();
+        assert_eq!(input().await, missed(Interruption::Paused(paused.0)));
+        assert_eq!(mock.bidi().count("input.performActions"), 1);
+        ts::stop(&handler).await;
     }
 
     /// ISSUE-66 (Firefox): Firefox refusing a resume because nothing is

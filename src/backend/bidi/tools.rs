@@ -2,7 +2,9 @@
 //! arguments as the Chrome tool (one schema per tool) and answers in the same
 //! shape where the protocols allow it.
 
-use super::debugger::{Replacing, race_pause, unless_paused, unless_paused_replacing};
+use super::debugger::{
+    self, Replacing, race_input, race_pause, unless_held, unless_paused, unless_paused_replacing,
+};
 use super::page;
 use super::session::FirefoxSession;
 use crate::backend::BackendError;
@@ -10,18 +12,19 @@ use crate::backend::BrowserKind;
 use crate::handler::audit::AuditPageTool;
 use crate::handler::cdp_domains::custom::get_custom_events::GetCustomEventsTool;
 use crate::handler::cdp_domains::input::click_element::{
-    ClickElementTool, ClickOptions, PointCheck, Reached, clicked_reply, ready_point,
+    Acted, ClickElementTool, ClickOptions, PointCheck, Reached, clicked_reply, ready_point,
 };
 use crate::handler::cdp_domains::input::drag::{
     DRAG_STEP_PAUSE, DragBlocked, DragTool, Dragged, drag_path, dragged_reply, past_threshold,
 };
 use crate::handler::cdp_domains::input::fill_form::{FillFormTool, FormOps};
 use crate::handler::cdp_domains::input::fill_input::{FillInputTool, FillOps, Filled, fill_with};
+use crate::handler::cdp_domains::input::gesture::unless_missed;
 use crate::handler::cdp_domains::input::hover::{HoverTool, hovered_reply};
 use crate::handler::cdp_domains::input::keys::{Key, Modifier};
 use crate::handler::cdp_domains::input::point::{self, Aim};
 use crate::handler::cdp_domains::input::press_key::{
-    PressKeyTool, focused, nothing_pressed, pressed_reply,
+    NO_KEY_PRESSED, PressKeyTool, focused, nothing_pressed, pressed_reply,
 };
 use crate::handler::cdp_domains::input::upload_file::UploadFileTool;
 use crate::handler::cdp_domains::log::get_console_logs::GetConsoleLogsTool;
@@ -42,6 +45,7 @@ use crate::handler::chrome_instance::tab_registry::NewTab;
 use crate::handler::chrome_instance::{
     close_instance, list_tabs, open_instance, open_tab, switch_tab,
 };
+use crate::handler::debugging::Paused;
 use crate::handler::interruption::{Blockable, Interruption};
 use crate::handler::navigation::{LoginAnswer, NavigationOutcome, document_response};
 use crate::handler::{McpHandler, NetworkRequest, TargetArgs, parse_args};
@@ -519,7 +523,7 @@ pub(crate) async fn snapshot(params: CallToolRequestParams, handler: &McpHandler
         tab: &id,
     };
     let outline = of.snapshot(selector, depth);
-    args.reply(&unless_paused(&session, &id, "snapshot", outline).await?)
+    args.reply(&unless_held(&session, &id, "snapshot", outline).await?)
 }
 
 /// `find_in_snapshot`: the same search and reply as on Chrome.
@@ -538,7 +542,7 @@ pub(crate) async fn find_in_snapshot(
         tab: &id,
     };
     let found = of.find(search);
-    args.reply(&unless_paused(&session, &id, "find_in_snapshot", found).await?)
+    args.reply(&unless_held(&session, &id, "find_in_snapshot", found).await?)
 }
 
 /// `scroll`: the same JavaScript and reply as on Chrome.
@@ -549,8 +553,8 @@ pub(crate) async fn scroll(params: CallToolRequestParams, handler: &McpHandler) 
         let deltas = args.wheel_deltas()?;
         return on_input(handler, ids, args.selector.as_deref(), async |on| {
             let point = on.wheel_point(args.selector.as_deref()).await?;
-            page::wheel_at(on.tab, point, deltas).await?;
-            Ok(args.wheel_reply(point, deltas))
+            let blocked = on.input(page::wheel_at(on.tab, point, deltas)).await?;
+            args.wheel_reply(point, deltas, blocked)
         })
         .await;
     }
@@ -911,7 +915,8 @@ impl FillOps for OnTab<'_> {
     }
 
     async fn click(&self, point: (f64, f64)) -> Result<Option<Interruption>, CallToolError> {
-        Ok(page::click_at(self.tab, point, &ClickOptions::default()).await?)
+        let once = ClickOptions::default();
+        Ok(self.input(page::click_at(self.tab, point, &once)).await?)
     }
 
     async fn press(
@@ -919,7 +924,7 @@ impl FillOps for OnTab<'_> {
         key: &Key,
         held: &[Modifier],
     ) -> Result<Option<Interruption>, CallToolError> {
-        Ok(page::press_key(self.tab, key, held).await?)
+        Ok(self.input(page::press_key(self.tab, key, held)).await?)
     }
 
     async fn type_text(
@@ -927,7 +932,9 @@ impl FillOps for OnTab<'_> {
         text: &str,
         multiline: bool,
     ) -> Result<Option<Interruption>, CallToolError> {
-        Ok(page::type_text(self.tab, text, multiline).await?)
+        Ok(self
+            .input(page::type_text(self.tab, text, multiline))
+            .await?)
     }
 }
 
@@ -970,13 +977,30 @@ struct PointOnTab<'a> {
 }
 
 impl PointCheck for PointOnTab<'_> {
+    /// Fails on a page that paused meanwhile, where Firefox finds `<html>` at
+    /// every point.
     async fn check(&self) -> Result<Value, CallToolError> {
         let checked = page::run_snippet(self.on.tab, &self.expression);
-        Ok(unless_paused(self.on.session, self.on.id, self.action, checked).await?)
+        let checked = match race_pause(self.on.session, self.on.id, checked).await {
+            Ok(checked) => checked?,
+            Err(paused) => return Err(self.missed(&paused)),
+        };
+        match debugger::paused(self.on.session, Some(self.on.id)).await {
+            Some(Paused(at)) => Err(self.missed(&Interruption::Paused(at))),
+            None => Ok(checked),
+        }
     }
 
     async fn reveal(&self, at: (f64, f64)) -> Result<Option<Interruption>, CallToolError> {
-        Ok(page::hover_at(self.on.tab, at).await?)
+        Ok(self.on.input(page::hover_at(self.on.tab, at)).await?)
+    }
+}
+
+impl PointOnTab<'_> {
+    /// The error of the action on a page that `paused` before it.
+    fn missed(&self, paused: &Interruption) -> CallToolError {
+        let nothing = format!("Nothing was {}: the page paused before it", self.action);
+        CallToolError::from_message(paused.after(&nothing))
     }
 }
 
@@ -992,6 +1016,15 @@ pub(crate) struct OnTab<'a> {
 }
 
 impl OnTab<'_> {
+    /// What `acting`, which sends the tab an input, says blocked the page, a pause
+    /// too ([`race_input`]).
+    async fn input(
+        &self,
+        acting: impl std::future::Future<Output = Result<Option<Interruption>, BackendError>>,
+    ) -> Result<Option<Interruption>, BackendError> {
+        race_input(self.session, (self.id, self.tab), acting).await
+    }
+
     /// The viewport point where `selector`'s element can be `action`
     /// (clicked, hovered, dragged), checked as on Chrome (`ready_point`).
     /// Where a wheel turns: the element's checked point, or the viewport's
@@ -1033,17 +1066,14 @@ impl OnTab<'_> {
         &self,
         selector: &str,
         options: &ClickOptions,
-    ) -> Result<((f64, f64), Option<Interruption>), CallToolError> {
+    ) -> Result<Acted, CallToolError> {
         let point = self
             .point(selector, "clicked")
             .await?
             .point(selector, "clicked")?;
         // The click happened even when a dialog or a pause interrupted it.
-        let clicking = page::click_at(self.tab, point, options);
-        let interrupted = match race_pause(self.session, self.id, clicking).await {
-            Ok(clicked) => clicked?,
-            Err(paused) => Some(paused),
-        };
+        let interrupted = self.input(page::click_at(self.tab, point, options)).await?;
+        let interrupted = unless_missed(interrupted, "Nothing was clicked")?;
         Ok((point, interrupted))
     }
 
@@ -1064,8 +1094,7 @@ impl OnTab<'_> {
         let measuring = page::run_snippet(self.tab, &drop);
         let end =
             args.drop_point(&unless_paused(self.session, self.id, "drag", measuring).await?)?;
-        let dragging = self.drag_between(&args.from, start, end);
-        let (replayed, blocked) = unless_paused(self.session, self.id, "drag", dragging).await?;
+        let (replayed, blocked) = self.drag_between(&args.from, start, end).await?;
         let note = replayed.map(replayed_note);
         let note = note.as_deref();
         dragged_reply(
@@ -1081,9 +1110,10 @@ impl OnTab<'_> {
 
     /// Presses on `from` at `start` and drags to `end` ([`Self::drag`]):
     /// how a replayed HTML5 drag ended (`None`: not replayed), and what
-    /// blocked the page meanwhile (a dialog a drag handler opened), if
-    /// anything. A replay a dialog blocked runs to its end, the drop
-    /// included, once the dialog closes; the button is released then. The
+    /// blocked the page meanwhile (a dialog a drag handler opened, a pause), if
+    /// anything. A replay that is blocked runs to its end, the drop included,
+    /// once the page runs again; the button is released then, as Firefox would
+    /// release it in the next action, and the page get a click of it. The
     /// look for the drag comes once the mouse is far enough from the press
     /// for Firefox to have started one ([`past_threshold`]).
     async fn drag_between(
@@ -1095,12 +1125,19 @@ impl OnTab<'_> {
         let path = drag_path(start, end);
         let (first, rest) = past_threshold(&path, start);
         page::run_snippet(self.tab, &crate::util::js::drag_arm(from)).await?;
-        if let Some(blocked) = page::drag_press(self.tab, start, first).await? {
+        let pressing = page::drag_press(self.tab, start, first);
+        if let Some(blocked) = self.input(pressing).await? {
+            page::release_later(self.tab);
             return Ok((None, Some(DragBlocked::Stopped(start, blocked))));
         }
         let replay = crate::util::js::html5_drag(rest, DRAG_STEP_PAUSE.as_millis());
         let replaying = page::run_snippet_unless_blocked(self.tab, &replay);
-        let answer = match page::ticking(self.tab, replaying).await? {
+        let replaying = page::ticking(self.tab, replaying);
+        let answer = match race_pause(self.session, self.id, replaying).await {
+            Ok(replayed) => replayed?,
+            Err(paused) => Err(paused),
+        };
+        let answer = match answer {
             Ok(answer) => answer,
             Err(blocked) => {
                 page::release_later(self.tab);
@@ -1114,8 +1151,14 @@ impl OnTab<'_> {
             Some(Replayed::Dropped | Replayed::NotAccepted) => &path[path.len() - 1..],
             Some(Replayed::Refused) | None => rest,
         };
-        let blocked = page::drag_release(self.tab, release).await?;
-        Ok((replayed, blocked.map(DragBlocked::Dropped)))
+        let blocked = match self.input(page::drag_release(self.tab, release)).await? {
+            Some(missed @ Interruption::Missed(_)) => {
+                page::release_later(self.tab);
+                Some(DragBlocked::Stopped(start, missed))
+            }
+            blocked => blocked.map(DragBlocked::Dropped),
+        };
+        Ok((replayed, blocked))
     }
 
     /// `point` once it is checked to be in the viewport, else why nothing
@@ -1165,11 +1208,8 @@ impl OnTab<'_> {
     pub(crate) async fn click_at(&self, point: (f64, f64), options: &ClickOptions) -> ToolResult {
         let point = self.in_viewport(point, "clicked").await?;
         let (tab, at) = self.aimed(point, "clicked").await?;
-        let clicking = page::click_at(&tab, at, options);
-        let interrupted = match race_pause(self.session, self.id, clicking).await {
-            Ok(clicked) => clicked?,
-            Err(paused) => Some(paused),
-        };
+        let interrupted = self.input(page::click_at(&tab, at, options)).await?;
+        let interrupted = unless_missed(interrupted, "Nothing was clicked")?;
         Ok(point::clicked_reply(point, options, interrupted.as_ref()))
     }
 
@@ -1178,21 +1218,19 @@ impl OnTab<'_> {
     pub(crate) async fn hover_at(&self, point: (f64, f64)) -> ToolResult {
         let point = self.in_viewport(point, "hovered").await?;
         let (tab, at) = self.aimed(point, "hovered").await?;
-        let moving = page::hover_at(&tab, at);
-        let blocked = unless_paused(self.session, self.id, "hover", moving).await?;
+        let blocked = self.input(page::hover_at(&tab, at)).await?;
+        let blocked = unless_missed(blocked, "Nothing was hovered")?;
         Ok(point::hovered_reply(point, blocked.as_ref()))
     }
 
     /// Moves the mouse over the element `selector` names (`hover`); a
     /// dialog its hover handlers opened is noted.
     pub(crate) async fn hover(&self, selector: &str) -> ToolResult {
-        let (point, blocked) = self.point(selector, "hovered").await?.hovered();
+        let reached = self.point(selector, "hovered").await?;
+        let (point, blocked) = reached.hovered(selector)?;
         let blocked = match blocked {
             Some(blocked) => Some(blocked),
-            None => {
-                let moving = page::hover_at(self.tab, point);
-                unless_paused(self.session, self.id, "hover", moving).await?
-            }
+            None => self.input(page::hover_at(self.tab, point)).await?,
         };
         Ok(hovered_reply(selector, point, blocked.as_ref()))
     }
@@ -1211,11 +1249,8 @@ impl OnTab<'_> {
             let found = unless_paused(self.session, self.id, "press_key", focus).await?;
             focused(&found.map_err(|b| nothing_pressed(&b, selector))?, selector)?;
         }
-        let pressing = page::press_key(self.tab, key, held);
-        let interrupted = match race_pause(self.session, self.id, pressing).await {
-            Ok(pressed) => pressed?,
-            Err(paused) => Some(paused),
-        };
+        let interrupted = self.input(page::press_key(self.tab, key, held)).await?;
+        let interrupted = unless_missed(interrupted, NO_KEY_PRESSED)?;
         Ok(pressed_reply(selector, key, held, interrupted.as_ref()))
     }
 
@@ -3270,6 +3305,45 @@ mod tests {
             text.contains("dispatched by script along the path; the target accepted the drop"),
             "{text}"
         );
+        ts::stop(&handler).await;
+    }
+
+    /// #463 (Firefox): an element is not looked for under the mouse in a paused page,
+    /// where Firefox finds `<html>` at every point; and a drag that a pause stops lets the
+    /// button go, which Firefox did in the next action: the page got a click more then.
+    #[tokio::test]
+    async fn a_drag_that_a_pause_stops_releases_the_button() {
+        // Given a tab that is paused once the element to drag was found
+        let mock = ts::firefox_with_debugger().await;
+        drag_page(&mock, json!({"status": "simulated", "dropped": true}));
+        let handler = ts::handler(&mock);
+        let input = InputTab::of(&handler, ids(&None, &None), None)
+            .await
+            .unwrap();
+        let on = input.on();
+        mock.rdp().unwrap().pause("breakpoint", None);
+        while debugger::paused(on.session, Some(on.id)).await.is_none() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        mock.bidi().clear_commands();
+        // When the element is looked for, Then the pause is why nothing was done
+        let error = on.point("#card", "dragged").await.unwrap_err().to_string();
+        let says =
+            "Nothing was dragged: the page paused before it. The page paused in the debugger at";
+        assert!(error.starts_with(says), "{error}");
+        // When it is dragged
+        let released = mock
+            .bidi()
+            .wait_for_command("input.releaseActions", ts::WAIT);
+        let dragged = on.drag_between("#card", (10.0, 20.0), (110.0, 220.0));
+        let (dragged, released) = tokio::join!(dragged, released);
+        // Then it is stopped there, without a press, and the button is let go
+        let Ok((None, Some(DragBlocked::Stopped(at, Interruption::Missed(_))))) = dragged else {
+            panic!("not stopped by the pause");
+        };
+        assert_eq!(at, (10.0, 20.0));
+        assert!(released.is_some());
+        assert!(pointer_actions(&mock).is_empty());
         ts::stop(&handler).await;
     }
 

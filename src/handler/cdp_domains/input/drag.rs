@@ -221,18 +221,24 @@ async fn drag_between(
     .chain(held.map(|point| (true, event("mouseMoved", point, 1), point)))
     .chain([(true, event("mouseReleased", end, 0), end)]);
     for (paused, params, at) in steps {
-        if paused {
-            tokio::time::sleep(DRAG_STEP_PAUSE).await;
+        match paused {
+            true => tokio::time::sleep(DRAG_STEP_PAUSE).await,
+            false => super::gesture::run_on(target).await,
         }
         let released = params["type"] == "mouseReleased";
-        let Err(blocked) = crate::handler::send_unless_blocked(target, method, params).await?
-        else {
+        let sending = crate::handler::send_unless_blocked(target, method, params.clone());
+        let Err(blocked) = sending.await? else {
             continue;
         };
-        return Ok(Some(match released {
-            true => DragBlocked::Dropped(blocked),
-            false => DragBlocked::Stopped(at, blocked),
-        }));
+        if !released {
+            super::gesture::give_up_drag(target).await;
+            return Ok(Some(DragBlocked::Stopped(at, blocked)));
+        }
+        // Dragged all the way: a page that missed the drop gets it as it runs again.
+        if matches!(blocked, Interruption::Missed(_)) {
+            super::gesture::finish(target, method, [params]).await;
+        }
+        return Ok(Some(DragBlocked::Dropped(blocked)));
     }
     Ok(None)
 }

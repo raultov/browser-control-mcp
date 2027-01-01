@@ -13,6 +13,7 @@ pub mod scroll;
 pub mod wait_for;
 
 use crate::handler::NetworkState;
+use crate::handler::cdp_domains::input::gesture;
 use crate::handler::cdp_domains::webmcp::{WebmcpAvailability, WebmcpNavSync};
 use cdp_browser_lite::{NoParams, WsResponse};
 use std::sync::Arc;
@@ -193,27 +194,40 @@ pub(crate) async fn process_dialog_event(
     state.lock().await.announced(opened);
 }
 
+/// What [`start_dialog_listener`] knows of a tab: its target's id, and its debugger
+/// state, which holds what its page is owed.
+type DialogTab = (Option<Arc<str>>, Arc<Mutex<crate::handler::DebuggerState>>);
+
 /// Starts the listeners of [`process_dialog_event`]: the `Page` events and
-/// the `Inspector` ones (a crash, ISSUE-102). The first tell too whether the
-/// tab is on its way to another page ([`leaving::note_leaving`], #442).
+/// the `Inspector` ones (a crash, ISSUE-102).
 pub(crate) fn start_dialog_listener(
     target: &crate::handler::cdp_domains::cdp_target::CdpTarget,
     state: Arc<Mutex<crate::handler::dialogs::DialogState>>,
+    debugger: Arc<Mutex<crate::handler::DebuggerState>>,
 ) -> [tokio::task::JoinHandle<()>; 2] {
     use crate::handler::cdp_domains::event_pump::spawn_state_listener;
-    let top: Option<Arc<str>> = target.tab_target_id().map(Arc::from);
-    let process = move |event, state: Arc<Mutex<_>>| {
-        let top = top.clone();
-        async move {
-            let tab = (leaving::Shown::Tab, top.as_deref());
-            leaving::note_leaving(&event, tab, &state).await;
-            process_dialog_event(&event, &state).await;
-        }
-    };
+    let tab = (target.tab_target_id().map(Arc::from), debugger);
+    let process = move |event, state| note_dialogs(event, state, tab.clone());
     [
         spawn_state_listener(target, "Page", state.clone(), process.clone()),
         spawn_state_listener(target, "Inspector", state, process),
     ]
+}
+
+/// [`process_dialog_event`], and what `event` tells too: whether the tab is on its way
+/// to another page ([`leaving::note_leaving`], #442), and when the page gets what it is
+/// owed since a dialog opened ([`gesture::pay`]).
+async fn note_dialogs(
+    event: WsResponse,
+    state: Arc<Mutex<crate::handler::dialogs::DialogState>>,
+    (top, debugger): DialogTab,
+) {
+    let tab = (leaving::Shown::Tab, top.as_deref());
+    leaving::note_leaving(&event, tab, &state).await;
+    process_dialog_event(&event, &state).await;
+    if event.method.as_deref() == Some("Page.javascriptDialogClosed") {
+        gesture::pay(debugger);
+    }
 }
 
 pub(crate) fn start_page_listener(

@@ -263,6 +263,17 @@ implementation uses its own protocol.
   the page pauses, and says where (`unless_paused`, `CdpTarget::reading`), and one that
   acts after such a read asks first whether it paused the page (#463). A tool adds its
   cell to `tests/differential/exception_matrix.py` in the same commit.
+- **A blocked page is sent no input.** Both browsers drop an input for a page that
+  a dialog, or a pause, blocks, and answer as if it were done (#463: a click was told
+  as made). So a tool sends its own through `gesture::sent` and its siblings on
+  Chrome, and `OnTab::input` on Firefox: they send none to such a page, and say that it
+  missed it (`Interruption::Missed`, an error of the tool's by `gesture::unless_missed`).
+  What is left on Chrome of an action that the page got a part of is owed to it, and sent as
+  it runs again (`gesture::pay`); an action that is stopped leaves no button, key or drag
+  held. Which of the two comes first, the answer or the word of what blocks the page,
+  is measured (`docs/BEHAVIOUR.md`, "A page that cannot answer"), not taken for granted. A
+  tool that sends an input, or a moment at which the page may block, adds its cell to
+  `tests/differential/blocked_input_matrix.py` in the same commit.
 - **A document is read through `util::js::NATIVE`.** An element named like
   a property of `document` takes its place (`<img name=body>`, #426), as a
   field takes its form's (#410): a snippet reads a document, and what may

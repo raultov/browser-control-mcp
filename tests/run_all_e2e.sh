@@ -94,6 +94,9 @@ echo "Running (the output goes to $log)..."
 # what evaluate_on_call_frame returns in a paused frame (--paused) and evaluate_js
 # in a page that pauses on exceptions, which no read may pause (--pausing), nor any
 # tool, as the page's own code and the agent's must (exception_matrix.py),
+# an input tool whose page a breakpoint or a dialog blocks at any moment of the
+# call must say so, and whether the page got the input, which gets the rest of it
+# as it runs again (blocked_input_matrix.py),
 # every way a tab gets its document must answer the status the server
 # gave it, or fail naming the page or the proxy that asks for a login, and
 # one asked for hold up no later load (navigation_matrix.py), each way evaluate_js's code navigates
@@ -203,6 +206,9 @@ checks=(
   "held_matrix.py --only old/ # tabs on their way to a page"
   "held_matrix.py --only frame/ # frames on their way to a page"
   "ws_matrix.py # WebSocket closes"
+  "blocked_input_matrix.py --part 1/3 # input to a blocked page 1/3"
+  "blocked_input_matrix.py --part 2/3 # input to a blocked page 2/3"
+  "blocked_input_matrix.py --part 3/3 # input to a blocked page 3/3"
   "pause_matrix.py # ended pauses"
   "frame_point_matrix.py # point clicks in frames"
   "document_names_matrix.py # a page's own names"

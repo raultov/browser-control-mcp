@@ -462,6 +462,13 @@ pub(crate) fn waiting(wait: &str, value: &str) -> String {
     format!("(async () => {{ {UNTIL} {wait}; return {value}; }})()")
 }
 
+/// A snippet that ends once the page ran what waits for its next frame, and the
+/// timers that it leaves, or after 100 ms.
+pub(crate) fn ran_on() -> String {
+    let ran = "await until(100, done => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(done))))";
+    waiting(ran, "true")
+}
+
 /// Marks the window it runs in as frame `number` of its tab, so frame
 /// selectors of that number resolve there (see `resolve`).
 pub fn frame_mark(number: usize) -> String {

@@ -560,6 +560,9 @@ pub(crate) fn nothing_to_resume() -> CallToolResult {
     text(NOTHING_TO_RESUME, &pause_json(None))
 }
 
+/// What each text that tells of a pause has.
+pub(crate) const PAUSED: &str = "paused in the debugger";
+
 /// The error of a call the page interrupted by pausing in the debugger (its
 /// own code hit a breakpoint): the page answers nothing more until it is
 /// resumed, so the call fails at once saying where it stopped.
@@ -589,12 +592,13 @@ pub(crate) fn paused_input(tool: &str, paused: &Paused) -> String {
     )
 }
 
-/// Why input `tool` did not act: the outline that `report_changes` reads first ran
-/// code of the page's that paused it. It would at each such call.
+/// Why input `tool` did not act: the page paused while `report_changes` read its
+/// outline. In what that read runs of the page's (a getter), it would at each such
+/// call; or anywhere else, by itself.
 pub(crate) fn paused_outline(tool: &str, paused: &Paused) -> String {
     let at = paused.0.as_ref().map(PauseLocation::at).unwrap_or_default();
     format!(
-        "The page paused in the debugger{at} as report_changes read its outline, before the action: {tool} did nothing. Inspect the paused frame with evaluate_on_call_frame, continue with resume or step_over, and call it again without report_changes."
+        "The page paused in the debugger{at} before the action: {tool} did nothing. Inspect the paused frame with evaluate_on_call_frame, continue with resume or step_over, and call it again: without report_changes if the page paused in code that reading its elements runs (a getter), as it would once more."
     )
 }
 

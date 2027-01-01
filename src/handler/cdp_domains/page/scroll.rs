@@ -1,4 +1,6 @@
 use crate::handler::McpHandler;
+use crate::handler::cdp_domains::input::gesture::{sent, unless_missed};
+use crate::handler::interruption::Interruption;
 use rust_mcp_sdk::{
     macros,
     schema::{CallToolError, CallToolRequestParams, CallToolResult},
@@ -50,16 +52,23 @@ impl ScrollTool {
         Ok((self.x.unwrap_or(0), self.y.unwrap_or(down)))
     }
 
-    /// The reply once a wheel event was dispatched at `point`.
-    pub(crate) fn wheel_reply(&self, (x, y): (f64, f64), (dx, dy): (i32, i32)) -> CallToolResult {
+    /// The reply once a wheel event was dispatched at `point`; what `blocked` the
+    /// page as it handled it is noted, and fails the call when the page missed it.
+    pub(crate) fn wheel_reply(
+        &self,
+        (x, y): (f64, f64),
+        (dx, dy): (i32, i32),
+        blocked: Option<Interruption>,
+    ) -> Result<CallToolResult, CallToolError> {
+        let blocked = unless_missed(blocked, "The wheel was not turned")?;
         let at = self
             .selector
             .as_deref()
             .map_or_else(|| "the viewport's centre".to_string(), |s| format!("'{s}'"));
-        CallToolResult::text_content(vec![
-            format!("Dispatched a wheel event (deltaX {dx}, deltaY {dy}) at {at} ({x}, {y}).")
-                .into(),
-        ])
+        let done =
+            format!("Dispatched a wheel event (deltaX {dx}, deltaY {dy}) at {at} ({x}, {y})");
+        let text = blocked.map_or_else(|| format!("{done}."), |stopped| stopped.after(&done));
+        Ok(CallToolResult::text_content(vec![text.into()]))
     }
 
     /// `scroll` with `wheel` on Chrome: `Input.dispatchMouseEvent`
@@ -85,8 +94,8 @@ impl ScrollTool {
             None => centre(&crate::handler::snippet_value(&target, VIEWPORT_CENTRE).await?),
         };
         let wheel = json!({"type": "mouseWheel", "x": point.0, "y": point.1, "deltaX": deltas.0, "deltaY": deltas.1});
-        crate::handler::send_or(&target, "Input.dispatchMouseEvent", wheel, "CDP Error").await?;
-        Ok(args.wheel_reply(point, deltas))
+        let blocked = sent(&target, "Input.dispatchMouseEvent", vec![wheel]).await?;
+        args.wheel_reply(point, deltas, blocked)
     }
 
     /// The JavaScript that performs the scroll (shared by every browser).
@@ -190,6 +199,23 @@ mod tests {
     use super::*;
     use rust_mcp_sdk::schema::CallToolRequestParams;
     use serde_json::json;
+
+    /// #463: what blocks the page as the wheel turns is noted, and one that the page
+    /// missed, as it was blocked before, fails.
+    #[test]
+    fn a_wheel_says_what_blocked_the_page() {
+        let args: ScrollTool = serde_json::from_value(json!({"wheel": true})).unwrap();
+        let turned = |blocked| args.wheel_reply((3.0, 4.0), (0, 100), Some(blocked));
+        let done = turned(Interruption::Paused(None)).unwrap();
+        let done = crate::handler::cdp_domains::tests::reply_text(&done);
+        let says = "Dispatched a wheel event (deltaX 0, deltaY 100) at the viewport's centre (3, 4). The page paused in the debugger: ";
+        assert!(done.starts_with(says), "{done}");
+        let missed = Interruption::Missed(Box::new(Interruption::Paused(None)));
+        let error = turned(missed).unwrap_err().to_string();
+        let says =
+            "The wheel was not turned: the page blocked before it got the input. The page paused";
+        assert!(error.starts_with(says), "{error}");
+    }
 
     /// ISSUE-81 (Chrome): `wheel: true` dispatches a real wheel event at
     /// the element (a canvas or map listening to `wheel` got nothing from

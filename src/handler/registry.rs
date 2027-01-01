@@ -574,12 +574,14 @@ async fn act(
         )));
     }
     let showing = Showing::before(handler, browser, &ids).await;
+    let at = target_args(&params);
     let before = network_before(handler, browser, ids).await;
     // The page is hidden again whatever the outcome.
     let (ran, watch) = watched(entry, browser, params, handler).await;
     let outcome = match (ran, before) {
         (Ok(result), Some(before)) => Ok(settled(handler, before, result).await),
-        (ran, _) => ran,
+        (Err(failed), _) => Err(named_pause(handler, (browser, &at), failed).await),
+        (ran, None) => ran,
     };
     let changes = match (&outcome, watch) {
         (Ok(_), Some(watch)) => Some(watch.changes(handler, browser).await),
@@ -589,6 +591,23 @@ async fn act(
     let mut result = outcome.map_err(CallToolError::from_message)?;
     append_notes(&mut result, None, instead.into_iter().chain(changes));
     Ok(result)
+}
+
+/// `failed`, the error of an input tool on the tab `ids` address, with the pause
+/// it is in now, unless it says so: none was there as the call began, so what
+/// failed may have met it (Firefox finds `<html>` at every point of such a page,
+/// #463).
+async fn named_pause(
+    handler: &McpHandler,
+    (browser, ids): (BrowserKind, &TargetArgs),
+    failed: String,
+) -> String {
+    match paused_at(handler, browser, ids).await {
+        Some(Paused(at)) if !failed.contains(debugging::PAUSED) => {
+            format!("{failed} {}", debugging::paused_note(at.as_ref()))
+        }
+        _ => failed,
+    }
 }
 
 /// Runs an input tool (`entry`) once the outline before it was read, for a call
@@ -790,20 +809,21 @@ impl PageBefore {
     }
 }
 
-/// `dialog` unless `reply` tells it already (the action met it): one that
-/// opened after the action's last command answered, before the page was
-/// watched, was in no reply (a `history.back()` or a link meeting a
-/// `beforeunload`, measured by `tests/differential/leave_matrix.py`).
+/// What blocked the page unless `reply` tells it already (the action met it):
+/// a dialog that opened after the action's last command answered, before the
+/// page was watched, was in no reply (a `history.back()` or a link meeting a
+/// `beforeunload`, measured by `tests/differential/leave_matrix.py`), nor a pause
+/// that came then (`blocked_input_matrix.py`).
 fn untold(
-    dialog: crate::handler::interruption::Interruption,
+    blocked: crate::handler::interruption::Interruption,
     reply: &CallToolResult,
 ) -> Option<crate::handler::interruption::Interruption> {
-    let note = dialog.note();
+    let note = blocked.note();
     let told = reply.content.iter().any(|block| match block {
         rust_mcp_sdk::schema::ContentBlock::TextContent(text) => text.text.contains(&note),
         _ => false,
     });
-    (!told).then_some(dialog)
+    (!told).then_some(blocked)
 }
 
 impl PageBefore {
@@ -1328,8 +1348,8 @@ async fn tab_notes(
 
 /// `result` of an input action whose page was not watched: it no longer
 /// answers (the tab may have closed itself, ISSUE-90), or a dialog it
-/// `opened` blocks it (that tab did not close; the dialog is noted unless
-/// `result` tells it). The dialog is read again when none was seen: the
+/// `opened`, or a pause, blocks it (that tab did not close; what does is noted
+/// unless `result` tells it). The dialog is read again when none was seen: the
 /// one that keeps the page from answering reaches the tab's state on
 /// another task, and may have since the first read (a tab taken for
 /// closing was waited for, 2 s). The tabs it opened are noted all the same.
@@ -1345,9 +1365,16 @@ async fn unwatched(
     };
     let (tabs, untracked) = tab_notes(handler, before).await;
     let closed = closed_after(handler, before, opened.is_none()).await;
-    let opened = opened.and_then(|dialog| untold(dialog, &result));
+    let blocked = match opened {
+        Some(opened) => Some(opened),
+        None => {
+            let paused = paused_at(handler, before.browser, &before.ids).await;
+            paused.map(|Paused(at)| crate::handler::interruption::Interruption::Paused(at))
+        }
+    };
+    let blocked = blocked.and_then(|blocked| untold(blocked, &result));
     let notes = [tabs, untracked, closed].into_iter().flatten();
-    append_notes(&mut result, opened, notes);
+    append_notes(&mut result, blocked, notes);
     result
 }
 
@@ -2221,7 +2248,7 @@ The page reacted (the DOM changed) and settled after ",
         use crate::handler::cdp_domains::tests::{mock_handler, reply_text, spawn_recording_mock};
         let at = "The page paused in the debugger at http://a/cart.js line 3, column 2 (0-based)";
         let before = format!(
-            "{at} as report_changes read its outline, before the action: click_element did nothing. Inspect the paused frame with evaluate_on_call_frame, continue with resume or step_over, and call it again without report_changes."
+            "{at} before the action: click_element did nothing. Inspect the paused frame with evaluate_on_call_frame, continue with resume or step_over, and call it again: without report_changes if the page paused in code that reading its elements runs (a getter), as it would once more."
         );
         let after = format!(
             "Outline changes observed during this call: not compared. {at}: inspect the paused frame with evaluate_on_call_frame, then continue with resume or step_over."
@@ -2262,7 +2289,7 @@ The page reacted (the DOM changed) and settled after ",
             (
                 "click_element",
                 json!({"selector": "#go", "report_changes": true}),
-                "as report_changes read its outline, before the action: click_element did nothing.",
+                "before the action: click_element did nothing.",
             ),
             ("snapshot", json!({}), "while running snapshot"),
             (
@@ -2305,6 +2332,29 @@ The page reacted (the DOM changed) and settled after ",
                     .is_empty()
             );
         }
+    }
+
+    /// #463: the error of an input tool whose page paused meanwhile names the pause,
+    /// once: it may be why it failed.
+    #[tokio::test]
+    async fn an_error_met_in_a_pause_names_it() {
+        use crate::handler::cdp_domains::tests::{mock_handler, spawn_recording_mock};
+        // Given a tab, and a tool that failed on it
+        let mock = spawn_recording_mock().await;
+        let handler = mock_handler(mock.http_port);
+        let session = handler.session(None).await.unwrap();
+        session.target(None).await.unwrap();
+        let ids = TargetArgs::default();
+        let named =
+            |failed: &str| named_pause(&handler, (BrowserKind::Chrome, &ids), failed.to_string());
+        // When it runs, Then the error is as it was
+        assert_eq!(named("It is covered.").await, "It is covered.");
+        // And once it is paused the error names the pause, unless it does
+        paused_at_cart(&mut *session.debugger_state(None).unwrap().lock().await);
+        let error = named("It is covered.").await;
+        let at = "It is covered. The page paused in the debugger at http://a/cart.js line 3, column 2 (0-based): inspect";
+        assert!(error.starts_with(at), "{error}");
+        assert_eq!(named(&error).await, error);
     }
 
     /// ISSUE-65 (Chrome): a handler that pauses in the debugger after an

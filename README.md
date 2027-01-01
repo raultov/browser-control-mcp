@@ -763,8 +763,8 @@ Firefox take the same calls:
    `step_into` enters a call, `step_out` returns to the caller; `resume`
    continues. While paused, the input tools
    (`click_element`, `hover`, `drag`, `fill_input`, `fill_form`, `press_key`) fail
-   at once naming the pause and do nothing: the page would handle their
-   events only after `resume`. `evaluate_js` still answers
+   at once naming the pause and do nothing: a paused page gets no input.
+   `evaluate_js` still answers
    while paused, in the page's global scope. A promise it returns cannot
    always settle meanwhile: Chrome reads a settled one and fails at once on
    a pending one; Firefox settles it when its microtasks can run. Code with

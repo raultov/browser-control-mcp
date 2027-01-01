@@ -1,3 +1,4 @@
+use super::gesture;
 use super::keys::{Modifier, MouseButton};
 use super::point::Aim;
 use crate::handler::McpHandler;
@@ -147,8 +148,7 @@ async fn click_at(
             "clicked",
         ));
     }
-    let clicking = press_and_release(target, point, options);
-    let interrupted = super::keys::holding(target, &options.modifiers, clicking).await?;
+    let interrupted = pressed_at(target, point, options).await?;
     Ok(super::point::clicked_reply(
         point,
         options,
@@ -163,6 +163,7 @@ pub(crate) async fn move_mouse(
     (x, y): (f64, f64),
 ) -> Result<Option<Interruption>, CallToolError> {
     let moved = json!({"type": "mouseMoved", "x": x, "y": y, "button": "none"});
+    gesture::run_on(target).await;
     let method = "Input.dispatchMouseEvent";
     let moving = crate::handler::send_unless_blocked(target, method, moved);
     Ok(moving.await?.err())
@@ -190,18 +191,28 @@ pub(crate) async fn clicked(
     target: &CdpTarget,
     selector: &str,
     options: &ClickOptions,
-) -> Result<((f64, f64), Option<Interruption>), CallToolError> {
+) -> Result<Acted, CallToolError> {
     let reached = checked_point(target, selector, "clicked").await?;
     let point = reached.point(selector, "clicked")?;
-    let clicking = press_and_release(target, point, options);
-    let interrupted = super::keys::holding(target, &options.modifiers, clicking).await?;
+    let interrupted = pressed_at(target, point, options).await?;
     Ok((point, interrupted))
 }
 
+/// Clicks at `point`, where the mouse is: what blocked the page after the click
+/// (a dialog or a pause its handlers caused), if anything. Fails when the page had
+/// paused before it.
+async fn pressed_at(
+    target: &CdpTarget,
+    point: (f64, f64),
+    options: &ClickOptions,
+) -> Result<Option<Interruption>, CallToolError> {
+    let clicking = press_and_release(target, point, options);
+    let interrupted = super::keys::holding(target, &options.modifiers, clicking).await?;
+    gesture::unless_missed(interrupted, "Nothing was clicked")
+}
+
 /// Presses and releases the button at `point`, `options.count` times; what
-/// interrupted the click (a dialog or a pause its handlers caused), if
-/// anything. The click still happened: the page handles the events once it
-/// runs again.
+/// blocked the page before it got it all, if anything ([`gesture::sent`]).
 pub(crate) async fn press_and_release(
     target: &CdpTarget,
     (x, y): (f64, f64),
@@ -210,39 +221,9 @@ pub(crate) async fn press_and_release(
     let modifiers = super::keys::cdp_modifiers(&options.modifiers);
     let button = options.button.cdp();
     let event = |kind, count| json!({"type": kind, "button": button, "x": x, "y": y, "clickCount": count, "modifiers": modifiers});
-    let method = "Input.dispatchMouseEvent";
-    for count in 1..=options.count {
-        let pressed = target
-            .send_interruptible(method, event("mousePressed", count))
-            .await;
-        let released = match pressed {
-            Ok(Ok(_)) => {
-                target
-                    .send_interruptible(method, event("mouseReleased", count))
-                    .await
-            }
-            other => {
-                // A press that failed or was interrupted may still be
-                // delivered once the page runs again: so is the release, or
-                // the button stays held.
-                let (target, release) = (target.clone(), event("mouseReleased", count));
-                tokio::spawn(async move { target.send_raw_command(method, release).await });
-                other
-            }
-        };
-        match released {
-            Ok(Ok(_)) => {}
-            // The click closed its own tab (`window.close()` in a handler):
-            // it happened, and the release may never be answered (ISSUE-90).
-            Err(Interruption::Closed) => return Ok(None),
-            Ok(Err(e)) => {
-                let failure = crate::handler::cdp_failure("CDP Error", &e);
-                return Err(CallToolError::from_message(failure));
-            }
-            Err(interruption) => return Ok(Some(interruption)),
-        }
-    }
-    Ok(None)
+    let both = |count| [event("mousePressed", count), event("mouseReleased", count)];
+    let events = (1..=options.count).flat_map(both).collect();
+    gesture::sent(target, "Input.dispatchMouseEvent", events).await
 }
 
 /// The reply once the click was sent; a click a dialog or a pause
@@ -316,6 +297,10 @@ pub(crate) fn blocked_reaching(
     )))
 }
 
+/// The viewport point an element was acted on at, and what blocked the page as it
+/// was, if anything.
+pub(crate) type Acted = ((f64, f64), Option<Interruption>);
+
 /// Where the mouse reached an element ([`ready_point`]).
 #[derive(Debug)]
 pub(crate) enum Reached {
@@ -342,12 +327,16 @@ impl Reached {
         }
     }
 
-    /// The point, and what blocked the page as the mouse arrived there:
-    /// for `hover`, whose action the arrival is.
-    pub(crate) fn hovered(self) -> ((f64, f64), Option<Interruption>) {
+    /// The point, and what blocked the page as the mouse arrived there: for
+    /// `hover` of `selector`, whose action the arrival is. Fails when the page had
+    /// paused before it.
+    pub(crate) fn hovered(self, selector: &str) -> Result<Acted, CallToolError> {
         match self {
-            Self::At(point) => (point, None),
-            Self::Blocked(point, blocked) => (point, Some(blocked)),
+            Self::At(point) => Ok((point, None)),
+            Self::Blocked(_, Interruption::Missed(_)) => {
+                self.point(selector, "hovered").map(|at| (at, None))
+            }
+            Self::Blocked(point, blocked) => Ok((point, Some(blocked))),
         }
     }
 }
@@ -1172,7 +1161,7 @@ mod tests {
             "{error}"
         );
         let reached = ready_point(&page, "#m", "hovered").await.unwrap();
-        let (point, blocked) = reached.hovered();
+        let (point, blocked) = reached.hovered("#m").unwrap();
         let reply =
             crate::handler::cdp_domains::input::hover::hovered_reply("#m", point, blocked.as_ref());
         let text = crate::handler::cdp_domains::tests::reply_text(&reply);

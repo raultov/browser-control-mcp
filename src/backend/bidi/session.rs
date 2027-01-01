@@ -6,6 +6,7 @@ use crate::backend::error::BackendError;
 use crate::handler::cdp_domains::event_pump::ListenerHandles;
 use crate::handler::cdp_domains::log::LogState;
 use crate::handler::chrome_instance::tab_registry::NewTab;
+use crate::handler::dialogs::OpenDialog;
 use crate::handler::isolation::Contexts;
 use crate::handler::{CustomState, NetworkState};
 use crate::util::sync::{read, write};
@@ -892,6 +893,12 @@ impl FirefoxSession {
         read(&self.tabs)
             .get(id)
             .map_err(BackendError::InvalidArgument)
+    }
+
+    /// The JavaScript dialog open on tab `id`, if any.
+    pub(crate) async fn open_dialog(&self, id: &str) -> Option<OpenDialog> {
+        let (_, tab) = read(&self.tabs).get(Some(id)).ok()?;
+        tab.dialog.lock().await.open.clone()
     }
 
     /// Events lost since the last call, as a note for the agent.

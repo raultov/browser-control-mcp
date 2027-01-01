@@ -1,4 +1,5 @@
 use super::click_element::{checked_point, move_mouse};
+use super::gesture;
 use super::point::{Aim, in_viewport};
 use crate::handler::McpHandler;
 use crate::handler::interruption::Interruption;
@@ -46,7 +47,7 @@ impl HoverTool {
         match aim {
             Aim::Element(selector) => {
                 let reached = checked_point(&target, selector, "hovered").await?;
-                let (point, blocked) = reached.hovered();
+                let (point, blocked) = reached.hovered(selector)?;
                 let blocked = match blocked {
                     Some(blocked) => Some(blocked),
                     None => move_mouse(&target, point).await?,
@@ -57,6 +58,7 @@ impl HoverTool {
                 let size = super::point::drawn_viewport_size(&target).await?;
                 let point = in_viewport(point, &size, "hovered")?;
                 let blocked = move_mouse(&target, point).await?;
+                let blocked = gesture::unless_missed(blocked, "Nothing was hovered")?;
                 Ok(super::point::hovered_reply(point, blocked.as_ref()))
             }
         }

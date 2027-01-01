@@ -1,5 +1,6 @@
 use crate::handler::DebuggerState;
-use crate::handler::cdp_domains::debugger::{frames::DebuggedFrame, with_script_url};
+use crate::handler::cdp_domains::debugger::frames::{DebuggedFrame, split_script_id};
+use crate::handler::cdp_domains::debugger::with_script_url;
 use crate::handler::cdp_domains::own_world::{self, LastWorld};
 use crate::handler::cdp_domains::page::leaving::{self, Leaving};
 use crate::handler::debugging::{PauseLocation, Paused};
@@ -10,6 +11,7 @@ use rust_mcp_sdk::schema::CallToolError;
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{Mutex, OwnedMutexGuard};
@@ -83,6 +85,17 @@ impl CdpTarget {
     /// call name their script.
     pub(crate) fn with_debugger(mut self, state: Arc<Mutex<DebuggerState>>) -> Self {
         self.debugger = Some(state);
+        self
+    }
+
+    /// The debugger state of its tab.
+    pub(crate) fn debugger(&self) -> Option<Arc<Mutex<DebuggerState>>> {
+        self.debugger.clone()
+    }
+
+    /// The target without that state, for one that the state itself holds.
+    pub(crate) fn apart(mut self) -> Self {
+        self.debugger = None;
         self
     }
 
@@ -363,6 +376,14 @@ impl CdpTarget {
         }
     }
 
+    /// Whether something may pause the tab: a breakpoint, an exception, a step.
+    pub(crate) async fn may_pause(&self) -> bool {
+        match &self.debugger {
+            Some(state) => !state.lock().await.drops_pauses(),
+            None => false,
+        }
+    }
+
     /// Whether the tab is paused in the debugger (a pause it keeps; the
     /// ones the debugger listener skips are never recorded).
     pub(crate) async fn is_paused(&self) -> bool {
@@ -454,8 +475,35 @@ impl CdpTarget {
     }
 
     /// [`Self::evaluate_own`], or what interrupted it, as
-    /// [`Self::send_interruptible`].
+    /// [`Self::send_interruptible`]. A page that is paused answers a snippet, but
+    /// for one that waits for what the page runs: that one is stopped then also by
+    /// a pause of before, which no event tells.
     pub(crate) async fn evaluate_own_interruptible(
+        &self,
+        params: Value,
+    ) -> Result<CdpResult<WsResponse>, Interruption> {
+        let waits = params["awaitPromise"] == true;
+        let evaluated = self.evaluate_own_once(params);
+        if !waits {
+            return evaluated.await;
+        }
+        // On the heap: what waits is most of it, and few snippets do.
+        let evaluated = Box::pin(unless(self.until_held(), evaluated)).await;
+        evaluated.unwrap_or_else(|Paused(at)| Err(Interruption::Paused(at)))
+    }
+
+    /// Waits until what the target acts in is paused, by the tab's state.
+    async fn until_held(&self) -> Paused {
+        loop {
+            if let Some(paused) = self.paused_here().await {
+                return paused;
+            }
+            tokio::time::sleep(HELD_POLL).await;
+        }
+    }
+
+    /// [`Self::evaluate_own_interruptible`], stopped by what comes from now on.
+    async fn evaluate_own_once(
         &self,
         params: Value,
     ) -> Result<CdpResult<WsResponse>, Interruption> {
@@ -555,7 +603,8 @@ impl CdpTarget {
     /// Sends a command, or says what interrupted it (see `send_raw_command`),
     /// for input actions whose effect happened anyway. One Chrome would hold,
     /// as the tab is on its way to another page, goes once a page answers, or
-    /// is refused, unsent ([`Self::page_answers`]).
+    /// is refused, unsent ([`Self::page_answers`]). So is an input while something
+    /// blocks the page ([`Self::sent_input`]).
     pub(crate) async fn send_interruptible<P: Serialize>(
         &self,
         method: &str,
@@ -583,14 +632,51 @@ impl CdpTarget {
         }
         // Listening first: a dialog that opens from here on is an event.
         let events = self.interruptions().await;
-        if let Some(open) = self.open_dialog().await {
-            return Ok(Err(interrupted_error(&Interruption::Dialog(open), method)));
-        }
         let send = async {
             self.page_first(method).await?;
             send.await
         };
+        if dropped_while_blocked(method) {
+            return self.sent_input(method, send, events).await;
+        }
+        if let Some(open) = self.open_dialog().await {
+            return Ok(Err(interrupted_error(&Interruption::Dialog(open), method)));
+        }
         self.raced_guarding(method, send, events).await
+    }
+
+    /// Runs `send`, which sends the page the input `method`, unless a dialog is open
+    /// or the tab is paused, as one is that blocked since the call began: Chrome
+    /// answers it at once then, as if it were done, and drops it
+    /// ([`Interruption::Missed`]). The tab's state says so before it is sent, and once
+    /// it is answered, for what came just before the call listened, which the task that
+    /// keeps the state had yet to read; `events` say the rest ([`unless_interrupted`]).
+    async fn sent_input<T>(
+        &self,
+        method: &str,
+        send: impl Future<Output = CdpResult<T>>,
+        events: EventStream,
+    ) -> Result<CdpResult<T>, Interruption> {
+        self.unblocked().await?;
+        let answered = self.raced(method, send, events).await?;
+        if answered.is_ok() {
+            self.unblocked().await?;
+        }
+        Ok(answered)
+    }
+
+    /// Fails when the tab's state says that a dialog, or a pause, blocks what the
+    /// target acts in.
+    async fn unblocked(&self) -> Result<(), Interruption> {
+        let by = match self.open_dialog().await {
+            Some(open) => Some(Interruption::Dialog(open)),
+            // On the heap: it asks Chrome by a command of its own.
+            None => {
+                let paused = Box::pin(self.paused_here()).await;
+                paused.map(|Paused(at)| Interruption::Paused(at))
+            }
+        };
+        by.map_or(Ok(()), |by| Err(Interruption::Missed(Box::new(by))))
     }
 
     /// Runs `work` (one command, or a `call` made of several such as a
@@ -694,7 +780,7 @@ impl CdpTarget {
         raced.unwrap_or_else(|open| Err(Interruption::Dialog(open)))
     }
 
-    /// `stopped` once the tab has it: a pause with its script's URL, and a
+    /// `stopped` once the tab has it: a pause, with its script's URL, and a
     /// dialog in the tab's state, which refuses the next command. The task
     /// that keeps that state reads the same event, and a tool that goes on
     /// after a command a dialog stopped (`capture_screenshot`, whose first one
@@ -702,9 +788,10 @@ impl CdpTarget {
     /// 1 time in 4, to wait 10 s for the command timeout.
     async fn kept(&self, stopped: Interruption) -> Interruption {
         match stopped {
-            Interruption::Paused(Some(location)) => {
-                Interruption::Paused(Some(self.named(location).await))
+            Interruption::Missed(by) => {
+                Interruption::Missed(Box::new(Box::pin(self.kept(*by)).await))
             }
+            Interruption::Paused(location) => Interruption::Paused(self.recorded(location).await),
             Interruption::Dialog(opened) => {
                 if let Some(state) = &self.dialog {
                     Asked::read(state).await;
@@ -715,11 +802,23 @@ impl CdpTarget {
         }
     }
 
-    /// `location` with its script's URL from the tab's parsed scripts.
-    async fn named(&self, location: PauseLocation) -> PauseLocation {
-        match &self.debugger {
-            Some(state) => with_script_url(location, &*state.lock().await),
-            None => location,
+    /// `location`, where the tab is pausing, with its script's URL from the tab's
+    /// parsed scripts, once the tab's state has the pause ([`RECORD_WAIT`] at most),
+    /// unless it drops it.
+    async fn recorded(&self, location: Option<PauseLocation>) -> Option<PauseLocation> {
+        let Some(state) = &self.debugger else {
+            return location;
+        };
+        let deadline = Instant::now() + RECORD_WAIT;
+        loop {
+            {
+                let state = state.lock().await;
+                let has = state.paused_call_frame_id.is_some() || state.drops_pauses();
+                if has || Instant::now() >= deadline {
+                    return location.map(|at| with_script_url(at, &state));
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
     }
 
@@ -843,6 +942,21 @@ fn is_input(method: &str) -> bool {
     method.starts_with("Input.") || method == "DOM.setFileInputFiles"
 }
 
+/// Whether Chrome drops `method`, answering at once as if it were done, when a dialog
+/// is open or the page is paused in the debugger: the mouse, the keys, the text and
+/// the wheel (measured on Chrome 158).
+fn dropped_while_blocked(method: &str) -> bool {
+    method.starts_with("Input.")
+}
+
+/// How long an input has to be answered once a dialog opened: one that Chrome dropped
+/// for it is at once (0.1 ms, measured on Chrome 158), and one whose handler opened it
+/// only as it closes.
+const DROPPED_WAIT: Duration = Duration::from_millis(50);
+
+/// How long a command that a pause stopped waits for the tab's state to have it.
+const RECORD_WAIT: Duration = Duration::from_millis(100);
+
 /// How long a pause must last to interrupt a command: the debugger listener
 /// resumes the pauses a tab does not keep (a page's own `debugger;` while it
 /// has no breakpoint, see `debugger::start_debugger_listener`) within a
@@ -904,10 +1018,25 @@ fn blocker(event: &CdpResult<WsResponse>, pauses: bool) -> Option<Blocker> {
     }
 }
 
+/// How long `call`, a CDP method or a tool's whole call, has to end once the page
+/// paused. A page that is paused answers what is asked of it, unless it is what was
+/// asked that it is paused in: an outline, which takes longer on a long page, so
+/// ends though a frame, or what a timer left, pauses meanwhile.
+fn pause_settle(call: &str) -> Duration {
+    match call {
+        "snapshot" | "find_in_snapshot" => Duration::from_secs(1),
+        _ => PAUSE_SETTLE,
+    }
+}
+
 /// Runs `command` (CDP `method`, or a tool's whole `call`) unless `events`
 /// (the `Page` and `Debugger` events of its target) announce a dialog, or a
-/// debugger pause that is still there after [`PAUSE_SETTLE`], first: then
-/// that is returned.
+/// debugger pause that is still there after [`pause_settle`], first: then
+/// that is returned. An input answered all the same was dropped
+/// ([`Interruption::Missed`]): Chrome tells what blocks the page before it answers one
+/// that it drops for it, and after it answers one whose handler left it for later
+/// (measured on Chrome 158, in 90 of each, but for a pause told up to 0.1 ms late in
+/// one of four, see `gesture::run_on`, and an alert on a loaded machine, once in 4,320).
 async fn unless_interrupted<T>(
     command: impl Future<Output = T>,
     mut events: impl Stream<Item = CdpResult<WsResponse>> + Unpin,
@@ -917,23 +1046,63 @@ async fn unless_interrupted<T>(
     let pauses = !method.starts_with("Debugger.");
     tokio::pin!(command);
     loop {
-        let paused = match unless_blocked(&mut command, &mut events, |e| blocker(e, pauses)).await {
+        let input = dropped_while_blocked(method);
+        let (by, more) = match unless_blocked(&mut command, &mut events, |e| blocker(e, pauses))
+            .await
+        {
+            // Both are read at once when Chrome sent them so.
+            Ok(reply) if input => return unless_missed(reply, blocked_by_now(&mut events)),
             Ok(reply) => return Ok(reply),
+            Err(Blocker::Dialog(opened)) if input => (Interruption::Dialog(opened), DROPPED_WAIT),
             Err(Blocker::Dialog(opened)) => return Err(Interruption::Dialog(opened)),
             Err(Blocker::Gone(gone)) => return Err(gone),
             Err(Blocker::Resumed) => continue,
-            Err(Blocker::Paused(location)) => location,
+            Err(Blocker::Paused(at)) => (Interruption::Paused(at), pause_settle(method)),
         };
-        let settle = tokio::time::timeout(PAUSE_SETTLE, &mut command);
+        let settle = tokio::time::timeout(more, &mut command);
         return match unless_blocked(settle, &mut events, |e| blocker(e, true)).await {
+            Ok(Ok(reply)) if input => unless_missed(reply, Some(by)),
             Ok(Ok(reply)) => Ok(reply),
             Err(Blocker::Dialog(opened)) => Err(Interruption::Dialog(opened)),
             Err(Blocker::Gone(gone)) => Err(gone),
             Err(Blocker::Resumed) => continue,
             Err(Blocker::Paused(next)) => Err(Interruption::Paused(next)),
-            Ok(Err(_elapsed)) => Err(Interruption::Paused(paused)),
+            Ok(Err(_elapsed)) => Err(by),
         };
     }
+}
+
+/// The `reply` to an input, unless something blocked the page `by` then, which so
+/// missed it. Not a pause in a frame of another origin, whose page runs on.
+fn unless_missed<T>(reply: T, by: Option<Interruption>) -> Result<T, Interruption> {
+    match by {
+        Some(Interruption::Paused(at)) if in_a_frame(at.as_ref()) => Ok(reply),
+        Some(by) => Err(Interruption::Missed(Box::new(by))),
+        None => Ok(reply),
+    }
+}
+
+/// What blocks the page, if `events` told so by now and not that it went on.
+fn blocked_by_now(
+    events: &mut (impl Stream<Item = CdpResult<WsResponse>> + Unpin),
+) -> Option<Interruption> {
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    let mut by = None;
+    while let std::task::Poll::Ready(Some(event)) = Pin::new(&mut *events).poll_next(&mut context) {
+        match blocker(&event, true) {
+            Some(Blocker::Paused(at)) => by = Some(Interruption::Paused(at)),
+            Some(Blocker::Dialog(opened)) => by = Some(Interruption::Dialog(opened)),
+            Some(Blocker::Resumed) => by = None,
+            _ => {}
+        }
+    }
+    by
+}
+
+/// Whether a pause `at` is a frame's of another origin, whose page runs on.
+fn in_a_frame(at: Option<&PauseLocation>) -> bool {
+    let script = at.and_then(|at| at.script_id.as_deref());
+    script.is_some_and(|id| split_script_id(id).0.is_some())
 }
 
 /// What `work` gives, unless `stopped` is done first.
@@ -947,6 +1116,9 @@ async fn unless<T, S>(
         why = stopped => Err(why),
     }
 }
+
+/// How often a tab is asked whether it paused while a snippet waits for its page.
+const HELD_POLL: Duration = Duration::from_millis(50);
 
 /// How often a tab is asked whether it left while a call reads its page, or
 /// has got there.
@@ -1037,14 +1209,17 @@ mod tests {
         let history = history.await;
         // Then the first two are refused naming the dialog, which opened since
         // the tool started (#438), and were not sent
-        for (refused, method) in [
-            (key, "Input.dispatchKeyEvent"),
-            (evaluated.unwrap(), "Runtime.evaluate"),
+        let open = Interruption::Dialog(OpenDialog::from_chrome(&alert));
+        for (refused, says) in [
+            (
+                key,
+                Interruption::Missed(Box::new(open.clone())).during("Input.dispatchKeyEvent"),
+            ),
+            (evaluated.unwrap(), open.during("Runtime.evaluate")),
         ] {
             let error = refused.unwrap_err();
             assert!(crate::handler::dialogs::interrupted(&error));
-            let text = crate::handler::cdp_failure("CDP Error", &error);
-            assert_eq!(text, OpenDialog::from_chrome(&alert).opened_during(method));
+            assert_eq!(crate::handler::cdp_failure("CDP Error", &error), says);
         }
         assert!(mock.commands_named("Input.dispatchKeyEvent").is_empty());
         assert!(mock.commands_named("Runtime.evaluate").is_empty());
@@ -1170,6 +1345,87 @@ mod tests {
             message.starts_with("The page paused in the debugger at script 35 line 3, column 2 (0-based) while running Input.dispatchMouseEvent:"),
             "{message}"
         );
+    }
+
+    /// What a pause at [`paused`], and an alert, stop a command with.
+    fn stoppers() -> [(WsResponse, Interruption); 2] {
+        let alert = json!({"type": "alert", "message": "7"});
+        let dialog = Interruption::Dialog(OpenDialog::from_chrome(&alert));
+        let pause = paused().unwrap();
+        let at = super::super::debugger::pause_location(pause.params.as_ref().unwrap());
+        [
+            (pause, Interruption::Paused(at)),
+            (make_event("Page.javascriptDialogOpening", alert), dialog),
+        ]
+    }
+
+    /// #463: Chrome answers at once, as if it were done, the input that it drops as the
+    /// page is blocked, and says first what blocks it. One whose handler blocked it is
+    /// not answered, and one that left it for later is before Chrome says so. A page
+    /// answers the other commands while it is paused.
+    #[tokio::test]
+    async fn an_input_answered_by_a_blocked_page_was_dropped() {
+        const INPUT: &str = "Input.dispatchMouseEvent";
+        let after = |ms: u64| async move {
+            tokio::time::sleep(Duration::from_millis(ms)).await;
+            Ok(7)
+        };
+        for (told, stopper) in stoppers() {
+            let events = || tokio_stream::iter([Ok(told.clone())]);
+            let missed = Err(Interruption::Missed(Box::new(stopper.clone())));
+            let outcome = |run: Result<CdpResult<u32>, Interruption>| run.map(|it| it.unwrap());
+            // Given a page that is blocked, When an input is answered, Then it was dropped
+            let run = unless_interrupted(after(10), events(), INPUT).await;
+            assert_eq!(outcome(run), missed);
+            // (also when both came by the time that the task reads them)
+            let run = unless_interrupted(std::future::ready(Ok(7)), events(), INPUT).await;
+            assert_eq!(outcome(run), missed);
+            // And one that is not answered is what blocked it
+            let held = std::future::pending::<CdpResult<u32>>();
+            let run = unless_interrupted(held, events(), INPUT).await;
+            assert_eq!(outcome(run), Err(stopper));
+            // And one answered before it was blocked was done
+            let later = Box::pin(async_stream(20, told.clone()));
+            let run = unless_interrupted(after(1), later, INPUT).await;
+            assert_eq!(outcome(run), Ok(7));
+        }
+        // And a pause in a frame of another origin drops no input, nor one in the page
+        // the answer to what reads it
+        let frame = json!({"callFrameId": "f1", "url": "", "location": {"scriptId": "2.35", "lineNumber": 3, "columnNumber": 2}});
+        let frame = json!({"reason": "other", "hitBreakpoints": ["bp"], "callFrames": [frame]});
+        let events = tokio_stream::iter([Ok(make_event("Debugger.paused", frame))]);
+        let run = unless_interrupted(after(10), events, INPUT).await;
+        assert_eq!(answered(run), Some(7));
+        let run = unless_interrupted(after(10), tokio_stream::iter([paused()]), EVALUATE).await;
+        assert_eq!(answered(run), Some(7));
+    }
+
+    /// A stream of `event`, `ms` from now.
+    fn async_stream(ms: u64, event: WsResponse) -> impl Stream<Item = CdpResult<WsResponse>> {
+        let (tell, told) = tokio::sync::mpsc::channel(1);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(ms)).await;
+            let _ = tell.send(Ok(event)).await;
+        });
+        tokio_stream::wrappers::ReceiverStream::new(told)
+    }
+
+    /// #463: what waits for the page to run (for its next frame) is stopped by a pause of
+    /// before too, which no event tells: the tab's state does.
+    #[tokio::test]
+    async fn a_pause_of_before_stops_a_wait() {
+        use crate::handler::cdp_domains::tests::{mock_handler, spawn_recording_mock};
+        // Given a tab that runs, which stops no wait
+        let mock = spawn_recording_mock().await;
+        let handler = mock_handler(mock.http_port);
+        let session = handler.session(None).await.unwrap();
+        let target = session.target(None).await.unwrap();
+        let held = |within: Duration| tokio::time::timeout(within, target.until_held());
+        assert!(held(HELD_POLL * 3).await.is_err());
+        // When it is paused, Then it stops them
+        let state = session.debugger_state(None).unwrap();
+        state.lock().await.paused_call_frame_id = Some("f1".into());
+        assert_eq!(held(Duration::from_secs(2)).await, Ok(Paused(None)));
     }
 
     /// ISSUE-102 / ISSUE-90 (Chrome): a command whose page crashes, or

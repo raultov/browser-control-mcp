@@ -1,3 +1,4 @@
+use super::gesture;
 use super::keys::{Key, Modifier, Shortcut};
 use crate::handler::McpHandler;
 use crate::handler::cdp_domains::cdp_target::CdpTarget;
@@ -206,15 +207,16 @@ pub(crate) fn inserted_as_text(c: char, multiline: bool) -> bool {
     c.is_control() && !(c == '\n' && multiline)
 }
 
-/// The CDP commands that type `c`: the key press that types it, so the
+/// The CDP command that types `c`, and its events: the key press that types it, so the
 /// page sees keydown, keypress, beforeinput, input and keyup and its
 /// handlers can cancel the key, as on Firefox (BiDi key actions;
 /// `Input.insertText` skipped every key event). In a textarea or
 /// contenteditable (`multiline`) a newline is the Enter key, as a user
 /// types it (ISSUE-81). A character [`inserted_as_text`] is inserted with
 /// `Input.insertText`.
-fn typing(c: char, multiline: bool) -> Vec<(&'static str, Value)> {
+fn typing(c: char, multiline: bool) -> (&'static str, Vec<Value>) {
     let key = c.to_string();
+    let method = "Input.dispatchKeyEvent";
     if c == '\n' && multiline {
         let enter = json!({"key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13});
         let mut down = enter.clone();
@@ -222,24 +224,13 @@ fn typing(c: char, multiline: bool) -> Vec<(&'static str, Value)> {
         (down["text"], down["unmodifiedText"]) = (json!("\r"), json!("\r"));
         let mut up = enter;
         up["type"] = json!("keyUp");
-        return vec![
-            ("Input.dispatchKeyEvent", down),
-            ("Input.dispatchKeyEvent", up),
-        ];
+        return (method, vec![down, up]);
     }
     if inserted_as_text(c, multiline) {
-        return vec![("Input.insertText", json!({"text": key}))];
+        return ("Input.insertText", vec![json!({"text": key})]);
     }
-    vec![
-        (
-            "Input.dispatchKeyEvent",
-            json!({"type": "keyDown", "key": key, "text": key, "unmodifiedText": key}),
-        ),
-        (
-            "Input.dispatchKeyEvent",
-            json!({"type": "keyUp", "key": key}),
-        ),
-    ]
+    let down = json!({"type": "keyDown", "key": key, "text": key, "unmodifiedText": key});
+    (method, vec![down, json!({"type": "keyUp", "key": key})])
 }
 
 /// What a fill did: its reply, and what blocked the page once the value
@@ -335,7 +326,10 @@ pub(crate) async fn fill_with(
     // Statements of their own: the tool error type is not `Send`.
     let typing = ops.type_text(&typed, multiline).await?;
     if let Some(blocked) = typing {
-        return Err(typing_stopped(&blocked, selector));
+        return Err(match blocked {
+            Interruption::Missed(_) => nothing_typed(&blocked, selector),
+            _ => typing_stopped(&blocked, selector),
+        });
     }
     let check = crate::util::js::fill_result(selector, text, mode);
     let checked = ops.snippet(&check).await?;
@@ -499,17 +493,25 @@ impl FillOps for CdpTarget {
     }
 
     /// Key by key ([`typing`]), stopping where the page blocked (a key's
-    /// handler opened a dialog): Chrome drops the input sent while the
-    /// dialog is open.
+    /// handler opened a dialog, or hit a breakpoint): Chrome drops the input
+    /// sent while it is.
     async fn type_text(
         &self,
         text: &str,
         multiline: bool,
     ) -> Result<Option<Interruption>, CallToolError> {
-        for (method, params) in text.chars().flat_map(|c| typing(c, multiline)) {
-            let sent = crate::handler::send_unless_blocked(self, method, params);
-            if let Err(blocked) = sent.await? {
-                return Ok(Some(blocked));
+        let mut typed = false;
+        for c in text.chars() {
+            let (method, events) = typing(c, multiline);
+            let sent = match typed {
+                true => gesture::typed(self, method, events).await?,
+                false => gesture::sent(self, method, events).await?,
+            };
+            match sent {
+                None => typed = true,
+                // The page got what was typed before.
+                Some(Interruption::Missed(by)) if typed => return Ok(Some(*by)),
+                blocked => return Ok(blocked),
             }
         }
         Ok(None)
@@ -528,17 +530,17 @@ mod tests {
     /// (Enter would submit the form).
     #[test]
     fn newlines_are_enter_in_multiline_fields() {
-        let enter = typing('\n', true);
+        let (_, enter) = typing('\n', true);
         assert_eq!(enter.len(), 2);
-        assert_eq!(enter[0].1["key"], "Enter");
-        assert_eq!(enter[0].1["text"], "\r");
-        assert_eq!(enter[0].1["windowsVirtualKeyCode"], 13);
-        assert_eq!(enter[1].1["type"], "keyUp");
+        assert_eq!(enter[0]["key"], "Enter");
+        assert_eq!(enter[0]["text"], "\r");
+        assert_eq!(enter[0]["windowsVirtualKeyCode"], 13);
+        assert_eq!(enter[1]["type"], "keyUp");
         assert_eq!(
             typing('\n', false),
-            vec![("Input.insertText", json!({"text": "\n"}))]
+            ("Input.insertText", vec![json!({"text": "\n"})])
         );
-        assert_eq!(typing('a', true)[0].1["key"], "a");
+        assert_eq!(typing('a', true).1[0]["key"], "a");
         let ready = json!({"status": "ready", "prefix": "", "keys": [], "multiline": true});
         assert!(matches!(
             fill_start(&ready, "#t"),
@@ -559,7 +561,7 @@ mod tests {
         assert!(!inserted_as_text('a', false) && !inserted_as_text(' ', true));
         assert_eq!(
             typing('\t', true),
-            vec![("Input.insertText", json!({"text": "\t"}))]
+            ("Input.insertText", vec![json!({"text": "\t"})])
         );
     }
 

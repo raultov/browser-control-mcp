@@ -2,6 +2,7 @@
 //! protocol needs: Chrome's `Input.dispatchKeyEvent` fields and modifier
 //! bits, and WebDriver's key code points (BiDi `input.performActions`).
 
+use super::gesture;
 use crate::handler::cdp_domains::cdp_target::CdpTarget;
 use crate::handler::interruption::Interruption;
 use rust_mcp_sdk::macros;
@@ -111,31 +112,19 @@ pub(crate) async fn holding(
 ) -> Result<Option<Interruption>, CallToolError> {
     let method = "Input.dispatchKeyEvent";
     let (downs, ups) = cdp_modifier_events(held);
-    for down in downs {
-        crate::handler::send_or(target, method, down, "CDP Error").await?;
-    }
-    let release_later = |target: CdpTarget, ups: Vec<Value>| {
-        tokio::spawn(async move {
-            for up in ups {
-                let _ = target.send_raw_command(method, up).await;
-            }
-        });
-    };
-    let interrupted = match action.await {
-        Ok(interrupted) => interrupted,
-        Err(error) => {
-            release_later(target.clone(), ups);
-            return Err(error);
+    let acting = async {
+        for down in downs {
+            crate::handler::send_or(target, method, down, "CDP Error").await?;
         }
+        action.await
     };
-    if interrupted.is_some() {
-        release_later(target.clone(), ups);
-        return Ok(interrupted);
+    // As text: the tool error type is not `Send`.
+    let acted = acting.await.map_err(|error| error.to_string());
+    if matches!(acted, Ok(None)) {
+        return gesture::ended(target, method, ups).await;
     }
-    for up in ups {
-        crate::handler::send_or(target, method, up, "CDP Error").await?;
-    }
-    Ok(None)
+    gesture::finish(target, method, ups).await;
+    acted.map_err(CallToolError::from_message)
 }
 
 /// `Control+Shift+` for `held` (empty when none), for replies.

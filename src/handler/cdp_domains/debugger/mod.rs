@@ -9,6 +9,7 @@ pub mod set_breakpoint;
 pub mod step_over;
 
 use crate::handler::cdp_domains::cdp_target::CdpTarget;
+use crate::handler::cdp_domains::input::gesture;
 use crate::handler::cdp_domains::own_world;
 use crate::handler::debugging::{self, PauseLocation};
 use crate::handler::{DebuggerState, ScriptInfo, extract_from_value};
@@ -138,6 +139,9 @@ fn on_contexts_cleared(st: &mut DebuggerState, number: Option<u32>, frame: Optio
         st.clear_pause();
         st.paused_frame = None;
         st.stepping = false;
+    }
+    if frame.is_none() {
+        st.owes.clear();
     }
 }
 
@@ -576,6 +580,7 @@ pub(crate) fn start_debugger_listener_in(
             if frozen {
                 frames::unfreeze(&page, &state).await;
             }
+            let resumed = event.method.as_deref() == Some("Debugger.resumed");
             if process_debugger_event_in(&event, &state, frame.as_deref()).await {
                 if state.lock().await.skips_pauses() {
                     let skip = serde_json::json!({ "skip": true });
@@ -588,6 +593,8 @@ pub(crate) fn start_debugger_listener_in(
                     .await;
             } else if let Some(script) = parsed_script(&event) {
                 set_breakpoint::bind_at_start(&page, &script, &state, frame.as_deref()).await;
+            } else if resumed {
+                gesture::pay(state);
             }
         }
     };

@@ -1,3 +1,4 @@
+use super::gesture;
 use super::keys::{Key, Modifier, Shortcut};
 use crate::handler::McpHandler;
 use crate::handler::cdp_domains::cdp_target::CdpTarget;
@@ -55,44 +56,30 @@ impl PressKeyTool {
         }
         let pressing = press(&target, &key, &held);
         let interrupted = super::keys::holding(&target, &held, pressing).await?;
+        let interrupted = gesture::unless_missed(interrupted, NO_KEY_PRESSED)?;
         Ok(pressed_reply(selector, &key, &held, interrupted.as_ref()))
     }
 }
 
-/// Presses and releases `key` with `held` down; what interrupted it (a
-/// dialog or a pause its handlers caused), if anything. A release the press
-/// left unsent goes in the background, so the key is not left held.
+/// Presses and releases `key` with `held` down; what blocked the page before it
+/// got both, if anything ([`gesture::sent`]).
 pub(crate) async fn press(
     target: &CdpTarget,
     key: &Key,
     held: &[Modifier],
 ) -> Result<Option<Interruption>, CallToolError> {
-    let method = "Input.dispatchKeyEvent";
-    let [down, up] = key.cdp_events(held);
-    let pressed = target.send_interruptible(method, down).await;
-    let released = match pressed {
-        Ok(Ok(_)) => target.send_interruptible(method, up).await,
-        other => {
-            let target = target.clone();
-            tokio::spawn(async move { target.send_raw_command(method, up).await });
-            other
-        }
-    };
-    match released {
-        Ok(Ok(_)) => Ok(None),
-        Ok(Err(e)) => Err(CallToolError::from_message(crate::handler::cdp_failure(
-            "CDP Error",
-            &e,
-        ))),
-        Err(interruption) => Ok(Some(interruption)),
-    }
+    let events = key.cdp_events(held).into();
+    gesture::sent(target, "Input.dispatchKeyEvent", events).await
 }
+
+/// What a key that the page missed did.
+pub(crate) const NO_KEY_PRESSED: &str = "No key was pressed";
 
 /// The error of a key the page blocked before it was pressed, as
 /// `selector` took the focus (a dialog a focus handler opened).
 pub(crate) fn nothing_pressed(blocked: &Interruption, selector: &str) -> CallToolError {
     CallToolError::from_message(blocked.after(&format!(
-        "No key was pressed: the page blocked as '{selector}' took the focus"
+        "{NO_KEY_PRESSED}: the page blocked as '{selector}' took the focus"
     )))
 }
 

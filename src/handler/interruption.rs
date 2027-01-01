@@ -17,6 +17,10 @@ pub(crate) enum Interruption {
     Dialog(OpenDialog),
     /// It paused in the debugger (where, when the browser says).
     Paused(Option<PauseLocation>),
+    /// A dialog, or a pause, blocked it before it got an input of the call: none
+    /// was sent, or the browser dropped it, which it does answering as if it were
+    /// done (#463: a click was so told as made, and the page got none).
+    Missed(Box<Interruption>),
     /// Its renderer process died (Chrome's `Inspector.targetCrashed`).
     Crashed,
     /// Its tab closed (Chrome's `Inspector.detached`, or for a popup the
@@ -43,6 +47,10 @@ impl Interruption {
         match self {
             Self::Dialog(dialog) => dialog.opened_during(call),
             Self::Paused(location) => debugging::paused_during(location.as_ref(), call),
+            Self::Missed(by) => format!(
+                "{call} did nothing: the page blocked before it got the input. {}",
+                by.note()
+            ),
             Self::Crashed => format!(
                 "The tab's page crashed (its renderer process is gone) while running {call}: call reload, or navigate, to load it again."
             ),
@@ -55,6 +63,7 @@ impl Interruption {
         match self {
             Self::Dialog(dialog) => dialog.opened_note(),
             Self::Paused(location) => debugging::paused_note(location.as_ref()),
+            Self::Missed(by) => by.note(),
             Self::Crashed => "The tab's page crashed during the action (its renderer process is gone): call reload, or navigate, to load it again.".to_string(),
             Self::Closed => "The tab closed during the action.".to_string(),
         }
@@ -86,6 +95,7 @@ impl Interruption {
             Self::Paused(location) => {
                 json!({"paused": true, "location": location.as_ref().map(PauseLocation::to_json)})
             }
+            Self::Missed(by) => by.to_json(),
             Self::Crashed => json!({"crashed": true}),
             Self::Closed => json!({"closed": true}),
         }
@@ -109,6 +119,21 @@ mod tests {
             line: 3,
             column: 2,
         }))
+    }
+
+    /// #463: an input that the page missed did nothing, and tells what blocked it as
+    /// the action that it blocks does.
+    #[test]
+    fn a_missed_input_did_nothing() {
+        for by in [confirm(), breakpoint()] {
+            let missed = Interruption::Missed(Box::new(by.clone()));
+            assert_eq!(missed.note(), by.note());
+            assert_eq!(missed.to_json(), by.to_json());
+            let during = missed.during("Input.dispatchKeyEvent");
+            let says = "Input.dispatchKeyEvent did nothing: the page blocked before it got the input. The page ";
+            assert!(during.starts_with(says), "{during}");
+            assert!(during.ends_with(&by.note()), "{during}");
+        }
     }
 
     /// ISSUE-11: an action a dialog interrupted notes the dialog and how to

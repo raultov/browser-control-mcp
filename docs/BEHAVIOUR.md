@@ -192,7 +192,7 @@ server only when a sentence of the README is broken too (see the README's
 - `report_changes: true` (also on `hover`) adds to the reply the `snapshot` lines that changed while the call ran: `+` a new line, with its ref, `-` one that is gone, `none` when nothing changed
 - the two outlines are compared without refs and without any field's value
 - past 20 lines or 2 000 characters it says to call `snapshot`, and it says the outlines were not compared when the page navigated, when a dialog or a pause blocks it, or when its outline is over 500 000 characters
-- each outline runs what the page's elements answer with (a getter of a custom element's class). A breakpoint in it that the first one meets ends the call before the action, and would at each such call: the reply names it, and says to call without `report_changes`. Chrome 158 drops the input sent to a page paused so, and Firefox 162 says that `<html>` is at every point of it (#463)
+- each outline runs what the page's elements answer with (a getter of a custom element's class). A breakpoint in it that the first one meets ends the call before the action, and would at each such call: the error names it, and says to call without `report_changes` then (#463)
 - the lines are what changed during the call, whatever changed them (a timer of the page's too), in the top document, its open shadow roots and same-origin iframes (not in a frame of another origin, nor in a closed shadow root)
 - the two reads take longer the larger the page is
 - Firefox asks a person, in a window of its own, before a page it takes as secure (one of `127.0.0.1` too) sends a form to an `http` site, and before a `reload` sends again the form that gave the page. No tool can answer it, and headless nobody sees it: on Firefox 162 the click, and each input after it, failed after 10 s, `navigate` to a page that sends the form as it loads took 30 s, and `reload` answered `Page reloaded.` after 10 s without reloading. A Firefox the server launches has the preferences that ask set not to (`security.warn_submit_secure_to_insecure`, `dom.confirm_repost.testing.always_accept`), and does as Chrome; one it attached to keeps its own (#428, `navigation_matrix.py` `unasked/`: 6 cells)
@@ -672,6 +672,14 @@ hold nothing back (71 cells; 1.21.3 failed 29 on Chrome 158 and 18 on Firefox 16
 #460). With a breakpoint in what the elements are asked, each tool whose reply comes
 with the page paused must say where within 2 s, and a click whether it reached the page
 (48 cells; 1.21.4 failed 4 on Chrome and 7 on Firefox, #463), and
+`blocked_input_matrix.py`: each input tool on a page that a breakpoint, or an `alert`,
+blocks during the call, in a handler of each of 14 events that the tool leads to (the
+scroll, the focus, the mouse's arrival, the press, the release, a key...) or in what
+the handler left for later, must answer within 3 s and name what blocks the page. Once
+it runs again the page must have got the whole of an action told as done and nothing of
+one told as not done, no button or key be held, and the next click be one click. A
+worker, or a frame of another origin, that is paused must hold no read of the page (159
+cells on Chrome 158, 142 on Firefox 162; 1.21.4 failed 44 and 24, #463), and
 `given_matrix.py`: what only a page's scripts know of an element (a handler set
 as a property, a state, a message or a `focus()` that a custom element's class
 gives it, one whose getter throws) must be shown by `snapshot`, and used by
@@ -1045,9 +1053,7 @@ runs:
 - between two commands of the tool (a timer of the page): no event says
   it again. Chrome (measured on Chrome 158, with an `alert` open): it
   answers `Runtime`, `DOM`, `CSS`, `Debugger`, `Emulation`, `Network` and
-  most `Page` commands once the dialog is closed, and answers mouse and
-  key events at once, dropping them: a drag during which a timer opened a
-  dialog reported a drop the page never got. The server sends none of
+  most `Page` commands once the dialog is closed. The server sends none of
   them while the tab's dialog is open: the tool fails at once with the
   error it gives when a dialog is open as it starts. What the browser
   process answers itself is still sent (the `Fetch`, `Target`, `Browser`,
@@ -1055,12 +1061,32 @@ runs:
   closing the dialog): a mocked request is answered whatever the page
   shows. Firefox (measured on Firefox 162, with an `alert` a timer
   opened): it answers at once; a script runs (`script.evaluate` in 2 ms,
-  its change of the title made), a screenshot is taken, and a key is
-  dropped (`input.performActions` in 3 ms, no `keydown` in the page). The
-  server has no such guard there: a tool's commands after the dialog are
-  sent, and an input action's reply notes the dialog. Not promised on
-  Firefox: that input sent in the moment between a dialog opening and the
-  tool's next command reaches the page.
+  its change of the title made), and a screenshot is taken: a tool's
+  commands after the dialog are sent.
+
+Both browsers drop an input for a page that a dialog, or a pause in the
+debugger, blocks, and answer it at once as if it were done (#463: a click was
+told as made, and the page got none). So the server sends none to such a page,
+and the call fails, saying what was not done and what blocks the page. In a tab
+with a breakpoint, or that pauses on exceptions, the page first runs what the call
+led to so far (the scroll of its element into view, its focus, the input before),
+so that what this pauses is known before the next input: 33 ms or so for each.
+When something blocks the page as an input is on its way, the order of the two messages
+tells whether the page got it. Chrome 158 names what blocks the page as it answers an
+input it dropped (from 0.02 ms before to 0.09 ms after), and later for one that the page
+got and whose handler left the block to a timer (from 0.06 ms after a key, 0.2 ms after
+the mouse): on a loaded machine one of 4,320 such actions was taken for the other, and
+left a key down. Firefox 162 says that a dialog opened up to 5 ms after it answers an
+input it dropped, and from 4.5 ms after one that the page got, which tells nothing. Not
+promised on Firefox: that an input sent just as a timer opens a dialog is told as
+dropped.
+
+A page that blocks in the middle of an action (a breakpoint or an `alert` in a
+`mousedown` handler) gets the rest as it runs again: the release, and what is left
+of a double click. Firefox keeps it for then by itself, and Chrome drops it, so the
+server sends it then. The rest of a text is not typed: the fill failed. A drag stopped
+before its drop is given up: Chrome took the next click for its drop, and Firefox
+gave the page that click twice. `blocked_input_matrix.py` holds both browsers.
 
 A handler can open several dialogs, each as the last one closes:
 `handle_dialog` names the one it closed, and waits up to 200 ms for one

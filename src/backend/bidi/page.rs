@@ -1117,6 +1117,12 @@ pub(crate) async fn ticking<T>(tab: &Tab, running: impl Future<Output = T>) -> T
     page_wait::ticking(running, run).await
 }
 
+/// Lets the page of `tab` run what waits ([`crate::util::js::ran_on`]).
+pub(crate) async fn run_on(tab: &Tab) {
+    let running = crate::util::js::ran_on();
+    let _ = ticking(tab, run_snippet(tab, &running)).await;
+}
+
 /// The viewport point `(x, y)` as BiDi wants it (whole CSS pixels: the
 /// click snippet returns those).
 fn viewport_move((x, y): (f64, f64)) -> Value {
@@ -1199,18 +1205,18 @@ pub(crate) async fn hover_at(
 }
 
 /// Turns the mouse wheel by `(dx, dy)` pixels at `point` (a BiDi `wheel`
-/// input source, ISSUE-81).
+/// input source, ISSUE-81); the dialog it opened, if any.
 pub(crate) async fn wheel_at(
     tab: &Tab,
     (x, y): (f64, f64),
     (dx, dy): (i32, i32),
-) -> Result<(), BackendError> {
+) -> Result<Option<Interruption>, BackendError> {
     // BiDi wants whole viewport pixels.
     let (x, y) = (x.round() as i64, y.round() as i64);
     let turn =
         json!({"type": "scroll", "x": x, "y": y, "deltaX": dx, "deltaY": dy, "origin": "viewport"});
     let actions = json!([{"type": "wheel", "id": "wheel", "actions": [turn]}]);
-    perform(tab, actions).await.map(|_| ())
+    perform(tab, actions).await
 }
 
 /// Presses `key` with `held` down in the focused element; the dialog it
