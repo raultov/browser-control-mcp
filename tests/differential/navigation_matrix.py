@@ -991,7 +991,7 @@ FILE = "file://" + SITE
 ONTO = {
     "onward": (GOES_ON, ("/status/404", 404)),
     "redirect": ("/redirect?" + urllib.parse.urlencode({"to": GOES_ON}), ("/status/404", 404)),
-    "file": (FILE + "/onward.html?now=second.html", (FILE + "/second.html", None)),
+    "file": (FILE + "/onward.html?now", (FILE + "/second.html", None)),
     "no-content": ("/status/204", None),
 }
 ONTO_ROUNDS = 40
@@ -1006,7 +1006,7 @@ def hurries_onto(server, site, what):
     # With its connection closed, as Firefox gives the call up in some 30 of
     # the rounds then, and in one at most with it kept.
     first = page_at(html="<body onload=\"location.replace('/second.html')\">first", close=1)
-    first = FILE + "/onward.html?load=basic.html" if what == "file" else first
+    first = FILE + "/onward.html?load" if what == "file" else first
     wrong = []
     server.call("open_tab", {"url": "about:blank"})
     for turn in range(ONTO_ROUNDS):
