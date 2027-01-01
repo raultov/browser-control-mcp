@@ -405,7 +405,7 @@ def main():
     browser, names, count, failures = run([(KINDS, PROPERTIES), (SCRIPTS, GLOBALS)], TOOLS)
     print("Document names matrix (%s): %d properties, %d globals, %d cells, %d failure(s)" % (
         browser, len(names["img"]), len(names["let"]), count, failures))
-    return 1 if failures else 0
+    return 1 if failures or not count else 0
 
 
 if __name__ == "__main__":

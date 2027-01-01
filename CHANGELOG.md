@@ -13,10 +13,10 @@ from a copy of its code: entries describe the differences from that release.
 ### Fixed
 
 - On Chrome, the tools read a form whatever its fields are called (#462). A field takes
-  the place of its form's property of its name, so with one named `childNodes`,
-  `localName` or `parentElement` `snapshot` left out what the form holds or failed,
-  `inspect_dom` and `scroll` failed, and `capture_screenshot` of an element of the form
-  never ended, and left the tab answering nothing.
+  the place of its form's property of its name: with one named `childNodes` `snapshot`
+  left out what the form holds, with `localName` it failed, as `inspect_dom` did with
+  `shadowRoot`, and with `parentElement` `scroll` and `capture_screenshot` of an element
+  of the form never ended, and left the tab answering nothing.
 - `click_element` and `hover` with `report_changes` say where the page paused when the
   outline that they read pauses it at a breakpoint (#463). Before the action, they do
   nothing: Firefox said that something covered the element, and Chrome that it was

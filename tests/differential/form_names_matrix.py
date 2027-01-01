@@ -22,7 +22,9 @@ alone, to say which one does it. Exits 1 when a cell fails.
 
 import json
 import os
+import re
 import sys
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -96,6 +98,21 @@ class Forms(Page):
             raise RuntimeError("the selectors are not as thought: %s" % (wrong or named))
         return named, wrong
 
+    def sizes_of_images(self):
+        """What the insights say of the file of an image, which the page's scripts are asked for, on a page where
+        another is in a form with one of the names alone: with all of them, one hid what another did."""
+        self.value("""(() => { const canvas = document.createElement('canvas'), one = document.createElement('form');
+canvas.width = canvas.height = 1000; one.innerHTML = '<input type=hidden name=%s><img>';
+window.big = document.createElement('img'); big.width = big.height = 50; big.srcset = canvas.toDataURL() + ' 2x';
+b.before(one, big); return 1; })()""" % ("z" * 9 if self.which == "plain" else "localName"))
+        until = time.monotonic() + 5
+        while not self.value("big.complete && big.naturalWidth") and time.monotonic() < until:
+            time.sleep(0.02)
+        sizes = re.findall(r'"natural_px": \[\s*(\d+),\s*(\d+)', self.call("profile_page_performance", insights=True, duration_ms=100))
+        if self.which == "plain" and sizes != [("1000", "1000")]:
+            raise RuntimeError("the image's file is not told: %s" % sizes)
+        return sizes
+
     def a_form_as_a_value(self):
         """As the page's code gives it, and as its console has it."""
         self.server.call("get_console_logs", {"clear": True})
@@ -104,10 +121,11 @@ class Forms(Page):
 
 
 def main():
-    ours = ["the form", "a change in the form", "an edited form", "a dragged form", "selectors of audit_page", "a form as a value"]
+    ours = ["the form", "a change in the form", "an edited form", "a dragged form", "selectors of audit_page", "sizes of images",
+            "a form as a value"]
     browser, names, count, failures = run([({"field": None}, PROPERTIES)], TOOLS + ours, Forms, fields)
     print("Form names matrix (%s): %d properties, %d cells, %d failure(s)" % (browser, len(names["field"]), count, failures))
-    return 1 if failures else 0
+    return 1 if failures or not count else 0
 
 
 if __name__ == "__main__":

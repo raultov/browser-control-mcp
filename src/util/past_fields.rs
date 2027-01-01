@@ -38,13 +38,20 @@ const CLOSE: &str = concat!(
 /// How each read opens: `x.name` is written `bcmPast(x).name`.
 const PAST: &str = "bcmPast(";
 
-/// What no element has, but boxes and lists do, which some snippets read
-/// millions of times (`audit_page` compares each target with every other): with
-/// these it took twice as long. A form has a `length`, its number of fields,
-/// which no snippet asks for.
+/// What boxes and lists have, which some snippets read millions of times
+/// (`audit_page` compares each target with every other): with these it took twice as
+/// long. Of them a form has a `length`, its number of fields, which no snippet asks for.
 const MEASURES: [&str; 8] = [
     "bottom", "height", "left", "length", "rect", "right", "top", "width",
 ];
+
+/// How V8 tells a read in what it throws (`bcmPast(...).focus is not a function`).
+const THROWN: &str = "bcmPast(...)";
+
+/// `thrown`, what a snippet threw, without what this module put in it.
+pub(crate) fn as_thrown(thrown: &str) -> String {
+    thrown.replace(THROWN, "element")
+}
 
 /// `code`, a snippet or the function of a `Runtime.callFunctionOn`, reading a
 /// form past its fields. `None` when it reads nothing, or is no expression.
@@ -103,8 +110,8 @@ impl<'a> Visit<'a> for Reads {
         self.visit_arguments(&it.arguments);
     }
 
-    /// `a?.b.c` stops at `a`, and would not with `a?.b` between parentheses. No
-    /// snippet has one.
+    /// `a?.b.c` stops at `a`, and would not with `a?.b` between parentheses. No snippet
+    /// reads a form in one.
     fn visit_chain_expression(&mut self, _: &ChainExpression<'a>) {}
 }
 
@@ -199,6 +206,19 @@ mod tests {
         ] {
             assert_eq!(past_fields(code), None, "{code}");
         }
+    }
+
+    /// #462: what a snippet throws names the element, as V8 does not once the read of
+    /// it is rewritten (an XML element has no `focus`).
+    #[test]
+    fn what_a_snippet_throws_names_the_element() {
+        let thrown = "TypeError: bcmPast(...).focus is not a function\n    at <anonymous>:1:9";
+        let details = serde_json::json!({"exception": {"description": thrown}});
+        let outcome = crate::handler::snippet_outcome(serde_json::json!({
+            "exceptionDetails": details
+        }));
+        let error = outcome.unwrap_err().to_string();
+        assert_eq!(error, "TypeError: element.focus is not a function");
     }
 
     /// #462: every snippet is an expression that can be rewritten, and the

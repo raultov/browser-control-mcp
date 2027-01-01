@@ -229,10 +229,11 @@ implementation uses its own protocol.
   server's world too. No snippet minds it: as each goes out,
   `util::past_fields` has it read a form's property where the browser keeps it,
   so a snippet goes out through `own_world::outgoing` alone, and is written
-  as `x.name`: `x[name]` is not seen. Firefox's sandbox needs none of it. What
-  runs among the page's scripts is sent as it is written, and reads no form. A
-  tool that reads elements adds its cell to
-  `tests/differential/form_names_matrix.py` in the same commit.
+  as `x.name`: `x[name]`, `x?.name` and `const { name } = x` are not seen.
+  Firefox's sandbox needs none of it. What runs among the page's scripts is sent
+  as it is written, and reads nothing of an element that may be a form, as an
+  element's parent may (`matches` tells of it). A tool that reads elements adds
+  its cell to `tests/differential/form_names_matrix.py` in the same commit.
 - **A snippet runs apart from the page's scripts.** Every snippet of the
   server's runs in a world of its own (`util::js::WORLD`: an isolated world on
   Chrome, a sandbox on Firefox): among the page's scripts a `class Map` or a

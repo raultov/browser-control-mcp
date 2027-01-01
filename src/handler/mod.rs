@@ -1571,7 +1571,8 @@ pub(crate) fn snippet_outcome(
             .and_then(serde_json::Value::as_str)
             .unwrap_or("exception");
         let first_line = thrown.lines().next().unwrap_or(thrown);
-        return Err(CallToolError::from_message(first_line.to_string()));
+        let first_line = crate::util::past_fields::as_thrown(first_line);
+        return Err(CallToolError::from_message(first_line));
     }
     Ok(result.pointer("/result/value").cloned().unwrap_or_default())
 }

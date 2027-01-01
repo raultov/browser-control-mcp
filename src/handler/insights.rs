@@ -206,9 +206,11 @@ fn told(since: Option<f64>, files: &Value) -> String {
 /// `srcset` or a `<picture>`, or `null`. Another image of the same URL has it,
 /// and at once: the browser asks no server for what the page shows. Chrome does
 /// so for the page's own scripts alone, not in the world of the server's
-/// ([`crate::util::js::WORLD`]), where that image has nothing yet.
+/// ([`crate::util::js::WORLD`]), where that image has nothing yet. Its parent is
+/// asked for by a selector: of a form, whose fields take the place of its
+/// properties, those scripts read no other (#462).
 const FILE_PIXELS: &str = r#"const filePixels = img => {
-        if (!img.hasAttribute('srcset') && !(img.parentElement && tagOf(img.parentElement) === 'PICTURE')) return null;
+        if (!img.hasAttribute('srcset') && !img.matches('picture > img')) return null;
         const file = native(document, 'createElement')('img');
         if (img.crossOrigin !== null) file.crossOrigin = img.crossOrigin;
         file.src = img.currentSrc;
@@ -221,7 +223,7 @@ const FILE_PIXELS: &str = r#"const filePixels = img => {
 /// order.
 fn files() -> String {
     format!(
-        "(() => {{ {NATIVE} {COMPOSED} {FILE_PIXELS} return [...native(document, 'querySelectorAll')('img')].map(img => img.complete ? filePixels(img) : null); }})()"
+        "(() => {{ {NATIVE} {FILE_PIXELS} return [...native(document, 'querySelectorAll')('img')].map(img => img.complete ? filePixels(img) : null); }})()"
     )
 }
 
