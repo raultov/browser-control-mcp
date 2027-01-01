@@ -193,7 +193,7 @@ dependencies = [
 
 [[package]]
 name = "browser-control-mcp"
-version = "1.21.3"
+version = "1.21.4"
 dependencies = [
  "aho-corasick",
  "async-trait",

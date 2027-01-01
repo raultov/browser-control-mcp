@@ -10,6 +10,8 @@ from a copy of its code: entries describe the differences from that release.
 
 ## [Unreleased]
 
+## [1.21.4] - 2027-01-01
+
 Fixes only. `pause_on_exceptions` pauses the page at its own code and the agent's, and
 no longer at the server's. `evaluate_js` reads a value whatever names the page's
 scripts use, and `snapshot` a page with an element whose `onclick` throws.
