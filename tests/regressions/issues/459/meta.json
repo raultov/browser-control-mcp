@@ -1,0 +1,10 @@
+{
+ "number": 459,
+ "title": "evaluate_js describes a Map as 'Map', without its size, on a page with a class Map of its own",
+ "family": "other",
+ "command": [
+  "repro_own_map.py"
+ ],
+ "bug_regex": "BUG (chrome|firefox) plain page: Map\\(2\\) \\| page with class Map: Map\\b",
+ "exit_on_bug": true
+}

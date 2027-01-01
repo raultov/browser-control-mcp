@@ -858,11 +858,12 @@ const RETURN_THIS: &str = "function () { return this; }";
 const DESCRIBE_SYMBOL: &str = "function () { return this.toString(); }";
 
 /// The source of a function held by a handle, at most 1000 characters (as
-/// Chrome describes a function; Firefox's said `function`, ISSUE-88).
+/// Chrome describes a function; Firefox's said `function`, ISSUE-88). It names no
+/// global, as the page may have a `class Function` of its own (#459).
 pub(crate) const DESCRIBE_FUNCTION: &str = concat!(
     "function () { ",
     crate::util::js::slice_text!(),
-    " const s = Function.prototype.toString.call(this); return s.length > 1000 ? bcmSlice(s, 0, 999) + '…' : s; }"
+    " const s = (() => {}).toString.call(this); return s.length > 1000 ? bcmSlice(s, 0, 999) + '…' : s; }"
 );
 
 /// Chrome's `subtype` of an object of BiDi type `kind`: `None` for a plain
@@ -1591,6 +1592,13 @@ mod tests {
         .unwrap();
         let err = outcome(&string["result"]).unwrap_err().to_string();
         assert_eq!(err, "boom");
+    }
+
+    /// #459 (Firefox): a page with a `class Function` of its own had its
+    /// functions described as `[object Function]`, not by their source.
+    #[test]
+    fn functions_are_described_without_the_pages_names() {
+        crate::util::js::assert_names_no_global(DESCRIBE_FUNCTION);
     }
 
     /// ISSUE-43 (Firefox): a symbol is described (`this` of a function

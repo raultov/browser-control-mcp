@@ -4708,7 +4708,9 @@ mod tests {
             match (params["this"]["handle"].as_str(), asked) {
                 (Some("date"), true) => ts::read_answer(&date),
                 (Some("proxy"), true) => ts::read_answer(&json!({"json": "{\"a\":1}"})),
-                (Some("nodes"), true) => ts::read_answer(&json!({"label": "NodeList(2)"})),
+                (Some("nodes"), true) => {
+                    ts::read_answer(&json!({"label": "NodeList(2)", "subtype": "array"}))
+                }
                 (Some("regexp"), false) => evaluate_success(
                     json!({"type": "regexp", "value": {"pattern": "x", "flags": "g"}}),
                 ),

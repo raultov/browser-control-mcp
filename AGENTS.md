@@ -240,7 +240,9 @@ implementation uses its own protocol.
   `tests/differential/given_matrix.py` in the same commit. On Chrome the world is
   asked for before each snippet and never kept, as each renderer process counts
   its own ids, and in a frame of another origin in the session that watches it,
-  as Chrome 120 has a world per session (`cdp_domains/own_world.rs`).
+  as Chrome 120 has a world per session (`cdp_domains/own_world.rs`). What reads
+  among the page's scripts names no global of theirs (#459): it declares what it
+  needs with `util::js::builtins!`, and `assert_names_no_global` holds it.
 - **A document is read through `util::js::NATIVE`.** An element named like
   a property of `document` takes its place (`<img name=body>`, #426), as a
   field takes its form's (#410): a snippet reads a document, and what may

@@ -46,6 +46,8 @@ from siteserver import Site  # noqa: E402
 EPOCH = "new Date(0)"
 REVOKED = "(() => { const r = Proxy.revocable({}, {}); r.revoke(); return r.proxy; })()"
 TOKENS = "(() => { const e = document.createElement('i'); e.className = 'a b'; return e.classList; })()"
+FORM = "(() => { const f = document.createElement('form'); f.innerHTML = '<input type=radio name=r><input type=radio name=r>'; return f.elements; })()"
+OPTIONS = "(() => { const s = document.createElement('select'); s.innerHTML = '<option>a<option>b'; return s.options; })()"
 
 # Each kind with a JSON form: the expression, and the reply but for its
 # `value`, which must be what JSON.stringify gives in the page.
@@ -69,6 +71,9 @@ JSON_FORM = {
     "dataset": ("document.body.dataset", {"type": "object", "description": "DOMStringMap"}),
     "headers": ("new Headers({a: 'b'})", {"type": "object", "description": "Headers"}),
     "token-list": (TOKENS, {"type": "object", "description": "DOMTokenList"}),
+    "node-list-by-tag-alone": ("({length: 3, [Symbol.toStringTag]: 'NodeList'})", {"type": "object"}),
+    "node-list-of-the-page": ("new (class Poses { items = [1, 2]; get length() { return 2; } get [Symbol.toStringTag]() { return 'NodeList'; } })()",
+                              {"type": "object", "description": "Poses"}),
     # Past what a debugger's grip previews of an object: ten properties, ten
     # items, the objects inside as their class, a long string's start.
     "many-keys": ("Object.fromEntries(Array.from({length: 40}, (_, i) => ['k' + i, i]))", {"type": "object"}),
@@ -107,6 +112,12 @@ OTHER = {
                   {"value": None, "type": "object", "subtype": "array", "description": "NodeList(1)"}),
     "html-collection": ("document.getElementsByTagName('body')",
                         {"value": None, "type": "object", "subtype": "array", "description": "HTMLCollection(1)"}),
+    "form-controls": (FORM, {"value": None, "type": "object", "subtype": "array",
+                             "description": "HTMLFormControlsCollection(2)"}),
+    "radio-node-list": (FORM + ".r", {"value": None, "type": "object", "subtype": "array",
+                                      "description": "RadioNodeList(2)"}),
+    "options": (OPTIONS, {"value": None, "type": "object", "subtype": "array",
+                          "description": "HTMLOptionsCollection(2)"}),
     "window": ("window", {"value": None, "type": "object", "description": "Window"}),
     "weak-map": ("new WeakMap()", {"value": None, "type": "object", "subtype": "weakmap", "description": "WeakMap"}),
     "map": ("new Map([[1, {a: 2}]])", {"value": None, "type": "object", "subtype": "map", "description": "Map(1)"}),

@@ -1179,6 +1179,7 @@ mod tests {
     #[test]
     fn a_custom_element_shows_what_its_class_gives() {
         let asked = given();
+        crate::util::js::assert_names_no_global(&asked);
         for needle in [
             "const shadow = native(el, 'shadowRoot', plain) || closedOf(el); if (shadow) go(shadow);",
             "if (!['iframe', 'frame'].includes(native(el, 'localName', plain))) continue;",

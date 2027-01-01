@@ -19,6 +19,76 @@ pub fn string_literal(value: &str) -> String {
     serde_json::Value::String(value.to_owned()).to_string()
 }
 
+/// Declares `JSON`, `Object`, `Array` and `String` as the browser's own, for a
+/// function that reads a value among the page's scripts, which may have theirs
+/// (#459). No name is sure there, so each is what made a value, or the global
+/// object's where the page says that a function of its own did (`List.prototype
+/// = Array.prototype; List.prototype.constructor = List`). `JSON` is the global
+/// object's, as no value leads to it.
+macro_rules! builtins {
+    () => {
+        "const { JSON, Object, Array, String } = (realm => { \
+         const own = (value, name, method) => (value.constructor || {})[method] ? value.constructor : realm[name]; \
+         return { JSON: realm.JSON, Object: own({}, 'Object', 'getPrototypeOf'), \
+             Array: own([], 'Array', 'isArray'), String: own('', 'String', 'fromCharCode') }; \
+         })((function () { return this; })());"
+    };
+}
+pub(crate) use builtins;
+
+/// Reads `script` past the string, or the regular expression, `quote` opened.
+#[cfg(test)]
+fn skip_literal(script: &mut std::str::Chars, quote: char) {
+    let mut class = false;
+    while let Some(c) = script.next().filter(|&c| class || c != quote) {
+        match c {
+            '\\' => drop(script.next()),
+            '[' | ']' if quote == '/' => class = c == '[',
+            _ => {}
+        }
+    }
+}
+
+/// The names `script` reads or declares, and those of its properties: its
+/// words, but those of its strings and regular expressions.
+#[cfg(test)]
+fn names(script: &str) -> Vec<String> {
+    let (mut names, mut word, mut last) = (Vec::new(), String::new(), '(');
+    let mut rest = script.chars();
+    while let Some(c) = rest.next() {
+        if c.is_ascii_alphanumeric() || "_$".contains(c) {
+            word.push(c);
+            last = c;
+            continue;
+        }
+        names.extend((!word.is_empty()).then(|| std::mem::take(&mut word)));
+        // A `/` after a value divides, elsewhere it opens an expression
+        if "'\"`".contains(c) || (c == '/' && "(,=:?&|!;{".contains(last)) {
+            skip_literal(&mut rest, c);
+        }
+        last = if c.is_whitespace() { last } else { c };
+    }
+    names.extend((!word.is_empty()).then_some(word));
+    names
+}
+
+/// Fails when `script`, which runs among the page's scripts, names a global
+/// they may have their own of ([`builtins`]). `document` they cannot.
+#[cfg(test)]
+pub(crate) fn assert_names_no_global(script: &str) {
+    const DECLARED: [&str; 4] = ["JSON", "Object", "Array", "String"];
+    const GLOBALS: &str = "ArrayBuffer BigInt Boolean CSS Date Element Error Event Function \
+        HTMLCollection HTMLElement Int8Array Intl Map Math Node NodeList Number Promise Proxy \
+        Reflect RegExp Set ShadowRoot Symbol TypeError Uint8Array WeakMap WeakSet \
+        getComputedStyle globalThis isNaN parseFloat parseInt self window";
+    let declares = script.contains(builtins!());
+    for name in names(&script.replace(builtins!(), "")) {
+        let theirs = GLOBALS.split_whitespace().any(|global| global == name)
+            || (!declares && DECLARED.contains(&name.as_str()));
+        assert!(!theirs, "{name}: {script}");
+    }
+}
+
 /// Declares `bcmSlice(text, from, to)`: `text.slice(from, to)`, moved in
 /// by one where an end would split a surrogate pair (an emoji). Text the
 /// server cuts in the page is cut with it: half a pair is a lone surrogate,
@@ -27,7 +97,7 @@ macro_rules! slice_text {
     () => {
         "const bcmSlice = (s, from, to) => { \
          const half = (i, bits) => (s.charCodeAt(i) & 0xFC00) === bits; \
-         from = Math.max(0, from); to = Math.min(s.length, to); \
+         from = from > 0 ? from : 0; to = to < s.length ? to : s.length; \
          if (from > 0 && half(from, 0xDC00) && half(from - 1, 0xD800)) from++; \
          if (to < s.length && half(to - 1, 0xD800) && half(to, 0xDC00)) to--; \
          return s.slice(from, to); };"
@@ -1487,6 +1557,32 @@ mod tests {
                 .then(|| &script[owner.len() - name.len()..dot + 1 + property.len()])
         };
         script.match_indices('.').filter_map(read).collect()
+    }
+
+    /// #459: what reads something among the page's scripts names none of theirs,
+    /// whatever its strings and its expressions hold.
+    #[test]
+    fn a_read_of_the_page_is_told_the_names_it_has() {
+        // Given a script that names two globals beside strings, one of which
+        // holds the other kind of quote, and regular expressions
+        let script = "const cut = v => \"'\" + v + \"'\"; / Map['/]$/.test(cut) ? '\\'Set' : Math.min(a / b, WeakMap)";
+        // When its names are asked
+        let named = names(script);
+        // Then they are those the code has
+        let words = [
+            "const", "cut", "v", "v", "test", "cut", "Math", "min", "a", "b", "WeakMap",
+        ];
+        assert_eq!(named, words);
+        // And only what declares the browser's own may name them
+        assert_names_no_global(concat!(
+            "() => { ",
+            builtins!(),
+            " return Array.isArray(1); }"
+        ));
+        for theirs in [script, "() => Array.isArray(1)", "() => window.JSON"] {
+            let told = std::panic::catch_unwind(|| assert_names_no_global(theirs));
+            assert!(told.is_err(), "{theirs}");
+        }
     }
 
     /// #426: an element named like a property of `document` takes its place

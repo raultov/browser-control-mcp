@@ -119,37 +119,53 @@ pub(crate) async fn until_settled<T, F: Future<Output = T>>(
 ///   are described as Chrome names them, `Map(2)`, `TypeError: bad`), a
 ///   window, a list of nodes (a `{}` per node), an object whose `toJSON`
 ///   gives nothing, an invalid `Date`, and one `JSON.stringify` throws on (a
-///   cycle, a BigInt inside, a getter that throws), with the browser's words.
+///   cycle, a BigInt inside, a getter that throws), with the browser's words;
+/// - with `subtype`, for a list of nodes, which Firefox names for two kinds
+///   alone (a form's `elements` had none).
 ///
 /// The answer is one string on both protocols, however deep the value
 /// (#270), and a lone surrogate (`\ud800`, half of a pair) in it is U+FFFD
 /// (#262: Chrome refused to hand over an object holding one). Every read
-/// of the value is guarded, and a Map, a Set or a typed array is read
-/// through the built-in accessors, not a subclass's own (#264).
-pub(crate) const READ: &str = "function (limit, subtype) { \
-     const wellFormed = json => json.replace(/\\\\(?:\\\\|u(d[89a-f][0-9a-f]{2}))/g, (m, half) => half ? '\\\\ufffd' : m); \
+/// of the value is guarded.
+///
+/// It runs among the page's scripts, which may have names of their own (#459:
+/// with a `class Map`, a Map lost its size): it names none but those it
+/// declares (`util::js::builtins`), and the size of a Map, a Set or a typed
+/// array, or the length of a list of nodes, is what the last of its prototypes
+/// with that accessor gives, as a subclass may have its own (#264). A list of
+/// nodes is the browser's: one of the page's may have the same tag.
+pub(crate) const READ: &str = concat!(
+    "function (limit, subtype) { ",
+    crate::util::js::builtins!(),
+    " const wellFormed = json => json.replace(/\\\\(?:\\\\|u(d[89a-f][0-9a-f]{2}))/g, (m, half) => half ? '\\\\ufffd' : m); \
      const answer = read => wellFormed(JSON.stringify(read)); \
      const named = () => { try { return (this.constructor && this.constructor.name) || Object.prototype.toString.call(this).slice(8, -1); } catch (e) { return 'Object'; } }; \
-     const own = (proto, key) => Object.getOwnPropertyDescriptor(proto, key).get.call(this); \
+     const own = key => { let get; \
+         for (let proto = Object.getPrototypeOf(this), next; proto && (next = Object.getPrototypeOf(proto)); proto = next) \
+             get = (Object.getOwnPropertyDescriptor(proto, key) || {}).get || get; \
+         return get; }; \
      const label = () => { try { \
-         if (subtype === 'map') return 'Map(' + own(Map.prototype, 'size') + ')'; \
-         if (subtype === 'set') return 'Set(' + own(Set.prototype, 'size') + ')'; \
-         if (subtype === 'typedarray') return named() + '(' + own(Object.getPrototypeOf(Int8Array.prototype), 'length') + ')'; \
+         if (subtype === 'map') return 'Map(' + own('size').call(this) + ')'; \
+         if (subtype === 'set') return 'Set(' + own('size').call(this) + ')'; \
+         if (subtype === 'typedarray') return named() + '(' + own('length').call(this) + ')'; \
          if (subtype === 'error') { const name = this.name, message = this.message; return (name || 'Error') + (message ? ': ' + message : ''); } \
          if (subtype === 'proxy') return 'Proxy'; \
          if (Array.isArray(this)) return 'Array(' + this.length + ')'; } catch (e) {} \
        return named(); }; \
-     const nodes = list => { try { return typeof list === 'function' && Object.getOwnPropertyDescriptor(list.prototype, 'length').get.call(this) >= 0; } catch (e) { return false; } }; \
      const tag = (() => { try { return Object.prototype.toString.call(this); } catch (e) { return ''; } })(); \
-     if (['map', 'set', 'typedarray', 'error'].includes(subtype) || tag === '[object Window]') return answer({ label: label() }); \
-     if (nodes(globalThis.NodeList) || nodes(globalThis.HTMLCollection)) return answer({ label: named() + '(' + this.length + ')' }); \
+     const nodes = (() => { try { const length = / ((Radio)?NodeList|HTML(FormControls|Options)?Collection)]$/.test(tag) && own('length'); \
+         return length && (() => {}).toString.call(length).includes('[native code]') ? length.call(this) : -1; } catch (e) { return -1; } })(); \
+     if (tag === '[object Window]') return answer({ label: 'Window' }); \
+     if (['map', 'set', 'typedarray', 'error'].includes(subtype)) return answer({ label: label() }); \
+     if (nodes >= 0) return answer({ label: named() + '(' + nodes + ')', subtype: 'array' }); \
      let json; try { json = JSON.stringify(this); } catch (e) { let why; try { why = String(e); } catch (x) { why = 'unreadable'; } \
        return answer({ label: label() + ' (JSON.stringify threw: ' + why + ')' }); } \
      if (json === undefined) return answer({ label: named() }); \
      if (json === 'null' && tag === '[object Date]') return answer({ label: String(this) }); \
      if (json.length > limit) return answer({ chars: json.length }); \
      const proto = Object.getPrototypeOf(this), plain = proto === Object.prototype || proto === null || Array.isArray(this); \
-     return answer(plain ? { json: wellFormed(json) } : { json: wellFormed(json), class: named() }); }";
+     return answer(plain ? { json: wellFormed(json) } : { json: wellFormed(json), class: named() }); }"
+);
 
 /// How `evaluate_js` reads an object result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -182,6 +198,7 @@ struct Read {
     json: Option<String>,
     class: Option<String>,
     label: Option<String>,
+    subtype: Option<String>,
     chars: Option<u64>,
 }
 
@@ -199,7 +216,7 @@ pub(crate) fn from_read(kind: &str, subtype: Option<&str>, text: &str) -> Option
             ..evaluation
         });
     }
-    let label = read.label?;
+    let (label, subtype) = (read.label?, read.subtype.as_deref().or(subtype));
     Some(Evaluation::described(kind, subtype, &label))
 }
 
@@ -519,16 +536,17 @@ mod tests {
             json!({"value": "1970-01-01T00:00:00.000Z", "type": "object", "subtype": "date", "description": "Date"})
         );
         // When it answers a label (a list of nodes, a `toJSON` that gives nothing)
-        let nodes = json!({"label": "NodeList(6)"}).to_string();
-        // Then the object is described
+        let nodes = json!({"label": "NodeList(6)", "subtype": "array"}).to_string();
+        // Then the object is described, as an array where the browser names no
+        // kind for it too (`form.elements` on Firefox)
         assert_eq!(
-            from_read("object", Some("array"), &nodes)
-                .unwrap()
-                .to_json(),
+            from_read("object", None, &nodes).unwrap().to_json(),
             json!({"value": null, "type": "object", "subtype": "array", "description": "NodeList(6)"})
         );
         assert!(READ.contains("if (json === undefined) return answer({ label: named() });"));
-        assert!(READ.contains("globalThis.NodeList") && READ.contains("HTMLCollection"));
+        assert!(READ.contains(
+            "if (nodes >= 0) return answer({ label: named() + '(' + nodes + ')', subtype: 'array' });"
+        ));
         // And what is no answer of READ's is none
         assert_eq!(from_read("object", None, "{\"other\": 1}"), None);
         assert_eq!(from_read("object", None, "not json"), None);
@@ -564,13 +582,15 @@ mod tests {
     #[test]
     fn values_without_a_json_form_are_described() {
         assert!(READ.contains(
-            "if (['map', 'set', 'typedarray', 'error'].includes(subtype) || tag === '[object Window]') return answer({ label: label() });"
+            "if (['map', 'set', 'typedarray', 'error'].includes(subtype)) return answer({ label: label() });"
         ));
-        assert!(
-            READ.contains("own(Map.prototype, 'size')")
-                && READ.contains("own(Set.prototype, 'size')")
-        );
-        assert!(READ.contains("own(Object.getPrototypeOf(Int8Array.prototype), 'length')"));
+        for label in [
+            "'Map(' + own('size')",
+            "'Set(' + own('size')",
+            "named() + '(' + own('length')",
+        ] {
+            assert!(READ.contains(label), "{label}");
+        }
         assert!(READ.contains("label() + ' (JSON.stringify threw: ' + why + ')'"));
         assert!(!READ.contains("preview"));
         let map = json!({"label": "Map(2)"}).to_string();
@@ -584,6 +604,13 @@ mod tests {
             r"json.replace(/\\(?:\\|u(d[89a-f][0-9a-f]{2}))/g, (m, half) => half ? '\\ufffd' : m)"
         ));
         assert!(READ.contains("const answer = read => wellFormed(JSON.stringify(read));"));
+    }
+
+    /// #459: with a `class Map` of the page's, a Map was `Map`, without its
+    /// size: what reads a value there names no global of theirs.
+    #[test]
+    fn a_value_is_read_without_the_pages_names() {
+        crate::util::js::assert_names_no_global(READ);
     }
 
     /// #270: a value nested deeper than any parser's limit (serde_json's

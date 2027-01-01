@@ -10,7 +10,13 @@ form's fields do the same to their form, #410, form_names_matrix.py).
 A script of the page takes the place of a global: a `let` (or a `class`)
 wherever a script names it, a function also as a property of the window. With a
 `class Map`, snapshot failed, with an `Event` of the page's, fill_input did, and
-with a `scrollY`, scroll said that nothing moved (#443).
+with a `scrollY`, scroll said that nothing moved (#443). What reads a value among
+the page's scripts had its own: with that class evaluate_js described a Map without
+its size (#459), and with a `class Set` no logged error had its causes. Those read
+what the page made before it took any name. They reach the browser's own from a
+value, so the page with a `let` for each global also has a function of its own as the
+`constructor` of its lists and strings: one that gives its `List` the prototype of the
+browser's `Array` has.
 
 Here one page has an element for every property `document` has, or a global of
 its own for every one of the browser's, in the page, in a frame of it and in two
@@ -31,6 +37,7 @@ import os
 import re
 import sys
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
@@ -39,6 +46,19 @@ ROOT = os.path.dirname(os.path.dirname(HERE))
 sys.path.insert(0, os.path.join(ROOT, "tests", "compare"))
 
 from mcp_client import Server  # noqa: E402
+
+sys.path.insert(0, HERE)
+from value_matrix import JSON_FORM, OTHER  # noqa: E402
+
+# Made before the page takes a name: every kind of value (whose own code knows
+# the browser's `Error`), an error with causes, and what throws it later.
+KEPT = """<script>window.kept = (Error => ({ %s }))(Error);
+kept.cause = new Error("outer", { cause: new TypeError("inner", { cause: { k: [1, "two"] } }) });
+kept.fail = setTimeout.bind(window, () => { throw kept.cause; });</script>""" % ", ".join(
+    "%s: (%s)" % (json.dumps(kind), expression) for kind, (expression, _) in {**JSON_FORM, **OTHER}.items())
+# What a tool needs of the browser's own as a property of the window: no value
+# leads to it. A function of the page's takes that place, and a `let` does not.
+NEEDS = {"evaluate_js": "JSON", "evaluate_on_call_frame": "JSON"}
 
 # Every global a script may take the place of.
 GLOBALS = """(() => { const names = new Set();
@@ -67,6 +87,8 @@ SCRIPTS = {
     "let": "let %s = {page: 1};",
     "function": "function %s() { window.called = 1; }",
 }
+MAKERS = """for (const { __proto__: made } of [[], new ''.constructor]) { const { name } = made.constructor;
+made.constructor = ({ [name]() { window.called = 1; } })[name]; }"""
 DECLARED = {"all": "<script>%s window.declared = 1;</script>", "plain": "<script>(() => { %s window.declared = 1; })()</script>"}
 FEW = {"iframe": ["activeElement", "body", "createRange", "defaultView", "documentElement", "elementFromPoint", "hasFocus",
                   "host", "nodeType", "querySelector", "querySelectorAll", "readyState", "title", "visibilityState"]}
@@ -81,7 +103,7 @@ CONTENT = """<h1>the %(place)s</h1><p id=words>words of the %(place)s</p>
 <div id=set>set by a script</div><x-own id=own role=button>own %(place)s</x-own><script>set.onclick = () => {};</script>"""
 HEAD = """<!doctype html><html lang=en><head><title>The %s</title><link rel=icon href=data:,><style>#b { color: rgb(1, 2, 3) }</style>
 <script>customElements.define("x-own", class extends HTMLElement { get disabled() { return true; } });</script></head><body>"""
-PAGE = (HEAD % "title" + "%(named)s" + CONTENT % {"place": "page"} + """
+PAGE = (HEAD % "title" + KEPT.replace("%", "%%") + "%(named)s" + CONTENT % {"place": "page"} + """
 <div id=from draggable=true>from</div><div id=to ondragover="event.preventDefault()" ondrop="window.dropped = 1">to</div>
 <iframe id=fr width=500 height=260 src="/frame?%(query)s"></iframe><iframe id=site width=500 height=260 src="%(site)s/frame?%(query)s"></iframe>
 <iframe id=port width=500 height=260 src="%(port)s/frame?%(query)s"></iframe><div style="height: 3000px"></div><p id=far>far</p>
@@ -92,21 +114,23 @@ FRAME = HEAD % "frame" + "%(named)s" + CONTENT % {"place": "frame"} + "</body></
 TOOLS = ["snapshot", "find_in_snapshot", "inspect_dom", "wait_for", "click_element", "report_changes", "hover", "scroll",
          "fill_input", "fill_form", "press_key", "drag", "capture_screenshot", "get_css_styles", "audit_page", "get_issues",
          "get_performance_metrics", "profile_page_performance", "background tab", "navigate back", "search_scripts",
-         "frame of another site", "frame of another port"]
+         "frame of another site", "frame of another port", "evaluate_js", "evaluate_on_call_frame", "get_console_logs"]
 
 
-def named_by(kind, names, which):
-    """What gives a page its own names: `which` is all of `names`, plain or one of them."""
+def named_by(kind, names, which, but):
+    """What gives a page its own names: `which` is all of `names`, plain or one of them. A function takes not the name `but`."""
     given = {"all": names, "plain": names}.get(which, [which])
+    given = [name for name in given if kind != "function" or name != but]
     if kind in SCRIPTS:
-        return DECLARED["plain" if which == "plain" else "all"] % " ".join(SCRIPTS[kind] % name for name in given)
+        scripts = [SCRIPTS[kind] % name for name in given] + [MAKERS] * (kind == "let" and which != "plain")
+        return DECLARED["plain" if which == "plain" else "all"] % " ".join(scripts)
     # Names nothing has, as long as the ones they stand for.
     return "".join(KINDS[kind] % ("z" * len(name) if which == "plain" else name) for name in given)
 
 
 def serve(names, other=None):
-    """The site: `/page?kind=<kind>&names=all|plain|<name>`, and `/frame` with the
-    same; `names` by kind. The frames of another port are of `other`."""
+    """The site: `/page?kind=<kind>&names=all|plain|<name>&but=<name>`, and `/frame`
+    with the same; `names` by kind. The frames of another port are of `other`."""
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass
@@ -116,7 +140,7 @@ def serve(names, other=None):
             asked = {key: value[0] for key, value in parse_qs(url.query).items()}
             body = "<!doctype html><title>other</title>other"
             if "kind" in asked:
-                named = named_by(asked["kind"], names[asked["kind"]], asked["names"])
+                named = named_by(asked["kind"], names[asked["kind"]], asked["names"], asked.get("but"))
                 site, port = "http://localhost:%d" % self.server.server_port, other and "http://127.0.0.1:%d" % other.server_port
                 body = (FRAME if url.path == "/frame" else PAGE) % {"named": named, "query": url.query, "site": site, "port": port}
             body = body.encode()
@@ -140,9 +164,9 @@ def plain(value):
 class Page:
     """What each tool answers on one page, without what must differ."""
 
-    def __init__(self, server, base, firefox, kind, which):
+    def __init__(self, server, base, firefox, kind, which, tool):
         self.server, self.base, self.firefox, self.which = server, base, firefox, which
-        self.query = "kind=%s&names=%s" % (kind, which)
+        self.query = "kind=%s&names=%s&but=%s" % (kind, which, NEEDS.get(tool, ""))
         self.load()
         self.context = self.raw("browsingContext.getTree", maxDepth=0)["contexts"][0]["context"] if firefox else None
         if kind in SCRIPTS and not self.value("[window, fr.contentWindow].every(w => w.declared)"):
@@ -283,6 +307,41 @@ class Page:
         self.navigate_back()
         return re.findall('"linePreview": [^\n]*', self.call("search_scripts", query="an inline script"))
 
+    def evaluate_js(self, tool="evaluate_js"):
+        """Every kind of value, or why the browser does not hand it over."""
+        told = {kind: self.server.call(tool, {"expression": "kept[%s]" % json.dumps(kind)}).text for kind in {**JSON_FORM, **OTHER}}
+        if self.which == "plain" and '"Map(1)"' not in told["map"]:
+            raise RuntimeError("no value is read: " + told["map"][:300])
+        return list(told.items())
+
+    def evaluate_on_call_frame(self):
+        """The same, in a frame of the page, paused at what it throws."""
+        self.call("pause_on_exceptions", state="uncaught")
+        self.value("void kept.fail()")
+        for _ in range(40):
+            if not self.server.call("call_stack", {}).is_error:
+                break
+            time.sleep(0.05)
+        else:
+            raise RuntimeError("the page did not pause")
+        told = self.evaluate_js("evaluate_on_call_frame")
+        self.server.call("resume", {})
+        self.call("pause_on_exceptions", state="none")
+        return told
+
+    def get_console_logs(self):
+        """An uncaught error with its causes, which only Chrome lists."""
+        self.server.call("get_console_logs", {"clear": True})
+        self.value("void kept.fail()")
+        for _ in range(40):
+            told = self.call("get_console_logs", level_filter="error")
+            if ": outer" in told:
+                break
+            time.sleep(0.05)
+        if self.which == "plain" and (": outer" not in told or told.count("Caused by: ") != (0 if self.firefox else 2)):
+            raise RuntimeError("the error, or its causes, are not as thought: " + told[:300])
+        return told
+
 
 def difference(wanted, got):
     """Where two replies part, a little of each."""
@@ -316,7 +375,7 @@ def main():
             names.update((kind, FEW.get(kind, found)) for kind in kinds)
 
         def read(kind, which, tool):
-            return Page(server, base, args.browser == "firefox", kind, which).read(tool)
+            return Page(server, base, args.browser == "firefox", kind, which, tool).read(tool)
 
         for kind in [*KINDS, *SCRIPTS]:
             for tool in TOOLS:

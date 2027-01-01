@@ -760,9 +760,11 @@ const CAUSE_QUEUE: usize = 64;
 /// each link's stack (an error) or a short preview (any other value), at
 /// most `max` links ([`MAX_CAUSES`]), a loop ended by `[Circular]`. It reads `cause`
 /// through its property descriptor, so no getter of the page runs for it
-/// (a `cause` getter is shown `(...)`, as a preview shows one).
+/// (a `cause` getter is shown `(...)`, as a preview shows one). It runs among
+/// the page's scripts, and names nothing they may have their own of (#459).
 const CAUSE_CHAIN: &str = concat!(
     "function (max) { ",
+    crate::util::js::builtins!(),
     crate::util::js::slice_text!(),
     r#"
   const CHARS = 2000;
@@ -790,14 +792,14 @@ const CAUSE_CHAIN: &str = concat!(
       return array ? '[' + items.join(', ') + ']' : '{' + items.join(', ') + '}';
     } catch (_) { return '[unreadable]'; }
   };
-  const chain = [], seen = new Set([this]);
+  const chain = [], seen = [this];
   for (let at = this; isObject(at);) {
     const found = cause(at);
     if (!found) break;
     if (!('value' in found)) { chain.push('(...)'); break; }
     if (chain.length === max) { chain.push('… (the chain goes on)'); break; }
-    if (seen.has(found.value)) { chain.push('[Circular]'); break; }
-    seen.add(found.value);
+    if (seen.includes(found.value)) { chain.push('[Circular]'); break; }
+    seen.push(found.value);
     chain.push(cut(text(found.value)));
     at = found.value;
   }
@@ -1568,6 +1570,13 @@ mod tests {
         assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 1);
         drop(reader);
         assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    /// #459: the causes are read among the page's scripts: with a `class Set`
+    /// of theirs, there was none.
+    #[test]
+    fn causes_are_read_without_the_pages_names() {
+        crate::util::js::assert_names_no_global(CAUSE_CHAIN);
     }
 
     /// #266: a link's text is cut between surrogate pairs.

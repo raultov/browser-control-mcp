@@ -12,11 +12,18 @@ from a copy of its code: entries describe the differences from that release.
 
 ### Fixed
 
+- `evaluate_js` and `evaluate_on_call_frame` read a value on a page whose scripts use a
+  browser's name for something of their own (#459): with a `class Map`, a Map was
+  described without its size, and with a `class Object` or a `class JSON` no object was
+  read, and the value was `null`. On Chrome, a `class Set` also left an uncaught error
+  without its causes in `get_console_logs`.
 - `snapshot`, `find_in_snapshot` and `report_changes` work on a page with a custom
   element whose `onclick` throws (#461): on Firefox they failed with its error, and on
   Chrome they left out every handler and state that only the page's scripts know, of
   all its elements. So they did for one whose class has a `localName` or a
   `shadowRoot` of its own.
+- On Firefox, `evaluate_js` gives the `elements` of a form, the `options` of a list and a
+  `RadioNodeList` the `subtype` they have on Chrome, `array`.
 
 ## [1.21.3] - 2026-12-31
 

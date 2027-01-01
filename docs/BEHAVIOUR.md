@@ -454,8 +454,10 @@ before it was left name nothing there.
 Among the page's scripts run:
 
 - the agent's code (`evaluate_js`, an `init_script`, the raw commands) and what
-  reads its value, which needs the browser's own `Array`, `JSON`, `Object`,
-  `Reflect`, `String` and `Symbol`;
+  reads its value. That names nothing a page may have its own of but `JSON`, as a
+  property of the window: a `let JSON` or a `class JSON` of the page's is not in its
+  way, a `function JSON` is, and then no object is read;
+- on Chrome, what reads the causes of an uncaught error;
 - on Chrome, what only they can tell of an element: a handler set as a property
   (`el.onclick = f`), and what a custom element's class gives it (`disabled`,
   `required`, `checked`, `selected`, the message of a field it rejects). They are
@@ -643,11 +645,14 @@ the element of its ref (37 names; 1.20.0 failed 5 on each browser, #410), and
 with an `<img>`, a `<form>`, an `<object>` or an `<embed>` named like each
 property of `document` (an `<iframe>`, like 14 of them), which the browser gives
 in the property's place, or with a script that declares each global of the
-browser, with a `let` or as a function, must be read by 21 tools, and by nine of
-them in each frame of another origin, as the same page without them (161 cells;
+browser, with a `let` or as a function, must be read by 24 tools, and by nine of
+them in each frame of another origin, as the same page without them (182 cells;
 314 properties and 1232 globals on Chrome 158, 295 and 989 on Firefox 162; 1.20.3
-failed 20 of the 21 with `<img>` on Chrome and 19 on Firefox, #426; of the 23
-with a `let`, or with a function, 1.21.2 failed 20 on both, #443), and
+failed 20 of the 21 it had with `<img>` on Chrome and 19 on Firefox, #426; of the 23
+with a `let`, or with a function, 1.21.2 failed 20 on both, #443). `evaluate_js` and
+`evaluate_on_call_frame` read there each kind of value of `value_matrix.py`, made
+before the page took a name, and `get_console_logs` the causes of an error: 1.21.3
+failed those 6 cells on Chrome and 4 on Firefox (#459), and
 `given_matrix.py`: what only a page's scripts know of an element (a handler set
 as a property, a state, a message or a `focus()` that a custom element's class
 gives it, one whose getter throws) must be shown by `snapshot`, and used by
