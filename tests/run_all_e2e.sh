@@ -149,7 +149,9 @@ echo "Running (the output goes to $log)..."
 # a tab a page shows during an action, a new one or one already open, must be
 # named and leave the active tab in front (front_matrix.py),
 # get_network_logs clear must remove what it returns and nothing else,
-# whatever the filters (clear_matrix.py),
+# whatever the filters (clear_matrix.py), a reply that lists a full log must
+# say how much it left out, and what is in use must still be there
+# (cap_matrix.py),
 # a mock_route narrowed to a kind of request must take that kind alone
 # (route_type_matrix.py), an init_script must run once, first, in each
 # document and frame of its tab, and a route's body_file arrive byte for
@@ -232,6 +234,7 @@ checks=(
   "pipelined_matrix.py # calls sent at once"
   "clear_matrix.py # get_network_logs clear"
   "document_matrix.py # current document's errors"
+  "cap_matrix.py # full logs"
   "key_matrix.py # typing keys"
   "service_worker_matrix.py # service workers' console"
   "heading_matrix.py # heading levels"

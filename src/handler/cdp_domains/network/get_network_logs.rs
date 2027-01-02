@@ -174,6 +174,8 @@ pub(crate) struct NetworkSnapshot {
     pub(crate) current_ids: HashSet<String>,
     /// Ids of `requests`, oldest first.
     pub(crate) order: Vec<String>,
+    /// What the full log left out of what the filters may pick (#468).
+    left_out: Vec<String>,
 }
 
 /// When the page the tab shows started (Unix time, ms), as it says itself:
@@ -315,9 +317,12 @@ impl GetNetworkLogsTool {
             current_ids: st.current_ids(),
             order: st.ordered_ids(current_only),
             page_start: None,
+            left_out: Vec::new(),
         };
         filters.apply(&mut snapshot);
-        if self.clear.unwrap_or(false) {
+        let clear = self.clear.unwrap_or(false);
+        snapshot.left_out = filters.tell_left_out(&mut st, clear);
+        if clear {
             st.remove_requests(snapshot.requests.keys());
             for id in snapshot.frames.keys() {
                 if let Some(frames) = st.ws_frames.get_mut(id) {
@@ -341,6 +346,24 @@ impl GetNetworkLogsTool {
 }
 
 impl Filters {
+    /// What the full log `st` left out of what these filters may pick; a
+    /// `clear` told of it (`clear`).
+    fn tell_left_out(&self, st: &mut crate::handler::NetworkState, clear: bool) -> Vec<String> {
+        if self.request_id.is_some() {
+            return Vec::new();
+        }
+        let current_only = self.pages == Pages::Shown;
+        let requests = match self.want_rest {
+            true => st.tell_requests_left_out(current_only, clear),
+            false => None,
+        };
+        let sockets = match self.want_ws {
+            true => st.tell_ws_left_out(|url| self.url_matches(url), current_only, clear),
+            false => Vec::new(),
+        };
+        requests.into_iter().chain(sockets).collect()
+    }
+
     /// Keeps the requests and frames the filters select.
     fn apply(&self, snapshot: &mut NetworkSnapshot) {
         let filters = self;
@@ -372,13 +395,16 @@ impl Filters {
 impl GetNetworkLogsTool {
     /// The tool's output: one line per request and frame by default, the
     /// one request `request_id` names, or every detail as JSON; redacted
-    /// unless asked otherwise; `notes` (browser limits, lost events) last.
+    /// unless asked otherwise; what the log left out and `notes` (browser
+    /// limits, lost events) last.
     pub(crate) fn finish(
         &self,
         mut snapshot: NetworkSnapshot,
         notes: Vec<String>,
     ) -> Result<CallToolResult, CallToolError> {
         let filters = Filters::new(self);
+        let left_out = std::mem::take(&mut snapshot.left_out);
+        let notes: Vec<String> = left_out.into_iter().chain(notes).collect();
         let detailed = filters.include_details || filters.request_id.is_some();
         if detailed && !self.include_sensitive_headers.unwrap_or(false) {
             redact_requests(&mut snapshot.requests);
@@ -581,7 +607,8 @@ fn one_request(
 ) -> Result<CallToolResult, CallToolError> {
     let Some(request) = requests.remove(id) else {
         return Err(CallToolError::from_message(format!(
-            "no request '{id}' in the tab's log: take an id from the get_network_logs summary (the last 3 navigations are kept)"
+            "no request '{id}' in the tab's log: take an id from the get_network_logs summary (the newest {} requests of each of the last 3 navigations are kept)",
+            crate::handler::MAX_REQUESTS_PER_NAVIGATION
         )));
     };
     let detailed = requests_json(HashMap::from([(id.to_string(), request)]));
@@ -1186,6 +1213,67 @@ mod tests {
             close_line("ws-1", &bare, since),
             "ws-1 closed ws://a/feed: +1.50s"
         );
+    }
+
+    /// #468: a reply that lists what a full log keeps says what it left out of
+    /// it, in the summary and in the details; a `clear` is told once, and
+    /// `request_id` says how many are kept when it finds none.
+    #[tokio::test]
+    async fn a_full_log_says_so_in_the_reply() {
+        use crate::handler::{MAX_REQUESTS_PER_NAVIGATION, MAX_WS_FRAMES_PER_CONNECTION};
+        // Given a page with 2 requests and 1 frame more than the log keeps
+        let state = std::sync::Arc::new(tokio::sync::Mutex::new(Default::default()));
+        {
+            let mut st: tokio::sync::MutexGuard<'_, crate::handler::NetworkState> =
+                state.lock().await;
+            for n in 0..MAX_REQUESTS_PER_NAVIGATION + 2 {
+                let request = NetworkRequest {
+                    url: format!("http://a/{n}"),
+                    ..Default::default()
+                };
+                st.insert_request(format!("r{n}"), request);
+            }
+            st.insert_ws_connection("s".into(), "ws://a/".into());
+            for _ in 0..=MAX_WS_FRAMES_PER_CONNECTION {
+                let frame = WebSocketFrame::new("ws://a/".into(), "x".into(), true, 9.0);
+                st.push_ws_frame("s".into(), frame);
+            }
+        }
+        let read = async |args: serde_json::Value| {
+            let args: GetNetworkLogsTool = serde_json::from_value(args).unwrap();
+            let snapshot = args.collect(&state).await;
+            args.finish(snapshot, vec!["another".into()])
+        };
+        let text = async |args| {
+            let reply = read(args).await.unwrap();
+            crate::handler::cdp_domains::tests::reply_text(&reply)
+        };
+        let requests =
+            "2 older request(s) were left out: the log keeps the newest 1000 of each navigation";
+        let frames = "1 older WebSocket frame(s) of s were left out: the log keeps the newest 500 of each connection";
+        // Then the reply says so, of what it lists
+        let all = text(json!({})).await;
+        assert!(
+            all.ends_with(&format!(
+                "\nNote: {requests}\nNote: {frames}\nNote: another"
+            )),
+            "{all}"
+        );
+        for filter in [json!({"type_filter": "rest"}), json!({"url_filter": "/b"})] {
+            let filtered = text(filter).await;
+            assert!(filtered.contains(requests) && !filtered.contains(frames));
+        }
+        let details = text(json!({"type_filter": "websocket", "include_details": true})).await;
+        let details: serde_json::Value = serde_json::from_str(&details).unwrap();
+        assert_eq!(details["notes"], json!([frames, "another"]));
+        // And one request does not, unless the log has it no more
+        let one = text(json!({"request_id": "r2"})).await;
+        assert!(!one.contains("left out"), "{one}");
+        let gone = read(json!({"request_id": "r1"})).await.unwrap_err();
+        assert!(gone.to_string().contains("the newest 1000 requests"));
+        // And a `clear` that told it is the last to
+        assert!(text(json!({"clear": true})).await.contains("left out"));
+        assert!(!text(json!({})).await.contains("left out"));
     }
 
     /// A log with a socket of an earlier page and one of the page shown,

@@ -1,0 +1,11 @@
+{
+ "number": 468,
+ "title": "get_network_logs drops a WebSocket's oldest frames past 500 without saying so",
+ "family": "other",
+ "command": [
+  "repro_ws_500_frames.py",
+  "chrome"
+ ],
+ "bug_regex": "502 frames made, 500 listed, 500 in the details[\\s\\S]*BUG: frames are missing and no reply says so",
+ "exit_on_bug": true
+}

@@ -45,7 +45,10 @@ impl GetCustomEventsTool {
         let total = matching.len();
         let returned = &matching[total.saturating_sub(effective_limit(self.limit))..];
         let events: Vec<_> = returned.iter().map(|&i| st.events[i].clone()).collect();
+        let kept = format!("the newest {}", super::MAX_CUSTOM_EVENTS);
+        let note = crate::util::bounded::left_out(st.left_out, "event(s)", &kept);
         if self.clear.unwrap_or(false) {
+            st.left_out = 0;
             let mut index = 0;
             st.events.retain(|_| {
                 let keep = !returned.contains(&index);
@@ -54,11 +57,14 @@ impl GetCustomEventsTool {
             });
         }
         drop(st);
-        let reply = serde_json::json!({
+        let mut reply = serde_json::json!({
             "events": events,
             "total": total,
             "truncated": total > events.len(),
         });
+        if let Some(note) = note {
+            reply["notes"] = serde_json::json!([note]);
+        }
         CallToolResult::text_content(vec![
             serde_json::to_string_pretty(&reply)
                 .unwrap_or_default()
@@ -206,6 +212,34 @@ mod tests {
         assert_eq!(left, [json!("k0"), json!("k1")]);
         let (reply, _) = report_over(2, json!({})).await;
         assert_eq!(reply["truncated"], false);
+    }
+
+    /// #468: a full buffer says how many events it left out for newer ones,
+    /// until a `clear` told it.
+    #[tokio::test]
+    async fn a_full_buffer_says_what_it_left_out() {
+        use super::super::{MAX_CUSTOM_EVENTS, push_event};
+        // Given 3 events more than the buffer keeps
+        let state = std::sync::Arc::new(tokio::sync::Mutex::new(
+            crate::handler::CustomState::default(),
+        ));
+        let read = async |args| {
+            let tool: GetCustomEventsTool = serde_json::from_value(args).unwrap();
+            let text = crate::handler::cdp_domains::tests::reply_text(&tool.report(&state).await);
+            serde_json::from_str::<serde_json::Value>(&text).unwrap()
+        };
+        for n in 0..MAX_CUSTOM_EVENTS + 3 {
+            if n == MAX_CUSTOM_EVENTS {
+                assert!(read(json!({})).await.get("notes").is_none());
+            }
+            push_event(&mut *state.lock().await, "Page.k", &json!({"n": n}));
+        }
+        // Then a reply says so, also with a filter
+        let notes = json!(["3 older event(s) were left out: the log keeps the newest 1000"]);
+        assert_eq!(read(json!({"filter_method": "X"})).await["notes"], notes);
+        // And a `clear` is the last that does
+        assert_eq!(read(json!({"clear": true})).await["notes"], notes);
+        assert!(read(json!({})).await.get("notes").is_none());
     }
 
     /// FIX-04: get_custom_events limit 0 means unlimited.

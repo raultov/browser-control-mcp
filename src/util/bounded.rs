@@ -1,4 +1,5 @@
-//! A map with a size cap, so state fed by the browser cannot grow forever.
+//! A map with a size cap, so state fed by the browser cannot grow forever,
+//! and what a reply says of a full log.
 
 use std::collections::{HashMap, VecDeque};
 use std::hash::Hash;
@@ -69,7 +70,7 @@ impl<K: Eq + Hash + Clone, V, const CAP: usize> BoundedMap<K, V, CAP> {
     }
 
     /// The keys in insertion order, oldest first.
-    pub fn keys_oldest_first(&self) -> impl DoubleEndedIterator<Item = &K> {
+    pub fn keys_oldest_first(&self) -> impl DoubleEndedIterator<Item = &K> + Clone {
         self.order.iter()
     }
 }
@@ -97,9 +98,27 @@ impl<K, V, const CAP: usize> std::ops::Deref for BoundedMap<K, V, CAP> {
     }
 }
 
+/// What a reply says of a log that left out `count` older `what`, as it keeps
+/// only `kept`; nothing when it left none out. Unsaid, the list read as all
+/// there was (#468).
+pub fn left_out(count: u64, what: &str, kept: &str) -> Option<String> {
+    (count > 0).then(|| format!("{count} older {what} were left out: the log keeps {kept}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #468: a full log says how many entries it left out, and how many it
+    /// keeps; one that left none out says nothing.
+    #[test]
+    fn a_full_log_says_what_it_left_out() {
+        assert_eq!(left_out(0, "message(s)", "the newest 1000"), None);
+        assert_eq!(
+            left_out(2, "message(s)", "the newest 1000").as_deref(),
+            Some("2 older message(s) were left out: the log keeps the newest 1000")
+        );
+    }
 
     #[test]
     fn oldest_entry_is_evicted_and_replacing_keeps_the_slot() {

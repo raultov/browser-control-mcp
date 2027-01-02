@@ -21,12 +21,29 @@ pub(crate) const MAX_ISSUES: usize = 200;
 /// Longest summary of an issue (characters).
 const SUMMARY_MAX_CHARS: usize = 300;
 
-/// Most distinct reports of one issue told apart from repeats; past them,
-/// every report counts.
-const MAX_REPORTS: usize = 100;
+/// Most distinct reports of one issue told apart from repeats, the last ones:
+/// Chrome sends those of a page's forms again, up to 100 at a time.
+const MAX_REPORTS: usize = 1000;
 
-/// Most elements kept for one issue.
+/// Most elements listed for one issue.
 const MAX_ELEMENTS: usize = 10;
+
+/// Most nodes kept for one issue: a page that draws its fields anew gives a
+/// node each time, and those of before are not in the page any more (#467).
+const MAX_NODES: usize = 50;
+
+/// An element an issue is about.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct Node {
+    /// Chrome's backend node id.
+    id: u64,
+    /// The page the tab showed as it was reported, by the unique id Chrome gives
+    /// its main frame's JavaScript context (`None` before that came): another page
+    /// may come in another process, which numbers its nodes from 1 again. Of a page
+    /// the tab goes back to, Chrome reports the issues again before its commit, but
+    /// after that context, which is the one it had.
+    page: Option<String>,
+}
 
 /// One problem the browser reported, folded with its other reports.
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
@@ -42,27 +59,36 @@ pub(crate) struct Issue {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) url: Option<String>,
     /// The browser's own details (Chrome's `*IssueDetails`; Firefox's text),
-    /// of its first report.
+    /// of its last report: one of an earlier page names a request of that one.
     pub(crate) details: Value,
     /// How many distinct reports it has (on Chrome, a report sent again
     /// with the same details is not counted).
     pub(crate) count: u32,
-    /// The elements it is about (`ref`, `selector`, `snippet`), resolved
-    /// when listed (Chrome, the tab's own issues).
+    /// The elements of the page it is about (`ref`, `selector`, `snippet`),
+    /// resolved when listed (Chrome, the tab's own issues).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(crate) elements: Vec<Value>,
-    /// Chrome's backend node ids of those elements, at most
-    /// [`MAX_ELEMENTS`].
+    /// Whether the page has more of them than `elements` lists.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) more_elements: bool,
+    /// Those elements as they were reported, at most [`MAX_NODES`].
     #[serde(skip)]
-    pub(crate) nodes: Vec<u64>,
-    /// The CDP session that reported it (the tab's, or a frame's): node
-    /// ids are only valid there.
+    nodes: Vec<Node>,
+    /// The id of the request its last reports are about (Chrome), and how many they
+    /// are.
     #[serde(skip)]
-    pub(crate) session: Option<String>,
-    /// Its reports' details (Chrome): one seen already is Chrome sending
-    /// it again, not another occurrence (ISSUE-85).
+    request: Option<(String, u32)>,
+    /// The details of its last reports (Chrome), [`hashed`], at most
+    /// [`MAX_REPORTS`]: one seen already is Chrome sending it again, not
+    /// another occurrence (ISSUE-85).
     #[serde(skip)]
-    reports: std::collections::BTreeSet<String>,
+    reports: std::collections::VecDeque<u64>,
+}
+
+/// The hash of `value`, for what is only compared.
+fn hashed(value: impl std::hash::Hash) -> u64 {
+    use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+    BuildHasherDefault::<DefaultHasher>::default().hash_one(value)
 }
 
 impl Issue {
@@ -89,8 +115,9 @@ impl Issue {
         }
     }
 
-    /// `selector [ref=eN], ...`; an element without a selector (in a frame
-    /// of another origin) by its opening tag.
+    /// `selector [ref=eN], ...`, `and more` after them when the page has; an
+    /// element without a selector (in a frame of another origin) by its
+    /// opening tag.
     fn element_list(&self) -> String {
         let named = self.elements.iter().map(|element| {
             let text = |key: &str| element[key].as_str();
@@ -100,31 +127,72 @@ impl Issue {
                 None => selector.to_string(),
             }
         });
-        named.collect::<Vec<_>>().join(", ")
+        let more = self.more_elements.then(|| "and more".to_string());
+        named.chain(more).collect::<Vec<_>>().join(", ")
     }
 
     /// Folds `other`, an issue with the same code, summary and URL: counted
-    /// unless it is a report seen already, its elements added when both
-    /// came from the same session.
+    /// unless it is a report seen already, and its elements added.
     fn fold(&mut self, other: Issue) {
-        let fresh =
-            other.reports.is_empty() || other.reports.iter().any(|r| !self.reports.contains(r));
-        if !fresh {
+        let mut fresh = other.reports.is_empty();
+        for report in other.reports {
+            let seen = self.reports.iter().position(|seen| *seen == report);
+            fresh |= seen.is_none();
+            if let Some(seen) = seen {
+                self.reports.remove(seen);
+            }
+            self.reports.push_back(report);
+            if self.reports.len() > MAX_REPORTS {
+                self.reports.pop_front();
+            }
+        }
+        if fresh {
+            self.count = self.count.saturating_add(other.count);
+        }
+        match (&mut self.request, other.request) {
+            (Some((id, times)), Some((same, _))) if *id == same => *times += u32::from(fresh),
+            (request, last) => *request = last,
+        }
+        self.details = other.details;
+        for node in other.nodes {
+            // One sent again is of a page gone back to, whose elements those of
+            // another one may have taken the place of: it takes none of its own.
+            if fresh || self.nodes.iter().any(|kept| kept.page != node.page) {
+                self.add_node(node);
+            }
+        }
+    }
+
+    /// Whether `other` is a report of the same problem.
+    fn is_same(&self, other: &Issue) -> bool {
+        self.code == other.code && self.summary == other.summary && self.url == other.url
+    }
+
+    /// Forgets its nodes: they are of a frame in a process of its own, where
+    /// its ids are another's (ISSUE-85).
+    pub(crate) fn forget_nodes(&mut self) {
+        self.nodes.clear();
+    }
+
+    /// Whether it has nodes to name.
+    #[cfg(test)]
+    pub(crate) fn names_elements(&self) -> bool {
+        !self.nodes.is_empty()
+    }
+
+    /// Keeps `node`, past [`MAX_NODES`] in the place of the oldest one of
+    /// another page, else of the oldest after the first ones of this page,
+    /// which are listed first: of the first ones alone, none was in the page
+    /// any more once it was loaded again some times (#467).
+    fn add_node(&mut self, node: Node) {
+        if self.nodes.contains(&node) {
             return;
         }
-        for report in other.reports {
-            if self.reports.len() < MAX_REPORTS {
-                self.reports.insert(report);
-            }
+        if self.nodes.len() >= MAX_NODES {
+            let earlier = self.nodes.iter().position(|kept| kept.page != node.page);
+            self.nodes.remove(earlier.unwrap_or(MAX_ELEMENTS));
         }
-        self.count = self.count.saturating_add(other.count);
-        if other.session == self.session {
-            for node in other.nodes {
-                if !self.nodes.contains(&node) && self.nodes.len() < MAX_ELEMENTS {
-                    self.nodes.push(node);
-                }
-            }
-        }
+        self.nodes.push(node);
     }
 }
 
@@ -141,19 +209,20 @@ pub(crate) fn from_chrome(params: &Value) -> Option<Issue> {
         .unwrap_or(Value::Null);
     let (summary, url) = summarize(&code, &details);
     let summary = crate::util::text::capped(&summary, SUMMARY_MAX_CHARS);
-    let nodes = ["/violatingNodeId", "/nodeId"]
+    let ids = ["/violatingNodeId", "/nodeId"]
         .iter()
-        .filter_map(|pointer| details.pointer(pointer).and_then(Value::as_u64))
-        .take(1)
-        .collect();
+        .filter_map(|pointer| details.pointer(pointer).and_then(Value::as_u64));
+    let nodes = ids.take(1).map(|id| Node { id, page: None }).collect();
+    let request = text_at(&details, "/request/requestId").map(|id| (id.to_string(), 1));
     Some(Issue {
         title: title(&code, &details).map(str::to_string),
         summary,
         url,
-        reports: std::iter::once(details.to_string()).collect(),
+        reports: [hashed(details.to_string())].into(),
         details,
         count: 1,
         nodes,
+        request,
         code,
         ..Default::default()
     })
@@ -348,38 +417,131 @@ pub(crate) fn from_firefox(message: &ConsoleMessage) -> Option<Issue> {
 #[derive(Debug, Default)]
 pub(crate) struct IssueBuffer {
     issues: std::collections::VecDeque<Issue>,
+    /// The page the tab shows (see [`Node::page`]).
+    page: Option<String>,
+    /// How many the tab left out for newer ones, past [`MAX_ISSUES`], since a
+    /// `clear` told it or it moved to the site it is at.
+    left_out: u64,
+    /// Those reported since Chrome cleared the contexts of the page before, until
+    /// the one that comes commits: of a page the tab goes back to they come before
+    /// that, and are its own.
+    coming: Option<Box<IssueBuffer>>,
+    /// The id of the request of the document that commits: what its response has
+    /// wrong (a cookie that is blocked) is reported before that, as the page left is
+    /// still the tab's.
+    document: Option<String>,
 }
 
 impl IssueBuffer {
-    /// Keeps `issue`, folding it into an equal one kept before.
-    pub(crate) fn push(&mut self, issue: Issue) {
-        let same = |kept: &&mut Issue| {
-            kept.code == issue.code && kept.summary == issue.summary && kept.url == issue.url
-        };
-        if let Some(kept) = self.issues.iter_mut().find(same) {
+    /// Keeps `issue`, which the page shown reported, folding it into an equal
+    /// one kept before.
+    pub(crate) fn push(&mut self, mut issue: Issue) {
+        if let Some(coming) = &mut self.coming {
+            coming.push(issue.clone());
+        }
+        for node in &mut issue.nodes {
+            node.page.clone_from(&self.page);
+            // Another process gives its nodes the same ids.
+            let of_this_page = |report: &mut u64| *report = hashed((*report, &self.page));
+            issue.reports.iter_mut().for_each(of_this_page);
+        }
+        if let Some(kept) = self.issues.iter_mut().find(|kept| kept.is_same(&issue)) {
             kept.fold(issue);
             return;
         }
         self.issues.push_back(issue);
-        if self.issues.len() > MAX_ISSUES {
+        self.leave_out();
+    }
+
+    /// Leaves out the oldest ones past [`MAX_ISSUES`].
+    fn leave_out(&mut self) {
+        while self.issues.len() > MAX_ISSUES {
             self.issues.pop_front();
+            self.left_out += 1;
         }
     }
 
-    /// The issues, oldest first.
-    pub(crate) fn list(&self) -> Vec<Issue> {
-        self.issues.iter().cloned().collect()
+    /// Notes that another page comes, a new one or one the tab goes back to,
+    /// which [`Self::note_page`] tells.
+    pub(crate) fn note_coming(&mut self) {
+        self.page = None;
+        self.coming = Some(Box::default());
     }
 
-    /// Forgets the issues `code` matches (every one without a code).
+    /// Notes that the tab shows `page` (see [`Node::page`]).
+    pub(crate) fn note_page(&mut self, page: &str) {
+        self.page = Some(page.to_string());
+        if let Some(coming) = &mut self.coming {
+            coming.note_page(page);
+        }
+    }
+
+    /// Notes that the document that commits is that of `request`.
+    pub(crate) fn note_document(&mut self, request: Option<&str>) {
+        self.document = request.map(str::to_string);
+    }
+
+    /// Notes that the page that came has committed. One of another site has its
+    /// own issues alone.
+    pub(crate) fn note_commit(&mut self, another_site: bool) {
+        let (coming, document) = (self.coming.take(), self.document.take());
+        if !another_site {
+            return;
+        }
+        let before = std::mem::take(&mut self.issues);
+        *self = coming.map(|coming| *coming).unwrap_or_default();
+        for mut issue in before.into_iter().rev() {
+            match &issue.request {
+                Some((request, times)) if Some(request) == document.as_ref() => {
+                    issue.count = *times;
+                }
+                _ => continue,
+            }
+            match self.issues.iter_mut().find(|kept| kept.is_same(&issue)) {
+                Some(kept) => *kept = issue,
+                None => self.issues.push_front(issue),
+            }
+        }
+        self.leave_out();
+    }
+
+    /// The issues, oldest first, each with the elements that the page shown
+    /// reported.
+    pub(crate) fn list(&self) -> Vec<Issue> {
+        let mut issues: Vec<Issue> = self.issues.iter().cloned().collect();
+        for issue in &mut issues {
+            issue.nodes.retain(|node| node.page == self.page);
+        }
+        issues
+    }
+
+    /// What a reply says of the issues it left out.
+    fn note(&self) -> Option<String> {
+        left_out_note(self.left_out, "issue(s)")
+    }
+
+    /// Forgets the issues `code` matches (every one without a code), which a
+    /// reply listed.
     pub(crate) fn clear(&mut self, code: Option<&str>) {
         self.issues.retain(|issue| !code_matches(code, &issue.code));
+        self.left_out = 0;
+        if let Some(coming) = &mut self.coming {
+            coming.clear(code);
+        }
     }
+}
 
-    /// Forgets them all (a new site).
-    pub(crate) fn reset(&mut self) {
-        self.issues.clear();
-    }
+/// What a reply says of the `count` older issues, or reports of one (`what`),
+/// that a tab left out.
+fn left_out_note(count: u64, what: &str) -> Option<String> {
+    let kept = format!("the newest {MAX_ISSUES}");
+    crate::util::bounded::left_out(count, what, &kept)
+}
+
+/// What a reply says of the messages read as issues that a Firefox tab left
+/// out, which [`firefox_issues`] forgets with `clear`.
+pub(crate) fn firefox_note(log: &LogState) -> Option<String> {
+    left_out_note(log.issues_left_out, "report(s)")
 }
 
 /// Whether issue code `code` is the one `filter` asks for (a
@@ -442,75 +604,76 @@ impl GetIssuesTool {
         }
         let log = session.log_state(args.tab_id.clone())?;
         let code = args.code.as_deref();
-        let mut issues: Vec<Issue> = {
+        let (mut issues, note) = {
             let mut log = log.lock().await;
-            let issues = log.issues.list();
+            let listed = (log.issues.list(), log.issues.note());
             if args.clear == Some(true) {
                 log.issues.clear(code);
             }
-            issues
+            listed
         };
         issues.retain(|issue| code_matches(code, &issue.code));
-        let tab = target.page_tab().map(|tab| tab.session_id().to_string());
         let key = target.page_tab().map(|tab| tab.target_id().to_string());
         let refs = crate::handler::frames::TabRefs::page(&session.frames, key.as_deref());
-        resolve_elements(&target, (tab.as_deref(), refs), &mut issues).await;
-        Ok(args.reply(&issues, &[]))
+        resolve_elements(&target, refs, &mut issues).await;
+        let notes: Vec<String> = note.into_iter().collect();
+        Ok(args.reply(&issues, &notes))
     }
 }
 
-/// Most elements `get_issues` resolves in one call (two commands each).
-const MAX_RESOLVED: usize = 50;
+/// Most elements `get_issues` lists in one reply, shared among its issues: at
+/// least one of each all the same.
+const MAX_LISTED: usize = 100;
 
 /// What the object group of the elements one `get_issues` call resolves is
 /// named after: each call has its own, released after it (#275).
 const LOCATE_GROUP: &str = "browser-control-mcp-issues";
 
-/// Fills the elements of the issues the tab's session (`tab`: `None` for a
-/// connection to the page itself) reported from their backend node ids: their ref, selector and opening tag, as
-/// `audit_page` gives them, their refs numbered as `refs` says. A frame's node ids belong to its own process,
-/// and a node of a document that is gone no longer resolves: both are
-/// left out (ISSUE-85).
+/// Fills the elements of `issues` that are in the page of `target` from their
+/// backend node ids: their ref, selector and opening tag, as `audit_page` gives
+/// them, their refs numbered as `refs` says. A node that is gone with its
+/// document no longer resolves (ISSUE-85), and one that the page took out of it
+/// is not in the page: neither takes the place of one that is (#467).
 async fn resolve_elements(
     target: &CdpTarget,
-    (tab, refs): (Option<&str>, crate::handler::frames::TabRefs<'_>),
+    refs: crate::handler::frames::TabRefs<'_>,
     issues: &mut [Issue],
 ) {
-    let ours = |issue: &Issue| issue.session.as_deref() == tab;
-    if !issues
-        .iter()
-        .any(|issue| ours(issue) && !issue.nodes.is_empty())
-    {
+    let mut waiting = issues.iter().filter(|i| !i.nodes.is_empty()).count();
+    if waiting == 0 {
         return;
     }
     let locate = crate::handler::cdp_domains::own_world::outgoing(&locate_function(refs.floor()));
     let group = crate::handler::cdp_domains::object_group::unique(LOCATE_GROUP);
     let world = target.own_world().await;
-    let mut budget = MAX_RESOLVED;
-    for issue in issues.iter_mut() {
-        if !ours(issue) {
-            continue;
-        }
-        let nodes: Vec<u64> = issue.nodes.iter().copied().take(budget).collect();
-        budget -= nodes.len();
-        for node in nodes {
-            let place = (target, world);
-            let Some(mut element) = locate_node(place, node, &locate, &group).await else {
+    let mut left = MAX_LISTED;
+    for issue in issues.iter_mut().filter(|i| !i.nodes.is_empty()) {
+        // What the issues before did not take is the others'.
+        let most = (left / waiting).clamp(1, MAX_ELEMENTS);
+        waiting -= 1;
+        for object in handles((target, world), &issue.nodes, &group).await {
+            let Some(mut element) = located(target, &object, &locate).await else {
                 continue;
             };
             refs.saw(&element);
+            if issue.elements.len() == most {
+                issue.more_elements = true;
+                break;
+            }
             if let Some(fields) = element.as_object_mut() {
                 fields.remove("refs");
             }
             issue.elements.push(element);
         }
+        left = left.saturating_sub(issue.elements.len());
     }
     let release = json!({ "objectGroup": group });
     target.queue_raw_command("Runtime.releaseObjectGroup", release);
 }
 
 /// The page function `get_issues` runs on an element (`this`), numbering
-/// new refs above `floor`: `{ref, selector, snippet, refs}`. An element of
+/// new refs above `floor`: `{ref, selector, snippet, refs}`, or `null` for one
+/// that is not in the page, nor in an iframe of it, any more. An element of
 /// a same-origin iframe runs in the iframe's window, whose own map
 /// numbered its ref (`e3` named an element of the page, #272): the helpers
 /// keep it in the map of the page above it instead (`window` there), as
@@ -520,8 +683,8 @@ async fn resolve_elements(
 pub(crate) fn locate_function(floor: u64) -> String {
     let helpers = element_helpers(floor);
     format!(
-        "function() {{ if (this.nodeType !== 1) return null; {NATIVE} \
-         const frames = []; let view = viewOf(this); \
+        "function() {{ if (this.nodeType !== 1 || !this.isConnected) return null; {NATIVE} \
+         const frames = []; let view = viewOf(this); if (!view) return null; \
          for (let n = 0; n < 32; n++) {{ let frame = null; try {{ frame = view.frameElement; }} catch (e) {{}} \
            if (!frame) break; frames.unshift(frame); view = viewOf(frame); }} \
          const window = view; {helpers} {ELEMENT_LOCATORS} \
@@ -530,37 +693,54 @@ pub(crate) fn locate_function(floor: u64) -> String {
     )
 }
 
-/// Backend node `node` located by `locate` (`{ref, selector, snippet}`),
-/// if it still is an element of the page; its handle is held in `group`. In
-/// `world`, the server's in the page of `target`, where its refs are kept; a
-/// node of a frame of another origin, which Chrome gives that one no handle on,
-/// among the scripts of its own page.
-async fn locate_node(
+/// The handles of `nodes`, in their order, but for those that are gone: asked
+/// for at once, as most may be.
+async fn handles(
+    (target, world): (&CdpTarget, Option<u64>),
+    nodes: &[Node],
+    group: &str,
+) -> Vec<String> {
+    let mut asked = tokio::task::JoinSet::new();
+    for (at, node) in nodes.iter().enumerate() {
+        let (target, node, group) = (target.clone(), node.id, group.to_string());
+        asked.spawn(async move { Some((at, handle((&target, world), node, &group).await?)) });
+    }
+    let mut handles = std::collections::BTreeMap::new();
+    while let Some(answered) = asked.join_next().await {
+        handles.extend(answered.ok().flatten());
+    }
+    handles.into_values().collect()
+}
+
+/// The handle of backend node `node`, held in `group`, if Chrome still has the
+/// node. In `world`, the server's in the page of `target`, where its refs are
+/// kept; of a node of a frame of another origin, which Chrome gives that one no
+/// handle on, among the scripts of its own page.
+async fn handle(
     (target, world): (&CdpTarget, Option<u64>),
     node: u64,
-    locate: &str,
     group: &str,
-) -> Option<Value> {
-    let mut resolve = json!({"backendNodeId": node, "objectGroup": group});
-    let handle = async |resolve: &Value| {
+) -> Option<String> {
+    let in_world = world.map(
+        |world| json!({"backendNodeId": node, "objectGroup": group, "executionContextId": world}),
+    );
+    let in_its_own = json!({"backendNodeId": node, "objectGroup": group});
+    for resolve in in_world.into_iter().chain([in_its_own]) {
         let resolved = target.send_raw_command("DOM.resolveNode", resolve).await;
-        let object = resolved.ok()?.result?["object"]["objectId"].clone();
-        object.is_string().then_some(object)
-    };
-    resolve["executionContextId"] = json!(world);
-    let known = match world {
-        Some(_) => handle(&resolve).await,
-        None => None,
-    };
-    let object = match known {
-        Some(object) => object,
-        None => {
-            resolve.as_object_mut()?.remove("executionContextId");
-            handle(&resolve).await?
+        let object = resolved.ok().and_then(|reply| reply.result);
+        if let Some(id) = object.and_then(|o| o["object"]["objectId"].as_str().map(str::to_string))
+        {
+            return Some(id);
         }
-    };
+    }
+    None
+}
+
+/// The element `object` located by `locate` (`{ref, selector, snippet}`), if
+/// it is in the page.
+async fn located(target: &CdpTarget, object: &str, locate: &str) -> Option<Value> {
     // `silent`: what it reads may be the page's to throw at (#460)
-    let call = json!({"objectId": object.as_str()?, "functionDeclaration": locate,
+    let call = json!({"objectId": object, "functionDeclaration": locate,
         "returnByValue": true, "silent": true});
     let reply = target
         .send_raw_command("Runtime.callFunctionOn", call)
@@ -593,6 +773,7 @@ pub(crate) fn firefox_issues(args: &GetIssuesTool, log: &mut LogState) -> Vec<Is
         folded.push(issue);
     }
     if args.clear == Some(true) {
+        log.issues_left_out = 0;
         log.issues_cleared_at.extend(returned);
         let marks = &log.issues_cleared_at;
         log.issue_messages.retain(|message| {
@@ -1068,6 +1249,7 @@ mod tests {
         assert_eq!(log.messages.len(), crate::handler::MAX_CONSOLE_MESSAGES);
         assert!(log.messages.iter().all(|m| m.text != csp));
         assert_eq!(codes(&mut log), ["ContentSecurityPolicyIssue"]);
+        assert_eq!(firefox_note(&log), None);
         // And a cookie report repeated past the bound leaves it
         for n in 0..MAX_ISSUES + 50 {
             let ms = 5000.0 + n as f64;
@@ -1078,6 +1260,12 @@ mod tests {
             ["ContentSecurityPolicyIssue", "CookieIssue"]
         );
         assert!(log.issue_messages.len() <= MAX_ISSUES);
+        // And the reply says how many reports were left out, until a `clear`
+        let note = "51 older report(s) were left out: the log keeps the newest 200";
+        assert_eq!(firefox_note(&log).as_deref(), Some(note));
+        let clear: GetIssuesTool = serde_json::from_value(json!({"clear": true})).unwrap();
+        firefox_issues(&clear, &mut log);
+        assert_eq!(firefox_note(&log), None);
         // And a move to another site keeps the new page's report that came
         // before the commit, as it keeps its console message
         let mut moved = LogState::of_firefox();
@@ -1088,13 +1276,15 @@ mod tests {
         assert_eq!(codes(&mut moved), ["ContentSecurityPolicyIssue"]);
     }
 
-    /// A Chrome form issue about backend node `node`, from session `S`.
+    /// A Chrome form issue about backend node `node`.
     fn form_issue(kind: &str, node: u64) -> Issue {
         let details = json!({"genericIssueDetails": {"errorType": kind, "violatingNodeId": node, "violatingNodeAttribute": "id"}});
-        let mut issue =
-            from_chrome(&json!({"issue": {"code": "GenericIssue", "details": details}})).unwrap();
-        issue.session = Some("S".into());
-        issue
+        from_chrome(&json!({"issue": {"code": "GenericIssue", "details": details}})).unwrap()
+    }
+
+    /// The backend node ids of `issue`.
+    fn ids(issue: &Issue) -> Vec<u64> {
+        issue.nodes.iter().map(|node| node.id).collect()
     }
 
     /// ISSUE-85 (Chrome): Chrome sends its form issues twice, with the same
@@ -1110,7 +1300,7 @@ mod tests {
         // Then one issue counts the two fields, and keeps both
         let kept = buffer.list();
         assert_eq!((kept.len(), kept[0].count), (1, 2));
-        assert_eq!(kept[0].nodes, [6, 7]);
+        assert_eq!(ids(&kept[0]), [6, 7]);
         // And its line says what it is about, not only Chrome's code
         assert_eq!(
             kept[0].line(),
@@ -1120,6 +1310,225 @@ mod tests {
         buffer.clear(None);
         buffer.push(form_issue("FormDuplicateIdForInputError", 6));
         assert_eq!(buffer.list()[0].count, 1);
+    }
+
+    /// #467: a page with 100 such fields, which Chrome reports twice one after
+    /// the other, counts each once, and once more when it is loaded again (past
+    /// 100 reports every copy counted: 300 for 200).
+    #[test]
+    fn a_page_loaded_again_counts_its_reports_once_more() {
+        let mut buffer = IssueBuffer::default();
+        for (page, first) in [("L1", 3), ("L2", 156)] {
+            buffer.note_page(page);
+            for node in (first..first + 100).chain(first..first + 100) {
+                buffer.push(form_issue("FormDuplicateIdForInputError", node));
+            }
+        }
+        assert_eq!(buffer.list()[0].count, 200);
+    }
+
+    /// #467: an issue lists the elements of the page shown, however many pages
+    /// reported it before (those of the first 10 reports were kept, all gone
+    /// with their pages), and those of a page the tab goes back to, before
+    /// Chrome reports them again.
+    #[test]
+    fn an_issue_keeps_the_elements_of_the_page_shown() {
+        // Given a page with a field without a name, loaded 13 times
+        let mut buffer = IssueBuffer::default();
+        for load in 1..=13 {
+            buffer.note_page(&format!("L{load}"));
+            buffer.push(form_issue("FormDuplicateIdForInputError", load * 7));
+        }
+        // Then the issue has the last one's
+        assert_eq!(ids(&buffer.list()[0]), [91]);
+        assert_eq!(buffer.list()[0].count, 13);
+        // And on a page without one, none, also before its context is told; and back on
+        // the one before, its own
+        buffer.note_coming();
+        assert!(buffer.list()[0].nodes.is_empty());
+        buffer.note_page("other");
+        assert!(buffer.list()[0].nodes.is_empty());
+        buffer.note_page("L12");
+        assert_eq!(ids(&buffer.list()[0]), [84]);
+    }
+
+    /// #467: the reports that Chrome sends again as the tab goes back to a page are
+    /// not counted, and name its elements also when those of the page left had taken
+    /// their place.
+    #[test]
+    fn a_page_gone_back_to_has_its_elements() {
+        for many in [40, MAX_NODES as u64 + 1] {
+            // Given a page with some more elements than are listed, and one with many
+            let mut buffer = IssueBuffer::default();
+            let pages = [("some", 15), ("many", many)];
+            let mut show = |page: &str, nodes: u64| {
+                buffer.note_page(page);
+                for node in 1..=nodes {
+                    buffer.push(form_issue("FormDuplicateIdForInputError", node));
+                }
+                let kept = &buffer.list()[0];
+                let mut ids = ids(kept);
+                ids.sort_unstable();
+                (kept.count, ids)
+            };
+            let (count, _) = pages.map(|(page, nodes)| show(page, nodes))[1];
+            // When the tab goes back to each, and Chrome sends its reports again
+            let [some, again] = pages.map(|(page, nodes)| show(page, nodes));
+            // Then none is counted again, and each page has all its elements, or as
+            // many as are kept
+            assert_eq!(some, (count, (1..=15).collect()));
+            let all = usize::try_from(many).unwrap().min(MAX_NODES);
+            assert_eq!((again.0, again.1.len()), (count, all));
+        }
+    }
+
+    /// #467: the page in another process (the one before crashed) numbers its
+    /// nodes from 1 again: its element is its own, and another report, and the
+    /// one of before is not listed as the element that has its id now.
+    #[test]
+    fn a_page_in_another_process_has_its_own_elements() {
+        let mut buffer = IssueBuffer::default();
+        for page in ["before", "after"] {
+            buffer.note_page(page);
+            buffer.push(form_issue("FormDuplicateIdForInputError", 5));
+        }
+        let kept = &buffer.list()[0];
+        assert_eq!((kept.count, ids(kept)), (2, vec![5]));
+        buffer.note_page("clean");
+        assert!(buffer.list()[0].nodes.is_empty());
+    }
+
+    /// #467: a page that draws its fields anew, a node each time, keeps the
+    /// first ones, listed first, and the newest, which are in the page; those
+    /// of earlier pages make room before them.
+    #[test]
+    fn a_page_that_draws_anew_keeps_its_newest_elements() {
+        // Given 5 elements of an earlier page, then 200 of the page shown
+        let mut buffer = IssueBuffer::default();
+        buffer.note_page("earlier");
+        for node in 1..=5 {
+            buffer.push(form_issue("FormDuplicateIdForInputError", node));
+        }
+        buffer.note_page("shown");
+        for node in 1001..=1200 {
+            buffer.push(form_issue("FormDuplicateIdForInputError", node));
+        }
+        // Then its first 10 are kept, and its newest
+        let kept = ids(&buffer.list()[0]);
+        assert_eq!(
+            kept[..MAX_ELEMENTS],
+            [1001, 1002, 1003, 1004, 1005, 1006, 1007, 1008, 1009, 1010]
+        );
+        assert_eq!(kept.len(), MAX_NODES);
+        assert_eq!((kept[MAX_ELEMENTS], kept[MAX_NODES - 1]), (1161, 1200));
+        // And one that Chrome sends again takes the place of none of them
+        buffer.push(form_issue("FormDuplicateIdForInputError", 1100));
+        assert_eq!(ids(&buffer.list()[0]), kept);
+    }
+
+    /// #467: a tab that left issues out for newer ones says how many, until a
+    /// `clear` told it or it moves to another site.
+    #[test]
+    fn a_tab_says_how_many_issues_it_left_out() {
+        let issue = |n: usize| Issue {
+            code: "X".into(),
+            summary: n.to_string(),
+            count: 1,
+            ..Default::default()
+        };
+        let mut buffer = IssueBuffer::default();
+        (0..MAX_ISSUES).for_each(|n| buffer.push(issue(n)));
+        assert_eq!(buffer.note(), None);
+        (0..3).for_each(|n| buffer.push(issue(MAX_ISSUES + n)));
+        let note = "3 older issue(s) were left out: the log keeps the newest 200";
+        assert_eq!(buffer.note().as_deref(), Some(note));
+        buffer.clear(Some("y"));
+        assert_eq!(buffer.note(), None);
+        (0..2).for_each(|n| buffer.push(issue(2 * MAX_ISSUES + n)));
+        assert!(buffer.note().is_some());
+        buffer.note_commit(false);
+        assert!(buffer.note().is_some());
+        buffer.note_commit(true);
+        assert_eq!(buffer.note(), None);
+        // And so does a page with more than that of its own before it commits
+        let of_its_document = |n: usize| Issue {
+            request: Some(("L2".into(), 1)),
+            ..issue(n)
+        };
+        (0..MAX_ISSUES).for_each(|n| buffer.push(of_its_document(n)));
+        buffer.note_coming();
+        (0..=MAX_ISSUES)
+            .step_by(MAX_ISSUES)
+            .for_each(|n| buffer.push(issue(n)));
+        buffer.note_document(Some("L2"));
+        buffer.note_commit(true);
+        assert_eq!(buffer.list().len(), MAX_ISSUES);
+        assert_eq!(
+            buffer.note().as_deref(),
+            Some(note.replace('3', "1").as_str())
+        );
+    }
+
+    /// Found with #467: as the tab goes back to a page of another site, Chrome
+    /// reports its issues before it commits it, and they are all that is kept of
+    /// what came before that: they went with those of the site left, and
+    /// `get_issues` gave none.
+    #[test]
+    fn a_page_of_another_site_gone_back_to_has_its_issues() {
+        let mut buffer = IssueBuffer::default();
+        let mut shows = |page: &str, another_site: bool, restored: bool| {
+            let report = |buffer: &mut IssueBuffer| {
+                buffer.note_page(page);
+                // Twice, as Chrome does
+                for _ in 0..2 {
+                    buffer.push(form_issue("FormDuplicateIdForInputError", 5));
+                }
+            };
+            buffer.note_coming();
+            if restored {
+                report(&mut buffer);
+            }
+            buffer.note_commit(another_site);
+            if !restored {
+                report(&mut buffer);
+            }
+            let kept = buffer.list();
+            (kept.len(), kept[0].count, ids(&kept[0]))
+        };
+        // Given a page, and one of another site with the same issue
+        assert_eq!(shows("one", false, false), (1, 1, vec![5]));
+        assert_eq!(shows("another", true, false), (1, 1, vec![5]));
+        // When the tab goes back to the first, Then it has its own, and it alone
+        assert_eq!(shows("one", true, true), (1, 1, vec![5]));
+        // And a page of its site adds to it, one gone back to only once
+        assert_eq!(shows("two", false, false), (1, 2, vec![5]));
+        assert_eq!(shows("one", false, true), (1, 2, vec![5]));
+        // And a `clear` as it comes takes its own too
+        buffer.note_coming();
+        buffer.push(form_issue("FormDuplicateIdForInputError", 6));
+        buffer.clear(None);
+        buffer.note_commit(true);
+        assert!(buffer.list().is_empty());
+    }
+
+    /// #467: an issue tells a report sent again from a new one among its last
+    /// [`MAX_REPORTS`], which one sent again is one of; no more are kept.
+    #[test]
+    fn a_report_sent_again_is_told_among_the_last() {
+        // Given as many reports as are told apart, the first of them sent again
+        let mut buffer = IssueBuffer::default();
+        let mut push = |node: u64| {
+            buffer.push(form_issue("FormDuplicateIdForInputError", node));
+            (buffer.issues[0].count, buffer.issues[0].reports.len())
+        };
+        let most = MAX_REPORTS as u64;
+        let counted = (1..=most).chain([1]).map(&mut push).last();
+        assert_eq!(counted, Some((1000, MAX_REPORTS)));
+        // When a new one comes, and both are sent again
+        assert_eq!(push(most + 1), (1001, MAX_REPORTS));
+        // Then neither is counted
+        assert_eq!(push(1), (1001, MAX_REPORTS));
+        assert_eq!(push(most + 1), (1001, MAX_REPORTS));
     }
 
     /// ISSUE-85: the common codes carry a title; others do not.
@@ -1197,10 +1606,10 @@ mod tests {
     /// process's, so its issues are left as they are.
     #[tokio::test]
     async fn the_tabs_issue_elements_are_resolved() {
-        use crate::handler::cdp_domains::tests::{
-            call, mock_handler, reply_text, spawn_recording_mock,
-        };
-        // Given a tab issue about node 6 and a frame issue about node 9
+        use crate::handler::cdp_domains::tests::{OWN_WORLD, call, make_event, mock_handler};
+        use crate::handler::cdp_domains::tests::{reply_text, spawn_recording_mock};
+        // Given a tab issue about node 6, and one of a frame, whose node the
+        // log does not keep
         let mock = spawn_recording_mock().await;
         mock.respond_with("DOM.resolveNode", |_| json!({"object": {"objectId": "o1"}}));
         mock.respond_with("Runtime.callFunctionOn", |_| {
@@ -1212,13 +1621,11 @@ mod tests {
         let id =
             crate::handler::cdp_domains::tests::register_tab_on(&session, mock.http_port).await;
         let target = session.target(Some(id.clone())).await.unwrap();
-        let tab = target.page_tab().map(|tab| tab.session_id().to_string());
-        assert!(tab.is_some());
+        assert!(target.page_tab().is_some());
         let log = session.log_state(Some(id.clone())).unwrap();
-        let mut ours = form_issue("FormDuplicateIdForInputError", 6);
-        ours.session = tab.clone();
+        let ours = form_issue("FormDuplicateIdForInputError", 6);
         let mut framed = form_issue("FormLabelForMatchesNonExistingIdError", 9);
-        framed.session = Some("FRAME".into());
+        framed.forget_nodes();
         log.lock().await.issues.push(ours);
         log.lock().await.issues.push(framed);
         // When get_issues runs
@@ -1235,8 +1642,24 @@ mod tests {
         assert_eq!(resolved.len(), 1);
         assert_eq!(resolved[0].params["backendNodeId"], 6);
         // in the world the refs are kept in (#443)
-        let world = crate::handler::cdp_domains::tests::OWN_WORLD;
-        assert_eq!(resolved[0].params["executionContextId"], world);
+        assert_eq!(resolved[0].params["executionContextId"], OWN_WORLD);
+        // And when the tab shows another page, by the context of its frame, which has
+        // the id of its target, it is not that one's (#467)
+        let frame = target.page_tab().unwrap().target_id();
+        let context = json!({"uniqueId": "c2", "auxData": {"frameId": frame, "isDefault": true}});
+        for (told, params) in [
+            ("sCleared", json!({})),
+            ("Created", json!({ "context": context })),
+        ] {
+            let event = make_event(&format!("Runtime.executionContext{told}"), params);
+            crate::handler::cdp_domains::log::process_log_event(&event, &log).await;
+        }
+        let call = call("get_issues", json!({"tab_id": id}));
+        let text = reply_text(&GetIssuesTool::handle(call, &handler).await.unwrap());
+        assert!(
+            text.contains("2 issue(s)") && !text.contains("elements:"),
+            "{text}"
+        );
     }
 
     /// #443: Chrome gives the server's world of the page no handle on a node of
@@ -1261,14 +1684,105 @@ mod tests {
             let session = handler.session(None).await.unwrap();
             let target = session.target(None).await.unwrap();
             // When it is located
-            let located = locate_node((&target, Some(5)), 9, "LOCATE", "group").await;
+            let handle = handle((&target, Some(5)), 9, "group").await;
+            let element = match &handle {
+                Some(object) => located(&target, object, "LOCATE").await,
+                None => None,
+            };
             // Then it is, where a handle was found
-            let snippet = located.map(|located| located["snippet"].clone());
+            let snippet = element.map(|element| element["snippet"].clone());
             assert_eq!(snippet, (!gone).then(|| json!("<b>")));
             assert_eq!(mock.commands_named("DOM.resolveNode").len(), asked);
             // And it was read without pausing the page at what it throws (#460)
             let read = mock.commands_named("Runtime.callFunctionOn");
             assert!(read.iter().all(|c| c.params["silent"] == true));
+        }
+    }
+
+    /// A mock page whose nodes from `gone` on are not there any more, and
+    /// whose nodes below `out` it took out of its document; the texts of
+    /// `get_issues` once the tab logged `issues`.
+    async fn listed_on(issues: Vec<Issue>, out: u64, gone: u64) -> String {
+        use crate::handler::cdp_domains::tests::{
+            call, mock_handler, reply_text, spawn_recording_mock,
+        };
+        let mock = spawn_recording_mock().await;
+        mock.respond_with("DOM.resolveNode", move |params| {
+            let node = params["backendNodeId"].as_u64().unwrap();
+            match node < gone {
+                true => json!({"object": {"objectId": node.to_string()}}),
+                false => json!({"object": {"type": "object", "subtype": "null", "value": null}}),
+            }
+        });
+        mock.respond_with("Runtime.callFunctionOn", move |params| {
+            let object = params["objectId"].as_str().unwrap();
+            let node: u64 = object.parse().unwrap();
+            let value = match node < out {
+                true => Value::Null,
+                false => json!({"ref": format!("e{node}"), "selector": format!("#n{node}")}),
+            };
+            json!({"result": {"result": {"type": "object", "value": value}}})
+        });
+        let handler = mock_handler(mock.http_port);
+        let session = handler.session(None).await.unwrap();
+        session.target(None).await.unwrap();
+        let log = session.log_state(None).unwrap();
+        for issue in issues {
+            log.lock().await.issues.push(issue);
+        }
+        let reply = GetIssuesTool::handle(call("get_issues", json!({})), &handler);
+        reply_text(&reply.await.unwrap())
+    }
+
+    /// #467: the first 10 elements that are in the page are listed: one the
+    /// page took out of its document (a framework that draws its fields anew)
+    /// or one that is gone takes no place, and the line says when there are
+    /// more.
+    #[tokio::test]
+    async fn elements_out_of_the_page_take_no_place() {
+        let fields = |nodes: std::ops::Range<u64>| -> Vec<Issue> {
+            let issue = |node| form_issue("FormDuplicateIdForInputError", node);
+            nodes.map(issue).collect()
+        };
+        // Given 12 elements, 11 of which the page took out, or 2, and one gone
+        let text = listed_on(fields(1..13), 12, 99).await;
+        assert!(text.ends_with("elements: #n12 [ref=e12]"), "{text}");
+        let text = listed_on(fields(1..13), 3, 12).await;
+        assert!(
+            text.contains("elements: #n3 [ref=e3], #n4 [ref=e4]"),
+            "{text}"
+        );
+        assert!(text.ends_with("#n11 [ref=e11]"), "{text}");
+        // And given 12 in the page, the first 10, and that there are more
+        let text = listed_on(fields(1..13), 1, 99).await;
+        assert!(text.contains("elements: #n1 [ref=e1]"), "{text}");
+        assert!(text.ends_with("#n10 [ref=e10], and more"), "{text}");
+    }
+
+    /// #467: each of many issues names its elements: they share what a reply
+    /// lists (the sixth issue of 10 elements each, and those after it, had
+    /// none).
+    #[tokio::test]
+    async fn every_issue_names_its_elements() {
+        // Given 12 kinds of issue about 10 elements each, and 130 about one
+        let kinds = (0..12).flat_map(|kind| {
+            (1..=10).map(move |node| form_issue(&format!("K{kind}"), kind * 10 + node))
+        });
+        let single = (0..130).map(|n| form_issue(&format!("S{n}"), 1000 + n));
+        for (issues, each, all) in [
+            (kinds.collect::<Vec<_>>(), 8, MAX_LISTED),
+            (single.collect(), 1, 130),
+        ] {
+            // When they are listed, Then each has its share of 100, or one
+            let text = listed_on(issues, 1, 9999).await;
+            let lists: Vec<usize> = text
+                .lines()
+                .filter_map(|line| line.trim_start().strip_prefix("elements: "))
+                .map(|list| list.matches("[ref=").count())
+                .collect();
+            assert_eq!(lists.len(), text.matches("[GenericIssue]").count());
+            assert!(lists.iter().all(|listed| *listed >= each), "{lists:?}");
+            assert_eq!(lists.iter().sum::<usize>(), all, "{lists:?}");
         }
     }
 

@@ -33,10 +33,11 @@ fn now_rfc3339() -> String {
 }
 
 /// Appends the event `method` with `params` (bounded) to `state`, the oldest
-/// dropped past [`MAX_CUSTOM_EVENTS`] (shared by every browser).
+/// left out past [`MAX_CUSTOM_EVENTS`], and counted (shared by every browser).
 pub(crate) fn push_event(state: &mut CustomState, method: &str, params: &serde_json::Value) {
     if state.events.len() >= MAX_CUSTOM_EVENTS {
         state.events.pop_front();
+        state.left_out += 1;
     }
     state.events.push_back(CustomEvent {
         method: method.to_string(),

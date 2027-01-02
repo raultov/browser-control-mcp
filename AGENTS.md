@@ -182,6 +182,14 @@ implementation uses its own protocol.
   `ws_direction_filter` was listed again). A filter, or a kind of entry
   the tool lists, adds its cell to `tests/differential/clear_matrix.py`
   in the same commit.
+- **A full log says what it left out.** What a cap drops of a log that a tool
+  lists is counted, and the reply tells it (`util::bounded::left_out`) until a
+  `clear` did: unsaid, the list read as all there was (#467 to #469). What is
+  in use goes last: an error, an open socket, a download in progress, a script
+  with a URL. And what a reply tells of a page (its status, an issue's elements)
+  does not hang on an entry that a full log may have dropped. A log that a tool
+  lists, or what its caller needs of it, adds its cell to
+  `tests/differential/cap_matrix.py` in the same commit.
 - **Calls sent at once.** A tool that keeps state for a tab adds a case to
   `tests/differential/pipelined_matrix.py`: calls sent at once each answer,
   and those setting different things all hold. The SDK runs each request

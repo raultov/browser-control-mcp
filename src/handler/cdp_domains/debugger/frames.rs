@@ -306,6 +306,7 @@ impl DebuggerState {
                 .retain(|id, _| split_script_id(id).0 != Some(number));
             for (_, breakpoint) in self.breakpoints.iter_mut() {
                 breakpoint
+            self.scripts_left_out.remove(&Some(number));
                     .natives
                     .retain(|(in_session, _)| in_session.as_deref() != Some(&session));
             }
@@ -1318,9 +1319,13 @@ mod tests {
             Some(&frame),
         )
         .await;
-        assert_eq!(state.lock().await.scripts.len(), 1);
-        state.lock().await.forget_frame_target("T-frame");
-        assert!(state.lock().await.scripts.is_empty());
+        let mut kept = state.lock().await;
+        assert_eq!(kept.scripts.len(), 1);
+        kept.scripts_left_out = [(None, 1), (Some(1), 2)].into();
+        kept.forget_frame_target("T-frame");
+        assert!(kept.scripts.is_empty());
+        assert_eq!(kept.scripts_left_out, [(None, 1)].into());
+        drop(kept);
         let parsed = json!({"scriptId": "8", "hash": "h", "url": "http://b/late.js"});
         process_debugger_event_in(
             &make_event("Debugger.scriptParsed", parsed),

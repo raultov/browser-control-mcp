@@ -17,6 +17,25 @@ from a copy of its code: entries describe the differences from that release.
 
 ### Fixed
 
+- A reply says how many older entries a full log left out (#468): past 1000 requests of a
+  navigation, 500 frames of a WebSocket or 100 connections in `get_network_logs`, 1000
+  messages in `get_console_logs`, and the limits of `get_custom_events`, `get_issues`,
+  `list_downloads` and, on Chrome, `search_scripts`. The list read as all there was.
+- A full log first leaves out what is of less use (#468). A page that logged without end
+  pushed its errors out of the console, and `audit_page` passed it; an open WebSocket, or a
+  download in progress, was forgotten for newer ones that had ended; and on Chrome the code
+  a page runs with `eval` pushed its files out of `search_scripts`.
+- On Chrome, `get_issues` names the elements of the page shown, however often it was loaded
+  (#467). It kept those of the first 10 reports: none was named from the 11th load on, nor
+  once a page drew its fields anew some times. On a page with over 100 of them a report
+  that Chrome sends again is no longer counted twice, and after a crash an issue names no
+  element of the page that came. `and more` ends the list when the page has others.
+- On Chrome, `get_issues` has what Chrome reports of a page before it commits it, as the
+  tab comes from another site: a blocked cookie of its document, and the issues that Chrome
+  reports again of a page that the tab goes back to. They were cleared with those of the
+  site left.
+- On Firefox, `navigate` and `reload` give the HTTP status of a page that makes over 1000
+  requests as it loads, and the note of an error one (#469).
 - A release has its `dist-manifest.json` also when GitHub is slow to list it: 1.22.0 went
   out without it.
 

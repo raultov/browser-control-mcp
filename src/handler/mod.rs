@@ -83,6 +83,9 @@ pub(crate) const MAX_WS_EVICTED: usize = 1000;
 #[derive(Default)]
 pub(crate) struct DebuggerState {
     pub scripts: crate::util::bounded::BoundedMap<String, ScriptInfo, MAX_SCRIPTS>,
+    /// How many scripts it left out for newer ones, of the tab's document
+    /// (`None`) and of each of its frames in a session of its own, by number.
+    pub scripts_left_out: std::collections::BTreeMap<Option<u32>, u64>,
     pub paused_call_frame_id: Option<String>,
     /// How many pauses the listener recorded: a tool that saw a pause on
     /// its own subscription waits for this to grow past what it was then
@@ -537,6 +540,59 @@ pub(crate) struct NavigationBucket {
     /// document (a 204, a download) left the page it did not leave out of
     /// `current_navigation_only` (#356).
     pub pending: Option<String>,
+    /// How many of its requests the full bucket left out for newer ones since
+    /// a `clear` told it.
+    pub left_out: u64,
+}
+
+impl NavigationBucket {
+    /// Adds request `id` as the newest. The oldest makes room past
+    /// [`MAX_REQUESTS_PER_NAVIGATION`], and is counted.
+    fn add(&mut self, id: String, request: NetworkRequest) {
+        self.order.push_back(id.clone());
+        self.requests.insert(id, request);
+        if self.order.len() > MAX_REQUESTS_PER_NAVIGATION
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.requests.remove(&oldest);
+            self.left_out += 1;
+        }
+    }
+}
+
+/// How many WebSocket connections, or frames of one, the full log left out for
+/// newer ones since a `clear` told it.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct WsLeftOut {
+    /// Of every page.
+    all: u64,
+    /// Of the page the tab shows (`current_navigation_only`).
+    shown: u64,
+}
+
+impl WsLeftOut {
+    /// Counts one more, of an `earlier` page than the one shown or not.
+    fn add(&mut self, earlier: bool) {
+        self.all += 1;
+        self.shown += u64::from(!earlier);
+    }
+
+    /// How many, of the page shown alone (`current_only`) or of every one.
+    fn count(self, current_only: bool) -> u64 {
+        match current_only {
+            true => self.shown,
+            false => self.all,
+        }
+    }
+
+    /// What is left to tell once a `clear` told [`Self::count`]: of the page shown
+    /// alone, an earlier page's are not told yet.
+    fn told(self, current_only: bool) -> Self {
+        Self {
+            all: self.all.saturating_sub(self.count(current_only)),
+            shown: 0,
+        }
+    }
 }
 
 pub(crate) struct NetworkState {
@@ -555,6 +611,10 @@ pub(crate) struct NetworkState {
     /// frames and closes that come later are dropped, not listed as a
     /// socket without URL that never closes (#176).
     pub ws_evicted: crate::util::bounded::BoundedMap<String, (), MAX_WS_EVICTED>,
+    /// How many they are.
+    ws_connections_left_out: WsLeftOut,
+    /// How many frames each connection left out, for those that did.
+    ws_frames_left_out: std::collections::BTreeMap<String, WsLeftOut>,
     /// Document request id per navigation id, where they differ (BiDi's
     /// `navigation`; Chrome's document request id is its loader id).
     pub documents: crate::util::bounded::BoundedMap<String, String, MAX_DOCUMENTS>,
@@ -694,6 +754,8 @@ impl Default for NetworkState {
             navigations,
             ws_connections: Default::default(),
             ws_evicted: Default::default(),
+            ws_connections_left_out: Default::default(),
+            ws_frames_left_out: Default::default(),
             ws_frames: Default::default(),
             chrome_epoch: None,
             documents: Default::default(),
@@ -740,13 +802,7 @@ impl NetworkState {
             self.navigations.push_back(NavigationBucket::default());
         }
         if let Some(bucket) = self.navigations.front_mut() {
-            bucket.order.push_back(id.clone());
-            bucket.requests.insert(id, req);
-            if bucket.order.len() > MAX_REQUESTS_PER_NAVIGATION
-                && let Some(oldest_id) = bucket.order.pop_front()
-            {
-                bucket.requests.remove(&oldest_id);
-            }
+            bucket.add(id, req);
         }
     }
 
@@ -975,15 +1031,10 @@ impl NetworkState {
             && let Some(mut ended) = self.navigations.pop_front()
             && let Some(left) = self.navigations.front_mut()
         {
+            left.left_out += ended.left_out;
             for id in ended.order {
                 if let Some(request) = ended.requests.remove(&id) {
-                    left.order.push_back(id.clone());
-                    left.requests.insert(id, request);
-                }
-            }
-            while left.order.len() > MAX_REQUESTS_PER_NAVIGATION {
-                if let Some(oldest) = left.order.pop_front() {
-                    left.requests.remove(&oldest);
+                    left.add(id, request);
                 }
             }
         }
@@ -1028,13 +1079,22 @@ impl NetworkState {
         MAX_NAVIGATIONS_RETAINED + self.current_buckets() - 1
     }
 
+    /// How many buckets, from the newest, a reply lists: the front ones are the
+    /// current navigation's (`current_only`).
+    fn wanted_buckets(&self, current_only: bool) -> usize {
+        match current_only {
+            true => self.current_buckets(),
+            false => self.listed_buckets(),
+        }
+    }
+
     /// The buckets listed, the newest first (see [`Self::listed_buckets`]).
     fn listed(&self) -> impl DoubleEndedIterator<Item = &NavigationBucket> {
         self.navigations.iter().take(self.listed_buckets())
     }
 
-    /// Remembers a WebSocket connection; the oldest one beyond the cap is
-    /// forgotten together with its frames. A connection already known (the
+    /// Remembers a WebSocket connection; beyond the cap one is forgotten
+    /// with its frames ([`Self::forget_ws_connection`]). A connection already known (the
     /// same event from a popup's session and its tab's) is kept as it is,
     /// but gets `url` if it had none: Firefox may report a socket's frames
     /// before it opened, and then its frames get `url` too (#158).
@@ -1052,14 +1112,34 @@ impl NetworkState {
         if self.ws_evicted.contains_key(&id) {
             return;
         }
+        if self.ws_connections.len() >= MAX_WS_CONNECTIONS {
+            let known = self.ws_connections.keys_oldest_first().cloned().collect();
+            self.forget_ws_connection(known);
+        }
         let connection = WsConnection {
             url,
             ..Default::default()
         };
-        if let Some(evicted) = self.ws_connections.insert(id, connection) {
-            self.ws_frames.remove(&evicted);
-            self.ws_evicted.insert(evicted, ());
-        }
+        self.ws_connections.insert(id, connection);
+    }
+
+    /// Forgets the WebSocket connection of `ids` (oldest first) that ended
+    /// first, or the oldest when all are open, with its frames, and counts it:
+    /// the oldest of all may be the one in use, and what it got since was lost.
+    fn forget_ws_connection(&mut self, ids: Vec<String>) {
+        let ended = |id: &&String| self.ws_connections.get(*id).is_some_and(|c| c.ended());
+        let Some(id) = ids.iter().find(ended).or(ids.first()).cloned() else {
+            return;
+        };
+        let connection = self.ws_connections.remove(&id);
+        let frames = self.ws_frames.remove(&id).unwrap_or_default();
+        let earlier = match &connection {
+            Some(connection) => connection.earlier_page,
+            None => frames.iter().all(|frame| frame.earlier_page),
+        };
+        self.ws_connections_left_out.add(earlier);
+        self.ws_frames_left_out.remove(&id);
+        self.ws_evicted.insert(id, ());
     }
 
     /// The URL of the WebSocket connection `id` (empty when unknown).
@@ -1149,7 +1229,11 @@ impl NetworkState {
             for frame in self.ws_frames.get_mut(id).into_iter().flatten() {
                 frame.earlier_page = true;
             }
+            if let Some(left_out) = self.ws_frames_left_out.get_mut(id) {
+                left_out.shown = 0;
+            }
         }
+        self.ws_connections_left_out.shown = 0;
     }
 
     /// Notes that the service worker whose Chrome target is `worker` opened
@@ -1199,6 +1283,7 @@ impl NetworkState {
         let frames = self.ws_frames.get(&id);
         if cleared && frames.is_none_or(std::collections::VecDeque::is_empty) {
             self.ws_frames.remove(&id);
+            self.ws_frames_left_out.remove(&id);
             self.ws_connections.remove(&id);
         }
     }
@@ -1222,16 +1307,87 @@ impl NetworkState {
             frame.at = connection.frame_at(frame.at);
             frame.earlier_page = connection.earlier_page;
         }
-        if self.ws_frames.get_mut(&id).is_none() {
+        if !self.ws_frames.contains_key(&id) {
+            if self.ws_frames.len() >= MAX_WS_CONNECTIONS {
+                let known = self.ws_frames.keys_oldest_first().cloned().collect();
+                self.forget_ws_connection(known);
+            }
             self.ws_frames
                 .insert(id.clone(), std::collections::VecDeque::new());
         }
         if let Some(frames) = self.ws_frames.get_mut(&id) {
             frames.push_back(frame);
-            if frames.len() > MAX_WS_FRAMES_PER_CONNECTION {
-                frames.pop_front();
+            if frames.len() > MAX_WS_FRAMES_PER_CONNECTION
+                && let Some(oldest) = frames.pop_front()
+            {
+                let left_out = self.ws_frames_left_out.entry(id).or_default();
+                left_out.add(oldest.earlier_page);
             }
         }
+    }
+
+    /// What a reply that lists the requests says of those the log left out, of
+    /// the current navigation alone (`current_only`) or of all it keeps; a
+    /// `clear` told of them (`clear`).
+    pub(crate) fn tell_requests_left_out(
+        &mut self,
+        current_only: bool,
+        clear: bool,
+    ) -> Option<String> {
+        let wanted = self.wanted_buckets(current_only);
+        let mut count = 0;
+        for bucket in self.navigations.iter_mut().take(wanted) {
+            count += bucket.left_out;
+            if clear {
+                bucket.left_out = 0;
+            }
+        }
+        let kept = format!("the newest {MAX_REQUESTS_PER_NAVIGATION} of each navigation");
+        crate::util::bounded::left_out(count, "request(s)", &kept)
+    }
+
+    /// What a reply that lists the WebSocket frames of the connections whose
+    /// URL `listed` takes says of the frames and connections the log left out,
+    /// of the page shown alone (`current_only`) or of every one; a `clear` told
+    /// of them (`clear`).
+    pub(crate) fn tell_ws_left_out(
+        &mut self,
+        listed: impl Fn(&str) -> bool,
+        current_only: bool,
+        clear: bool,
+    ) -> Vec<String> {
+        let connections = self.ws_connections_left_out.count(current_only);
+        let of = |id: &String| {
+            let url = self.ws_url(id);
+            let frames = || self.ws_frames.get(id).and_then(|frames| frames.front());
+            match url.is_empty() {
+                true => frames().map(|frame| frame.url.clone()).unwrap_or_default(),
+                false => url,
+            }
+        };
+        let told: Vec<(String, u64)> = self
+            .ws_frames_left_out
+            .iter()
+            .filter(|(id, _)| listed(&of(id)))
+            .map(|(id, left_out)| (id.clone(), left_out.count(current_only)))
+            .filter(|(_, count)| *count > 0)
+            .collect();
+        if clear {
+            self.ws_connections_left_out = self.ws_connections_left_out.told(current_only);
+            for (id, _) in &told {
+                if let Some(left_out) = self.ws_frames_left_out.get_mut(id) {
+                    *left_out = left_out.told(current_only);
+                }
+            }
+        }
+        let kept = format!("the newest {MAX_WS_FRAMES_PER_CONNECTION} of each connection");
+        let frames = told.iter().filter_map(|(id, count)| {
+            crate::util::bounded::left_out(*count, &format!("WebSocket frame(s) of {id}"), &kept)
+        });
+        let kept = format!("{MAX_WS_CONNECTIONS}, the open ones the longest");
+        let connections =
+            crate::util::bounded::left_out(connections, "WebSocket connection(s)", &kept);
+        frames.chain(connections).collect()
     }
 
     pub(crate) fn iter_all(&self) -> std::collections::HashMap<String, NetworkRequest> {
@@ -1247,11 +1403,7 @@ impl NetworkState {
     /// The ids of the logged requests, oldest first (`current_only`: of
     /// the current navigation).
     pub(crate) fn ordered_ids(&self, current_only: bool) -> Vec<String> {
-        // The front buckets are the current navigation's.
-        let wanted = match current_only {
-            true => self.current_buckets(),
-            false => self.listed_buckets(),
-        };
+        let wanted = self.wanted_buckets(current_only);
         let buckets = self.navigations.iter().take(wanted).rev();
         buckets
             .flat_map(|bucket| bucket.order.iter().cloned())
@@ -1317,6 +1469,9 @@ pub struct CustomEvent {
 #[derive(Default)]
 pub(crate) struct CustomState {
     pub events: std::collections::VecDeque<CustomEvent>,
+    /// How many the full buffer left out for newer ones since a `clear` told
+    /// it.
+    pub left_out: u64,
     pub active_domains: std::collections::HashSet<String>,
     pub handles: cdp_domains::event_pump::ListenerHandles,
     /// On Chrome, held while the agent's own `Fetch` answers the logins of
@@ -3244,6 +3399,146 @@ mod tests {
             ..Default::default()
         };
         network.insert_request(id.into(), request);
+    }
+
+    /// #468, #469: a navigation that made more requests than the log keeps says
+    /// how many it left out, of the page shown or of every one listed, until a
+    /// `clear` told it; those of a navigation that showed no page go with its
+    /// requests.
+    #[test]
+    fn a_navigation_says_how_many_requests_it_left_out() {
+        // Given a page that made 1003 requests, and the next one, 2
+        let many = |network: &mut NetworkState, name: &str, count: usize| {
+            for n in 0..count {
+                sent(network, &format!("{name}{n}"), "http://a/x", None);
+            }
+        };
+        let mut network = NetworkState::default();
+        many(&mut network, "a", MAX_REQUESTS_PER_NAVIGATION);
+        assert_eq!(network.tell_requests_left_out(false, false), None);
+        many(&mut network, "b", 3);
+        network.split_after_navigation(None);
+        many(&mut network, "c", 2);
+        // Then the log says so, but not of the page shown
+        let note =
+            "3 older request(s) were left out: the log keeps the newest 1000 of each navigation";
+        let told = network.tell_requests_left_out(false, false);
+        assert_eq!(told.as_deref(), Some(note));
+        assert_eq!(network.tell_requests_left_out(true, true), None);
+        // And once a `clear` told it, no more
+        assert_eq!(network.tell_requests_left_out(false, true), told);
+        assert_eq!(network.tell_requests_left_out(false, false), None);
+        // And those of a navigation that shows no page are the page's
+        network.start_navigation("n1");
+        network.show_navigation("n1");
+        many(&mut network, "d", 10);
+        network.start_navigation("n2");
+        network.note_document("n2".into(), "e0".into());
+        many(&mut network, "e", MAX_REQUESTS_PER_NAVIGATION + 1);
+        network.start_navigation("n3");
+        network.note_document("n3".into(), "f0".into());
+        let note = network.tell_requests_left_out(true, false).unwrap();
+        assert!(note.starts_with("11 older request(s)"), "{note}");
+    }
+
+    /// A network log with connections `ids`, open, each with a frame.
+    fn sockets(ids: std::ops::Range<usize>) -> NetworkState {
+        let mut network = NetworkState::default();
+        ids.for_each(|n| socket(&mut network, &n.to_string()));
+        network
+    }
+
+    /// Opens connection `id` of `network`, and sends a frame on it.
+    fn socket(network: &mut NetworkState, id: &str) {
+        network.insert_ws_connection(id.into(), format!("ws://a/{id}"));
+        frame_on(network, id);
+    }
+
+    /// Sends a frame on connection `id` of `network`.
+    fn frame_on(network: &mut NetworkState, id: &str) {
+        let frame = WebSocketFrame::new(format!("ws://a/{id}"), "x".into(), true, 1.0);
+        network.push_ws_frame(id.into(), frame);
+    }
+
+    /// #468: a connection with more frames than the log keeps says how many it
+    /// left out, by its id, when its URL is asked for, until a `clear` told it;
+    /// not of an earlier page when the page shown is.
+    #[test]
+    fn a_connection_says_how_many_frames_it_left_out() {
+        // Given two connections, one with 502 frames
+        let mut network = sockets(0..2);
+        (0..MAX_WS_FRAMES_PER_CONNECTION + 1).for_each(|_| frame_on(&mut network, "1"));
+        let all = |_: &str| true;
+        let note = "2 older WebSocket frame(s) of 1 were left out: the log keeps the newest 500 of each connection";
+        // Then it says so, of that one
+        assert_eq!(network.tell_ws_left_out(all, false, false), [note]);
+        let of = |wanted: &'static str| move |url: &str| url.ends_with(wanted);
+        assert!(network.tell_ws_left_out(of("/0"), true, true).is_empty());
+        assert_eq!(network.tell_ws_left_out(of("/1"), true, false), [note]);
+        // And of the page shown, once another is, only those of its own, as a
+        // service worker's connection goes on
+        network.give_ws_connection_to_worker("1", "worker");
+        network.note_earlier_ws_connections(|_| false);
+        assert!(network.tell_ws_left_out(all, true, false).is_empty());
+        (0..=MAX_WS_FRAMES_PER_CONNECTION).for_each(|_| frame_on(&mut network, "1"));
+        // And a `clear` of that page leaves the others to be told
+        let mut told = |current_only| network.tell_ws_left_out(all, current_only, true).concat();
+        assert!(told(true).starts_with("1 older WebSocket frame(s)"));
+        assert_eq!(told(true), "");
+        assert!(told(false).starts_with("502 older WebSocket frame(s)"));
+        assert_eq!(told(false), "");
+    }
+
+    /// #468: past 100 connections the log forgets those that ended first: one
+    /// open since before them lost what it still got, unsaid. And it says how
+    /// many it left out, until a `clear` told it.
+    #[test]
+    fn a_connection_in_use_is_forgotten_last() {
+        // Given a connection open before 99 that ended
+        let mut network = sockets(0..MAX_WS_CONNECTIONS);
+        for n in 1..MAX_WS_CONNECTIONS {
+            network.close_ws_connection(&n.to_string(), WsClose::default());
+        }
+        // When 2 more open
+        (0..2).for_each(|n| socket(&mut network, &format!("new{n}")));
+        // Then the first two that ended were forgotten, and the open one still
+        // gets its frames
+        frame_on(&mut network, "0");
+        assert_eq!(network.ws_frames["0"].len(), 2);
+        let known = |id: &str| network.ws_connections.contains_key(id);
+        assert!(known("0") && !known("1") && !known("2") && known("3") && known("new1"));
+        assert_eq!(network.ws_frames.len(), MAX_WS_CONNECTIONS);
+        let note = "2 older WebSocket connection(s) were left out: the log keeps 100, the open ones the longest";
+        let all = |_: &str| true;
+        assert_eq!(network.tell_ws_left_out(all, true, false), [note]);
+        // And with every one open, the oldest is
+        let mut open = sockets(0..MAX_WS_CONNECTIONS + 1);
+        assert!(!open.ws_connections.contains_key("0"));
+        assert_eq!(open.tell_ws_left_out(all, false, true).len(), 1);
+        assert!(open.tell_ws_left_out(all, false, false).is_empty());
+        // And a connection that only its frames tell makes room the same way
+        frame_on(&mut network, "untold");
+        assert!(network.ws_frames.contains_key("0") && !network.ws_frames.contains_key("3"));
+        assert!(!network.ws_connections.contains_key("3"));
+    }
+
+    /// #468: an earlier page's connections that the log left out are not told of
+    /// the page shown, whether it left them out before that page came or since, to
+    /// make room for its own.
+    #[test]
+    fn a_connection_left_out_is_of_its_page() {
+        // Given a page that opened a connection more than the log keeps, and the
+        // page after it, which opens one
+        let mut network = sockets(0..MAX_WS_CONNECTIONS + 1);
+        network.note_earlier_ws_connections(|_| false);
+        let all = |_: &str| true;
+        assert!(network.tell_ws_left_out(all, true, false).is_empty());
+        socket(&mut network, "own");
+        // Then the two left out are told, but not of the page shown, whose `clear`
+        // leaves them to be told
+        assert!(network.tell_ws_left_out(all, true, true).is_empty());
+        let told = network.tell_ws_left_out(all, false, false);
+        assert!(told[0].starts_with("2 older WebSocket connection(s)"));
     }
 
     /// #356: on Firefox a navigation's requests are the current ones once

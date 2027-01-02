@@ -1,5 +1,7 @@
 use crate::handler::cdp_domains::cdp_target::CdpTarget;
-use crate::handler::{McpHandler, Place, ScriptInfo, extract_from_value, places_of};
+use crate::handler::{
+    DebuggerState, MAX_SCRIPTS, McpHandler, Place, ScriptInfo, extract_from_value, places_of,
+};
 use rust_mcp_sdk::{
     macros,
     schema::{CallToolError, CallToolRequestParams, CallToolResult},
@@ -37,9 +39,12 @@ impl SearchScriptsTool {
 
         // Check empty query BEFORE connecting — this is a pure state query
         if args.query.is_empty() {
-            let count = debugger_state.lock().await.scripts.len();
+            let state = debugger_state.lock().await;
+            let count = state.scripts.len();
+            let note = left_out_note(&state).map(|note| format!("\n[Note] {note}"));
+            let note = note.unwrap_or_default();
             return Ok(CallToolResult::text_content(vec![
-                format!("Total cached scripts: {}", count).into(),
+                format!("Total cached scripts: {count}{note}").into(),
             ]));
         }
 
@@ -48,12 +53,12 @@ impl SearchScriptsTool {
         // the page it shows, which the debugger still tells, if none does.
         let left = target.page_answers(None).await.err();
         // Each script is read in its session: the tab's, or its frame's.
-        let scripts: Vec<Loaded> = {
+        let (scripts, left_out): (Vec<Loaded>, _) = {
             let state = debugger_state.lock().await;
             let scripts = state.scripts.clone().into_iter();
-            scripts
-                .filter_map(|(id, script)| Some((state.script_target(&id, &target)?, id, script)))
-                .collect()
+            let scripts = scripts
+                .filter_map(|(id, script)| Some((state.script_target(&id, &target)?, id, script)));
+            (scripts.collect(), left_out_note(&state))
         };
         let mut report = SearchReport::default();
         let known = args.read(scripts, &mut report).await;
@@ -62,11 +67,11 @@ impl SearchScriptsTool {
         {
             report.add_released_inline(&args.query, &page, |text| known.contains(text));
         }
-        let mut text = report.text(&args.query);
-        if let Some(leaving) = left {
-            text.push_str(&format!("\n[Note] {}", leaving.note()));
-        }
-        Ok(CallToolResult::text_content(vec![text.into()]))
+        let left = left.map(|leaving| leaving.note());
+        report.notes.extend(left_out.into_iter().chain(left));
+        Ok(CallToolResult::text_content(vec![
+            report.text(&args.query).into(),
+        ]))
     }
 
     /// Searches `scripts` into `report`; the sources read.
@@ -87,6 +92,14 @@ impl SearchScriptsTool {
         }
         known
     }
+}
+
+/// What a search says of the scripts that the tab left out for newer ones: they
+/// are not searched.
+fn left_out_note(state: &DebuggerState) -> Option<String> {
+    let kept = format!("{MAX_SCRIPTS}, those with a URL the longest");
+    let count = state.scripts_left_out.values().sum();
+    crate::util::bounded::left_out(count, "script(s)", &kept)
 }
 
 /// The page's inline scripts: `{url, texts}`.
@@ -183,6 +196,8 @@ pub(crate) struct SearchReport {
     /// The places listed, when each is listed once ([`Self::once_per_place`]).
     places: Option<Places>,
     pub(crate) errors: Vec<String>,
+    /// What the reply says of what was not searched.
+    notes: Vec<String>,
 }
 
 impl SearchReport {
@@ -337,13 +352,23 @@ impl SearchReport {
         }
     }
 
-    /// The tool's text output.
+    /// The tool's text output: for `debug`, JSON, its notes in it.
     pub(crate) fn text(&self, query: &str) -> String {
-        let rows: Vec<&serde_json::Value> = self.rows().collect();
         if query == "debug" {
-            let report = json!({"scripts": rows, "errors": self.errors});
+            let rows: Vec<&serde_json::Value> = self.rows().collect();
+            let mut report = json!({"scripts": rows, "errors": self.errors});
+            if !self.notes.is_empty() {
+                report["notes"] = json!(self.notes);
+            }
             return serde_json::to_string_pretty(&report).unwrap_or_default();
         }
+        let notes = self.notes.iter().map(|note| format!("\n[Note] {note}"));
+        std::iter::once(self.matches()).chain(notes).collect()
+    }
+
+    /// The matches, as [`Self::text`] starts with them.
+    fn matches(&self) -> String {
+        let rows: Vec<&serde_json::Value> = self.rows().collect();
         if rows.is_empty() && self.errors.is_empty() {
             return "No matches found.".to_string();
         }
@@ -907,6 +932,50 @@ mod tests {
             ),
             (&json!(3), &json!(12))
         );
+    }
+
+    /// #468 (Chrome): a page that runs code without end leaves out what it
+    /// runs, not the files it is made of, and a search says how many scripts it
+    /// does not search; not those of the page before.
+    #[tokio::test]
+    async fn a_page_that_runs_code_without_end_keeps_its_files() {
+        use crate::handler::cdp_domains::debugger::process_debugger_event;
+        use crate::handler::cdp_domains::tests::{call, spawn_recording_mock};
+        use crate::handler::cdp_domains::tests::{make_event, mock_handler, reply_text};
+        // Given a page with a file that ran 2001 pieces of code
+        let mock = spawn_recording_mock().await;
+        let handler = mock_handler(mock.http_port);
+        let state = handler.default_session.debugger_state.clone();
+        let parsed = async |id: usize, url: &str| {
+            let frame = json!({"functionName": "f", "scriptId": "1", "url": "http://a/app.js", "lineNumber": 0, "columnNumber": 0});
+            let script = json!({"scriptId": id.to_string(), "hash": "h", "url": url, "stackTrace": {"callFrames": [frame]}});
+            process_debugger_event(&make_event("Debugger.scriptParsed", script), &state).await;
+        };
+        parsed(1, "http://a/app.js").await;
+        for id in 0..=MAX_SCRIPTS {
+            parsed(id + 2, "").await;
+        }
+        // Then the file is kept, and the first pieces are left out, as told
+        let kept = state.lock().await.scripts.clone();
+        assert_eq!(kept.len(), MAX_SCRIPTS);
+        assert!(kept.contains_key("1") && !kept.contains_key("3") && kept.contains_key("4"));
+        let note = "[Note] 2 older script(s) were left out: the log keeps 2000, those with a URL the longest";
+        let search = async |query: &str| {
+            let call = call("search_scripts", json!({"query": query}));
+            reply_text(&SearchScriptsTool::handle(call, &handler).await.unwrap())
+        };
+        assert_eq!(
+            search("").await,
+            format!("Total cached scripts: 2000\n{note}")
+        );
+        assert!(search("nowhere").await.ends_with(note));
+        // And `debug`, in its JSON
+        let debug: serde_json::Value = serde_json::from_str(&search("debug").await).unwrap();
+        assert_eq!(debug["notes"], json!([note.trim_start_matches("[Note] ")]));
+        // And the next page's are its own
+        let cleared = make_event("Runtime.executionContextsCleared", json!({}));
+        process_debugger_event(&cleared, &state).await;
+        assert_eq!(search("").await, "Total cached scripts: 0");
     }
 
     #[tokio::test]

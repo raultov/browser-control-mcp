@@ -61,6 +61,9 @@ pub(crate) struct Download {
     /// The tab whose page started it, when known.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) tab_id: Option<String>,
+    /// How many downloads had begun with it ([`DownloadState::begun`]).
+    #[serde(skip)]
+    number: u64,
 }
 
 impl Download {
@@ -75,6 +78,7 @@ impl Download {
             received_bytes: None,
             total_bytes: None,
             tab_id,
+            number: 0,
         }
     }
 }
@@ -137,12 +141,17 @@ impl DownloadState {
         self.dir.as_deref()
     }
 
-    /// Records a download that began.
-    pub(crate) fn begin(&mut self, download: Download) {
+    /// Records a download that began. Past [`MAX_DOWNLOADS`] the oldest one
+    /// that ended makes room, or the oldest: one in progress is waited for
+    /// ([`Self::in_progress`]), and its path comes as it ends.
+    pub(crate) fn begin(&mut self, mut download: Download) {
         self.begun += 1;
+        download.number = self.begun;
         self.list.push_back(download);
         if self.list.len() > MAX_DOWNLOADS {
-            self.list.pop_front();
+            let mut list = self.list.iter();
+            let ended = list.position(|d| d.state != DownloadStatus::InProgress);
+            self.list.remove(ended.unwrap_or(0));
         }
     }
 
@@ -166,9 +175,15 @@ impl DownloadState {
 
     /// The downloads that began after [`Self::begun`] was `begun`.
     pub(crate) fn since(&self, begun: u64) -> Vec<Download> {
-        let newer = usize::try_from(self.begun.saturating_sub(begun)).unwrap_or(usize::MAX);
-        let skip = self.list.len().saturating_sub(newer);
-        self.list.iter().skip(skip).cloned().collect()
+        let newer = self.list.iter().filter(|d| d.number > begun);
+        newer.cloned().collect()
+    }
+
+    /// What `list_downloads` says of those forgotten for newer ones.
+    fn note(&self) -> Option<String> {
+        let kept = format!("{MAX_DOWNLOADS}, those in progress the longest");
+        let forgotten = self.begun.saturating_sub(self.list.len() as u64);
+        crate::util::bounded::left_out(forgotten, "download(s)", &kept)
     }
 }
 
@@ -362,7 +377,10 @@ pub(crate) async fn list_firefox(
 /// The reply of `list_downloads`.
 async fn listed(state: &Arc<Mutex<DownloadState>>) -> CallToolResult {
     let state = state.lock().await;
-    let body = json!({"directory": state.dir(), "downloads": state.since(0)});
+    let mut body = json!({"directory": state.dir(), "downloads": state.since(0)});
+    if let Some(note) = state.note() {
+        body["notes"] = json!([note]);
+    }
     let text = serde_json::to_string_pretty(&body).unwrap_or_default();
     CallToolResult::text_content(vec![text.into()])
 }
@@ -599,6 +617,43 @@ mod tests {
             note.contains("The download of x.bin was canceled (by the page, or the browser could not write to the downloads directory)."),
             "{note}"
         );
+    }
+
+    /// #468: past 100 downloads the ones that ended are forgotten first: one in
+    /// progress since before them was no longer waited for (#260), nor listed
+    /// when it completed. An action's are told by when they began all the same,
+    /// and the list says how many it left out.
+    #[tokio::test]
+    async fn a_download_in_progress_is_forgotten_last() {
+        // Given a download in progress since before 101 that completed
+        let state = Arc::new(Mutex::new(DownloadState::default()));
+        let begin = async |id: &str, status| {
+            let mut state = state.lock().await;
+            state.begin(Download::begun(id, "http://a/f", "f", None));
+            state.get_mut(id).unwrap().state = status;
+        };
+        begin("slow", DownloadStatus::InProgress).await;
+        for n in 0..MAX_DOWNLOADS {
+            begin(&format!("g{n}"), DownloadStatus::Completed).await;
+        }
+        let begun = state.lock().await.begun();
+        begin("last", DownloadStatus::Completed).await;
+        // Then it is listed, and waited for, and the first that ended is not
+        let (ids, started) = {
+            let state = state.lock().await;
+            assert!(state.in_progress());
+            let ids = |list: Vec<Download>| list.into_iter().map(|d| d.id).collect::<Vec<_>>();
+            (ids(state.since(0)), ids(state.since(begun)))
+        };
+        assert_eq!((ids.len(), ids[0].as_str()), (MAX_DOWNLOADS, "slow"));
+        assert_eq!(ids[1], "g2");
+        assert_eq!(started, ["last"]);
+        // And the list says how many it left out
+        let text = crate::handler::cdp_domains::tests::reply_text(&listed(&state).await);
+        let body: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let note =
+            "2 older download(s) were left out: the log keeps 100, those in progress the longest";
+        assert_eq!(body["notes"], json!([note]));
     }
 
     /// ISSUE-77: the wait returns at once without downloads, and once the

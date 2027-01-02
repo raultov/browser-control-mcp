@@ -5,7 +5,7 @@
 //! `snapshot` gives, so the agent can act on them at once.
 
 use crate::handler::McpHandler;
-use crate::handler::cdp_domains::log::{LogState, canonical_level};
+use crate::handler::cdp_domains::log::LogState;
 use crate::handler::frames::TabRefs;
 use crate::util::js::NATIVE;
 use crate::util::outline::{ELEMENT_LOCATORS, element_helpers};
@@ -456,14 +456,15 @@ impl AuditPageTool {
 }
 
 /// The `errors-in-console` check: the errors the tab's current document
-/// logged (from `since` on, when given). The console keeps the earlier
-/// documents' messages, which are not the page's as it is now (#323).
+/// logged (from `since` on, when given), those a full console left out too.
+/// The console keeps the earlier documents' messages, which are not the page's
+/// as it is now (#323).
 async fn console_audit(log: &Arc<Mutex<LogState>>, since: Option<f64>) -> Value {
     let state = log.lock().await;
     let errors: Vec<Value> = state
         .messages
         .iter()
-        .filter(|m| canonical_level(&m.level) == "error")
+        .filter(|m| m.is_error())
         .filter(|m| state.of_current_document(m))
         .filter(|m| since.is_none_or(|since| m.timestamp >= since))
         .map(|m| {
@@ -480,7 +481,7 @@ async fn console_audit(log: &Arc<Mutex<LogState>>, since: Option<f64>) -> Value 
         "id": "errors-in-console",
         "title": "The page logged errors to the console (get_console_logs shows them whole)",
         "checked": 1,
-        "count": errors.len(),
+        "count": errors.len() as u64 + state.errors_left_out(),
         "elements": errors.into_iter().take(MAX_ERRORS).collect::<Vec<_>>(),
     })
 }
@@ -940,6 +941,28 @@ mod tests {
         assert!(text.contains("boom-from-clean-page"), "{text}");
         assert!(!text.contains("boom-from-err-page"), "{text}");
         assert_eq!(log.lock().await.messages.len(), 2);
+    }
+
+    /// #468: a page that logs without end fails `errors-in-console` all the
+    /// same, and the count has the errors that the full console left out.
+    #[tokio::test]
+    async fn a_page_that_logs_without_end_keeps_its_errors() {
+        // Given a page that logged 2 errors, and then 1200 messages
+        let log = log(vec![]);
+        let logs = async |level: &str, count: u32| {
+            let mut state = log.lock().await;
+            (0..count).for_each(|n| state.push_message(message(level, &format!("{level} {n}"))));
+        };
+        log.lock().await.on_document_committed("http://a/", None);
+        logs("error", 2).await;
+        logs("log", 1200).await;
+        // When it is audited, Then both are counted
+        assert_eq!(console_audit(&log, None).await["count"], 2);
+        // And given 1100 more errors, Then all of them
+        logs("error", 1100).await;
+        let audit = console_audit(&log, None).await;
+        assert_eq!(audit["count"], 1102);
+        assert_eq!(audit["elements"].as_array().unwrap().len(), MAX_ERRORS);
     }
 
     /// ISSUE-55: without best practices the console is not a check.

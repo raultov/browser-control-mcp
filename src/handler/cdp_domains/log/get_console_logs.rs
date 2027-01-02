@@ -61,10 +61,13 @@ impl GetConsoleLogsTool {
         let returned = &matching[total.saturating_sub(limit)..];
         let messages: Vec<super::ConsoleMessage> =
             returned.iter().map(|&i| st.messages[i].clone()).collect();
-        if self.clear.unwrap_or(false) {
+        let clear = self.clear.unwrap_or(false);
+        if clear {
             st.clear_returned(returned);
         }
-        let notes: Vec<String> = st.take_cleared_note().into_iter().chain(note).collect();
+        let left_out = st.tell_left_out(level.as_deref(), clear);
+        let cleared = st.take_cleared_note();
+        let notes: Vec<String> = [left_out, cleared, note].into_iter().flatten().collect();
         drop(st);
         if !self.include_details.unwrap_or(false) {
             let text = summary(&messages, total, &notes);
@@ -400,6 +403,34 @@ mod tests {
             commit: 0,
             target_type: None,
         }
+    }
+
+    /// #468: a full console says in its reply, text or details, how many
+    /// messages it left out, of the level asked for, before a browser's own note.
+    #[tokio::test]
+    async fn a_full_console_says_so_in_the_reply() {
+        // Given a console that left 3 messages out, which are no errors
+        let state = buffer(crate::handler::MAX_CONSOLE_MESSAGES + 3);
+        let note = "3 older message(s) were left out: the log keeps 1000, the newest 500 errors among them";
+        // When it is read, Then its notes say so
+        let tool: GetConsoleLogsTool = serde_json::from_value(json!({})).unwrap();
+        let reply = tool.report(&state, Some("another".into())).await;
+        let text = &reply.content[0].as_text_content().unwrap().text;
+        assert!(
+            text.ends_with(&format!("\nNote: {note}\nNote: another")),
+            "{text}"
+        );
+        assert_eq!(
+            read(&state, json!({"limit": 1})).await["notes"],
+            json!([note])
+        );
+        // And not those of a level that has them all
+        let errors = read(&state, json!({"level_filter": "error"})).await;
+        assert!(errors.get("notes").is_none(), "{errors}");
+        // And a `clear` is the last that tells it
+        let cleared = read(&state, json!({"clear": true, "level_filter": "log"})).await;
+        assert_eq!(cleared["notes"], json!([note]));
+        assert!(read(&state, json!({})).await.get("notes").is_none());
     }
 
     /// ISSUE-19: by default one line per message, `[level] text @

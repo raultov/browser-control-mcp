@@ -1,0 +1,11 @@
+{
+ "number": 469,
+ "title": "navigate and reload on Firefox give no HTTP status, nor the 404 note, for a page with over 1000 requests",
+ "family": "other",
+ "command": [
+  "repro_status_1200_requests.py",
+  "firefox"
+ ],
+ "bug_regex": "1200 requests, HTTP 404: navigate says status=None notes=None",
+ "exit_on_bug": true
+}

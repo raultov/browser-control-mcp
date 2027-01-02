@@ -451,15 +451,20 @@ async fn became_download(
     }
 }
 
-/// The HTTP status of the page `outcome` names: its request's, or, when the
-/// navigation loaded none, the one the page itself tells.
+/// The HTTP status of the page `outcome` names: its request's, or the one the
+/// page itself tells when the log has no request of it: the navigation loaded
+/// none, or the page asked for more since than the log keeps (#469).
 pub(super) async fn document_status(
     tab: &super::session::FirefoxTab,
     outcome: &NavigationOutcome,
 ) -> Option<i64> {
     let request = outcome.document.as_deref();
-    if request.is_none() {
-        return page::document_status(&tab.tab, &outcome.url).await;
+    let logged = match request {
+        Some(request) => tab.network.lock().await.document(request).is_some(),
+        None => false,
+    };
+    if !logged && let Some(status) = page::document_status(&tab.tab, &outcome.url).await {
+        return Some(status);
     }
     let document = document_response(&tab.network, request, &outcome.url).await;
     document?.response_status
@@ -1470,7 +1475,11 @@ pub(crate) async fn issues(params: CallToolRequestParams, handler: &McpHandler) 
     let args: crate::handler::issues::GetIssuesTool = parse_args(params)?;
     let (session, id, tab) = target(handler, &ids(&args.instance_id, &args.tab_id)).await?;
     let watched = super::debugger::watch_session_tab(&session, &id, &tab).await;
-    let found = crate::handler::issues::firefox_issues(&args, &mut *tab.log.lock().await);
+    let (left_out, found) = {
+        let log = &mut *tab.log.lock().await;
+        let left_out = crate::handler::issues::firefox_note(log);
+        (left_out, crate::handler::issues::firefox_issues(&args, log))
+    };
     let mut notes = vec![FIREFOX_ISSUES.to_string()];
     if !watched {
         notes.push("Firefox reports these messages through its debugger port, which this tab does not have: none can be listed".to_string());
@@ -1492,6 +1501,7 @@ fn frames_note(has_debugger: bool) -> &'static str {
 /// (ISSUE-78), of every navigation listed: Firefox keeps them across
 /// navigations (#301: they were asked for the current one's only, and
 /// Chrome reports a request's body with the request); how many are still
+    notes.extend(left_out);
 /// loading (Firefox answers `network.getData` for those only once they
 /// end).
 async fn fetch_bodies(
@@ -2212,6 +2222,31 @@ mod tests {
     /// whose `load` Firefox tells is asked nothing.
     #[tokio::test]
     async fn a_page_that_moves_as_it_loads_is_waited_for() {
+    /// #469 (Firefox): the status of a page that made more requests than the
+    /// log keeps before its `load` is told by the page, as its own request was
+    /// left out: the reply had none, and no note of a 404.
+    #[tokio::test]
+    async fn a_page_of_many_requests_has_its_status() {
+        for by in ways_to_load() {
+            // Given a 404 page that makes 1000 requests as it loads
+            let mock = MockFirefox::start(false).await.unwrap();
+            page_with_point(&mock, json!([LOADED_PAGE, 404]));
+            let mut told = ts::document_of("n1", ("r1", LOADED_PAGE), 404);
+            for n in 0..crate::handler::MAX_REQUESTS_PER_NAVIGATION {
+                let url = format!("http://127.0.0.1:8/{n}");
+                let request =
+                    json!({"request": format!("x{n}"), "url": url, "method": "GET", "headers": []});
+                let sent = json!({"context": "ctx-0", "navigation": null, "request": request});
+                told.push(("network.beforeRequestSent", sent));
+            }
+            told.push(ts::load_of(LOADED_PAGE));
+            // When it is loaded, Then the reply has its status, and the note
+            let body = ts::json_of(&loading(&mock, by.clone(), told).await.unwrap());
+            assert_eq!(body["status"], 404, "{by:?}: {body}");
+            assert_eq!(body["notes"][0], "the server answered HTTP 404", "{body}");
+        }
+    }
+
         let moves = || (vec![moves_itself()], 3);
         let loads = || (vec![ts::load_of(LOADED_PAGE)], 0);
         let mut cases = Vec::new();

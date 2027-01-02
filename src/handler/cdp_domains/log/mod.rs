@@ -66,6 +66,38 @@ pub struct ConsoleMessage {
     pub target_type: Option<String>,
 }
 
+impl ConsoleMessage {
+    /// Whether it is an error, by its level in either browser.
+    pub(crate) fn is_error(&self) -> bool {
+        self.level.eq_ignore_ascii_case("error")
+    }
+}
+
+/// How many messages of each level ([`canonical_level`]) a full console left out
+/// for newer ones.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct LeftOut(std::collections::BTreeMap<String, u64>);
+
+impl LeftOut {
+    /// Counts `message`.
+    fn add(&mut self, message: &ConsoleMessage) {
+        *self.0.entry(canonical_level(&message.level)).or_default() += 1;
+    }
+
+    /// How many of `level`, or of every one without it.
+    fn of(&self, level: Option<&str>) -> u64 {
+        let counts = self.0.iter();
+        let wanted = counts.filter(|(kept, _)| level.is_none_or(|level| level == *kept));
+        wanted.map(|(_, count)| count).sum()
+    }
+
+    /// Forgets those of `level`, or every one: a `clear` told them.
+    fn told(&mut self, level: Option<&str>) {
+        self.0
+            .retain(|kept, _| level.is_some_and(|level| level != kept));
+    }
+}
+
 /// The feed a console message came from. Firefox reports some messages
 /// on both: BiDi `log.entryAdded` and the RDP watcher.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -191,7 +223,8 @@ fn bounded(mut msg: ConsoleMessage) -> ConsoleMessage {
 /// What tells the messages of a tab's current top-level document from
 /// those of the documents before it, which the buffer keeps across
 /// same-site navigations and reloads (see
-/// [`LogState::of_current_document`]).
+/// [`LogState::of_current_document`]). Of the one a navigation goes to, too,
+/// whose first messages may come before its commit ([`Started::document`]).
 #[derive(Default)]
 struct CurrentDocument {
     /// The top-level documents the tab showed so far (see
@@ -205,6 +238,8 @@ struct CurrentDocument {
     /// before it that logged before `since`: their later messages are not
     /// the current document's.
     earlier: std::collections::HashSet<String>,
+    /// Its messages the full console left out.
+    left_out: LeftOut,
 }
 
 /// A navigation Firefox started in a tab.
@@ -215,6 +250,8 @@ struct Started {
     at: f64,
     /// The URL it goes to.
     url: String,
+    /// The document it may show.
+    document: CurrentDocument,
 }
 
 impl CurrentDocument {
@@ -234,6 +271,9 @@ impl CurrentDocument {
 #[derive(Default)]
 pub(crate) struct LogState {
     pub messages: VecDeque<ConsoleMessage>,
+    /// The messages the full console left out since a `clear` told it, or
+    /// since the tab moved to the site it is at.
+    left_out: LeftOut,
     /// Site of the tab's current document (`util::url::site`), once known.
     site: Option<String>,
     /// Says what the last cross-site navigation cleared, until it is read.
@@ -293,6 +333,9 @@ pub(crate) struct LogState {
     /// apart. Emptied with the old site's issues; at most
     /// `issues::MAX_ISSUES` (see [`Self::keep_issue`]).
     pub(crate) issue_messages: VecDeque<ConsoleMessage>,
+    /// How many of them the full store left out for newer ones since a
+    /// `clear` of `get_issues` told it, or since the tab moved to its site.
+    pub(crate) issues_left_out: u64,
     /// Firefox: the first copies of the messages whose other feed's copy
     /// has not come yet (their first line, see [`twin_key`]), oldest
     /// first, at most [`MAX_AWAITED`]. A copy pairs with its first one
@@ -329,6 +372,15 @@ pub(crate) struct LogState {
 }
 
 impl LogState {
+    /// The state of the Chrome tab of target `tab`, also the id of its page's
+    /// frame.
+    pub(crate) fn of_chrome(tab: &str) -> Self {
+        Self {
+            main_frame: Some(tab.to_string()),
+            ..Self::default()
+        }
+    }
+
     /// The state of a Firefox tab, whose issues are read from its messages.
     pub(crate) fn of_firefox() -> Self {
         Self {
@@ -408,6 +460,7 @@ impl LogState {
     /// again (#327: the error logged in `pageshow` was not counted, and the
     /// page's load error was listed twice).
     pub(crate) fn on_contexts_cleared(&mut self) {
+        self.issues.note_coming();
         if self.restoring.is_none() {
             self.restoring = Some(self.newest);
             self.shown_after = Some(self.newest);
@@ -415,6 +468,14 @@ impl LogState {
                 commits: self.current.commits + 1,
                 ..CurrentDocument::default()
             };
+        }
+    }
+
+    /// Chrome told the context `id`, where the scripts of `frame` run: its issues
+    /// know the tab's page by the one of its main frame (`issues::Node::page`).
+    fn on_context(&mut self, frame: &str, id: &str) {
+        if self.main_frame.as_deref() == Some(frame) {
+            self.issues.note_page(id);
         }
     }
 
@@ -521,13 +582,51 @@ impl LogState {
             .collect()
     }
 
-    /// Puts `msg` where its timestamp says ([`insert_in_order`]). The
-    /// oldest message makes room.
+    /// Puts `msg` where its timestamp says ([`insert_in_order`]). One makes
+    /// room past [`MAX_CONSOLE_MESSAGES`] ([`Self::room`]), and is counted.
     fn place(&mut self, msg: ConsoleMessage) {
         insert_in_order(&mut self.messages, msg);
-        if self.messages.len() > MAX_CONSOLE_MESSAGES {
-            self.messages.pop_front();
+        if self.messages.len() <= MAX_CONSOLE_MESSAGES {
+            return;
         }
+        let Some(gone) = self.messages.remove(self.room()) else {
+            return;
+        };
+        self.left_out.add(&gone);
+        let coming = self.started.as_mut().map(|started| &mut started.document);
+        for document in coming.into_iter().chain([&mut self.current]) {
+            if document.holds(&gone) {
+                document.left_out.add(&gone);
+            }
+        }
+    }
+
+    /// Where the message a full console leaves out is: the oldest that is no
+    /// error, or the oldest error when more than half of them are. A page that
+    /// logs without end pushed its errors out, and `audit_page` passed it.
+    fn room(&self) -> usize {
+        let errors = self.messages.iter().filter(|m| m.is_error()).count();
+        let error = errors > MAX_CONSOLE_MESSAGES / 2;
+        let mut messages = self.messages.iter();
+        messages.position(|m| m.is_error() == error).unwrap_or(0)
+    }
+
+    /// What a reply that lists the messages of `level` (every one without it)
+    /// says of those the console left out; a `clear` told of them (`clear`).
+    fn tell_left_out(&mut self, level: Option<&str>, clear: bool) -> Option<String> {
+        let told = self.left_out.of(level);
+        if clear {
+            self.left_out.told(level);
+            self.current.left_out.told(level);
+        }
+        let errors = MAX_CONSOLE_MESSAGES / 2;
+        let kept = format!("{MAX_CONSOLE_MESSAGES}, the newest {errors} errors among them");
+        crate::util::bounded::left_out(told, "message(s)", &kept)
+    }
+
+    /// How many errors of the tab's current document the full console left out.
+    pub(crate) fn errors_left_out(&self) -> u64 {
+        self.current.left_out.of(Some("error"))
     }
 
     /// Firefox: keeps `msg`, a first copy, apart when it reads as an issue
@@ -551,6 +650,7 @@ impl LogState {
         if self.issue_messages.len() > MAX_ISSUES {
             let older = older.map(|older| older + usize::from(at <= older));
             self.issue_messages.remove(older.unwrap_or(0));
+            self.issues_left_out += 1;
         }
     }
 
@@ -602,10 +702,16 @@ impl LogState {
     /// the old site's (#206).
     pub(crate) fn on_navigation_started(&mut self, navigation: &str, at: f64, url: &str) {
         self.shown = None;
+        let document = CurrentDocument {
+            since: Some(at),
+            earlier: self.documents_before(at),
+            ..CurrentDocument::default()
+        };
         self.started = Some(Started {
             navigation: navigation.to_string(),
             at,
             url: url.to_string(),
+            document,
         });
     }
 
@@ -619,7 +725,7 @@ impl LogState {
         let Some(started) = self.started.take_if(|started| started.url == url) else {
             return;
         };
-        self.on_document_committed(url, Some(started.at));
+        self.on_document(url, Some(started.at), started.document);
         self.shown = Some((started.navigation, started.at));
     }
 
@@ -643,9 +749,11 @@ impl LogState {
         let started = self
             .started
             .take()
-            .filter(|started| Some(started.navigation.as_str()) == navigation)
-            .map(|started| started.at);
-        self.on_document_committed(url, started.or(committed));
+            .filter(|started| Some(started.navigation.as_str()) == navigation);
+        match started {
+            Some(started) => self.on_document(url, Some(started.at), started.document),
+            None => self.on_document_committed(url, committed),
+        }
     }
 
     /// A new top-level document committed at `url` (its navigation began at
@@ -654,13 +762,19 @@ impl LogState {
     /// ([`Self::on_contexts_cleared`]). Then [`Self::moved_to`] its site.
     /// Same-document navigations (fragment, history API) never get here.
     pub(crate) fn on_document_committed(&mut self, url: &str, at: Option<f64>) {
+        self.on_document(url, at, CurrentDocument::default());
+    }
+
+    /// [`Self::on_document_committed`], of `document`, as it was noted when the
+    /// navigation to it started.
+    fn on_document(&mut self, url: &str, at: Option<f64>, mut document: CurrentDocument) {
         let shown = at.is_none() && self.restoring.take().is_some();
         if !shown {
-            self.current = CurrentDocument {
-                commits: self.current.commits + 1,
-                since: at,
-                earlier: at.map(|at| self.documents_before(at)).unwrap_or_default(),
-            };
+            document.commits = self.current.commits + 1;
+            document.since = at;
+            let earlier = at.map(|at| self.documents_before(at));
+            document.earlier.extend(earlier.unwrap_or_default());
+            self.current = document;
         }
         self.moved_to(url, at);
     }
@@ -675,9 +789,10 @@ impl LogState {
     /// later ones stamped before it, or from such a document, are dropped.
     fn moved_to(&mut self, url: &str, at: Option<f64>) {
         let site = crate::util::url::site(url);
-        if let Some(previous) = self.site.as_deref()
-            && previous != site
-        {
+        let another = self.site.as_deref().filter(|previous| *previous != site);
+        // The old site's issues too (ISSUE-60).
+        self.issues.note_commit(another.is_some());
+        if let Some(previous) = another {
             let before = self.messages.len();
             let current = &self.current;
             let new = |m: &ConsoleMessage| current.holds(m);
@@ -693,8 +808,8 @@ impl LogState {
                 ));
             }
             self.cleared_before = at;
-            // The old site's issues too (ISSUE-60).
-            self.issues.reset();
+            self.left_out = self.current.left_out.clone();
+            self.issues_left_out = 0;
         }
         self.site = Some(site);
     }
@@ -945,8 +1060,9 @@ async fn process_event(
     }
     if method == "Audits.issueAdded" {
         if let Some(mut issue) = crate::handler::issues::from_chrome(params) {
-            // Its node ids are only valid in that session (ISSUE-85).
-            issue.session = event.session_id.clone();
+            if !matches!(feed, Feed::Page) {
+                issue.forget_nodes();
+            }
             state.lock().await.issues.push(issue);
         }
     } else if let Some(mut message) = feed.console_message(method, params) {
@@ -964,10 +1080,21 @@ async fn process_event(
     None
 }
 
+/// The frame whose own scripts run in the context that a
+/// `Runtime.executionContextCreated` tells, if they do, and its unique id.
+fn own_context<'a>(method: &str, params: &'a Value) -> Option<(&'a str, &'a str)> {
+    let told = method == "Runtime.executionContextCreated";
+    let context = params.get("context").filter(|_| told)?;
+    let of = context
+        .get("auxData")
+        .filter(|of| of["isDefault"] == true)?;
+    Some((str_field(of, "frameId")?, str_field(context, "uniqueId")?))
+}
+
 /// Applies the event (`method`, `params`) of `feed`'s session to the
 /// tab's console state when it says which document the tab shows: a main
-/// frame's commit, the tab's contexts cleared, a same-document navigation.
-/// Whether it was one.
+/// frame's commit, the tab's contexts cleared, the context of its page, a
+/// same-document navigation. Whether it was one.
 async fn document_event(
     method: &str,
     params: &Value,
@@ -977,9 +1104,13 @@ async fn document_event(
     if let Some(url) = main_frame_commit(method, params) {
         let mut state = state.lock().await;
         state.main_frame = params["frame"]["id"].as_str().map(str::to_string);
+        let request = params["frame"]["loaderId"].as_str();
+        state.issues.note_document(request);
         state.on_document_committed(url, None);
     } else if method == "Runtime.executionContextsCleared" && matches!(feed, Feed::Page) {
         state.lock().await.on_contexts_cleared();
+    } else if let Some((frame, context)) = own_context(method, params) {
+        state.lock().await.on_context(frame, context);
     } else if method == "Page.navigatedWithinDocument" {
         let mut state = state.lock().await;
         let frame = params["frameId"].as_str();
@@ -1829,6 +1960,61 @@ mod tests {
         assert!(state.lock().await.issues.list().is_empty());
     }
 
+    /// Found with #467 (Chrome): the issues of the document that comes are its own also
+    /// when Chrome reports them before its commit, which it does of a cookie that its
+    /// response sets and is blocked, told by the request they name: they went with those
+    /// of the site left.
+    #[tokio::test]
+    async fn a_documents_response_has_its_issues() {
+        for (url, kept) in [
+            ("http://b.test/", "both/ L2 x1, first/ L2 x1, twice/b L2 x2"),
+            (
+                "http://a/2",
+                "left/ L1 x1, both/ L2 x2, first/ L2 x1, twice/b L2 x2",
+            ),
+        ] {
+            // Given a page with two issues
+            let state = Arc::new(Mutex::new(LogState::of_chrome("F")));
+            let cookie = |name: &str, path: &str, request: &str| {
+                let details = json!({"cookie": {"name": name, "path": path}, "cookieUrl": "http://x/",
+                    "operation": "SetCookie", "request": {"requestId": request}});
+                let details = json!({ "cookieIssueDetails": details });
+                let issue = json!({"code": "CookieIssue", "details": details});
+                event("Audits.issueAdded", json!({ "issue": issue }))
+            };
+            let commit = |url: &str, loader: &str| {
+                let frame = json!({"id": "F", "url": url, "loaderId": loader});
+                event("Page.frameNavigated", json!({ "frame": frame }))
+            };
+            // When the tab goes to another, whose document has three reported before it
+            // commits: one sent twice, one that the page left had too, and one of two
+            // cookies
+            for event in [
+                commit("http://a/", "L1"),
+                cookie("left", "/", "L1"),
+                cookie("both", "/", "L1"),
+                cookie("first", "/", "L2"),
+                cookie("first", "/", "L2"),
+                cookie("both", "/", "L2"),
+                cookie("twice", "/", "L2"),
+                event("Runtime.executionContextsCleared", json!({})),
+                cookie("twice", "/b", "L2"),
+                commit(url, "L2"),
+            ] {
+                process_log_event(&event, &state).await;
+            }
+            // Then it has them in order, each with its reports alone, or, at the site it
+            // was at, with those of the page left, and told by those of its document
+            let listed = state.lock().await.issues.list();
+            let listed = listed.iter().map(|Issue { details, count, .. }| {
+                let text = |pointer: &str| details.pointer(pointer).unwrap().as_str().unwrap();
+                let (name, path) = (text("/cookie/name"), text("/cookie/path"));
+                format!("{name}{path} {} x{count}", text("/request/requestId"))
+            });
+            assert_eq!(listed.collect::<Vec<_>>().join(", "), kept, "{url}");
+        }
+    }
+
     /// ISSUE-81 (Chrome): the main frame's same-document navigations
     /// (history API, fragment) are counted with the URL reached; an
     /// iframe's are not.
@@ -1876,6 +2062,8 @@ mod tests {
             "Uncaught (in promise) Error: rej\n    at x (http://a/:1:1)"
         );
     }
+
+    use crate::handler::issues::Issue;
 
     fn message(text: &str) -> ConsoleMessage {
         ConsoleMessage {
@@ -2384,6 +2572,211 @@ mod tests {
             timestamp: ms,
             ..message(text)
         }
+    }
+
+    /// Errors, or logs, `range` of `state`, stamped with their number.
+    fn push_all(state: &mut LogState, level: &str, range: std::ops::Range<u32>) {
+        for n in range {
+            state.push_message(ConsoleMessage {
+                level: level.into(),
+                ..stamped(&format!("{level} {n}"), f64::from(n) + 1.0)
+            });
+        }
+    }
+
+    /// How many errors `state` keeps.
+    fn errors_kept(state: &LogState) -> usize {
+        state.messages.iter().filter(|m| m.is_error()).count()
+    }
+
+    /// What the console of `state` says it left out, of `level`.
+    fn left_out(state: &mut LogState, level: Option<&str>, clear: bool) -> String {
+        state.tell_left_out(level, clear).unwrap_or_default()
+    }
+
+    /// #468: a full console makes room with its oldest message that is no
+    /// error, so a page that logs without end does not push its errors out
+    /// (`audit_page` passed it, and `level_filter: "error"` gave none), until
+    /// more than half of them are errors. The newest message is always kept.
+    #[test]
+    fn a_full_console_keeps_its_errors() {
+        // Given a page that logged an error, then 1000 messages
+        let mut state = LogState::default();
+        push_all(&mut state, "error", 0..1);
+        push_all(&mut state, "log", 1..1001);
+        // Then the error is kept, and what was left out is no error
+        assert_eq!(state.messages.len(), MAX_CONSOLE_MESSAGES);
+        assert_eq!(state.messages[0].text, "error 0");
+        assert_eq!(state.messages[1].text, "log 2");
+        // And when more than half are errors, the oldest of them goes
+        push_all(&mut state, "error", 1001..1700);
+        assert_eq!(errors_kept(&state), 500);
+        push_all(&mut state, "log", 1700..1701);
+        assert_eq!(errors_kept(&state), 500);
+        assert_eq!(state.messages.back().unwrap().text, "log 1700");
+        assert_eq!(state.errors_left_out(), 200);
+    }
+
+    /// #468: a full console says how many messages it left out, of the level asked
+    /// for, until a `clear` told it.
+    #[test]
+    fn a_console_says_what_it_left_out() {
+        // Given a console that is full, which then leaves a message out
+        let mut state = LogState::default();
+        push_all(&mut state, "log", 0..1000);
+        assert_eq!(left_out(&mut state, None, false), "");
+        push_all(&mut state, "log", 1000..1001);
+        // When it is read, Then it says so, but for a level that lost none
+        let note = "1 older message(s) were left out: the log keeps 1000, the newest 500 errors among them";
+        assert_eq!(left_out(&mut state, None, false), note);
+        assert_eq!(left_out(&mut state, Some("log"), false), note);
+        for level in ["error", "warning"] {
+            assert_eq!(left_out(&mut state, Some(level), true), "", "{level}");
+        }
+        // And given errors left out too, a `clear` of theirs tells of them alone
+        push_all(&mut state, "error", 1001..1701);
+        let errors = left_out(&mut state, Some("error"), true);
+        assert!(errors.starts_with("200 older message(s)"), "{errors}");
+        assert_eq!(left_out(&mut state, Some("error"), false), "");
+        assert_eq!(state.errors_left_out(), 0);
+        let others = left_out(&mut state, None, true);
+        assert!(others.starts_with("501 older message(s)"), "{others}");
+        assert_eq!(left_out(&mut state, None, false), "");
+    }
+
+    /// #468: what the console left out of another site's messages is not told
+    /// once the tab moved, as they would have been cleared; what it left out of
+    /// the page shown is, also on Firefox, where its first messages come before
+    /// its commit.
+    #[test]
+    fn another_sites_messages_left_out_are_not_told() {
+        for firefox in [false, true] {
+            // Given a site that left 5 messages out
+            let mut state = match firefox {
+                true => LogState::of_firefox(),
+                false => LogState::default(),
+            };
+            state.on_document_committed("http://a/", firefox.then_some(0.5));
+            push_all(&mut state, "log", 0..1005);
+            assert!(state.tell_left_out(None, false).is_some());
+            state.issues_left_out = 3;
+            // When the tab moves to another, whose page logs 1010 messages
+            if firefox {
+                state.on_navigation_started("n2", 2000.5, "http://b.test/");
+                push_all(&mut state, "log", 2000..3010);
+                state.on_navigation_committed("http://b.test/", Some("n2"), Some(3000.0));
+            } else {
+                state.on_contexts_cleared();
+                state.on_document_committed("http://b.test/", None);
+                assert_eq!(state.tell_left_out(None, false), None);
+                push_all(&mut state, "log", 2000..3010);
+            }
+            // Then the 10 of its own are told, and counted as the page's
+            let note = state.tell_left_out(None, false).unwrap();
+            assert!(note.starts_with("10 older message(s)"), "{firefox}: {note}");
+            assert_eq!(state.current.left_out.of(Some("log")), 10, "{firefox}");
+            assert_eq!(state.issues_left_out, 0, "{firefox}");
+            // And a page of the same site has left none of its own out
+            state.on_document_committed("http://b.test/2", firefox.then_some(4000.0));
+            assert_eq!(state.current.left_out, LeftOut::default());
+            assert_eq!(state.tell_left_out(None, false), Some(note));
+        }
+    }
+
+    /// #468 (Firefox): what the page that is left logs while the tab is on its way
+    /// to another is its own, also what the full console left out of it: with over
+    /// 500 errors, `audit_page` counted them as the new page's.
+    #[test]
+    fn what_a_page_logs_as_it_is_left_is_its_own() {
+        let to = |url| [(url, true), (url, false)];
+        for (url, commits) in ["http://a/2", "http://b.test/"].into_iter().flat_map(to) {
+            // Given a page that logged an error before a navigation, and 1200 since
+            let mut state = LogState::of_firefox();
+            let error = |state: &mut LogState, at: u32| {
+                state.push_message(ConsoleMessage {
+                    level: "error".into(),
+                    document: Some("left".into()),
+                    ..stamped(&at.to_string(), f64::from(at))
+                });
+            };
+            state.on_document_committed("http://a/", Some(0.5));
+            error(&mut state, 1);
+            state.on_navigation_started("n2", 10.0, url);
+            (11..1211).for_each(|at| error(&mut state, at));
+            // When the page it goes to comes, which one that is restored does without a
+            // commit, Then it left nothing out, nor logged
+            match commits {
+                true => state.on_navigation_committed(url, Some("n2"), Some(2000.0)),
+                false => state.on_document_shown(url),
+            }
+            assert_eq!(state.errors_left_out(), 0, "{url}");
+            let own = |m: &&ConsoleMessage| state.of_current_document(m);
+            assert_eq!(state.messages.iter().filter(own).count(), 0, "{url}");
+            // And those of another site are not told any more
+            let told = state.tell_left_out(None, false);
+            assert_eq!(told.is_some(), url.starts_with("http://a/"), "{told:?}");
+        }
+    }
+
+    /// #467 (Chrome): an issue's elements are of the page shown, told by its
+    /// JavaScript context: Chrome gives that to a tab it connects to, and, of a page
+    /// gone back to, before it reports its issues again and commits it. A frame's in a
+    /// process of its own are not kept: their ids are another's there (ISSUE-85).
+    #[tokio::test]
+    async fn an_issues_elements_are_of_the_page_shown() {
+        let state = Arc::new(Mutex::new(LogState::of_chrome("F")));
+        let cleared = event("Runtime.executionContextsCleared", json!({}));
+        let commit = |url: &str| {
+            let frame = json!({"id": "F", "url": url});
+            event("Page.frameNavigated", json!({ "frame": frame }))
+        };
+        let context = |id: &str, (frame, default): (&str, bool)| {
+            let aux = json!({"frameId": frame, "isDefault": default, "type": "default"});
+            let context = json!({"id": 1, "uniqueId": id, "auxData": aux});
+            event(
+                "Runtime.executionContextCreated",
+                json!({ "context": context }),
+            )
+        };
+        let issue = |kind: &str| {
+            let details = json!({"errorType": kind, "violatingNodeId": 5});
+            let issue =
+                json!({"code": "GenericIssue", "details": {"genericIssueDetails": details}});
+            event("Audits.issueAdded", json!({ "issue": issue }))
+        };
+        let told = async |events: &[WsResponse]| -> Vec<(u32, bool)> {
+            for event in events {
+                process_log_event(event, &state).await;
+            }
+            let listed = state.lock().await.issues.list();
+            let names = |issue: &Issue| (issue.count, issue.names_elements());
+            listed.iter().map(names).collect()
+        };
+        // Given a page open before the server connected, with an issue of its own and
+        // one of a frame, and contexts that are not its main one
+        let page = context("c1", ("F", true));
+        told(&[
+            page.clone(),
+            context("w1", ("F", false)),
+            context("i1", ("I", true)),
+        ])
+        .await;
+        assert_eq!(told(&[issue("own")]).await, [(1, true)]);
+        process_event(&issue("framed"), &state, &Feed::Frame).await;
+        // When another page comes, Then none is named
+        let goes_to = |url: &str, id: &str| {
+            let context = context(id, ("F", true));
+            [cleared.clone(), commit(url), context]
+        };
+        let away = goes_to("http://a/2", "c2");
+        assert_eq!(told(&away).await, [(1, false), (1, false)]);
+        // And as the tab goes back, the page's is again, and is not counted twice
+        let back = [cleared.clone(), page, issue("own"), commit("http://a/")];
+        assert_eq!(told(&back).await, [(1, true), (1, false)]);
+        // And from a page of another site, where it had that issue too, it has its own
+        told(&goes_to("http://b.test/", "c3")).await;
+        assert_eq!(told(&[issue("own")]).await, [(1, true)]);
+        assert_eq!(told(&back).await, [(1, true)]);
     }
 
     /// #327 (Chrome): a page restored from the back-forward cache logs

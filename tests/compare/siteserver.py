@@ -106,10 +106,11 @@ class Handler(SimpleHTTPRequestHandler):
         if path == "/kept.html":
             return self.send_body(200, "<!doctype html><title>Kept</title><h1>Kept page</h1>" + query.get("html", ""))
         if path == "/page":
-            # The page `html` gives, answered with `status` after `ms`; the
-            # connection closes after it with `close`.
+            # The page `html` gives, answered with `status` after `ms`, and a
+            # `Set-Cookie` with `cookie`; the connection closes after it with `close`.
             time.sleep(int(query.get("ms", "0")) / 1000)
             headers = [("Connection", "close")] if "close" in query else []
+            headers += [("Set-Cookie", query["cookie"])] if "cookie" in query else []
             return self.send_body(int(query.get("status", "200")), "<!doctype html>" + query.get("html", ""), headers=headers)
         if path == "/after":
             # What `to`, another path of the site, gives, after `ms`.

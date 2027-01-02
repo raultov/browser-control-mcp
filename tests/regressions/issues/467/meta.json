@@ -1,0 +1,10 @@
+{
+ "number": 467,
+ "title": "get_issues on Chrome stops naming the elements of a page after 10 reports of the same issue",
+ "family": "other",
+ "command": [
+  "repro_issues_elements.py"
+ ],
+ "bug_regex": "BUG: the element is not named from load 11 on, though it is in the page",
+ "exit_on_bug": true
+}

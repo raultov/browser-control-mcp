@@ -60,6 +60,7 @@ impl TabEntry {
     /// The entry of a new tab, its other states those of a tab nothing was
     /// done to yet.
     fn new(tab: Tab, info: NewTab, network: NetworkState, webmcp: WebmcpState) -> Self {
+        let log = LogState::of_chrome(tab.target_id());
         Self {
             tab,
             label: info.label,
@@ -67,7 +68,7 @@ impl TabEntry {
             context: info.context,
             debugger_state: Default::default(),
             network_state: Arc::new(Mutex::new(network)),
-            log_state: Default::default(),
+            log_state: Arc::new(Mutex::new(log)),
             tracing_state: Default::default(),
             custom_state: Default::default(),
             webmcp_state: Arc::new(Mutex::new(webmcp)),

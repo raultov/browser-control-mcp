@@ -12,7 +12,7 @@ use crate::handler::cdp_domains::cdp_target::CdpTarget;
 use crate::handler::cdp_domains::input::gesture;
 use crate::handler::cdp_domains::own_world;
 use crate::handler::debugging::{self, Halt, PauseLocation};
-use crate::handler::{DebuggerState, ScriptInfo, extract_from_value};
+use crate::handler::{DebuggerState, MAX_SCRIPTS, ScriptInfo, extract_from_value};
 use cdp_browser_lite::WsResponse;
 use frames::{Events, Going};
 use std::sync::Arc;
@@ -172,6 +172,7 @@ fn on_contexts_cleared(st: &mut DebuggerState, number: Option<u32>, frame: Optio
         .retain(|id, _| frames::split_script_id(id).0 != number);
     st.pause_on_load_sources
         .retain(|id| frames::split_script_id(id).0 != number);
+    st.scripts_left_out.remove(&number);
     if frame.is_none() {
         st.earlier_pauses.clear();
         st.clear_pause();
@@ -235,7 +236,30 @@ fn on_script_parsed(
         }
         return;
     }
-    st.scripts.insert(id, script_info(params, hash, url));
+    keep_script(st, id, script_info(params, hash, url));
+}
+
+/// Keeps script `id`. Past [`MAX_SCRIPTS`] the oldest one without a URL (an
+/// `eval`'s) is left out, this one if it is the only such, or else the oldest: a
+/// page that runs code without end pushed out the files it is made of.
+fn keep_script(st: &mut DebuggerState, id: String, script: ScriptInfo) {
+    let gone = (st.scripts.len() >= MAX_SCRIPTS && !st.scripts.contains_key(&id)).then(|| {
+        let unnamed = |id: &&String| st.scripts.get(*id).is_some_and(|s| s.url.is_empty());
+        let mut oldest = st.scripts.keys_oldest_first();
+        let other = match oldest.clone().find(unnamed) {
+            None if script.url.is_empty() => None,
+            other => other.or_else(|| oldest.next()),
+        };
+        other.unwrap_or(&id).clone()
+    });
+    if let Some(gone) = &gone {
+        let number = frames::split_script_id(gone).0;
+        *st.scripts_left_out.entry(number).or_default() += 1;
+        st.scripts.remove(gone);
+    }
+    if gone.as_ref() != Some(&id) {
+        st.scripts.insert(id, script);
+    }
 }
 
 /// The place in its resource `url` of the script a `Debugger.scriptParsed`
@@ -951,6 +975,37 @@ pub(crate) mod tests {
         let st = state.lock().await;
         assert!(st.scripts.is_empty());
         assert!(st.paused_call_frame_id.is_none());
+    }
+
+    /// #468: a full store of scripts leaves out the ones without a URL first, also
+    /// one that comes when it has no other; and what it left out of a frame is told no
+    /// more once the frame shows another document.
+    #[test]
+    fn scripts_without_a_url_are_left_out_first() {
+        let script = |url: &str| script_info(&None, "h", url);
+        // Given a store full of files
+        let mut st = DebuggerState::default();
+        for n in 0..MAX_SCRIPTS {
+            keep_script(&mut st, n.to_string(), script("http://a/file.js"));
+        }
+        let first = |st: &DebuggerState| st.scripts.keys_oldest_first().next().cloned();
+        // When a piece of code is run, in the page and in a frame of it, or a file is
+        // told again, Then none of the files makes room
+        for (id, url) in [("code", ""), ("2.7", ""), ("9", "http://a/file.js")] {
+            keep_script(&mut st, id.to_string(), script(url));
+            assert_eq!(first(&st).as_deref(), Some("0"), "{id}");
+        }
+        // And for a new one the oldest does
+        keep_script(&mut st, "new".to_string(), script("http://a/new.js"));
+        let kept = |id: &str| st.scripts.contains_key(id);
+        assert!(kept("new") && kept("1") && !kept("0") && !kept("code") && !kept("2.7"));
+        assert_eq!(st.scripts.len(), MAX_SCRIPTS);
+        assert_eq!(st.scripts_left_out, [(None, 2), (Some(2), 1)].into());
+        // And each document's go with it
+        on_contexts_cleared(&mut st, Some(2), Some("S2"));
+        assert_eq!(st.scripts_left_out, [(None, 2)].into());
+        on_contexts_cleared(&mut st, None, None);
+        assert!(st.scripts_left_out.is_empty());
     }
 
     #[tokio::test]
