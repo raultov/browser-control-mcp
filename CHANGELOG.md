@@ -10,6 +10,14 @@ from a copy of its code: entries describe the differences from that release.
 
 ## [Unreleased]
 
+## [1.22.1] - 2027-01-02
+
+A log that is full says what it left out, and keeps what matters most: a page's errors,
+an open WebSocket, the elements of an issue that are in the page. A call that waits for
+a page which a breakpoint has stopped says where, and on Chrome `evaluate_js` does at
+once. On Firefox a cookie is kept until its `expires`, and a page with over 1000
+requests has its HTTP status.
+
 ### Changed
 
 - The README says that the Linux binaries need OpenSSL 3 in the system. Most have it; a
