@@ -285,12 +285,12 @@ pub(crate) fn pause_json(location: Option<&PauseLocation>) -> Value {
 pub(crate) enum Halt {
     /// Where that one stopped next, or another one did since.
     Again(PauseLocation),
-    /// Where another one is since before, as that one runs on.
+    /// Where another one is, as that one runs on.
     Beside(PauseLocation),
 }
 
 /// What a reply says of [`Halt::Beside`].
-const BESIDE: &str = "Another thread of the tab (its page, a frame of another origin or a worker) is still paused, since before: the debugger's tools act on it now.";
+const BESIDE: &str = "Another thread of the tab (its page, a frame of another origin or a worker) is paused: the debugger's tools act on it now.";
 
 /// A reply of a call that had a thread of a tab go on: what it `did`, or what it did when
 /// that one `runs_on`, and where the tab is paused then, if it is.

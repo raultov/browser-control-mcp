@@ -558,7 +558,7 @@ impl Documents {
 }
 
 /// `url` as the request of its document names it.
-fn as_asked(url: &str) -> String {
+pub(super) fn as_asked(url: &str) -> String {
     without_userinfo(url.split('#').next().unwrap_or(url))
 }
 

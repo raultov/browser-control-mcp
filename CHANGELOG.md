@@ -44,7 +44,7 @@ from a copy of its code: entries describe the differences from that release.
   once keeps both pauses (#463): the first was forgotten, and nothing could resume it. A
   step stays in its thread, and `resume` says where the tab is still paused. On Firefox so
   it does for a service worker that was paused as the tab went to another page, and for
-  what was paused as it moved within its page (to a fragment).
+  what was paused as it moved within its page (to a fragment) or went to a download.
 - On Chrome, a step stops also once `pause_on_exceptions` is set to `none` in a paused
   page without a breakpoint left: the page ran on.
 - On Chrome, `snapshot` and `find_in_snapshot` read a page whose frame of another origin

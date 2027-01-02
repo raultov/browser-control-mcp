@@ -389,8 +389,8 @@ Values that cannot be handed over: An invalid `Date` has no JSON form (`"descrip
 - a `url` without a scheme (`app.js`, `js/app.js`) names the loaded script whose URL ends with it (several: refused, naming them)
 - with none loaded, Chrome binds it to each such script that loads, as it does with a `urlRegex` (measured on Chrome 158: `late.js` set before any script loaded paused in `/x/late.js`, then in `/y/late.js` loaded after it, #320), and Firefox refuses it
 - Firefox: by URL only (no `script_id` / `script_hash`), and it also binds in the scripts of the tab's dedicated and service workers and pauses them (`call_stack`, `evaluate_on_call_frame`, the steps and `resume` act on the paused worker; `pause_on_exceptions` covers them too)
-- The page and a frame of another origin each pause by themselves, and so does a worker on Firefox. With several paused, the tools act on the last that stopped, and on the one before once that runs again: the reply of `resume`, or of a step that found nowhere to stop, says that another is paused since before, and where. A step stays in its thread, whatever stops beside it, and with nothing left to pause at it has that thread alone stop: a `debugger;` of the others' does not. 1.21.4 kept the last pause alone: once resumed it said that the tab ran, and the page, or its frame, stayed stopped for good (#463)
-- A tab that moves within its page (a fragment, a `pushState` entry) keeps what is paused in it. On Firefox 1.21.4 forgot it, and a frame or a worker stayed stopped (#463)
+- The page and a frame of another origin each pause by themselves, and so does a worker on Firefox. With several paused, the tools act on the last that stopped, and on the one before once that runs again: the reply of `resume`, or of a step that found nowhere to stop, says that another one is paused, and where. A step stays in its thread, whatever stops beside it, and with nothing left to pause at it has that thread alone stop: a `debugger;` of the others' does not. 1.21.4 kept the last pause alone: once resumed it said that the tab ran, and the page, or its frame, stayed stopped for good (#463)
+- A tab that stays on its page, as it moves within it (a fragment, a `pushState` entry) or goes to a download, keeps what is paused in it. On Firefox 1.21.4 forgot it, and a frame or a worker stayed stopped (#463)
 - Firefox: a service worker paused as the tab goes to another page stays so, and `resume` ends it there too: 1.21.4 forgot it, and the worker answered no page any more (Firefox 162, #463)
 - Firefox: `resolved` counts a script its thread lists before the watcher announces it, as the column does: right after `navigate`, about half the replies said a loaded script was not loaded (`resolved: false`), and it paused (Firefox 162, #343)
 - Firefox: set before its script loads, a breakpoint pauses at that exact column or never, and its breakpoint list refuses one without a column (`Breakpoints expect to have column number`, Firefox 162): `column_number: 0` on an indented line never paused, where Chrome pauses at the first breakable column from there (#371). The reply says so, and setting it again once the script is loaded finds the column
@@ -687,8 +687,8 @@ another page must be told as made when something blocks that page as it loads, a
 within 3 s when its server takes 4, and the page that comes after one left in the middle
 of an action must get none of it. A worker, or a frame of another origin, that is paused
 must hold no read of the page, and when the page is paused too each must go on in its
-turn, also once the tab moved within its page (218 cells on Chrome 158, 207 on Firefox
-162; 1.21.4, each cell alone, failed 70 and 55, #463), and
+turn, also once the tab moved within its page (221 cells on Chrome 158, 211 on Firefox
+162; 1.21.4, each cell alone, failed 70 and 54, #463), and
 `given_matrix.py`: what only a page's scripts know of an element (a handler set
 as a property, a state, a message or a `focus()` that a custom element's class
 gives it, one whose getter throws) must be shown by `snapshot`, and used by
@@ -1125,8 +1125,10 @@ A page that `navigate` or `reload` leaves in the middle of an action gets the re
 too on Firefox, and runs on for that, past its breakpoints, for 1 s at most. Firefox 162
 gave it to the page that came, from the press on: a click in 14 of 50 navigations from a
 page paused in its `mousedown` handler, a key in 16 of 50 and its release in all. On
-Chrome the page left runs on too, and no page gets the rest.
-`blocked_input_matrix.py` holds both browsers.
+Chrome the page left runs on too, and no page gets the rest. A page the tab stays on
+after all runs on as well, when nothing tells that before: with `history` within the
+page, or a URL that is saved or has no content (a 204). To a fragment of it, it stays
+paused. `blocked_input_matrix.py` holds both browsers.
 
 A handler can open several dialogs, each as the last one closes:
 `handle_dialog` names the one it closed, and waits up to 200 ms for one

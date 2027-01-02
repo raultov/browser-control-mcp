@@ -283,22 +283,40 @@ pub(crate) async fn navigate(params: CallToolRequestParams, handler: &McpHandler
     let script = args.init_script.as_deref();
     super::init_script::set(&tab, script).await?;
     let local = handler.flags.local;
-    let navigation = unless_auth(&tab, page::navigate(&tab.tab, &url, local));
+    // One that leaves the page as it is forgets nothing that is paused there.
+    let navigation = Box::pin(async {
+        let outcome = unless_auth(&tab, page::navigate(&tab.tab, &url, local)).await?;
+        unless_download(&tab, outcome, &url).await
+    });
     let on = Replacing {
         id: &id,
         tab: &tab.tab,
         local,
     };
-    let outcome = unless_paused_replacing(&session, on, "navigate", navigation).await?;
-    let outcome = with_page(&tab, outcome, &url).await?;
+    let call = ("navigate", Some(&*url));
+    let outcome = unless_paused_replacing(&session, on, call, navigation).await?;
+    let status = document_status(&tab, &outcome).await;
+    let outcome = outcome.with_status(status);
     let outcome = outcome.noting(tab.init_script.lock().await.note(script));
     Ok(outcome.reply(&format!("Navigated to {}.", outcome.url), Some(&id)))
 }
 
 /// `outcome`, of a navigation of `tab` to `url`, with the HTTP status of its
-/// page. A URL Firefox downloads has none, and fails: a page that is shown is
-/// no download, though it may start one.
+/// page. A URL Firefox downloads has none, and fails ([`unless_download`]).
 pub(super) async fn with_page(
+    tab: &super::session::FirefoxTab,
+    outcome: NavigationOutcome,
+    url: &str,
+) -> Result<NavigationOutcome, BackendError> {
+    let outcome = unless_download(tab, outcome, url).await?;
+    let status = document_status(tab, &outcome).await;
+    Ok(outcome.with_status(status))
+}
+
+/// `outcome`, of a navigation of `tab` to `url`, which fails when Firefox
+/// downloads that: a page that is shown is no download, though it may start
+/// one.
+async fn unless_download(
     tab: &super::session::FirefoxTab,
     outcome: NavigationOutcome,
     url: &str,
@@ -309,8 +327,7 @@ pub(super) async fn with_page(
             url: url.to_string(),
         });
     }
-    let status = document_status(tab, &outcome).await;
-    Ok(outcome.with_status(status))
+    Ok(outcome)
 }
 
 /// `navigate` with `history`: one entry back or forward, reported like a
@@ -333,7 +350,8 @@ async fn traverse_history(
         tab: &tab.tab,
         local,
     };
-    let outcome = unless_paused_replacing(&session, on, "navigate", traversal).await?;
+    let call = ("navigate", None);
+    let outcome = unless_paused_replacing(&session, on, call, traversal).await?;
     let status = document_status(&tab, &outcome).await;
     let outcome = outcome.with_status(status);
     let outcome = outcome.noting(tab.init_script.lock().await.note(script));
@@ -462,7 +480,7 @@ pub(crate) async fn reload(params: CallToolRequestParams, handler: &McpHandler) 
         tab: &tab.tab,
         local,
     };
-    let outcome = unless_paused_replacing(&session, on, "reload", reload).await?;
+    let outcome = unless_paused_replacing(&session, on, ("reload", None), reload).await?;
     let status = document_status(&tab, &outcome).await;
     let outcome = outcome.with_status(status);
     let outcome = outcome.noting(tab.init_script.lock().await.note(script));

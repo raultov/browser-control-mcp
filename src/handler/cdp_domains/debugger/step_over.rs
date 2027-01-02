@@ -70,7 +70,7 @@ impl StepOutTool {
 
 /// Steps the paused thread of the tab `params` addresses (in the frame of
 /// another origin that paused, if it was one), then reports where it
-/// stopped next, or where another one is paused since before.
+/// stopped next, or where another one is paused.
 async fn step(
     params: CallToolRequestParams,
     handler: &McpHandler,

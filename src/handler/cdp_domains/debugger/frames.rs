@@ -957,7 +957,7 @@ mod tests {
     }
 
     /// The line that the reply of `tool` says the tab is paused at, if it is, and whether
-    /// that is in another thread, since before.
+    /// that is in another thread.
     async fn halted_at(handler: &crate::handler::McpHandler, tool: &str) -> Option<(u64, bool)> {
         use crate::handler::cdp_domains::debugger::{resume::ResumeTool, step_over::StepOverTool};
         let params = call(tool, json!({}));
@@ -968,7 +968,7 @@ mod tests {
         let text = reply_text(&reply.unwrap());
         let told: Value = serde_json::from_str(&text[text.find('{').unwrap()..]).unwrap();
         assert_eq!(told["paused"] == true, told["location"].is_object());
-        let beside = text.contains("is still paused, since before");
+        let beside = text.contains("Another thread of the tab");
         told["location"]["line_number"]
             .as_u64()
             .map(|line| (line, beside))

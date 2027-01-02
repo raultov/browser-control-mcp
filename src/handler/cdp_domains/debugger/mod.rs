@@ -466,7 +466,7 @@ pub(crate) fn with_script_url(mut location: PauseLocation, state: &DebuggerState
 impl<E: Events> Going<E> {
     /// Waits up to `limit` for the tab to pause again, in any of its threads, and for
     /// `state` to record it (see [`pause_recorded`]); its script is named from `state`'s
-    /// parsed scripts. Without one, where another of its threads is paused since before.
+    /// parsed scripts. Without one, where another of its threads is paused.
     async fn next_pause(
         mut self,
         limit: std::time::Duration,

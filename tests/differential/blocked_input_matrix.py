@@ -39,9 +39,10 @@ again, also with no breakpoint left: then the page gets the rest of the click, a
 run (one was paused for good). `a step of the frame`: with none left to pause at, it stops
 in the frame, whatever `debugger;` the page runs.
 
-`within/<move>, the <page, frame or worker> paused`: a tab that moves within its page keeps
-that pause, and `resume` ends it (on Firefox it was forgotten, and that one stopped for
-good).
+`within/<move>, the <page, frame or worker> paused`: a tab that stays on its page, as it
+goes to a fragment of it, or to a download, keeps that pause, and `resume` ends it (on
+Firefox it was forgotten, and that one stopped for good). `in the middle of a click`: the
+page gets the rest of that once it is resumed, and not before.
 
 `left/<tool>, <way>`: the page is left, to another or back, while it is paused in the
 middle of the action: the one that comes gets none of it (on Firefox it got a click).
@@ -516,11 +517,11 @@ def both(page, who, page_last):
     names, at = {url: "page", whose: who, None: "runs"}, []
     for tool in ("step_over", "resume", "step_over", "resume"):
         now = page.call(tool)
-        since = " since before" if "is still paused, since before" in now.text else ""
-        at.append("error" if now.is_error else names[(told(now)["location"] or {}).get("url")] + since)
+        other = " beside it" if "Another thread of the tab" in now.text else ""
+        at.append("error" if now.is_error else names[(told(now)["location"] or {}).get("url")] + other)
     said = "stopped at the %s; %s" % (", the ".join(at), re.sub(r"\s+", " ", reply.text.replace(url, "URL"))[:200])
     last, first = ("page", who) if page_last else (who, "page")
-    if at != [last, first + " since before", first, "runs"]:
+    if at != [last, first + " beside it", first, "runs"]:
         return said
     got = page.value("tell(-1); got.join(' ')")
     time.sleep(0.3)
@@ -529,9 +530,17 @@ def both(page, who, page_last):
     return ""
 
 
-def within(page, who, back):
-    """Why a tab that moves within its page, to a fragment or `back`, does not keep the pause of its frame, its worker or
-    that page (`who`), if so: the one that was paused is so still."""
+# Where a tab goes that stays on its page, `url`.
+MOVES = {
+    "to a fragment": lambda url: {"url": url + "#third"},
+    "back": lambda _: {"history": "back"},
+    "to a download": lambda url: {"url": url.split("/page?")[0] + "/download"},
+}
+
+
+def within(page, who, move):
+    """Why a tab that stays on its page (`move`) does not keep the pause of its frame, its worker or that page (`who`),
+    if so: the one that was paused is so still."""
     url, _, placed = beside(page, BOTH, "worker" if who == "worker" else "frame")
     if who == "page":
         page.call("remove_breakpoint", breakpoint_id=placed)
@@ -540,16 +549,34 @@ def within(page, who, back):
     page.value("setTimeout(() => %s, 0); 1" % (TELL[who] % 0 if who in TELL else "hit()"))
     if not page.paused(1):
         return "nothing was paused"
-    moved = page.call("navigate", **({"history": "back"} if back else {"url": url + "#third"}))
+    moved = page.call("navigate", **MOVES[move](url))
     stack = page.call("call_stack")
     page.call("remove_breakpoint", breakpoint_id=placed)
     resumed = page.call("resume")
     page.value("setTimeout(() => %s, 0); 1" % (TELL[who] % -1 if who in TELL else "runs++"))
     time.sleep(0.3)
     said = "; ".join(re.sub(r"\s+", " ", reply.text.replace(url, "URL"))[:160] for reply in (moved, stack, resumed))
-    if moved.is_error or stack.is_error or not page.value("runs"):
+    if moved.is_error != ("download" in move) or stack.is_error or not page.value("runs"):
         return "the %s is %s, and %s; %s" % (who, "not paused" if stack.is_error else "paused",
                                               "goes on" if page.value("runs") else "stays stopped", said)
+    return ""
+
+
+def within_a_click(page, block):
+    """Why a page that something stopped in the middle of a click does not get the rest of it as the agent has it go on,
+    and no sooner, if so, when the tab goes to a fragment of it meanwhile."""
+    page.block = block
+    url = page.url(STEPS % "mousedown")
+    page.show(url)
+    placed = page.call("set_breakpoint", url=url, line_number=2)
+    page.call("click_element", selector="#go")
+    moved = page.call("navigate", url=url + "#part")
+    line = None if page.call("call_stack").is_error else told(page.call("step_over"))["location"]["line_number"]
+    page.call("remove_breakpoint", breakpoint_id=told(placed)["breakpoint_id"])
+    page.run_on()
+    got = page.value("heard.join(' ')")
+    if moved.is_error or line != 3 or got != " ".join(CLICK):
+        return "stepped to line %s, and the page got %s; %s" % (line, got, re.sub(r"\s+", " ", moved.text.replace(url, "URL"))[:160])
     return ""
 
 
@@ -633,9 +660,10 @@ def cells(browser):
     for block in NAMED:
         yield "after/drag, %s" % block, (dragged_again, block)
     for who in ("page", "frame", "worker"):
-        for move in ("to a fragment", "back"):
+        for move in MOVES:
             if who != "worker" or browser == "firefox":
-                yield "within/%s, the %s paused" % (move, who), (within, who, move == "back")
+                yield "within/%s, the %s paused" % (move, who), (within, who, move)
+    yield "within/to a fragment, in the middle of a click", (within_a_click, "pause")
 
 
 def main():

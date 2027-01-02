@@ -702,24 +702,28 @@ pub(crate) struct Replacing<'a> {
 /// the reply and input tools would refuse to run meanwhile (ISSUE-83). A
 /// pause of the new document is another one (its own `seq`) and is kept,
 /// unless the server runs with `--local` and that page is not local (a
-/// redirect's target): see [`paused_while_loading`].
+/// redirect's target): see [`paused_while_loading`]. `to` is the URL it goes
+/// to, if the call gives one.
 pub(crate) async fn unless_paused_replacing(
     session: &FirefoxSession,
     on: Replacing<'_>,
-    call: &str,
+    (call, to): (&str, Option<&str>),
     operation: impl std::future::Future<Output = Result<NavigationOutcome, BackendError>>,
 ) -> Result<NavigationOutcome, BackendError> {
     let threads = Threads::of(session, (on.id, None)).await;
-    if let Some(threads) = threads
-        .as_ref()
-        .filter(|all| !all.of_documents().is_empty())
+    if let Some(threads) = &threads
+        && !threads.of_documents().is_empty()
+        && !to_a_fragment(on.tab, to).await
     {
-        finish_inputs(threads, || super::page::inputs_over(on.tab)).await;
+        Box::pin(finish_inputs(threads, || super::page::inputs_over(on.tab))).await;
     }
     let before = threads.as_ref().map(|all| all.pauses.kept().clone());
-    let outcome = match race_pause(session, on.id, operation).await {
+    let outcome = match race_pause(session, on.id, Box::pin(operation)).await {
         Ok(outcome) => outcome?,
-        Err(paused) => return Err(paused_while_loading(session, on, &paused, call).await),
+        Err(paused) => {
+            let failed = paused_while_loading(session, on, &paused, call);
+            return Err(Box::pin(failed).await);
+        }
     };
     if let Some((threads, before)) = threads.zip(before)
         && !outcome.same_page
@@ -727,6 +731,15 @@ pub(crate) async fn unless_paused_replacing(
         threads.replaced(&before);
     }
     Ok(outcome)
+}
+
+/// Whether `tab` stays on its page as it goes `to` a URL: to a fragment of it.
+async fn to_a_fragment(tab: &bidi_browser_lite::Tab, to: Option<&str>) -> bool {
+    use super::documents::as_asked;
+    match to.filter(|to| to.contains('#')) {
+        Some(to) => as_asked(to) == as_asked(&super::page::landed(tab).await),
+        None => false,
+    }
 }
 
 /// The error of `call`, a navigation of tab `on` that the page's pause
@@ -1327,7 +1340,7 @@ async fn gone_on(
 }
 
 /// `resume`: reports a pause that follows right away (another breakpoint), or that
-/// another thread of the tab is in since before.
+/// another thread of the tab is in.
 pub(crate) async fn resume(params: CallToolRequestParams, handler: &McpHandler) -> ToolResult {
     let ids: TargetArgs = parse_args(params)?;
     let session = handler.firefox(ids.instance_id.as_deref()).await?;
@@ -1383,7 +1396,7 @@ pub(crate) async fn step_out(params: CallToolRequestParams, handler: &McpHandler
 
 /// Steps the paused thread (`resumeLimit` `next`, `step` or `finish`), then
 /// reports where it stopped (0-based; see [`stopped_again`]), or where another one is
-/// paused since before.
+/// paused.
 async fn step(params: CallToolRequestParams, handler: &McpHandler, step: Step) -> ToolResult {
     let ids: TargetArgs = parse_args(params)?;
     let session = handler.firefox(ids.instance_id.as_deref()).await?;
@@ -2888,7 +2901,7 @@ mod tests {
             tab: &tab.tab,
             local,
         };
-        let call = unless_paused_replacing(&session, on, "navigate", blocked);
+        let call = unless_paused_replacing(&session, on, ("navigate", None), blocked);
         let pause = async {
             tokio::time::sleep(Duration::from_millis(100)).await;
             rdp.pause("debuggerStatement", None);
@@ -2999,41 +3012,52 @@ mod tests {
         vec![("browsingContext.fragmentNavigated", moved)]
     }
 
-    /// Where the tab of these tests goes.
-    const ELSEWHERE: &str = "http://127.0.0.1:8/page";
+    /// What Firefox tells as it saves what is at `url`.
+    fn saved(url: &str) -> Vec<(&'static str, Value)> {
+        let of = json!({"context": "ctx-0", "navigation": "n1", "url": url, "timestamp": 1});
+        vec![
+            ("browsingContext.navigationStarted", of.clone()),
+            ("browsingContext.downloadWillBegin", of),
+        ]
+    }
 
-    /// Has the tab `call` (`navigate` [`ELSEWHERE`], `reload`), of which Firefox tells `told`.
+    /// Where the tab of these tests goes, and a fragment of that page.
+    const ELSEWHERE: &str = "http://127.0.0.1:8/page";
+    const WITHIN: &str = "http://127.0.0.1:8/page#part";
+
+    /// Has the tab `call` (`navigate` to `url`, `reload`), of which Firefox tells `told`:
+    /// whether it did.
     async fn goes(
         mock: &bidi_browser_lite::test_support::MockFirefox,
-        (handler, call): (&McpHandler, &str),
+        (handler, call, url): (&McpHandler, &str, &'static str),
         told: Vec<(&'static str, Value)>,
-    ) {
+    ) -> bool {
         let command = format!("browsingContext.{call}");
-        let answer = |_: &Value| json!({"navigation": "n1", "url": ELSEWHERE});
+        let answer = move |_: &Value| json!({"navigation": "n1", "url": url});
         mock.bidi().respond_with(&command, answer);
         let telling = ts::tell_during(mock, &command, told);
         let calling = async {
-            let to = json!({"url": ELSEWHERE});
+            let to = json!({"url": url});
             match call {
                 "reload" => super::super::tools::reload(ts::call(call, json!({})), handler).await,
                 _ => super::super::tools::navigate(ts::call(call, to), handler).await,
             }
         };
-        let (done, ()) = tokio::join!(calling, telling);
-        assert!(done.is_ok(), "{call}: {:?}", done.err());
+        tokio::join!(calling, telling).0.is_ok()
     }
 
     /// ISSUE-83 (Firefox): a navigation or a reload of a paused tab forgets
     /// the pause it replaced, even before the thread says it resumed (that
     /// state can come after the reply), so input tools run on the new page.
-    /// One that moves within the page keeps it (#463), as the page is paused
-    /// still: nothing resumed it then.
+    /// One that moves within the page keeps it (#463), and so does one to a
+    /// URL that is saved, as the page is paused still: nothing resumed it then.
     #[tokio::test]
     async fn a_navigation_forgets_the_pause_it_replaced() {
-        for (call, told, replaced) in [
-            ("navigate", page_shown(ELSEWHERE), true),
-            ("reload", page_shown(ELSEWHERE), true),
-            ("navigate", moved_within(ELSEWHERE), false),
+        for (call, told, done, replaced) in [
+            ("navigate", page_shown(ELSEWHERE), true, true),
+            ("reload", page_shown(ELSEWHERE), true, true),
+            ("navigate", moved_within(ELSEWHERE), true, false),
+            ("navigate", saved(ELSEWHERE), false, false),
         ] {
             // Given a tab paused at a breakpoint
             let mock = ts::firefox_with_debugger().await;
@@ -3044,7 +3068,7 @@ mod tests {
             rdp.pause("breakpoint", None);
             wait_paused(&session, "tab-1").await;
             // When it navigates, with no resumed thread state
-            goes(&mock, (&handler, call), told).await;
+            assert_eq!(goes(&mock, (&handler, call, ELSEWHERE), told).await, done);
             // Then the tab is no longer paused, unless it shows the same page
             let paused = paused(&session, None).await;
             assert_eq!(paused.is_none(), replaced, "{call}: {paused:?}");
@@ -3081,7 +3105,8 @@ mod tests {
             paused_at(&entry, &entry.debugger.thread_actor()).await;
         }
         // When another document takes the page's place
-        goes(&mock, (&handler, "navigate"), page_shown(ELSEWHERE)).await;
+        let told = page_shown(ELSEWHERE);
+        assert!(goes(&mock, (&handler, "navigate", ELSEWHERE), told).await);
         // Then the service worker alone is paused, and resume goes to it
         let entry = shared.lock().await;
         let left = live_pauses(&entry.debugger, &entry.pauses);
@@ -3147,26 +3172,34 @@ mod tests {
     }
 
     /// Found with #463 (Firefox): a page that is left paused with no input on its way stays
-    /// so, and the tab is asked for that first.
+    /// so, and the tab is asked for that first. One that is not left is not asked: an input
+    /// that its pause stopped in the middle ends as the agent has the page go on.
     #[tokio::test]
     async fn a_page_left_with_no_input_on_its_way_stays_paused() {
-        // Given a tab whose page is paused, its frame and its worker
-        let mock = ts::firefox_with_debugger().await;
-        let handler = ts::handler(&mock);
-        all_paused(&mock, &handler).await;
-        mock.bidi().clear_commands();
-        // When it goes elsewhere
-        goes(&mock, (&handler, "navigate"), moved_within(ELSEWHERE)).await;
-        // Then it was asked before, and nothing went on
-        let of_these = ["input.performActions", "browsingContext.navigate"];
-        let asked = mock.bidi().commands().into_iter();
-        let asked = asked.filter(|command| of_these.contains(&&*command.method));
-        let asked: Vec<_> = asked
-            .map(|command| command.params["actions"].clone())
-            .collect();
-        assert_eq!(asked, [json!([]), Value::Null]);
-        assert_eq!(went_on(mock.rdp().unwrap()), Vec::<String>::new());
-        ts::stop(&handler).await;
+        for (to, first) in [
+            (ELSEWHERE, vec![json!([])]),
+            ("http://127.0.0.1:8/other#part", vec![json!([])]),
+            (WITHIN, vec![]),
+        ] {
+            // Given a tab whose page is paused, its frame and its worker
+            let mock = ts::firefox_with_debugger().await;
+            let at =
+                json!({"contexts": [{"context": "ctx-0", "url": ELSEWHERE, "children": null}]});
+            let answer = move |_: &Value| at.clone();
+            mock.bidi().respond_with("browsingContext.getTree", answer);
+            let handler = ts::handler(&mock);
+            all_paused(&mock, &handler).await;
+            mock.bidi().clear_commands();
+            // When it goes elsewhere, or to a fragment of the page
+            assert!(goes(&mock, (&handler, "navigate", to), moved_within(to)).await);
+            // Then it was asked before, unless it stays there, and nothing went on
+            let commands = mock.bidi().commands().into_iter();
+            let asked = commands.filter(|one| one.method == "input.performActions");
+            let asked: Vec<_> = asked.map(|one| one.params["actions"].clone()).collect();
+            assert_eq!(asked, first, "{to}");
+            assert_eq!(went_on(mock.rdp().unwrap()), Vec::<String>::new());
+            ts::stop(&handler).await;
+        }
     }
 
     /// Waits (at most [`WAIT`]) until it `holds`.
@@ -3607,7 +3640,7 @@ mod tests {
     }
 
     /// What a reply says of a pause in another thread than the one that went on.
-    const BESIDE: &str = "is still paused, since before";
+    const BESIDE: &str = "Another thread of the tab";
 
     /// #463 (Firefox): with two threads paused, `resume` has the last go on and waits for
     /// that to stop again: the other one, paused since before, is no such stop.
