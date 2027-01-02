@@ -1012,7 +1012,11 @@ fn dropped_while_blocked(method: &str) -> bool {
 /// How long an input has to be answered once a dialog opened: one that Chrome dropped
 /// for it is at once (0.1 ms, measured on Chrome 158), and one whose handler opened it
 /// only as it closes.
+#[cfg(not(test))]
 const DROPPED_WAIT: Duration = Duration::from_millis(50);
+/// Long, as the tests' browser shares their thread, and a busy machine has both wait.
+#[cfg(test)]
+const DROPPED_WAIT: Duration = Duration::from_secs(1);
 
 /// How long a command that a pause stopped waits for the tab's state to have it.
 const RECORD_WAIT: Duration = Duration::from_millis(100);

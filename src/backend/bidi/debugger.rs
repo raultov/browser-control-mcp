@@ -1412,16 +1412,25 @@ async fn step(params: CallToolRequestParams, handler: &McpHandler, step: Step) -
             Step::Into => (gone_on(entry, TargetThread::step_into).await, "step"),
             Step::Out => (gone_on(entry, TargetThread::step_out).await, "finish"),
         };
-        let before = match stepping {
-            Ok(before) => before.ok_or_else(not_paused)?,
-            Err(e) if not_paused_refusal(&e) => return Err(not_paused()),
-            Err(e) => return Err(rdp_error(&format!("resume {limit}"), &e)),
-        };
+        let before = stepped_from(stepping, limit)?;
         let next = stopped_again(entry, &before, debugging::STEP_WAIT).await;
         Ok(halted(entry, next, Some(&before)).await)
     })
     .await?;
     Ok(debugging::stepped(step, halt.as_ref()))
+}
+
+/// The pause that the thread which [`gone_on`] stepped (`stepping`, with that `limit`) was
+/// in, or why it was not.
+fn stepped_from(
+    stepping: Result<Option<PauseInfo>, BidiError>,
+    limit: &str,
+) -> Result<PauseInfo, BackendError> {
+    match stepping {
+        Ok(before) => before.ok_or_else(not_paused),
+        Err(e) if not_paused_refusal(&e) => Err(not_paused()),
+        Err(e) => Err(rdp_error(&format!("resume {limit}"), &e)),
+    }
 }
 
 /// Where the thread that was stepped from `before` stops within `limit`, whatever other
@@ -3797,17 +3806,22 @@ mod tests {
         ts::stop(&handler).await;
     }
 
+    /// Firefox's refusal to have a thread go on that runs already.
+    fn runs_already() -> BidiError {
+        BidiError::ProtocolError {
+            error: "wrongState".into(),
+            message: "Can't resume when debuggee isn't paused. Current state is 'running'".into(),
+            stacktrace: None,
+        }
+    }
+
     /// ISSUE-66 (Firefox): Firefox refusing a resume because nothing is
     /// paused (`wrongState`) answers as on Chrome; RDP failures are labelled
     /// RDP, not BiDi.
     #[test]
     fn a_resume_refused_when_running_is_not_an_error() {
         // Given Firefox's refusal, and another RDP failure
-        let refusal = BidiError::ProtocolError {
-            error: "wrongState".into(),
-            message: "Can't resume when debuggee isn't paused. Current state is 'running'".into(),
-            stacktrace: None,
-        };
+        let refusal = runs_already();
         let other = BidiError::ProtocolError {
             error: "noSuchActor".into(),
             message: "No such actor".into(),
@@ -4133,7 +4147,9 @@ mod tests {
     }
 
     /// #388: a pause Firefox does not have (`wrongState`) is forgotten once
-    /// it refuses a resume or a step, which say that nothing is paused.
+    /// it refuses a resume or a step, which say that nothing is paused. The step is
+    /// refused here and not by the mock, which steps all the same then, and announces a
+    /// pause that is another one.
     #[tokio::test]
     async fn a_refused_pause_is_forgotten() {
         for step in [false, true] {
@@ -4148,34 +4164,23 @@ mod tests {
             rdp.pause("breakpoint", None);
             wait_paused(&session, "tab-1").await;
             let entry = session.debuggers.lock().await["tab-1"].clone();
-            let (thread, refused) = {
-                let entry = entry.lock().await;
-                (entry.debugger.thread(), current_pause(&entry))
-            };
-            let refusal = json!({"from": thread.thread_actor(), "error": "wrongState",
-                "message": "Can't resume when debuggee isn't paused. Current state is 'running'"});
-            rdp.emit_before_reply("resume", refusal);
-            // When it is resumed, or stepped
-            let said = match step {
-                true => step_over(ts::call("step_over", json!({})), &handler)
-                    .await
-                    .unwrap_err()
-                    .to_string(),
-                false => ts::text(
-                    &resume(ts::call("resume", json!({})), &handler)
-                        .await
-                        .unwrap(),
-                ),
-            };
-            // Then nothing was paused, and that pause is not kept (the mock
-            // steps all the same, and announces the pause that follows)
-            let wanted = if step {
-                debugging::NOT_PAUSED
+            // When it is stepped, or resumed
+            let (said, wanted) = if step {
+                let refuses = async |_: &TargetThread| Err(runs_already());
+                let stepping = gone_on(&*entry.lock().await, refuses).await;
+                let said = stepped_from(stepping, "next").unwrap_err().to_string();
+                (said, debugging::NOT_PAUSED)
             } else {
-                debugging::NOTHING_TO_RESUME
+                let thread = entry.lock().await.debugger.thread_actor();
+                let refusal = json!({"from": thread, "error": "wrongState",
+                    "message": "Can't resume when debuggee isn't paused. Current state is 'running'"});
+                rdp.emit_before_reply("resume", refusal);
+                let reply = resume(ts::call("resume", json!({})), &handler).await;
+                (ts::text(&reply.unwrap()), debugging::NOTHING_TO_RESUME)
             };
+            // Then nothing was paused, and that pause is not kept
             assert!(said.contains(wanted), "{said}");
-            assert_ne!(current_pause(&*entry.lock().await), refused);
+            assert_eq!(current_pause(&*entry.lock().await), None);
             ts::stop(&handler).await;
         }
     }

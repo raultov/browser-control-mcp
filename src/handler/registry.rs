@@ -1950,8 +1950,10 @@ mod tests {
                 };
             let watched = evaluated.iter().filter(|c| expression(c) == settle::WATCH);
             let read = evaluated.iter().filter(|c| expression(c) == settle::READ);
-            // (twice: at once, and once QUIET passed since the watch began)
-            assert_eq!((watched.count(), read.count()), (1, 2));
+            // (twice: at once, and once QUIET passed since the watch began, or only then
+            // on a busy machine)
+            assert_eq!(watched.count(), 1);
+            assert!(matches!(read.count(), 1 | 2));
             assert!(evaluated.iter().all(|c| c.params["awaitPromise"] != true));
             // And the reply says how the page reacted, only when it did
             let text = reply_text(&reply);

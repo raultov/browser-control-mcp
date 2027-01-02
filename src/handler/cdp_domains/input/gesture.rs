@@ -1365,7 +1365,10 @@ pub(crate) mod tests {
     async fn a_page_gets_the_whole_of_an_action_or_none() {
         let mets = every_met();
         let some = mets.chunks(mets.len().div_ceil(24));
-        futures_util::future::join_all(some.map(|some| gets_wholes(some.to_vec()))).await;
+        let all = futures_util::future::join_all(some.map(|some| gets_wholes(some.to_vec())));
+        // They share one task, and tokio has a task that did much in its turn wait for the
+        // next one, with the lock that it just took: the mock found that of the tab taken.
+        tokio::task::coop::unconstrained(all).await;
     }
 
     /// A page that says each time that it got less than Chrome answered is let be after
