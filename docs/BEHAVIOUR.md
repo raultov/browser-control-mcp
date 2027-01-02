@@ -1115,11 +1115,12 @@ A page that blocks in the middle of an action (a breakpoint or an `alert` in a
 of a double click. Firefox keeps it for then by itself, and Chrome drops it, so the
 server sends it then, unless the page has gone: one by one, asking the page after each,
 as it may block again at once (at the next step of the debugger). The rest of a text is
-not typed: the fill failed. Nor is the rest of a drag stopped before its drop: the button
-goes up where the mouse was, as Chrome took the next click for the drop, and Firefox gave
-the page that click twice. An HTML5 drag on Firefox, which a script replays, is not
-stopped: it goes on as the page runs again, and the reply says that whether the target
-takes the drop is not known yet.
+not typed: the fill failed. (On Firefox a tab of it may be, one that comes right after
+the keys a timer's pause kept from the page, as a script puts it in.) Nor is the rest of
+a drag stopped before its drop: the button goes up where the mouse was, as Chrome took
+the next click for the drop, and Firefox gave the page that click twice. An HTML5 drag on
+Firefox, which a script replays, is not stopped: it goes on as the page runs again, and
+the reply says that whether the target takes the drop is not known yet.
 
 A page that `navigate` or `reload` leaves in the middle of an action gets the rest of it
 too on Firefox, and runs on for that, past its breakpoints, for 1 s at most. Firefox 162

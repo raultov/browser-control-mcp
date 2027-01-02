@@ -370,7 +370,7 @@ pub(crate) async fn run_on(target: &CdpTarget) {
 /// Waits until the page of `target` ran what waits for its next frame.
 async fn ran_on(target: &CdpTarget) {
     let running = crate::util::js::ran_on();
-    let running = crate::handler::page_wait::value(target, &running);
+    let running = Box::pin(crate::handler::page_wait::value(target, &running));
     of_the_page_shown(target, running).await;
 }
 
