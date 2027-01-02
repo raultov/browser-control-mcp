@@ -53,6 +53,13 @@ Leave for the end, alone, the one that changes what everything uses: #443 took 2
 the 5.2 hours. Have an `explore` subagent map every place it touches from the start,
 while you fix the others.
 
+One issue may be a family by itself. #463 told of one click, said to be covered as a
+breakpoint had paused the page; what it met was every input tool, at every moment at
+which a page may stop. That one took nearly all of the 12 hours of 1 and 2 January. So
+ask first what else the mechanism reaches, write that matrix before the first fix (each
+tool, at each moment, on each browser), run it with the published version, and tell the
+human how much it is before you go on.
+
 ### 3. Fix a group
 
 - Read all its code in one step, write the failing tests and the fixes of all its
@@ -65,8 +72,16 @@ while you fix the others.
       --bin target/debug/browser-control-mcp "snap_matrix.py --only carousel"
   ```
 
+- Run a cell alone, and after the others: what a failed one leaves (a pause, a button
+  held) fails the next, or hides what it has.
 - Measure what a browser does instead of guessing it, with a function for
-  `tests/differential/probe.py`. Give it a limit of a minute.
+  `tests/differential/probe.py`. Give it a limit of a minute. An order, or a time, is
+  measured with 24 at once too: which of two messages of Chrome came first told whether
+  the page got a click on an idle machine, and not on a loaded one (#463).
+- What is asked of the page after an action is tried on one that leaves for a slow
+  server, on one that something blocks as it loads, and on one left while it is paused.
+- Undo each part of the fix and see a test fail, with a script that puts the file back
+  and ends a run that hangs. Some tests passed without what they were written for.
 - Go on to the next group. The docs, the gate and the commits come in step 4.
 
 ### 4. Close the groups together
@@ -91,7 +106,9 @@ Then the group left for the end goes through steps 3 and 4.
 ### 5. Have it reviewed
 
 - Two read-only reviewers at once, each with the commits, AGENTS.md and what to look
-  for: one for the change that everything uses, one for the rest.
+  for: one for the change that everything uses, one for the rest; or one for each
+  browser, when the change is in both. What one finds in its browser, look for at once in
+  the other: some of what the second round found in #463 was that.
 - Reproduce a finding before you fix it, and give it its cell. Of the 15 of the
   first round one was wrong, and another, fixed without being measured, made
   `profile_page_performance` give wrong figures.
