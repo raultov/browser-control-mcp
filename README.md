@@ -107,7 +107,7 @@ README shows, and with `node` directly; Selenium MCP 0.1.0 (commit
 
 | | browser-control-mcp | Playwright MCP | chrome-devtools-mcp | Selenium MCP |
 | --- | --- | --- | --- | --- |
-| Needs at run time | **nothing else** | Node.js | Node.js | Node.js and `chromedriver` (for Chrome) |
+| Needs at run time | **nothing else**; on Linux, OpenSSL 3, which most systems have | Node.js | Node.js | Node.js and `chromedriver` (for Chrome) |
 | Installed | **one 37 MB file** (an 8.3 MB download on Linux x64) | 20 MB of npm packages, plus Node.js | 11 MB of npm packages, plus Node.js | 55 MB of npm packages, plus Node.js and a 30 MB `chromedriver` |
 | Start, until it answers MCP `initialize` | **4 ms** | 180 ms; 423 ms with `npx` | 127 ms; 362 ms with `npx` | 126 ms |
 | Memory of the server, idle (browser left out) | **15 MB** | 118 MB | 86 MB | 87 MB |
@@ -129,7 +129,8 @@ README shows, and with `node` directly; Selenium MCP 0.1.0 (commit
   150 MB in v26.13.0 on Linux), npm, `node_modules` or WebDriver driver,
   and no clash with the Node.js version a project pins: one file from
   Homebrew, npm (which downloads the binary), the GitHub release, the MSI
-  or `cargo install`.
+  or `cargo install`. On Linux it uses the system's OpenSSL 3, which a
+  minimal system or container may lack ([Linux](#linux)).
 - **Work on each reply is cheap.** `--secrets` masks a 100 000-character
   reply with 100 overlapping secrets in about 10 ms, and top-level `await`
   is found by a native JavaScript parser, in the server's own process.
@@ -381,7 +382,9 @@ npx -y @raultov/browser-control-mcp           # ...or just run it once, nothing 
 ```bash
 curl --proto '=https' --tlsv1.2 -LsSf https://github.com/raultov/browser-control-mcp/releases/latest/download/browser-control-mcp-installer.sh | sh
 ```
-The Linux binaries require glibc >= 2.35 (Ubuntu 22.04+, Debian 12+, Fedora 36+).
+The Linux binaries, however they are installed, require glibc >= 2.35 (Ubuntu
+22.04+, Debian 12+, Fedora 36+) and OpenSSL 3 (`libssl.so.3`). Most systems have
+it; a minimal one may not, as the `debian:12` container: `apt install libssl3`.
 
 **3. Homebrew (Linuxbrew)**, if you already use
 [Homebrew on Linux](https://docs.brew.sh/Homebrew-on-Linux):
@@ -394,6 +397,8 @@ brew install raultov/tap/browser-control-mcp
 cargo install browser-control-mcp    # compiles from crates.io
 cargo binstall browser-control-mcp    # with cargo-binstall: fetches the pre-compiled binary, no compile
 ```
+Compiling needs `pkg-config` and OpenSSL's headers: `apt install pkg-config libssl-dev`
+on Debian and Ubuntu.
 
 **5. Manual download**: the `x86_64-unknown-linux-gnu` or
 `aarch64-unknown-linux-gnu` `.tar.xz` archive from the [Releases](https://github.com/raultov/browser-control-mcp/releases) page.

@@ -10,6 +10,16 @@ from a copy of its code: entries describe the differences from that release.
 
 ## [Unreleased]
 
+### Changed
+
+- The README says that the Linux binaries need OpenSSL 3 in the system. Most have it; a
+  minimal one, as the `debian:12` container, needs `apt install libssl3`.
+
+### Fixed
+
+- A release has its `dist-manifest.json` also when GitHub is slow to list it: 1.22.0 went
+  out without it.
+
 ## [1.22.0] - 2027-01-02
 
 The input tools no longer say that they acted on a page that a breakpoint or a dialog

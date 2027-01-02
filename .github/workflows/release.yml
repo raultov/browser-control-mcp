@@ -297,6 +297,9 @@ jobs:
         run: |
           # Remove the granular manifests
           rm -f artifacts/*-dist-manifest.json
+          # Hand-edited (kept by allow-dirty = ["ci"]): the manifest this job made, not
+          # its download. GitHub may list it too late for that, and 1.22.0 went without it.
+          cp dist-manifest.json artifacts/
       - name: Create GitHub Release
         env:
           ANNOUNCEMENT_TITLE: "${{ fromJson(steps.host.outputs.manifest).announcement_title }}"
