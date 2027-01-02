@@ -241,12 +241,25 @@ pub(crate) fn element_helpers(floor: u64) -> String {
     format!("const refFloor = {floor};\n{composed}\n{ELEMENT_HELPERS}")
 }
 
+/// Declares `snippetOf(el)`: the opening tag of an element, its white space in
+/// single spaces (150 characters at most). After `js::slice_text` and
+/// `js::native`, and it names no global (`js::builtins`): `get_issues` runs it
+/// among the scripts of a page too.
+macro_rules! opening_tag {
+    () => {
+        "const snippetOf = el => { const outer = native(el, 'outerHTML') || '', end = outer.indexOf('>'); \
+         const tag = (end > 0 ? outer.slice(0, end + 1) : outer).replace(/\\s+/g, ' ').trim(); \
+         return tag.length > 150 ? bcmSlice(tag, 0, 149) + '…' : tag; };"
+    };
+}
+pub(crate) use opening_tag;
+
 /// An element's CSS selector and opening tag, declared after
-/// [`ELEMENT_HELPERS`] (they use its `clean` and `cut`): `selectorOf(el)`,
-/// the shortest id or `tag:nth-of-type` path (at most 5 steps, `host >>>
-/// inner` across open shadow roots), and `snippetOf(el)`, its opening tag
-/// (150 characters at most). For `audit_page` and `get_issues`.
-pub(crate) const ELEMENT_LOCATORS: &str = r#"const esc = text => window.CSS && CSS.escape ? CSS.escape(text) : text.replace(/[^\w-]/g, '\\$&');
+/// [`ELEMENT_HELPERS`]: `selectorOf(el)`, the shortest id or `tag:nth-of-type`
+/// path (at most 5 steps, `host >>> inner` across open shadow roots), and
+/// `snippetOf(el)` ([`opening_tag`]). For `audit_page` and `get_issues`.
+pub(crate) const ELEMENT_LOCATORS: &str = concat!(
+    r#"const esc = text => window.CSS && CSS.escape ? CSS.escape(text) : text.replace(/[^\w-]/g, '\\$&');
 const selectorOf = el => {
     const root = el.getRootNode(), all = native(root, 'querySelectorAll'), host = native(root, 'host'), parts = [];
     for (let node = el; node && node.nodeType === 1 && parts.length < 5; node = node.parentElement) {
@@ -260,7 +273,9 @@ const selectorOf = el => {
     }
     return (host ? selectorOf(host) + ' >>> ' : '') + parts.join(' > ');
 };
-const snippetOf = el => { const html = el.outerHTML || '', end = html.indexOf('>'); return cut(clean(end > 0 ? html.slice(0, end + 1) : html), 150); };"#;
+"#,
+    opening_tag!()
+);
 
 /// The name of the function an outline asks an element with (`gives`, of
 /// `given_by_the_page`), which tells it in a stack from the page's.

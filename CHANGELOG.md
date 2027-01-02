@@ -34,6 +34,9 @@ from a copy of its code: entries describe the differences from that release.
   tab comes from another site: a blocked cookie of its document, and the issues that Chrome
   reports again of a page that the tab goes back to. They were cleared with those of the
   site left.
+- On Chrome, `get_issues` names an element in a frame of another origin of the same site,
+  as another port, also when the frame's scripts have names of the browser's, as a
+  `class Map`: it was left out.
 - On Firefox, `navigate` and `reload` give the HTTP status of a page that makes over 1000
   requests as it loads, and the note of an error one (#469).
 - On Firefox, a cookie that `cookies` sets is kept until its `expires` (#465). Firefox takes

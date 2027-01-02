@@ -364,6 +364,21 @@ def issues_of_a_frame(cell):
     return says(text, ISSUE + r" \[x13\]\n +elements: #f >>> #lost \[ref=e\d+\]")
 
 
+def issues_of_another_origin(cell):
+    """One that a frame of another origin draws anew is told by its tag, whatever names its scripts take."""
+    other = siteserver.Site()
+    try:
+        draws = """<div id=app></div><script>const Map = 1, Object = 2, String = 3, Symbol = 4, WeakRef = 5;
+            (async () => { for (let n = 1; n <= 14; n++) { app.innerHTML = `<p><input class=f${n}></p>`;
+                await new Promise(r => setTimeout(r, 300)); } })()</script>"""
+        inner = cell.page(draws).replace(cell.site.url(""), other.url(""))
+        cell.call("navigate", url=cell.page("<iframe src='%s'></iframe>" % inner))
+        text = issues(cell, NAMELESS + r" \[x14\]")
+    finally:
+        other.stop()
+    return says(text, NAMELESS + r' \[x14\]\n +elements: <input class="f14">$')
+
+
 def issues_of_a_process(cell):
     """The page after a crash, whose process gives its nodes the same ids."""
     cell.call("navigate", url=cell.page(LABEL + FRAME))
@@ -455,6 +470,7 @@ CELLS = {
     "issues/attached": issues_attached,
     "issues/drawn anew": issues_drawn_anew,
     "issues/of a frame": issues_of_a_frame,
+    "issues/of another origin": issues_of_another_origin,
     "issues/of a process": issues_of_a_process,
     "issues/counted": issues_counted,
     "events": events,

@@ -74,6 +74,9 @@ human how much it is before you go on.
 
 - Run a cell alone, and after the others: what a failed one leaves (a pause, a button
   held) fails the next, or hides what it has.
+- Run every matrix with a cell of the tool, not its family's alone: what the bug left out
+  of a reply is seen there for the first time. Two cells had compared empty lists of
+  elements until #467 was fixed, and hid a bug of their own, which only the whole e2e told.
 - Measure what a browser does instead of guessing it, with a function for
   `tests/differential/probe.py`. Give it a limit of a minute. An order, or a time, is
   measured with 24 at once too: which of two messages of Chrome came first told whether

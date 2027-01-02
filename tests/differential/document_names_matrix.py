@@ -261,8 +261,9 @@ class Page:
         return self.call("get_css_styles", selector="#b", properties=["color"])
 
     def get_issues(self):
-        # How many there are by now is the browser's: which elements they name.
-        return sorted(set(re.findall("elements: [^\n]*", self.call("get_issues"))))
+        # How many there are by now is the browser's, and in which order, as the frames load at once: which elements they name.
+        told = re.findall("elements: ([^\n]*)", self.call("get_issues"))
+        return sorted({", ".join(sorted(named.split(", "))) for named in told})
 
     def get_performance_metrics(self):
         counted = "Frames|Nodes" if self.firefox else "Frames"

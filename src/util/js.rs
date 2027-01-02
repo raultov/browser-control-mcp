@@ -1779,6 +1779,7 @@ pub(crate) mod tests {
             document_box(),
             audit.unwrap().snippet(TabRefs::page(&tables, None)),
             crate::handler::issues::locate_function(0),
+            crate::handler::issues::TAG_FUNCTION.to_string(),
         ]
     }
 
@@ -1831,6 +1832,10 @@ pub(crate) mod tests {
             (
                 crate::backend::bidi::page::DESCRIBE_FUNCTION.to_string(),
                 "bcmSlice(s, 0, 999)",
+            ),
+            (
+                crate::handler::issues::TAG_FUNCTION.to_string(),
+                "bcmSlice(tag, 0, 149)",
             ),
         ];
         for (snippet, cut) in cuts {

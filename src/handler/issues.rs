@@ -7,6 +7,7 @@
 
 use crate::handler::cdp_domains::cdp_target::CdpTarget;
 use crate::handler::cdp_domains::log::{ConsoleMessage, LogState};
+use crate::handler::cdp_domains::own_world;
 use crate::util::js::NATIVE;
 use crate::util::outline::{ELEMENT_LOCATORS, element_helpers};
 use rust_mcp_sdk::{
@@ -643,7 +644,8 @@ async fn resolve_elements(
     if waiting == 0 {
         return;
     }
-    let locate = crate::handler::cdp_domains::own_world::outgoing(&locate_function(refs.floor()));
+    let locate = own_world::outgoing(&locate_function(refs.floor()));
+    let tag = own_world::named(TAG_FUNCTION);
     let group = crate::handler::cdp_domains::object_group::unique(LOCATE_GROUP);
     let world = target.own_world().await;
     let mut left = MAX_LISTED;
@@ -651,8 +653,9 @@ async fn resolve_elements(
         // What the issues before did not take is the others'.
         let most = (left / waiting).clamp(1, MAX_ELEMENTS);
         waiting -= 1;
-        for object in handles((target, world), &issue.nodes, &group).await {
-            let Some(mut element) = located(target, &object, &locate).await else {
+        for (object, ours) in handles((target, world), &issue.nodes, &group).await {
+            let function = if ours { &locate } else { &tag };
+            let Some(mut element) = located(target, &object, function).await else {
                 continue;
             };
             refs.saw(&element);
@@ -693,13 +696,26 @@ pub(crate) fn locate_function(floor: u64) -> String {
     )
 }
 
-/// The handles of `nodes`, in their order, but for those that are gone: asked
+/// The page function `get_issues` runs on an element (`this`) of a frame of another
+/// origin: its opening tag, or `null` when it is not in the frame any more. It runs
+/// among the scripts of that frame ([`handle`]), and names nothing that they may have
+/// their own of (`js::builtins`).
+pub(crate) const TAG_FUNCTION: &str = concat!(
+    "function() { ",
+    crate::util::js::native!(),
+    crate::util::js::slice_text!(),
+    crate::util::outline::opening_tag!(),
+    " if (native(this, 'nodeType') !== 1 || !native(this, 'isConnected')) return null; \
+     return { ref: null, selector: null, snippet: snippetOf(this) }; }"
+);
+
+/// The [`handle`]s of `nodes`, in their order, but for those that are gone: asked
 /// for at once, as most may be.
 async fn handles(
     (target, world): (&CdpTarget, Option<u64>),
     nodes: &[Node],
     group: &str,
-) -> Vec<String> {
+) -> Vec<(String, bool)> {
     let mut asked = tokio::task::JoinSet::new();
     for (at, node) in nodes.iter().enumerate() {
         let (target, node, group) = (target.clone(), node.id, group.to_string());
@@ -713,24 +729,28 @@ async fn handles(
 }
 
 /// The handle of backend node `node`, held in `group`, if Chrome still has the
-/// node. In `world`, the server's in the page of `target`, where its refs are
-/// kept; of a node of a frame of another origin, which Chrome gives that one no
-/// handle on, among the scripts of its own page.
+/// node, and whether it is where the refs of the page of `target` are kept: in
+/// `world`, the server's there, unless the page has none. On a node of a frame of
+/// another origin Chrome gives that one no handle, and the one it has is among the
+/// scripts of its own page.
 async fn handle(
     (target, world): (&CdpTarget, Option<u64>),
     node: u64,
     group: &str,
-) -> Option<String> {
-    let in_world = world.map(
-        |world| json!({"backendNodeId": node, "objectGroup": group, "executionContextId": world}),
-    );
+) -> Option<(String, bool)> {
     let in_its_own = json!({"backendNodeId": node, "objectGroup": group});
-    for resolve in in_world.into_iter().chain([in_its_own]) {
+    let in_world = world.map(|world| {
+        let mut resolve = in_its_own.clone();
+        resolve["executionContextId"] = json!(world);
+        (resolve, true)
+    });
+    let in_its_own = (in_its_own, world.is_none());
+    for (resolve, ours) in in_world.into_iter().chain([in_its_own]) {
         let resolved = target.send_raw_command("DOM.resolveNode", resolve).await;
         let object = resolved.ok().and_then(|reply| reply.result);
         if let Some(id) = object.and_then(|o| o["object"]["objectId"].as_str().map(str::to_string))
         {
-            return Some(id);
+            return Some((id, ours));
         }
     }
     None
@@ -1663,40 +1683,54 @@ mod tests {
     }
 
     /// #443: Chrome gives the server's world of the page no handle on a node of
-    /// a frame of another origin, which is then located from that frame's own
-    /// page, as before; one that is gone has none in either.
+    /// a frame of another origin, which is then told by its opening tag, among the
+    /// scripts of that frame's own page; one that is gone has none in either. What
+    /// runs among those scripts names nothing they may have their own of (found with
+    /// #467: with a `class Map` in the frame, `get_issues` did not name its element).
     #[tokio::test]
-    async fn a_node_of_another_origin_is_located_in_its_own_page() {
-        use crate::handler::cdp_domains::tests::{mock_handler, spawn_recording_mock};
-        for (gone, asked) in [(false, 2), (true, 2)] {
-            // Given a node that the server's world has no handle on
-            let mock = spawn_recording_mock().await;
-            mock.respond_with("DOM.resolveNode", move |params| {
-                match gone || params.get("executionContextId").is_some() {
-                    true => json!({"object": {"type": "object", "subtype": "null", "value": null}}),
-                    false => json!({"object": {"objectId": "o1"}}),
-                }
-            });
-            mock.respond_with("Runtime.callFunctionOn", |_| {
-                json!({"result": {"result": {"type": "object", "value": {"ref": null, "snippet": "<b>"}}}})
-            });
-            let handler = mock_handler(mock.http_port);
-            let session = handler.session(None).await.unwrap();
-            let target = session.target(None).await.unwrap();
-            // When it is located
-            let handle = handle((&target, Some(5)), 9, "group").await;
-            let element = match &handle {
-                Some(object) => located(&target, object, "LOCATE").await,
-                None => None,
-            };
-            // Then it is, where a handle was found
-            let snippet = element.map(|element| element["snippet"].clone());
-            assert_eq!(snippet, (!gone).then(|| json!("<b>")));
-            assert_eq!(mock.commands_named("DOM.resolveNode").len(), asked);
-            // And it was read without pausing the page at what it throws (#460)
-            let read = mock.commands_named("Runtime.callFunctionOn");
-            assert!(read.iter().all(|c| c.params["silent"] == true));
+    async fn a_node_of_another_origin_is_told_in_its_own_page() {
+        use crate::handler::cdp_domains::own_world::{named, snippet_of};
+        use crate::handler::cdp_domains::tests::{OWN_WORLD, call, mock_handler, reply_text};
+        use crate::handler::cdp_domains::tests::{register_tab_on, spawn_recording_mock};
+        // Given a node of the page, one that the server's world has no handle on, and one
+        // that is gone
+        let mock = spawn_recording_mock().await;
+        mock.respond_with("DOM.resolveNode", move |params| {
+            let (node, world) = (&params["backendNodeId"], &params["executionContextId"]);
+            match (node.as_u64(), world.as_u64()) {
+                (Some(1), Some(OWN_WORLD)) => json!({"object": {"objectId": "ours"}}),
+                (Some(2), None) => json!({"object": {"objectId": "foreign"}}),
+                _ => json!({"object": {"type": "object", "subtype": "null", "value": null}}),
+            }
+        });
+        mock.respond_with("Runtime.callFunctionOn", |params| {
+            let value = json!({"ref": null, "snippet": format!("<{}>", params["objectId"])});
+            json!({"result": {"result": {"type": "object", "value": value}}})
+        });
+        let handler = mock_handler(mock.http_port);
+        let session = handler.session(None).await.unwrap();
+        let id = register_tab_on(&session, mock.http_port).await;
+        let log = session.log_state(Some(id.clone())).unwrap();
+        for node in 1..=3 {
+            let issue = form_issue("FormDuplicateIdForInputError", node);
+            log.lock().await.issues.push(issue);
         }
+        // When the issues are listed
+        let call = call("get_issues", json!({"tab_id": id.clone()}));
+        let text = reply_text(&GetIssuesTool::handle(call, &handler).await.unwrap());
+        // Then both elements are told, each by the function for its world
+        let both = "elements: <\"ours\">, <\"foreign\">";
+        assert!(text.ends_with(both), "{text}");
+        let read = mock.commands_named("Runtime.callFunctionOn");
+        assert_eq!(snippet_of(&read[0].params), locate_function(0));
+        assert_eq!(read[1].params["functionDeclaration"], named(TAG_FUNCTION));
+        crate::util::js::assert_names_no_global(TAG_FUNCTION);
+        // And without pausing the page at what they throw (#460)
+        assert!(read.iter().all(|c| c.params["silent"] == true));
+        // And an element of a page without a world of the server's is one of the page's
+        let target = session.target(Some(id)).await.unwrap();
+        let handle = handle((&target, None), 2, "group").await;
+        assert_eq!(handle, Some(("foreign".to_string(), true)));
     }
 
     /// A mock page whose nodes from `gone` on are not there any more, and
