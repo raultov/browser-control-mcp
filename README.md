@@ -29,7 +29,7 @@ chrome-devtools-mcp with runtime JavaScript debugging on both browsers.
 
 ## Comparison with Playwright MCP, chrome-devtools-mcp and Selenium MCP
 
-Measured on 2026-12-20 with browser-control-mcp 1.13.0 built from
+Measured on 2027-01-02 with browser-control-mcp 1.22.0 built from
 the current sources, `@playwright/mcp` 0.0.88,
 `chrome-devtools-mcp` 1.17.0 (the latest of both on npm that day) and the
 official Selenium MCP server (`SeleniumHQ/mcp` 0.1.0, "v1 in progress",
@@ -38,12 +38,12 @@ same stdio client through the same tasks on Chrome 158.0.8127.107
 (headless, Linux) with `tests/compare/bench.py`. Every outcome was checked
 in the page, not taken from the reply. Tokens are estimated as characters
 / 4 for every server. Every cell of "What each one can do" was checked
-the same day against those versions, in their sources and by running
-them (the `tests/compare` scenarios for frames of another origin, HTTP
-authentication, top-level `await`, mocks, offline mode, PDF, cookies and
-web storage; a covered element, a cross-origin iframe's snapshot and the
-credential headers by hand); what browser-control promises there, and
-what it does not, is in
+on 2026-12-20, with browser-control-mcp 1.13.0 and those versions of the
+others, in their sources and by running them (the `tests/compare`
+scenarios for frames of another origin, HTTP authentication, top-level
+`await`, mocks, offline mode, PDF, cookies and web storage; a covered
+element, a cross-origin iframe's snapshot and the credential headers by
+hand); what browser-control promises there, and what it does not, is in
 [Scope of the convenience features](#scope-of-the-convenience-features).
 
 **What each one can do**
@@ -79,28 +79,28 @@ what it does not, is in
 | Task | browser-control-mcp | Playwright MCP | chrome-devtools-mcp | Selenium MCP |
 | --- | --- | --- | --- | --- |
 | MCP tools exposed | 31 by default; 41 with the debugger (`--tool-groups debug`); 60 with every group | 25 by default; 72 with every `--caps` | 38 by default; 68 with every category flag | 24 by default (5 of them for Selenium Grid); 47 with `--allow-evaluate --caps pdf,storage,vision` |
-| Tool list in context, default tools | **5 130 tokens** (6 757 with the debugger) | 5 733 tokens | 9 997 tokens | 2 082 tokens |
+| Tool list in context, default tools | **5 124 tokens** (6 752 with the debugger) | 5 733 tokens | 9 997 tokens | 2 082 tokens |
 | Server instructions in context (Claude Code and opencode put them in the system prompt) | 309 tokens (427 with the debugger) | none | none | 96 tokens |
-| Tool list in context, every opt-in tool on | **11 912 tokens** | 12 867 tokens | 18 314 tokens | 3 868 tokens |
-| Snapshot of Hacker News | **4 036 tokens** | 10 766 tokens | 6 017 tokens | 1 534 tokens without the text; 6 507 with it (`all: true`) |
-| Snapshot of Wikipedia "Web browser" | **12 563 tokens** (cut, searchable) | 33 506 tokens | 27 830 tokens | 3 650 tokens without the text; 14 835 with it |
-| Snapshot of MDN `<input>` | **12 560 tokens** (cut, searchable) | 160 298 tokens | 76 189 tokens | 18 995 tokens without the text; 73 436 with it. Its navigation there fails ("Cannot find context"), though the page loads |
-| Log in step by step (8 calls) | **305 tokens, 0.6 s** | 937 tokens, 1.2 s | 411 tokens, 1.4 s | 686 tokens, 0.7 s |
+| Tool list in context, every opt-in tool on | **11 906 tokens** | 12 867 tokens | 18 314 tokens | 3 868 tokens |
+| Snapshot of Hacker News | **3 864 tokens** | 10 428 tokens | 5 769 tokens | 1 468 tokens without the text; 6 326 with it (`all: true`) |
+| Snapshot of Wikipedia "Web browser" | **12 565 tokens** (cut, searchable) | 33 174 tokens | 27 580 tokens | 3 615 tokens without the text; 14 672 with it |
+| Snapshot of MDN `<input>` | **12 545 tokens** (cut, searchable) | 160 296 tokens | 76 122 tokens | 18 995 tokens without the text; 73 437 with it. Its navigation there fails ("Cannot find context"), though the page loads |
+| Log in step by step (8 calls) | **305 tokens, 0.7 s** | 937 tokens, 1.1 s | 411 tokens, 1.4 s | 686 tokens, 0.7 s |
 | Log in with `fill_form` (5 calls) | **328 tokens, 0.5 s** | 447 tokens, 0.6 s | 355 tokens, 0.8 s | 429 tokens, 0.6 s |
-| Click, median | 63 ms | 516 ms | 233 ms | **34 ms** (it does not wait for the page to react) |
-| Evaluate JavaScript, median | **0 ms** | 501 ms | 203 ms | 1 ms |
-| Navigate (local page), median | **45 ms** | 57 ms | 111 ms | 65 ms |
+| Click, median | 66 ms | 516 ms | 233 ms | **25 ms** (it does not wait for the page to react) |
+| Evaluate JavaScript, median | **0 ms** | 501 ms | 202 ms | 1 ms |
+| Navigate (local page), median | **46 ms** | 56 ms | 110 ms | 59 ms |
 | Full-page screenshot of a 31 700 px page | cut at 16 384 px, with a note | 0.6 MB image in the reply, also saved to a file | saved to a file, with a warning that content past 16 384 px may repeat or be corrupted | ✗ the viewport only |
 | Navigation to an unknown host | error | error | success with the error in the text | error |
 | Navigate, then read the console (log, warning, errors) | 218 tokens (keeps the same site's earlier messages, here a favicon 404) | 191 tokens | 160 tokens | 70 tokens: no locations or stack, the logged object as `Object(1)` |
-| Navigate, then read the network log (3 requests) | 193 tokens (also lists the documents of the 2 pages before) | 115 tokens | 116 tokens | 81 tokens: the 2 requests the page fetched stay `pending` |
+| Navigate, then read the network log (3 requests) | 193 tokens (also lists the documents of the 2 pages before) | 116 tokens | 116 tokens | 81 tokens: the 2 requests the page fetched stay `pending` |
 
 ## Advantages of a native Rust binary
 
 browser-control-mcp is one compiled program; Playwright MCP,
 chrome-devtools-mcp and Selenium MCP run on Node.js. Measured on
-2026-12-20 with `tests/compare/footprint.py` (median of 5 runs, Linux,
-Chrome 158 headless): browser-control-mcp 1.13.0, `@playwright/mcp`
+2027-01-02 with `tests/compare/footprint.py` (median of 5 runs, Linux,
+Chrome 158 headless): browser-control-mcp 1.22.0, `@playwright/mcp`
 0.0.88 and `chrome-devtools-mcp` 1.17.0, each started with `npx` as its
 README shows, and with `node` directly; Selenium MCP 0.1.0 (commit
 `655396f`) with `node` from a checkout, since it is not on npm yet.
@@ -108,20 +108,20 @@ README shows, and with `node` directly; Selenium MCP 0.1.0 (commit
 | | browser-control-mcp | Playwright MCP | chrome-devtools-mcp | Selenium MCP |
 | --- | --- | --- | --- | --- |
 | Needs at run time | **nothing else** | Node.js | Node.js | Node.js and `chromedriver` (for Chrome) |
-| Installed | **one 32 MB file** (a 7.3 MB download on Linux x64) | 20 MB of npm packages, plus Node.js | 11 MB of npm packages, plus Node.js | 55 MB of npm packages, plus Node.js and a 30 MB `chromedriver` |
-| Start, until it answers MCP `initialize` | **4 ms** | 204 ms; 480 ms with `npx` | 133 ms; 406 ms with `npx` | 134 ms |
-| Memory of the server, idle (browser left out) | **15 MB** | 117 MB | 86 MB | 86 MB |
-| Memory of the server after 4 navigations | **24 MB** | 124 MB | 156 MB | 93 MB |
-| Extra process | none | npm under `npx`, 108 MB | npm under `npx`, 107 MB | `chromedriver`, 23 MB |
+| Installed | **one 37 MB file** (an 8.2 MB download on Linux x64) | 20 MB of npm packages, plus Node.js | 11 MB of npm packages, plus Node.js | 55 MB of npm packages, plus Node.js and a 30 MB `chromedriver` |
+| Start, until it answers MCP `initialize` | **4 ms** | 180 ms; 423 ms with `npx` | 127 ms; 362 ms with `npx` | 126 ms |
+| Memory of the server, idle (browser left out) | **15 MB** | 118 MB | 86 MB | 87 MB |
+| Memory of the server after 4 navigations | **26 MB** | 125 MB | 156 MB | 94 MB |
+| Extra process | none | npm under `npx`, 105 MB | npm under `npx`, 104 MB | `chromedriver`, 20 MB |
 
 - **It starts at once.** A client that starts a server for each session or
-  each subagent waits 4 ms instead of about 0.1 to 0.5 s. The
+  each subagent waits 4 ms instead of about 0.1 to 0.4 s. The
   `npx ...@latest` command the other READMEs give also asks the npm
   registry for the latest version each time it starts (checked with
   `npx --loglevel=http`), and downloads it when there is a new one;
   browser-control runs what was installed, also offline.
-- **It uses 4 to 8 times less memory.** 15 to 24 MB against 86 to 156
-  MB (plus 23 MB for Selenium's `chromedriver`, or about 108 MB for npm
+- **It uses 4 to 8 times less memory.** 15 to 26 MB against 86 to 156
+  MB (plus 20 MB for Selenium's `chromedriver`, or about 105 MB for npm
   under `npx`), so many agents, each with its own server, fit on one
   machine. The browsers themselves use the same memory whatever drives
   them.
@@ -140,7 +140,7 @@ README shows, and with `node` directly; Selenium MCP 0.1.0 (commit
 
 What it does not change: the browser's own work. Launching Chrome and
 loading a page take the same time whatever drives it (the first
-navigation, which launches Chrome, took 209 to 441 ms with the four
+navigation, which launches Chrome, took 188 to 417 ms with the four
 servers; Selenium MCP also starts `chromedriver` then). The faster clicks
 and evaluations in [Measured](#comparison-with-playwright-mcp-chrome-devtools-mcp-and-selenium-mcp)
 come mostly from how long each server waits after an action for the page
