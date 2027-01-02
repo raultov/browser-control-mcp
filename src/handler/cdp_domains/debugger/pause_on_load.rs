@@ -48,7 +48,7 @@ impl PauseOnLoadTool {
         install_script(&target, &debugger_state).await?;
 
         // Subscribed first: the pause can come before the reload's reply.
-        let mut before = super::frames::going_on(&target, &debugger_state).await;
+        let mut before = super::frames::going_on(&target, &debugger_state, false).await;
         send_or(&target, "Page.reload", json!({}), "CDP Page.reload error").await?;
         let paused = match load_pause(&mut before.events).await {
             Some(at) => {

@@ -269,6 +269,7 @@ impl Documents {
         NavigationOutcome {
             url,
             document,
+            same_page: self.shown.is_none(),
             browser,
             notes: match loaded {
                 true => Vec::new(),

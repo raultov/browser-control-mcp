@@ -532,6 +532,8 @@ impl Documents {
             // They are of the page left.
             ids.remove("navigation");
         }
+        // One Firefox kept commits nothing either, but says that it starts.
+        let same_page = self.shown.is_none() && self.started.is_none();
         let shown = self.shown.filter(|_| !left).unwrap_or(Document {
             navigation: self.started,
             request: None,
@@ -548,6 +550,7 @@ impl Documents {
         NavigationOutcome {
             url: shown.url,
             document: shown.request,
+            same_page,
             browser,
             ..Default::default()
         }
@@ -783,7 +786,8 @@ mod tests {
     /// #253 (Firefox): a history move names the navigation of the document
     /// it shows, the last one when it went on to another; one to a page
     /// Firefox kept names the navigation started, which commits nothing, and
-    /// one within the document none. Both are at the URL of the tab.
+    /// one within the document none. Both are at the URL of the tab. The last
+    /// alone leaves the page as it was, with what is paused in it (#463).
     #[tokio::test]
     async fn a_history_move_names_its_navigation() {
         let started = |navigation: &str| event("navigationStarted", navigation, FIRST);
@@ -812,6 +816,7 @@ mod tests {
             let outcome = outcome(told, url, json!({})).await;
             let named = outcome.browser.get("navigation").and_then(Value::as_str);
             assert_eq!((named, &*outcome.url), (navigation, url));
+            assert_eq!(outcome.same_page, navigation.is_none());
         }
     }
 

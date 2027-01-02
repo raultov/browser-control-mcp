@@ -21,7 +21,9 @@ use crate::handler::cdp_domains::debugger::search_scripts::{
 };
 use crate::handler::cdp_domains::debugger::set_breakpoint::SetBreakpointTool;
 use crate::handler::cdp_domains::event_pump::ListenerHandles;
-use crate::handler::debugging::{self, BreakpointIds, BreakpointSet, PauseLocation, Paused, Step};
+use crate::handler::debugging::{
+    self, BreakpointIds, BreakpointSet, Halt, PauseLocation, Paused, Step,
+};
 use crate::handler::interruption::Interruption;
 use crate::handler::navigation::NavigationOutcome;
 use crate::handler::{McpHandler, TargetArgs, parse_args};
@@ -694,7 +696,8 @@ pub(crate) struct Replacing<'a> {
 
 /// [`unless_paused`] for a `call` that replaces the document of tab `on`:
 /// a navigation, a history step, a reload. A pause kept from before it was
-/// in the replaced document, unless it is a service worker's: once the call
+/// in the replaced document, unless it is a service worker's or the tab moved
+/// within its page: once the call
 /// succeeds it is forgotten, as the thread's resumed state can come after
 /// the reply and input tools would refuse to run meanwhile (ISSUE-83). A
 /// pause of the new document is another one (its own `seq`) and is kept,
@@ -707,12 +710,20 @@ pub(crate) async fn unless_paused_replacing(
     operation: impl std::future::Future<Output = Result<NavigationOutcome, BackendError>>,
 ) -> Result<NavigationOutcome, BackendError> {
     let threads = Threads::of(session, (on.id, None)).await;
+    if let Some(threads) = threads
+        .as_ref()
+        .filter(|all| !all.of_documents().is_empty())
+    {
+        finish_inputs(threads, || super::page::inputs_over(on.tab)).await;
+    }
     let before = threads.as_ref().map(|all| all.pauses.kept().clone());
     let outcome = match race_pause(session, on.id, operation).await {
         Ok(outcome) => outcome?,
         Err(paused) => return Err(paused_while_loading(session, on, &paused, call).await),
     };
-    if let Some((threads, before)) = threads.zip(before) {
+    if let Some((threads, before)) = threads.zip(before)
+        && !outcome.same_page
+    {
         threads.replaced(&before);
     }
     Ok(outcome)
@@ -909,21 +920,57 @@ impl Threads {
     /// frame of it of another origin, and that frame while a worker is. Which of its
     /// frames a pause is in is not told.
     fn stops(&self, pause: &PauseInfo) -> bool {
-        let target = pause.target.as_deref();
-        let Some(target) = target.filter(|_| self.runs != Runs::Anywhere) else {
-            return true;
-        };
-        let services = self.debugger.service_worker_targets();
-        let workers = self.debugger.worker_targets();
-        if workers
-            .iter()
-            .chain(&services)
-            .any(|worker| worker.actor == target)
-        {
-            return false;
+        match self.runs {
+            Runs::Anywhere => true,
+            Runs::InFrame => !self.in_a_worker(pause),
+            Runs::InPage => {
+                let frames = self.debugger.frame_targets();
+                let mut frames = frames.iter().map(|frame| Some(&frame.actor));
+                !self.in_a_worker(pause) && !frames.any(|frame| frame == pause.target.as_ref())
+            }
         }
-        let frames = self.debugger.frame_targets();
-        self.runs == Runs::InFrame || !frames.iter().any(|frame| frame.actor == target)
+    }
+
+    /// Whether `pause` is that of a worker of the tab.
+    fn in_a_worker(&self, pause: &PauseInfo) -> bool {
+        let workers = self.debugger.worker_targets();
+        let services = self.debugger.service_worker_targets();
+        let mut all = workers.iter().chain(&services).map(|one| Some(&one.actor));
+        all.any(|worker| worker == pause.target.as_ref())
+    }
+
+    /// The pauses of the page and of its frames: an input goes to no worker.
+    fn of_documents(&self) -> Vec<PauseInfo> {
+        let mut live = live_pauses(&self.debugger, &self.pauses);
+        live.retain(|pause| !self.in_a_worker(pause));
+        live
+    }
+}
+
+/// How long an input that a pause stopped may take to end once the page runs on
+/// ([`finish_inputs`]), and how often it is asked whether it did.
+const INPUTS_WAIT: Duration = Duration::from_secs(1);
+const INPUTS_POLL: Duration = Duration::from_millis(100);
+
+/// Has an input that a pause of the tab of `threads` stopped in its middle end in that page,
+/// before another takes its place: Firefox gives the one that comes what is left of it, and
+/// may give it the press too (a click 14 times in 50, and a key 16, Firefox 162). The page
+/// runs on for that, past what pauses it meanwhile, as it does on Chrome when it is left so.
+/// One that is paused with no input on its way, as they are `over`, stays paused.
+async fn finish_inputs<F: std::future::Future<Output = ()>>(
+    threads: &Threads,
+    over: impl Fn() -> F,
+) {
+    let deadline = tokio::time::Instant::now() + INPUTS_WAIT;
+    while tokio::time::Instant::now() < deadline {
+        let paused = threads.of_documents();
+        if tokio::time::timeout(INPUTS_POLL, over()).await.is_ok() {
+            return;
+        }
+        for pause in paused {
+            let thread = paused_thread(&threads.debugger, Some(&pause));
+            let _ = thread.resume().await;
+        }
     }
 }
 
@@ -1284,7 +1331,7 @@ async fn gone_on(
 pub(crate) async fn resume(params: CallToolRequestParams, handler: &McpHandler) -> ToolResult {
     let ids: TargetArgs = parse_args(params)?;
     let session = handler.firefox(ids.instance_id.as_deref()).await?;
-    let location = with_debugger(&session, ids.tab_id.as_deref(), async |entry| {
+    let halt = with_debugger(&session, ids.tab_id.as_deref(), async |entry| {
         let known = entry.pauses.kept().iter().map(|pause| pause.seq).max();
         let ended = match gone_on(entry, TargetThread::resume).await {
             Ok(ended) => ended,
@@ -1294,19 +1341,29 @@ pub(crate) async fn resume(params: CallToolRequestParams, handler: &McpHandler) 
         };
         let is_next = |now: &PauseInfo| Some(now.seq) > known;
         let next = next_pause(entry, is_next, debugging::RESUME_WAIT).await;
-        let now = next.or_else(|| pause_left(entry, ended.as_ref()));
-        Ok(Some(located_pause(entry, now).await))
+        Ok(Some(halted(entry, next, ended.as_ref()).await))
     })
     .await?;
-    match location {
-        Some(location) => Ok(debugging::resumed(location.as_ref())),
+    match halt {
+        Some(halt) => Ok(debugging::resumed(halt.as_ref())),
         None => Ok(debugging::nothing_to_resume()),
     }
 }
 
-/// Where `pause` is, if there is one.
-async fn located_pause(entry: &TabDebugger, pause: Option<PauseInfo>) -> Option<PauseLocation> {
-    pause_location(&entry.debugger, &pause?).await
+/// Where the tab is paused once the thread of `ended` went on from it, if it is: in the
+/// `next` pause, or in that of another of its threads.
+async fn halted(
+    entry: &TabDebugger,
+    next: Option<PauseInfo>,
+    ended: Option<&PauseInfo>,
+) -> Option<Halt> {
+    if let Some(next) = next {
+        let at = pause_location(&entry.debugger, &next).await;
+        return at.map(Halt::Again);
+    }
+    let left = pause_left(entry, ended)?;
+    let at = pause_location(&entry.debugger, &left).await;
+    at.map(Halt::Beside)
 }
 
 /// `step_over`: steps, then reports where the thread stopped (0-based).
@@ -1325,11 +1382,12 @@ pub(crate) async fn step_out(params: CallToolRequestParams, handler: &McpHandler
 }
 
 /// Steps the paused thread (`resumeLimit` `next`, `step` or `finish`), then
-/// reports where it stopped (0-based; see [`stopped_again`]).
+/// reports where it stopped (0-based; see [`stopped_again`]), or where another one is
+/// paused since before.
 async fn step(params: CallToolRequestParams, handler: &McpHandler, step: Step) -> ToolResult {
     let ids: TargetArgs = parse_args(params)?;
     let session = handler.firefox(ids.instance_id.as_deref()).await?;
-    let location = with_debugger(&session, ids.tab_id.as_deref(), async |entry| {
+    let halt = with_debugger(&session, ids.tab_id.as_deref(), async |entry| {
         current_pause(entry).ok_or_else(not_paused)?;
         let _stepping = entry.stepping.clone().lock_owned().await;
         let (stepping, limit) = match step {
@@ -1342,17 +1400,16 @@ async fn step(params: CallToolRequestParams, handler: &McpHandler, step: Step) -
             Err(e) if not_paused_refusal(&e) => return Err(not_paused()),
             Err(e) => return Err(rdp_error(&format!("resume {limit}"), &e)),
         };
-        let now = stopped_again(entry, &before, debugging::STEP_WAIT).await;
-        Ok(located_pause(entry, now).await)
+        let next = stopped_again(entry, &before, debugging::STEP_WAIT).await;
+        Ok(halted(entry, next, Some(&before)).await)
     })
     .await?;
-    Ok(debugging::stepped(step, location.as_ref()))
+    Ok(debugging::stepped(step, halt.as_ref()))
 }
 
 /// Where the thread that was stepped from `before` stops within `limit`, whatever other
 /// one pauses meanwhile; or any, once its own is gone with its document. A step that did
-/// not stop leaves nothing armed ([`disarm`]), and the tab where another thread is paused,
-/// if one is.
+/// not stop leaves nothing armed ([`disarm`]).
 async fn stopped_again(
     entry: &TabDebugger,
     before: &PauseInfo,
@@ -1368,7 +1425,7 @@ async fn stopped_again(
     if next.is_none() {
         disarm(entry, &thread).await;
     }
-    next.or_else(|| pause_left(entry, Some(before)))
+    next
 }
 
 /// Ends a step that did not stop within its wait, so the thread runs with
@@ -2929,22 +2986,57 @@ mod tests {
         ts::stop(&handler).await;
     }
 
+    /// What Firefox tells as another page is shown at `url`.
+    fn page_shown(url: &str) -> Vec<(&'static str, Value)> {
+        let mut told = ts::document_of("n1", ("r1", url), 200);
+        told.push(ts::load_of(url));
+        told
+    }
+
+    /// What Firefox tells as the tab moves within its page, to `url`.
+    fn moved_within(url: &str) -> Vec<(&'static str, Value)> {
+        let moved = json!({"context": "ctx-0", "navigation": "n1", "url": url, "timestamp": 1});
+        vec![("browsingContext.fragmentNavigated", moved)]
+    }
+
+    /// Where the tab of these tests goes.
+    const ELSEWHERE: &str = "http://127.0.0.1:8/page";
+
+    /// Has the tab `call` (`navigate` [`ELSEWHERE`], `reload`), of which Firefox tells `told`.
+    async fn goes(
+        mock: &bidi_browser_lite::test_support::MockFirefox,
+        (handler, call): (&McpHandler, &str),
+        told: Vec<(&'static str, Value)>,
+    ) {
+        let command = format!("browsingContext.{call}");
+        let answer = |_: &Value| json!({"navigation": "n1", "url": ELSEWHERE});
+        mock.bidi().respond_with(&command, answer);
+        let telling = ts::tell_during(mock, &command, told);
+        let calling = async {
+            let to = json!({"url": ELSEWHERE});
+            match call {
+                "reload" => super::super::tools::reload(ts::call(call, json!({})), handler).await,
+                _ => super::super::tools::navigate(ts::call(call, to), handler).await,
+            }
+        };
+        let (done, ()) = tokio::join!(calling, telling);
+        assert!(done.is_ok(), "{call}: {:?}", done.err());
+    }
+
     /// ISSUE-83 (Firefox): a navigation or a reload of a paused tab forgets
     /// the pause it replaced, even before the thread says it resumed (that
     /// state can come after the reply), so input tools run on the new page.
+    /// One that moves within the page keeps it (#463), as the page is paused
+    /// still: nothing resumed it then.
     #[tokio::test]
     async fn a_navigation_forgets_the_pause_it_replaced() {
-        for call in ["navigate", "reload"] {
+        for (call, told, replaced) in [
+            ("navigate", page_shown(ELSEWHERE), true),
+            ("reload", page_shown(ELSEWHERE), true),
+            ("navigate", moved_within(ELSEWHERE), false),
+        ] {
             // Given a tab paused at a breakpoint
             let mock = ts::firefox_with_debugger().await;
-            mock.bidi().respond_with(
-                "browsingContext.navigate",
-                |_| json!({"navigation": "n1", "url": "http://127.0.0.1:8/page"}),
-            );
-            mock.bidi().respond_with(
-                "browsingContext.reload",
-                |_| json!({"navigation": "n2", "url": "http://127.0.0.1:8/page"}),
-            );
             let rdp = mock.rdp().unwrap();
             let handler = ts::handler(&mock);
             set_breakpoint(breakpoint(0, None), &handler).await.unwrap();
@@ -2952,14 +3044,10 @@ mod tests {
             rdp.pause("breakpoint", None);
             wait_paused(&session, "tab-1").await;
             // When it navigates, with no resumed thread state
-            let args = json!({"url": "http://127.0.0.1:8/page"});
-            let done = match call {
-                "navigate" => super::super::tools::navigate(ts::call(call, args), &handler).await,
-                _ => super::super::tools::reload(ts::call(call, json!({})), &handler).await,
-            };
-            assert!(done.is_ok(), "{call}: {:?}", done.err());
-            // Then the tab is no longer paused
-            assert_eq!(paused(&session, None).await, None, "{call}");
+            goes(&mock, (&handler, call), told).await;
+            // Then the tab is no longer paused, unless it shows the same page
+            let paused = paused(&session, None).await;
+            assert_eq!(paused.is_none(), replaced, "{call}: {paused:?}");
             ts::stop(&handler).await;
         }
     }
@@ -2970,10 +3058,6 @@ mod tests {
     async fn a_navigation_keeps_the_pause_of_a_service_worker() {
         // Given a tab whose page is paused, and its service worker, and a worker
         let mock = ts::firefox_with_debugger().await;
-        mock.bidi().respond_with(
-            "browsingContext.navigate",
-            |_| json!({"navigation": "n1", "url": "http://127.0.0.1:8/page"}),
-        );
         let rdp = mock.rdp().unwrap();
         let handler = ts::handler(&mock);
         search_scripts(ts::call("search_scripts", json!({"query": ""})), &handler)
@@ -2997,9 +3081,7 @@ mod tests {
             paused_at(&entry, &entry.debugger.thread_actor()).await;
         }
         // When another document takes the page's place
-        let args = json!({"url": "http://127.0.0.1:8/page"});
-        let navigating = super::super::tools::navigate(ts::call("navigate", args), &handler);
-        navigating.await.unwrap();
+        goes(&mock, (&handler, "navigate"), page_shown(ELSEWHERE)).await;
         // Then the service worker alone is paused, and resume goes to it
         let entry = shared.lock().await;
         let left = live_pauses(&entry.debugger, &entry.pauses);
@@ -3012,6 +3094,88 @@ mod tests {
             .unwrap();
         assert_eq!(went_on(rdp), [thread.thread_actor()]);
         ts::stop(&handler).await;
+    }
+
+    /// Pauses a worker of the tab, a frame of it and its page, in that order: the threads of
+    /// the last two.
+    async fn all_paused(
+        mock: &bidi_browser_lite::test_support::MockFirefox,
+        handler: &McpHandler,
+    ) -> [String; 2] {
+        let rdp = mock.rdp().unwrap();
+        let (frame, source) = tab_with_a_frame(mock, handler).await;
+        let worker = rdp.add_worker("http://localhost:8765/dw.js");
+        let session = handler.firefox(None).await.unwrap();
+        let shared = session.debuggers.lock().await["tab-1"].clone();
+        let entry = shared.lock().await;
+        let inner = entry.debugger.thread_of(&frame).unwrap();
+        let inner = inner.thread_actor().to_string();
+        let paused = json!({"state": "paused", "why": {"type": "breakpoint"}});
+        rdp.emit_target_resources(&worker, "thread-state", vec![paused]);
+        wait_for(async || current_pause(&entry).is_some()).await;
+        rdp.emit_target_resources(&frame, "thread-state", vec![paused_in(&frame, &source)]);
+        paused_at(&entry, &inner).await;
+        rdp.pause("breakpoint", None);
+        paused_at(&entry, &entry.debugger.thread_actor()).await;
+        [inner, entry.debugger.thread_actor()]
+    }
+
+    /// Found with #463 (Firefox): a page that is left while a pause holds an input in its
+    /// middle gets the rest of that first, as Firefox gave it to the page that came. Its
+    /// frame goes on too, and a worker, which gets no input, stays paused.
+    #[tokio::test]
+    async fn a_page_left_in_the_middle_of_an_input_gets_the_rest() {
+        // Given a tab whose page is paused, its frame and its worker
+        let mock = ts::firefox_with_debugger().await;
+        let rdp = mock.rdp().unwrap();
+        let handler = ts::handler(&mock);
+        let documents = all_paused(&mock, &handler).await;
+        let session = handler.firefox(None).await.unwrap();
+        let threads = Threads::of(&session, ("tab-1", None)).await.unwrap();
+        // When an input on its way is to end, which does as the page and the frame run on
+        let since = std::time::Instant::now();
+        let ended = || wait_for(async || went_on(rdp).len() == 2);
+        finish_inputs(&threads, ended).await;
+        // Then these did, and the worker did not
+        assert!(since.elapsed() < INPUTS_WAIT);
+        assert_eq!(went_on(rdp), documents);
+        // And one that does not end is waited for no longer than it may take
+        let since = std::time::Instant::now();
+        finish_inputs(&threads, std::future::pending::<()>).await;
+        assert!(since.elapsed() >= INPUTS_WAIT && since.elapsed() < INPUTS_WAIT * 2);
+        ts::stop(&handler).await;
+    }
+
+    /// Found with #463 (Firefox): a page that is left paused with no input on its way stays
+    /// so, and the tab is asked for that first.
+    #[tokio::test]
+    async fn a_page_left_with_no_input_on_its_way_stays_paused() {
+        // Given a tab whose page is paused, its frame and its worker
+        let mock = ts::firefox_with_debugger().await;
+        let handler = ts::handler(&mock);
+        all_paused(&mock, &handler).await;
+        mock.bidi().clear_commands();
+        // When it goes elsewhere
+        goes(&mock, (&handler, "navigate"), moved_within(ELSEWHERE)).await;
+        // Then it was asked before, and nothing went on
+        let of_these = ["input.performActions", "browsingContext.navigate"];
+        let asked = mock.bidi().commands().into_iter();
+        let asked = asked.filter(|command| of_these.contains(&&*command.method));
+        let asked: Vec<_> = asked
+            .map(|command| command.params["actions"].clone())
+            .collect();
+        assert_eq!(asked, [json!([]), Value::Null]);
+        assert_eq!(went_on(mock.rdp().unwrap()), Vec::<String>::new());
+        ts::stop(&handler).await;
+    }
+
+    /// Waits (at most [`WAIT`]) until it `holds`.
+    async fn wait_for(holds: impl AsyncFn() -> bool) {
+        let deadline = std::time::Instant::now() + WAIT;
+        while !holds().await {
+            assert!(std::time::Instant::now() < deadline, "it never held");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
     }
 
     /// RDP-09: search_scripts keeps Chrome's query language.
@@ -3415,21 +3579,22 @@ mod tests {
         };
         let over = || step_over(ts::call("step_over", json!({})), &handler);
         let on = || resume(ts::call("resume", json!({})), &handler);
+        // Where the tab is paused, by a reply, and whether that is in a thread beside
         let at = |reply: &ToolResult| {
+            let beside = ts::text(reply.as_ref().unwrap()).contains(BESIDE);
             let reply = ts::json_of(reply.as_ref().unwrap());
-            (
-                reply["paused"] == true,
-                reply["location"]["url"].as_str().map(str::to_string),
-            )
+            let url = reply["location"]["url"].as_str().map(str::to_string);
+            assert_eq!(reply["paused"] == true, url.is_some());
+            url.map(|url| (url, beside))
         };
-        let (here, there) = (Some(SCRIPT.to_string()), Some(FRAME_SCRIPT.to_string()));
+        let (here, there) = (SCRIPT.to_string(), FRAME_SCRIPT.to_string());
         // When it is stepped, twice, Then it is where the page stops
         let (stepped, ()) = tokio::join!(over(), pausing);
-        assert_eq!(at(&stepped), (true, here.clone()));
-        assert_eq!(at(&over().await), (true, here));
+        assert_eq!(at(&stepped), Some((here.clone(), false)));
+        assert_eq!(at(&over().await), Some((here, false)));
         // And as it runs again the tab is paused in the frame, until that does too
-        assert_eq!(at(&on().await), (true, there));
-        assert_eq!(at(&on().await), (false, None));
+        assert_eq!(at(&on().await), Some((there, true)));
+        assert_eq!(at(&on().await), None);
         let page = page.thread_actor().to_string();
         let asked = [
             page.clone(),
@@ -3438,6 +3603,51 @@ mod tests {
             inner.thread_actor().into(),
         ];
         assert_eq!(went_on(rdp), asked);
+        ts::stop(&handler).await;
+    }
+
+    /// What a reply says of a pause in another thread than the one that went on.
+    const BESIDE: &str = "is still paused, since before";
+
+    /// #463 (Firefox): with two threads paused, `resume` has the last go on and waits for
+    /// that to stop again: the other one, paused since before, is no such stop.
+    #[tokio::test]
+    async fn a_resume_waits_for_a_pause_that_is_new() {
+        // Given a tab whose page is paused, and then a frame of it
+        let mock = ts::firefox_with_debugger().await;
+        let rdp = mock.rdp().unwrap();
+        let handler = ts::handler(&mock);
+        let (frame, source) = tab_with_a_frame(&mock, &handler).await;
+        let session = handler.firefox(None).await.unwrap();
+        rdp.pause("breakpoint", None);
+        wait_paused(&session, "tab-1").await;
+        let shared = session.debuggers.lock().await["tab-1"].clone();
+        {
+            let entry = shared.lock().await;
+            let paused = paused_in(&frame, &source);
+            rdp.emit_target_resources(&frame, "thread-state", vec![paused]);
+            let inner = entry.debugger.thread_of(&frame).unwrap();
+            paused_at(&entry, inner.thread_actor()).await;
+        }
+        // When it is resumed, and the frame stops further on, after a while
+        let stops = async {
+            rdp.wait_for_request("resume", WAIT).await.unwrap();
+            tokio::time::sleep(PAUSE_POLL * 4).await;
+            let mut paused = paused_in(&frame, &source);
+            paused["frame"]["where"]["line"] = json!(3);
+            let states = vec![json!({"state": "resumed"}), paused];
+            rdp.emit_target_resources(&frame, "thread-state", states);
+        };
+        let resuming = resume(ts::call("resume", json!({})), &handler);
+        let (reply, ()) = tokio::join!(resuming, stops);
+        // Then the reply is of that stop
+        let reply = reply.unwrap();
+        assert!(!ts::text(&reply).contains(BESIDE), "{reply:?}");
+        let at = &ts::json_of(&reply)["location"];
+        assert_eq!(
+            (&at["url"], &at["line_number"]),
+            (&json!(FRAME_SCRIPT), &json!(2))
+        );
         ts::stop(&handler).await;
     }
 
@@ -3495,14 +3705,21 @@ mod tests {
             let (stopped, ()) = tokio::join!(stopped_again(&entry, &before, limit), stopping);
             let at_once = since.elapsed() < limit;
             // Then it is where its own thread does, or that page's, or else the other
-            assert_eq!(at_once, moment != "only another is paused", "{moment}");
-            let stopped = whose(&entry, &stopped.unwrap());
-            let wanted = match moment {
-                "only another is paused" => inner.thread_actor().to_string(),
-                _ => entry.debugger.thread_actor(),
+            let beside = moment == "only another is paused";
+            assert_eq!(at_once, !beside, "{moment}");
+            let wanted = match beside {
+                true => inner.thread_actor().to_string(),
+                false => entry.debugger.thread_actor(),
             };
-            assert_eq!(stopped, wanted, "{moment}");
-            assert_eq!(stopped == page, moment.starts_with("it stops"));
+            let acts_on = whose(&entry, &current_pause(&entry).unwrap());
+            assert_eq!(acts_on, wanted, "{moment}");
+            let stopped_in = stopped.as_ref().map(|stopped| whose(&entry, stopped));
+            assert_eq!(stopped_in, (!beside).then_some(wanted), "{moment}");
+            assert_eq!(stopped_in == Some(page), moment.starts_with("it stops"));
+            // And it is known which of the two that is
+            let halt = halted(&entry, stopped, Some(&before)).await;
+            let told = matches!(halt, Some(Halt::Beside(_)));
+            assert_eq!(told, beside, "{moment}: {halt:?}");
             drop(entry);
             ts::stop(&handler).await;
         }

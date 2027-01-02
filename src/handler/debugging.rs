@@ -280,6 +280,28 @@ pub(crate) fn pause_json(location: Option<&PauseLocation>) -> Value {
     json!({"paused": location.is_some(), "location": location})
 }
 
+/// Where a tab is paused once a call had one of its threads go on.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Halt {
+    /// Where that one stopped next, or another one did since.
+    Again(PauseLocation),
+    /// Where another one is since before, as that one runs on.
+    Beside(PauseLocation),
+}
+
+/// What a reply says of [`Halt::Beside`].
+const BESIDE: &str = "Another thread of the tab (its page, a frame of another origin or a worker) is still paused, since before: the debugger's tools act on it now.";
+
+/// A reply of a call that had a thread of a tab go on: what it `did`, or what it did when
+/// that one `runs_on`, and where the tab is paused then, if it is.
+fn went_on((did, runs_on): (&str, &str), halt: Option<&Halt>) -> CallToolResult {
+    match halt {
+        Some(Halt::Beside(at)) => text(&format!("{runs_on} {BESIDE}"), &pause_json(Some(at))),
+        Some(Halt::Again(at)) => text(did, &pause_json(Some(at))),
+        None => text(did, &pause_json(None)),
+    }
+}
+
 /// A step of a paused thread (`step_over`, `step_into`, `step_out`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Step {
@@ -312,8 +334,9 @@ impl Step {
 }
 
 /// The reply of `step` (`step_over`, `step_into`, `step_out`).
-pub(crate) fn stepped(step: Step, location: Option<&PauseLocation>) -> CallToolResult {
-    text(step.done(), &pause_json(location))
+pub(crate) fn stepped(step: Step, halt: Option<&Halt>) -> CallToolResult {
+    let runs_on = "The step found nowhere to stop: what was stepped runs on.";
+    went_on((step.done(), runs_on), halt)
 }
 
 /// Most frames `call_stack` lists (the innermost), async callers included.
@@ -551,8 +574,9 @@ const FIREFOX_UNCAUGHT: &str = "Firefox pauses only where a value is thrown and 
 const FIREFOX_ALL: &str = "Firefox pauses only where a value is thrown: not on a promise rejected without a throw (Promise.reject(), an executor's reject()).";
 
 /// `resume`'s reply (`paused` true when it stopped again right away).
-pub(crate) fn resumed(location: Option<&PauseLocation>) -> CallToolResult {
-    text("Debugger execution resumed.", &pause_json(location))
+pub(crate) fn resumed(halt: Option<&Halt>) -> CallToolResult {
+    let resumed = "Debugger execution resumed.";
+    went_on((resumed, resumed), halt)
 }
 
 /// `resume`'s reply when the page was not paused.

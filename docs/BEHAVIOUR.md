@@ -389,7 +389,8 @@ Values that cannot be handed over: An invalid `Date` has no JSON form (`"descrip
 - a `url` without a scheme (`app.js`, `js/app.js`) names the loaded script whose URL ends with it (several: refused, naming them)
 - with none loaded, Chrome binds it to each such script that loads, as it does with a `urlRegex` (measured on Chrome 158: `late.js` set before any script loaded paused in `/x/late.js`, then in `/y/late.js` loaded after it, #320), and Firefox refuses it
 - Firefox: by URL only (no `script_id` / `script_hash`), and it also binds in the scripts of the tab's dedicated and service workers and pauses them (`call_stack`, `evaluate_on_call_frame`, the steps and `resume` act on the paused worker; `pause_on_exceptions` covers them too)
-- The page and a frame of another origin each pause by themselves, and so does a worker on Firefox. With several paused, the tools act on the last that stopped, and on the one before once that runs again, which `resume` tells. A step stays in its thread, whatever stops beside it. 1.21.4 kept the last pause alone: once resumed it said that the tab ran, and the page, or its frame, stayed stopped for good (#463)
+- The page and a frame of another origin each pause by themselves, and so does a worker on Firefox. With several paused, the tools act on the last that stopped, and on the one before once that runs again: the reply of `resume`, or of a step that found nowhere to stop, says that another is paused since before, and where. A step stays in its thread, whatever stops beside it, and with nothing left to pause at it has that thread alone stop: a `debugger;` of the others' does not. 1.21.4 kept the last pause alone: once resumed it said that the tab ran, and the page, or its frame, stayed stopped for good (#463)
+- A tab that moves within its page (a fragment, a `pushState` entry) keeps what is paused in it. On Firefox 1.21.4 forgot it, and a frame or a worker stayed stopped (#463)
 - Firefox: a service worker paused as the tab goes to another page stays so, and `resume` ends it there too: 1.21.4 forgot it, and the worker answered no page any more (Firefox 162, #463)
 - Firefox: `resolved` counts a script its thread lists before the watcher announces it, as the column does: right after `navigate`, about half the replies said a loaded script was not loaded (`resolved: false`), and it paused (Firefox 162, #343)
 - Firefox: set before its script loads, a breakpoint pauses at that exact column or never, and its breakpoint list refuses one without a column (`Breakpoints expect to have column number`, Firefox 162): `column_number: 0` on an indented line never paused, where Chrome pauses at the first breakable column from there (#371). The reply says so, and setting it again once the script is loaded finds the column
@@ -681,12 +682,13 @@ scroll, the focus, the mouse's arrival, the press, the release, a key...) or in 
 the handler left for later, must answer within 3 s and name what blocks the page. Once
 it runs again the page must have got the whole of an action told as done and nothing of
 one told as not done, no button or key be held, and the next click be one click, also
-when the handler is gone through step by step. A
-click, or an Enter, that leads to another page must be told as made when something
-blocks that page as it loads, and answer within 3 s when its server takes 4. A worker,
-or a frame of another origin, that is paused must hold no read of the page, and when the
-page is paused too each must go on in its turn (205 cells on Chrome 158, 192 on Firefox
-162; 1.21.4, each cell alone, failed 72 and 42, #463), and
+when the handler is gone through step by step. A click, or an Enter, that leads to
+another page must be told as made when something blocks that page as it loads, and answer
+within 3 s when its server takes 4, and the page that comes after one left in the middle
+of an action must get none of it. A worker, or a frame of another origin, that is paused
+must hold no read of the page, and when the page is paused too each must go on in its
+turn, also once the tab moved within its page (218 cells on Chrome 158, 207 on Firefox
+162; 1.21.4, each cell alone, failed 70 and 55, #463), and
 `given_matrix.py`: what only a page's scripts know of an element (a handler set
 as a property, a state, a message or a `focus()` that a custom element's class
 gives it, one whose getter throws) must be shown by `snapshot`, and used by
@@ -1091,7 +1093,8 @@ Chrome answered after it told of an `alert` 63 of 1,392 had reached the page (an
 204,590 that it answered before), and 55 of 2,119 after it told of a pause, while 138
 that it answered up to 1.7 ms before a pause had not. Not promised, so: that nothing was
 clicked when the reply says so, with a dialog open, of an input that was on its way as it
-opened. What goes to the page afterwards is right all the same, as it is asked first.
+opened. What goes to the page afterwards is right all the same, as it is asked first,
+unless the page adds, removes or reloads a frame meanwhile: the order is all there is then.
 
 Chrome does not count the mouse's moves, a turn of the wheel or the characters that no
 key types: of those, the order is all there is, and one on its way as the page pauses may
@@ -1115,7 +1118,14 @@ as it may block again at once (at the next step of the debugger). The rest of a 
 not typed: the fill failed. Nor is the rest of a drag stopped before its drop: the button
 goes up where the mouse was, as Chrome took the next click for the drop, and Firefox gave
 the page that click twice. An HTML5 drag on Firefox, which a script replays, is not
-stopped: it goes on to its drop as the page runs again, and the reply says so.
+stopped: it goes on as the page runs again, and the reply says that whether the target
+takes the drop is not known yet.
+
+A page that `navigate` or `reload` leaves in the middle of an action gets the rest of it
+too on Firefox, and runs on for that, past its breakpoints, for 1 s at most. Firefox 162
+gave it to the page that came, from the press on: a click in 14 of 50 navigations from a
+page paused in its `mousedown` handler, a key in 16 of 50 and its release in all. On
+Chrome the page left runs on too, and no page gets the rest.
 `blocked_input_matrix.py` holds both browsers.
 
 A handler can open several dialogs, each as the last one closes:

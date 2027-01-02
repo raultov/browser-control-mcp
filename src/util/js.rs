@@ -757,6 +757,12 @@ pub(crate) fn animations_done() -> String {
     )
 }
 
+/// The start of [`drag_arm`] and [`html5_drag`]: disarms the drag that was `armed`, if one
+/// is still. One whose press the page lost has nothing more to do that (#463): of two, the
+/// first hid the next drag from the second, which dropped nothing. Its window may be gone.
+const DISARM: &str = "const key = Symbol.for('browser-control-mcp.drag'), armed = window[key]; \
+     delete window[key]; try { if (armed) armed.disarm(); } catch (e) {}";
+
 /// Arms the document of `from` for a drag on Firefox: its next `dragstart`
 /// is cancelled before the page sees it and its element remembered.
 /// Firefox's WebDriver input starts a native HTML5 drag but never drops it,
@@ -766,8 +772,8 @@ pub(crate) fn animations_done() -> String {
 /// press. An iframe's window gets its own events, not the page's (#400).
 pub(crate) fn drag_arm(from: &str) -> String {
     format!(
-        "(() => {{ {NATIVE} {RESOLVE} const el = resolve({}), win = el ? viewOf(el) : window; \
-         const key = Symbol.for('browser-control-mcp.drag'), state = {{ source: null }}; \
+        "(() => {{ {NATIVE} {RESOLVE} {DISARM} const el = resolve({}), win = el ? viewOf(el) : window; \
+         const state = {{ source: null }}; \
          const stop = e => {{ if (state.source) return; state.source = e.composedPath()[0] || e.target; e.preventDefault(); e.stopImmediatePropagation(); }}; \
          win.addEventListener('dragstart', stop, true); \
          state.disarm = () => win.removeEventListener('dragstart', stop, true); \
@@ -795,9 +801,8 @@ pub(crate) fn html5_drag(path: &[(f64, f64)], pause_ms: u128) -> String {
     let points: Vec<[f64; 2]> = path.iter().map(|&(x, y)| [x, y]).collect();
     let path = serde_json::to_string(&points).unwrap_or_else(|_| "[]".to_string());
     format!(
-        "(async () => {{ {UNTIL} {NATIVE} {COMPOSED} {FRAME_POINTS} const key = Symbol.for('browser-control-mcp.drag'), state = window[key] || {{}}; \
-         if (state.disarm) state.disarm(); delete window[key]; \
-         const source = state.source, points = {path}; \
+        "(async () => {{ {UNTIL} {NATIVE} {COMPOSED} {FRAME_POINTS} {DISARM} \
+         const source = armed && armed.source, points = {path}; \
          if (!source || !points.length) return {{ status: 'pointer' }}; \
          const doc = source.ownerDocument, win = viewOf(source), frames = framesOver(win), path = points.map(point => intoFrames(frames, point)); \
          const data = new win.DataTransfer(), task = () => new Promise(resolve => {{ const channel = new MessageChannel(); channel.port1.onmessage = () => resolve(); channel.port2.postMessage(0); }}); \
@@ -2208,6 +2213,8 @@ pub(crate) mod tests {
         assert!(!point.contains("scrollIntoView"), "{point}");
         assert!(point.contains("return { status: 'outside' }"), "{point}");
         let arm = drag_arm("#fr >>> #card");
+        // #463: one that is armed still goes first, whose press the page lost
+        assert!(arm.contains("if (armed) armed.disarm();"), "{arm}");
         assert!(
             arm.contains("e.preventDefault(); e.stopImmediatePropagation();"),
             "{arm}"

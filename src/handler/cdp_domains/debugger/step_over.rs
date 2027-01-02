@@ -1,5 +1,5 @@
 use crate::handler::McpHandler;
-use crate::handler::debugging::{self, Step};
+use crate::handler::debugging::{self, Halt, Step};
 use rust_mcp_sdk::{
     macros,
     schema::{CallToolError, CallToolRequestParams, CallToolResult},
@@ -70,7 +70,7 @@ impl StepOutTool {
 
 /// Steps the paused thread of the tab `params` addresses (in the frame of
 /// another origin that paused, if it was one), then reports where it
-/// stopped next.
+/// stopped next, or where another one is paused since before.
 async fn step(
     params: CallToolRequestParams,
     handler: &McpHandler,
@@ -79,33 +79,30 @@ async fn step(
     let ids: crate::handler::TargetArgs = crate::handler::parse_args(params)?;
     let session = handler.session(ids.instance_id.clone()).await?;
     let state = session.debugger_state(ids.tab_id.clone())?;
-    let skips = {
-        let mut state = state.lock().await;
-        if state.paused_call_frame_id.is_none() {
-            return Err(CallToolError::from_message(debugging::NOT_PAUSED));
-        }
-        state.stepping = true;
-        state.skips_pauses()
-    };
-    let target = session.target(ids.tab_id.clone()).await?;
-    if skips {
-        // With nothing left to pause at, Chrome may skip the pause of a step too.
-        super::sync_pauses(&target, &state).await;
+    let _turn = super::turn_to_go_on(&state).await;
+    if state.lock().await.paused_call_frame_id.is_none() {
+        return Err(CallToolError::from_message(debugging::NOT_PAUSED));
     }
-    let failure = format!("Failed to run {}", step.cdp_method());
-    let gone = super::gone_on(&target, &state, (step.cdp_method(), &failure)).await;
+    let target = session.target(ids.tab_id.clone()).await?;
+    let how = super::GoOn {
+        method: step.cdp_method(),
+        failure: &format!("Failed to run {}", step.cdp_method()),
+        steps: true,
+    };
+    let gone = super::gone_on(&target, &state, how).await;
     let mut going = gone.map_err(|e| match e.contains(super::NOT_PAUSED_REFUSAL) {
         true => CallToolError::from_message(debugging::NOT_PAUSED),
         false => CallToolError::from_message(e),
     })?;
-    let location = match going.stopped_again(debugging::STEP_WAIT, &state).await {
-        Some(location) => Some(location),
+    let halt = match going.stopped_again(debugging::STEP_WAIT, &state).await {
+        Some(location) => Some(Halt::Again(location)),
         None => {
             ended_running(&target, &state).await;
-            state.lock().await.paused_beside(going.frame.as_deref())
+            let beside = state.lock().await.paused_beside(going.frame.as_deref());
+            beside.map(Halt::Beside)
         }
     };
-    Ok(debugging::stepped(step, location.as_ref()))
+    Ok(debugging::stepped(step, halt.as_ref()))
 }
 
 /// A step that nothing stopped ends the pause as `resume` does:
@@ -118,7 +115,7 @@ async fn ended_running(
 ) {
     let pause_script = {
         let mut state = state.lock().await;
-        state.stepping = false;
+        state.stepping = super::frames::Stepping::No;
         state.pause_on_load_script.take()
     };
     super::resume::remove_pause_script(target, pause_script).await;
@@ -250,7 +247,7 @@ mod tests {
             // And the pause is forgotten, and the step is over
             let state = state.lock().await;
             assert!(state.paused_call_frame_id.is_none(), "{name}");
-            assert!(!state.stepping, "{name}");
+            assert!(!state.stepping.is_on(), "{name}");
         }
     }
 
@@ -291,6 +288,40 @@ mod tests {
             };
             assert_eq!(told.collect::<Vec<_>>(), wanted);
         }
+    }
+
+    /// A page that is resumed after a step, in a tab with nothing left to pause at, is told
+    /// before that to skip its pauses again: its own `debugger;` right after stopped it.
+    #[tokio::test]
+    async fn a_resume_after_a_step_skips_the_pauses_first() {
+        use crate::handler::cdp_domains::tests::{
+            call, fire_after, mock_handler, spawn_recording_mock,
+        };
+        // Given a tab whose page stopped at a step, with no breakpoint left
+        let mock = spawn_recording_mock().await;
+        let handler = mock_handler(mock.http_port);
+        let session = handler.session(None).await.unwrap();
+        session.target(None).await.unwrap();
+        let state = session.debugger_state(None).unwrap();
+        state.lock().await.paused_call_frame_id = Some("f1".into());
+        let paused = json!({"reason": "step", "callFrames": [{"callFrameId": "f2", "url": "", "location": {"scriptId": "7", "lineNumber": 4}}]});
+        fire_after(mock, "Debugger.stepOver", "Debugger.paused", paused);
+        StepOverTool::handle(call("step_over", json!({})), &handler)
+            .await
+            .unwrap();
+        mock.clear_commands();
+        // When it is resumed
+        super::super::resume::ResumeTool::handle(call("resume", json!({})), &handler)
+            .await
+            .unwrap();
+        // Then that goes after what has it skip them
+        let told = mock.commands().into_iter();
+        let told = told.filter(|command| {
+            let skips = command.params["skip"] == true;
+            skips || command.method == "Debugger.resume"
+        });
+        let told: Vec<_> = told.map(|command| command.method).collect();
+        assert_eq!(told, ["Debugger.setSkipAllPauses", "Debugger.resume"]);
     }
 
     /// DBG-03 (Chrome): step_over reports where the thread stopped next,

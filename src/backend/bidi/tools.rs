@@ -813,7 +813,7 @@ enum Replayed {
     NotAccepted,
     /// The page cancelled the `dragstart`: there was no drag.
     Refused,
-    /// Something blocked the page before its end, which comes as it runs again.
+    /// Something blocked the page before its end: the rest runs as the page does again.
     Halted,
 }
 
@@ -842,7 +842,7 @@ fn replayed_note(replayed: Replayed) -> String {
             return "nothing was dropped: the page cancelled the drag (a dragstart handler called preventDefault), and the mouse moved to the target and was released there.".into();
         }
         Replayed::Halted => {
-            return "the page blocked before the drag ended: what is left of it, its drop too, comes as the page runs again.".into();
+            return "the page blocked before the drag ended: the rest of it runs as the page does again, and whether the target takes the drop is not known yet.".into();
         }
     };
     format!(
@@ -1182,8 +1182,8 @@ impl OnTab<'_> {
     /// Goes on with a drag whose button is down at `held`, through `rest` to
     /// `end` ([`Self::drag_between`]). The look for an HTML5 drag comes once the
     /// mouse is far enough from the press for Firefox to have started one
-    /// ([`past_threshold`]). A replay that is blocked runs to its end, the drop
-    /// included, once the page runs again, and the button goes up then.
+    /// ([`past_threshold`]). A replay that is blocked runs to its end once the
+    /// page runs again, and the button goes up then.
     async fn drag_on(
         &self,
         held: (f64, f64),
@@ -3629,7 +3629,7 @@ mod tests {
             assert_eq!(sent.contains(&target), replayed, "{sent:?}");
         }
         let note = replayed_note(Replayed::Halted);
-        assert!(note.contains("its drop too, comes as the page runs again"));
+        assert!(note.contains("whether the target takes the drop is not known yet"));
     }
 
     /// #401 (Firefox): a drag whose dragstart the page cancelled drops

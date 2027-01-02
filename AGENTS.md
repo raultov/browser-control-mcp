@@ -280,10 +280,11 @@ implementation uses its own protocol.
   Firefox, each worker: the tab keeps the pause of each (`EarlierPause` in
   `debugger/frames.rs`, `Pauses` in `bidi/debugger.rs`), the tools act on the last one, and
   what ends one ends that one alone. So what asks for a pause says whose: of what the call
-  acts in (`paused_here`), of the thread that is stepped (`stopped_again`), or any. A tab
+  acts in (`paused_here`), of the thread that is stepped (`stopped_again`), or any; and a
+  step has its own thread alone stop (`Stepping`, on Chrome). A tab
   that kept one forgot the others, and its page stayed stopped for good (#463). A thread
-  that may pause adds its `both` cells to `tests/differential/blocked_input_matrix.py` in
-  the same commit.
+  that may pause adds its `both` and `within` cells to
+  `tests/differential/blocked_input_matrix.py` in the same commit.
 - **A document is read through `util::js::NATIVE`.** An element named like
   a property of `document` takes its place (`<img name=body>`, #426), as a
   field takes its form's (#410): a snippet reads a document, and what may

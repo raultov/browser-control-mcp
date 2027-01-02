@@ -390,6 +390,9 @@ pub(crate) struct NavigationOutcome {
     /// when the page goes on to one by script (#425). `None` when the
     /// navigation loaded none, as a move within the page.
     pub(crate) document: Option<String>,
+    /// Whether the tab shows the page that it did, moved within itself or not at all, as
+    /// far as the browser told.
+    pub(crate) same_page: bool,
     /// Protocol ids of the navigation (CDP `frameId`/`loaderId`, BiDi
     /// `navigation`), for agents that correlate them with raw events.
     pub(crate) browser: Value,

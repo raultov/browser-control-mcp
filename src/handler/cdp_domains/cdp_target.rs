@@ -384,7 +384,7 @@ impl CdpTarget {
     /// Whether something may pause the tab: a breakpoint, an exception, a step.
     pub(crate) async fn may_pause(&self) -> bool {
         match &self.debugger {
-            Some(state) => !state.lock().await.drops_pauses(),
+            Some(state) => state.lock().await.may_pause(),
             None => false,
         }
     }
@@ -873,7 +873,7 @@ impl CdpTarget {
         loop {
             {
                 let state = state.lock().await;
-                let has = state.paused_call_frame_id.is_some() || state.drops_pauses();
+                let has = state.paused_call_frame_id.is_some() || !state.may_pause();
                 if has || Instant::now() >= deadline {
                     return location.map(|at| with_script_url(at, &state));
                 }

@@ -36,7 +36,18 @@ it says, and a click be made, once (Firefox failed).
 `both/<which pauses last>, a <frame or worker>`: a press pauses the page, just before or
 just after that one. The debugger's tools act on the last, and on the other once it runs
 again, also with no breakpoint left: then the page gets the rest of the click, and both
-run (one was paused for good).
+run (one was paused for good). `a step of the frame`: with none left to pause at, it stops
+in the frame, whatever `debugger;` the page runs.
+
+`within/<move>, the <page, frame or worker> paused`: a tab that moves within its page keeps
+that pause, and `resume` ends it (on Firefox it was forgotten, and that one stopped for
+good).
+
+`left/<tool>, <way>`: the page is left, to another or back, while it is paused in the
+middle of the action: the one that comes gets none of it (on Firefox it got a click).
+
+`after/drag, <what stopped it>`: a drag after one that was stopped at its press, whose
+element could not be dragged any more then, is made (on Firefox it dropped nothing).
 
 Usage (from the repository root):
     python3 -I tests/differential/blocked_input_matrix.py [--browser chrome|firefox]
@@ -147,6 +158,13 @@ for (const type of ['mousedown', 'mouseup', 'click', 'keydown', 'keyup'])
   addEventListener(type, () => { heard.push(type); if (type === '%s') hit(); }, true);
 </script><button id=go>Go</button><input id=field aria-label=field>"""
 
+# The page that comes after one that was left in the middle of an input: what it hears is that one's.
+COMES = """<!doctype html><html lang=en><title>comes</title><link rel=icon href=data:,><script>
+var heard = [];
+for (const type of ['mousedown', 'mouseup', 'click', 'keydown', 'keyup', 'input'])
+  addEventListener(type, () => heard.push(type), true);
+</script><button id=go>Go</button><input id=field aria-label=field autofocus>"""
+
 # The page that an action leads to, whose line 2 (0-based) is hit()'s, and the one it is led from.
 NEXT = """<html lang=en><title>next</title><link rel=icon href=data:,><script>
 function hit() {
@@ -236,6 +254,11 @@ class Page:
     def url(self, html, origin=None, **query):
         return (origin or self.site.url)("/page?" + urlencode({"html": html, **query}))
 
+    def show(self, url):
+        reply = self.call("navigate", url=url)
+        if reply.is_error:
+            raise RuntimeError("no page: " + reply.text)
+
     def value(self, expression):
         return told(self.call("evaluate_js", expression=expression))["value"]
 
@@ -277,7 +300,7 @@ def at_a_moment(page, block, tool, event, later):
     args, done, undone = TOOLS[tool]
     page.block = block
     url = page.url(PAGE if block == "pause" else PAGE.replace("return 1;", "alert(7);"))
-    page.call("navigate", url=url)
+    page.show(url)
     page.call("hover", x=600, y=300)  # The mouse is where the last cell left it.
     if block == "pause":
         placed = page.call("set_breakpoint", url=url, line_number=LINE)
@@ -315,7 +338,7 @@ def at_a_moment(page, block, tool, event, later):
             return "%d %s and %d %s; %s" % (got.get(down, 0), down, got.get(up, 0), up, said)
     if tool == "drag" and page.browser == "chrome" and not reply.is_error and got.get("mouseup"):
         return "a release after its drop; " + said
-    if left and "comes as the page runs again" not in reply.text:
+    if left and "is not known yet" not in reply.text:
         return "told as dropped before it was; " + said
     page.value("got = {}; cancels = false; 1")
     page.call("click_element", selector="#go")
@@ -337,8 +360,9 @@ def some_time_after(page, block, tool, event, later):
 
 def stepped(page, tool, args, event, wanted):
     """What the page got of `tool`, whose handler of `event` is stepped through, when it is not what is `wanted`."""
+    page.block = "pause"
     url = page.url(STEPS % event)
-    page.call("navigate", url=url)
+    page.show(url)
     left = "nothing left" not in tool
     for turn in range(9):
         if left and turn:
@@ -355,7 +379,6 @@ def stepped(page, tool, args, event, wanted):
             if not page.paused():
                 return "the page ran on from a step"
         for _ in range(4):
-            page.block = "pause"
             if not page.paused(0.1):
                 break
             page.call("resume")
@@ -375,12 +398,34 @@ STEPPED = {
 }
 
 
+def left(page, tool, args, event, way):
+    """What the page that comes gets of `tool`, if anything, when the one it was for is left (`way`) while it is paused in
+    its handler of `event`. In turns, as Firefox gave the click to that page once in four times."""
+    page.block = "pause"
+    for turn in range(6 if page.browser == "firefox" else 2):
+        comes = page.url(COMES, turn=turn)
+        page.show(comes)
+        url = page.url(STEPS % event, turn=turn)
+        page.show(url)
+        placed = page.call("set_breakpoint", url=url, line_number=2)
+        page.call(tool.split(",")[0], **args)
+        if not page.paused():
+            return "nothing was paused"
+        gone = page.call("navigate", **({"url": comes} if way == "to another page" else {"history": "back"}))
+        page.call("remove_breakpoint", breakpoint_id=told(placed)["breakpoint_id"])
+        time.sleep(0.2)
+        title, heard = page.value("[document.title, heard.join(' ')]")
+        if gone.is_error or title != "comes" or heard:
+            return "the page that came got %s; %s" % (heard or "nothing", re.sub(r"\s+", " ", gone.text)[:200])
+    return ""
+
+
 def leads(page, tool, args, to):
     """Why `tool`, which leads to another page, is not told as done at once, if so: one that `to` blocks as it loads,
     or whose server is slow."""
     page.block = "alert" if to == "alert" else "pause"
     after = page.url(NEXT.replace("return 1;", "alert(7);") if to == "alert" else NEXT, ms=4000 if to == "slow" else 0)
-    page.call("navigate", url=page.url(FIRST % json.dumps(after)))
+    page.show(page.url(FIRST % json.dumps(after)))
     if to != "alert":
         placed = page.call("set_breakpoint", url=after, line_number=2, column_number=2)
     reply = page.call(tool.split(",")[0], **args)
@@ -415,7 +460,7 @@ def beside(page, html, who):
     page.block = "pause"
     frame = page.url(FRAME, page.site.other_origin)
     url = page.url(html % {"worker": WORKER_AT, "frame": frame})
-    page.call("navigate", url=url)
+    page.show(url)
     page.call("hover", x=600, y=300)
     page.call("wait_for", selector="#frame")
     whose = page.site.url(WORKER_AT) if who == "worker" else frame
@@ -471,15 +516,85 @@ def both(page, who, page_last):
     names, at = {url: "page", whose: who, None: "runs"}, []
     for tool in ("step_over", "resume", "step_over", "resume"):
         now = page.call(tool)
-        at.append("error" if now.is_error else names[(told(now)["location"] or {}).get("url")])
+        since = " since before" if "is still paused, since before" in now.text else ""
+        at.append("error" if now.is_error else names[(told(now)["location"] or {}).get("url")] + since)
     said = "stopped at the %s; %s" % (", the ".join(at), re.sub(r"\s+", " ", reply.text.replace(url, "URL"))[:200])
     last, first = ("page", who) if page_last else (who, "page")
-    if at != [last, first, first, "runs"]:
+    if at != [last, first + " since before", first, "runs"]:
         return said
     got = page.value("tell(-1); got.join(' ')")
     time.sleep(0.3)
     if got != " ".join(CLICK) or not page.value("runs"):
         return "the page got %s, and the %s ran on %d time(s); %s" % (got, who, page.value("runs"), said)
+    return ""
+
+
+def within(page, who, back):
+    """Why a tab that moves within its page, to a fragment or `back`, does not keep the pause of its frame, its worker or
+    that page (`who`), if so: the one that was paused is so still."""
+    url, _, placed = beside(page, BOTH, "worker" if who == "worker" else "frame")
+    if who == "page":
+        page.call("remove_breakpoint", breakpoint_id=placed)
+        placed = told(page.call("set_breakpoint", url=url, line_number=2))["breakpoint_id"]
+    page.value("history.pushState(0, '', '#first'); history.pushState(0, '', '#second'); 1")
+    page.value("setTimeout(() => %s, 0); 1" % (TELL[who] % 0 if who in TELL else "hit()"))
+    if not page.paused(1):
+        return "nothing was paused"
+    moved = page.call("navigate", **({"history": "back"} if back else {"url": url + "#third"}))
+    stack = page.call("call_stack")
+    page.call("remove_breakpoint", breakpoint_id=placed)
+    resumed = page.call("resume")
+    page.value("setTimeout(() => %s, 0); 1" % (TELL[who] % -1 if who in TELL else "runs++"))
+    time.sleep(0.3)
+    said = "; ".join(re.sub(r"\s+", " ", reply.text.replace(url, "URL"))[:160] for reply in (moved, stack, resumed))
+    if moved.is_error or stack.is_error or not page.value("runs"):
+        return "the %s is %s, and %s; %s" % (who, "not paused" if stack.is_error else "paused",
+                                              "goes on" if page.value("runs") else "stays stopped", said)
+    return ""
+
+
+def beside_its_own(page):
+    """Why a step of a frame, in a tab with nothing left to pause at, is not one of that frame, if so: its page runs a
+    `debugger;` of its own time and again, which pauses nothing."""
+    url, whose, placed = beside(page, BOTH, "frame")
+    page.value("frame.contentWindow.postMessage(0, '*'); 1")
+    if not page.paused(1):
+        return "nothing was paused"
+    page.call("remove_breakpoint", breakpoint_id=placed)
+    page.value("setInterval(() => { debugger; got.push('ran'); }, 3); 1")
+    names, at = {url: "page", whose: "frame", None: "runs"}, []
+    for tool in ("step_over", "resume"):
+        now = page.call(tool)
+        at.append("error" if now.is_error else names[(told(now)["location"] or {}).get("url")])
+    page.value("got = []; 1")
+    time.sleep(0.2)
+    ran = page.value("got.length")
+    if at != ["frame", "runs"] or not ran:
+        return "stopped at the %s, and the page ran %d time(s)" % (", the ".join(at), ran)
+    return ""
+
+
+def dragged_again(page, block):
+    """Why a drag is not made, if so, after one that something stopped at its press, whose element could not be dragged
+    any more then: no `dragstart` came of it."""
+    page.block = block
+    url = page.url(PAGE if block == "pause" else PAGE.replace("return 1;", "alert(7);"))
+    page.show(url)
+    page.call("hover", x=600, y=300)
+    if block == "pause":
+        placed = page.call("set_breakpoint", url=url, line_number=LINE)
+    page.value("stop = 'mousedown'; addEventListener('mousedown', () => from.draggable = false, { once: true }); 1")
+    drag = {"from": "#from", "to": "#to"}
+    first = page.call("drag", **drag)
+    page.run_on()
+    if block == "pause":
+        page.call("remove_breakpoint", breakpoint_id=told(placed)["breakpoint_id"])
+    page.value("from.draggable = true; got = {}; 1")
+    again = page.call("drag", **drag)
+    got = page.value("got")
+    if not first.is_error or again.is_error or got.get("drop") != 1:
+        said = "; ".join(" ".join(reply.text.split())[:200] for reply in (first, again))
+        return "the second one dropped %s time(s); %s" % (got.get("drop", 0), said)
     return ""
 
 
@@ -498,6 +613,10 @@ def cells(browser):
             yield name, (some_time_after if later else at_a_moment, block, tool, event, later)
     for tool, (args, event, wanted) in STEPPED.items():
         yield "steps %s/%s" % (event, tool), (stepped, tool, args, event, wanted)
+    for tool, (args, event, _) in STEPPED.items():
+        for way in ("to another page", "back"):
+            if "nothing left" not in tool:
+                yield "left/%s, %s" % (tool, way), (left, tool, args, event, way)
     for to in ("pause", "alert", "slow"):
         for tool, args in LEADS.items():
             yield "next/%s, %s" % (tool, to), (leads, tool, args, to)
@@ -510,6 +629,13 @@ def cells(browser):
                 yield "other/click_element, a %s from its %s" % (who, at), (others, "click_element", OTHERS["click_element"], who, at)
             for last in (who, "page"):
                 yield "both/the %s last, a %s" % (last, who), (both, who, last == "page")
+    yield "both/a step of the frame, debugger; in the page", (beside_its_own,)
+    for block in NAMED:
+        yield "after/drag, %s" % block, (dragged_again, block)
+    for who in ("page", "frame", "worker"):
+        for move in ("to a fragment", "back"):
+            if who != "worker" or browser == "firefox":
+                yield "within/%s, the %s paused" % (move, who), (within, who, move == "back")
 
 
 def main():

@@ -26,23 +26,28 @@ impl ResumeTool {
         let ids: crate::handler::TargetArgs = crate::handler::parse_args(params)?;
         let session = handler.session(ids.instance_id.clone()).await?;
         let debugger_state = session.debugger_state(ids.tab_id.clone())?;
+        let _turn = super::turn_to_go_on(&debugger_state).await;
         let pause_script = {
             let mut state = debugger_state.lock().await;
-            state.stepping = false;
+            state.stepping = super::frames::Stepping::No;
             state.pause_on_load_script.take()
         };
         let target = session.target(ids.tab_id.clone()).await?;
         // Before resuming: a page `debugger;` right after must not stop it.
         super::sync_pauses(&target, &debugger_state).await;
-        let command = ("Debugger.resume", "Failed to resume execution");
-        let going = match super::gone_on(&target, &debugger_state, command).await {
+        let how = super::GoOn {
+            method: "Debugger.resume",
+            failure: "Failed to resume execution",
+            steps: false,
+        };
+        let going = match super::gone_on(&target, &debugger_state, how).await {
             Ok(going) => going,
             Err(e) => return refused(e, pause_script, &target, &debugger_state).await,
         };
         remove_pause_script(&target, pause_script).await;
         let wait = debugging::RESUME_WAIT;
-        let location = going.next_pause(wait, &debugger_state).await;
-        Ok(debugging::resumed(location.as_ref()))
+        let halt = going.next_pause(wait, &debugger_state).await;
+        Ok(debugging::resumed(halt.as_ref()))
     }
 }
 

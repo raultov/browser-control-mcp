@@ -1275,6 +1275,13 @@ async fn perform_then(
     after_release(method, race_prompt(tab, send).await)
 }
 
+/// Waits for the inputs on their way to `tab` to end: Firefox answers these actions, which
+/// are none, after the ones before them, and at once in a page that is paused without any.
+pub(crate) async fn inputs_over(tab: &Tab) {
+    let none = json!({"context": tab.context_id(), "actions": []});
+    let _ = tab.send_raw_command("input.performActions", none).await;
+}
+
 /// Releases the tab's input state (held keys and buttons) in the
 /// background: after actions a dialog or an error stopped, Firefox
 /// answers it once the page runs again.

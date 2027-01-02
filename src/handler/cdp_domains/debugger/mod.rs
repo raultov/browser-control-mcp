@@ -11,12 +11,12 @@ pub mod step_over;
 use crate::handler::cdp_domains::cdp_target::CdpTarget;
 use crate::handler::cdp_domains::input::gesture;
 use crate::handler::cdp_domains::own_world;
-use crate::handler::debugging::{self, PauseLocation};
+use crate::handler::debugging::{self, Halt, PauseLocation};
 use crate::handler::{DebuggerState, ScriptInfo, extract_from_value};
 use cdp_browser_lite::WsResponse;
 use frames::{Events, Going};
 use std::sync::Arc;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OwnedMutexGuard};
 
 /// A script position: Chrome sends integers; strings are accepted too.
 fn position(params: &Option<serde_json::Value>, key: &str) -> i32 {
@@ -31,26 +31,54 @@ fn position(params: &Option<serde_json::Value>, key: &str) -> i32 {
 /// How Chrome refuses a resume or a step when nothing is paused.
 pub(crate) const NOT_PAUSED_REFUSAL: &str = "Can only perform operation while paused";
 
-/// Has the last of the tab's threads that paused go on by the command `method`. Chrome
-/// refuses it for one that runs already: its pause went without a `Debugger.resumed`, and
-/// keeping it would block input tools (ISSUE-83), so it is forgotten, and the one before it
-/// is the last. Fails as `failure` says, with the text of the error, whose type is not `Send`.
+/// How Chrome refuses a command to the session of a frame that is gone.
+const SESSION_OVER: &str = "Session with given id not found";
+
+/// How a call has a thread of a tab go on.
+struct GoOn<'a> {
+    method: &'a str,
+    /// What its error says.
+    failure: &'a str,
+    /// Whether the agent steps it.
+    steps: bool,
+}
+
+/// Has the last of the tab's threads that paused go on, as `how` says. Chrome refuses it
+/// for one that runs already: its pause went without a `Debugger.resumed`, and keeping it
+/// would block input tools (ISSUE-83), so it is forgotten, and the one before it is the
+/// last. So is that of a frame that went with the one it was in, which alone may be told.
+/// Fails with the text of the error, whose type is not `Send`: [`NOT_PAUSED_REFUSAL`] with
+/// none left.
 async fn gone_on(
     target: &CdpTarget,
     state: &Arc<Mutex<DebuggerState>>,
-    (method, failure): (&str, &str),
+    how: GoOn<'_>,
 ) -> Result<Going<impl Events + use<>>, String> {
     loop {
-        let going = frames::going_on(target, state).await;
-        let sent = crate::handler::send_or(&going.thread, method, serde_json::json!({}), failure);
+        let going = frames::going_on(target, state, how.steps).await;
+        if how.steps && state.lock().await.skips_pauses() {
+            // With nothing left to pause at, Chrome skips the pause of a step too.
+            sync_pauses(target, state).await;
+        }
+        let thread = &going.thread;
+        let sent = crate::handler::send_or(thread, how.method, serde_json::json!({}), how.failure);
         let Err(refused) = sent.await.map_err(|e| e.to_string()) else {
             return Ok(going);
         };
-        let forgets = refused.contains(NOT_PAUSED_REFUSAL);
-        if !forgets || !state.lock().await.runs_already(&going) {
+        let over = going.frame.is_some() && refused.contains(SESSION_OVER);
+        if !over && !refused.contains(NOT_PAUSED_REFUSAL) {
             return Err(refused);
         }
+        if !state.lock().await.runs_already(&going) {
+            return Err(NOT_PAUSED_REFUSAL.to_string());
+        }
     }
+}
+
+/// The turn of a call that has a thread of the tab go on, to hold until it answers.
+async fn turn_to_go_on(state: &Arc<Mutex<DebuggerState>>) -> OwnedMutexGuard<()> {
+    let turn = Arc::clone(&state.lock().await.going_on);
+    turn.lock_owned().await
 }
 
 /// [`process_debugger_event_in`] for an event of the tab.
@@ -78,8 +106,9 @@ pub(crate) async fn process_debugger_event_in(
 ) -> bool {
     let method = event.method.as_deref();
     let mut st = state.lock().await;
-    let unkept =
-        |params| st.drops_pauses() || stray_step(params, &st) || frames::is_unfreezing(params);
+    let unkept = |params| {
+        st.drops_pauses(frame) || stray_step(params, (&st, frame)) || frames::is_unfreezing(params)
+    };
     if method == Some("Debugger.paused") && unkept(&event.params) {
         return true;
     }
@@ -109,17 +138,20 @@ pub(crate) async fn process_debugger_event_in(
     false
 }
 
-/// Whether the pause `params` announce is a step's that no step waits for:
-/// a step that found nowhere to stop before its frame returned (no caller)
+/// Whether the pause `params` announce, of the thread of `frame`, is a step's that no step
+/// waits for: a step that found nowhere to stop before its frame returned (no caller)
 /// stays armed in Chrome, and the next script to run paused at its first
 /// line, though the step had answered `paused: false` (#289; without a
 /// breakpoint left, `Debugger.setSkipAllPauses` hid it). A breakpoint the
 /// pause hit makes it the breakpoint's.
-fn stray_step(params: &Option<serde_json::Value>, st: &DebuggerState) -> bool {
+fn stray_step(
+    params: &Option<serde_json::Value>,
+    (st, frame): (&DebuggerState, Option<&str>),
+) -> bool {
     let Some(params) = params else {
         return false;
     };
-    !st.stepping
+    !st.stepping.is_of(frame)
         && params["reason"].as_str() == Some("step")
         && params["hitBreakpoints"]
             .as_array()
@@ -143,11 +175,10 @@ fn on_contexts_cleared(st: &mut DebuggerState, number: Option<u32>, frame: Optio
     if frame.is_none() {
         st.earlier_pauses.clear();
         st.clear_pause();
-    }
-    if st.paused_frame.as_deref() == frame {
-        st.stepping = false;
+        st.stepping = frames::Stepping::No;
     }
     st.end_pause(frame);
+    st.end_step(frame);
     st.owes.forget(frame);
 }
 
@@ -440,16 +471,18 @@ impl<E: Events> Going<E> {
         mut self,
         limit: std::time::Duration,
         state: &Arc<Mutex<DebuggerState>>,
-    ) -> Option<PauseLocation> {
+    ) -> Option<Halt> {
         let Some(next) = next_pause(&mut self.events, limit, |_| true).await else {
-            return state.lock().await.paused_beside(self.frame.as_deref());
+            let beside = state.lock().await.paused_beside(self.frame.as_deref());
+            return beside.map(Halt::Beside);
         };
         recorded_or_warn(state, |st| st.pauses_recorded > self.recorded).await;
-        Some(with_script_url(next, &*state.lock().await))
+        let next = with_script_url(next, &*state.lock().await);
+        Some(Halt::Again(next))
     }
 
-    /// [`Self::next_pause`] for a step: of the thread that was stepped alone, whatever
-    /// other one pauses meanwhile, and the tools act on it from then on.
+    /// Waits up to `limit` for the thread that was stepped to stop, whatever other one
+    /// pauses meanwhile: the tools act on it from then on.
     async fn stopped_again(
         &mut self,
         limit: std::time::Duration,
@@ -495,7 +528,7 @@ async fn pause_recorded(
     loop {
         {
             let st = state.lock().await;
-            if has(&st) || st.drops_pauses() {
+            if has(&st) || !st.may_pause() {
                 return true;
             }
         }
@@ -523,22 +556,26 @@ async fn next_pause(
 
 /// Tells Chrome whether to skip every pause (`Debugger.setSkipAllPauses`)
 /// from the tab's state (see `DebuggerState::drops_pauses`), in the tab and
-/// its debugged frames. Best effort: an older Chrome without the command
+/// its debugged frames, each in its turn. Best effort: an older Chrome without the command
 /// keeps pausing. One call at a time for a tab, each reading the state in
 /// its turn: the settings read as a slow popup is enabled went out after
 /// those a tool had set meanwhile, and undid them.
 pub(crate) async fn sync_pauses(target: &CdpTarget, state: &Arc<Mutex<DebuggerState>>) {
     let telling = Arc::clone(&state.lock().await.telling_pauses);
     let _turn = telling.lock().await;
-    let (settings, frames) = {
+    let sessions = {
         let state = state.lock().await;
-        (pause_settings(&state), state.debugged_frames())
+        let of_frame = |frame: frames::DebuggedFrame| {
+            let settings = pause_settings(&state, Some(frame.tab.session_id()));
+            (frame.target(), settings)
+        };
+        let page = (target.clone(), pause_settings(&state, None));
+        let frames = state.debugged_frames().into_iter().map(of_frame);
+        std::iter::once(page).chain(frames).collect::<Vec<_>>()
     };
-    let frames = frames.iter().map(|frame| frame.target());
-    let sessions = std::iter::once(target.clone()).chain(frames);
-    for session in sessions {
-        for (method, params) in &settings {
-            session.put(method, params.clone()).await;
+    for (session, settings) in sessions {
+        for (method, params) in settings {
+            session.put(method, params).await;
         }
     }
 }
@@ -557,11 +594,14 @@ pub(crate) async fn pass_over_snippets(session: &CdpTarget) {
 /// async callers `call_stack` lists): 0 otherwise, as they cost the page.
 const ASYNC_STACK_DEPTH: u32 = 16;
 
-/// The commands telling a debugger session how the tab pauses: whether it
-/// skips every pause, a step's too, on which exceptions it pauses, and how
-/// deep async stacks go (ISSUE-67).
-pub(crate) fn pause_settings(state: &DebuggerState) -> [(&'static str, serde_json::Value); 3] {
-    let skip = state.drops_pauses();
+/// The commands telling the debugger session of `frame` (`None`: the page's) how it
+/// pauses: whether it skips every pause, a step's too, on which exceptions it pauses, and
+/// how deep async stacks go (ISSUE-67).
+pub(crate) fn pause_settings(
+    state: &DebuggerState,
+    frame: Option<&str>,
+) -> [(&'static str, serde_json::Value); 3] {
+    let skip = state.drops_pauses(frame);
     let depth = if skip { 0 } else { ASYNC_STACK_DEPTH };
     let exceptions = state.pause_on_exceptions.as_str();
     [
@@ -613,7 +653,7 @@ pub(crate) fn start_debugger_listener_in(
             }
             let resumed = event.method.as_deref() == Some("Debugger.resumed");
             if process_debugger_event_in(&event, &state, frame.as_deref()).await {
-                if state.lock().await.drops_pauses() {
+                if state.lock().await.drops_pauses(frame.as_deref()) {
                     let skip = serde_json::json!({ "skip": true });
                     let _ = page
                         .send_raw_command("Debugger.setSkipAllPauses", skip)
@@ -751,12 +791,12 @@ pub(crate) mod tests {
     fn pausing_on_exceptions_keeps_pauses() {
         let mut state = DebuggerState::default();
         assert!(state.skips_pauses());
-        let idle = pause_settings(&state);
+        let idle = pause_settings(&state, None);
         assert_eq!(idle[1].1, json!({"state": "none"}));
         assert_eq!(idle[2].1, json!({"maxDepth": 0}));
         state.pause_on_exceptions = crate::handler::debugging::PauseOnExceptions::Uncaught;
         assert!(!state.skips_pauses());
-        let settings = pause_settings(&state);
+        let settings = pause_settings(&state, None);
         assert_eq!(
             settings.clone().map(|(m, _)| m),
             [
@@ -1234,9 +1274,14 @@ pub(crate) mod tests {
         assert!(state.lock().await.paused_call_frame_id.is_some());
         // And while the agent steps, its step's pause is kept
         state.lock().await.clear_pause();
-        state.lock().await.stepping = true;
-        assert!(!process_debugger_event(&paused(step), &state).await);
+        state.lock().await.stepping = frames::Stepping::Thread(None);
+        assert!(!process_debugger_event(&paused(step.clone()), &state).await);
         assert!(state.lock().await.paused_call_frame_id.is_some());
+        // And not while it steps another thread of the tab
+        state.lock().await.clear_pause();
+        state.lock().await.stepping = frames::Stepping::Thread(Some("S-frame".into()));
+        assert!(process_debugger_event(&paused(step), &state).await);
+        assert!(state.lock().await.paused_call_frame_id.is_none());
     }
 
     /// #289: the listener resumes such a pause and leaves the tab's
@@ -1286,7 +1331,7 @@ pub(crate) mod tests {
     async fn a_step_keeps_its_pause_without_breakpoints() {
         // Given a tab without breakpoints whose agent is stepping
         let stepping = Arc::new(Mutex::new(DebuggerState {
-            stepping: true,
+            stepping: frames::Stepping::Thread(None),
             ..DebuggerState::default()
         }));
         let paused = json!({"callFrames": [{"callFrameId": "F1"}]});
@@ -1299,7 +1344,7 @@ pub(crate) mod tests {
         // And once the tab's document is replaced, the step is over
         let cleared = make_event("Runtime.executionContextsCleared", json!({}));
         process_debugger_event(&cleared, &stepping).await;
-        assert!(stepping.lock().await.drops_pauses());
+        assert!(stepping.lock().await.drops_pauses(None));
     }
 
     /// ISSUE-10: Chrome leaves a pause's `callFrames[].url` empty (it is

@@ -124,12 +124,16 @@ pub(crate) struct DebuggerState {
     pub(crate) earlier_pauses: Vec<cdp_domains::debugger::frames::EarlierPause>,
     /// When the tab pauses on exceptions (`pause_on_exceptions`).
     pub pause_on_exceptions: debugging::PauseOnExceptions,
-    /// The agent stepped since the last `resume`: the pause a step brings
-    /// is the agent's, kept though the tab skips the page's pauses
-    /// ([`Self::drops_pauses`]). Removing the last breakpoint while paused
+    /// The thread that the agent stepped since the last `resume`, if any: the
+    /// pause a step brings is the agent's, kept though the tab skips the page's
+    /// pauses ([`Self::drops_pauses`]). Removing the last breakpoint while paused
     /// made the next step's pause resumed at once, the step answering it
     /// as a pause (found with #283).
-    pub stepping: bool,
+    pub(crate) stepping: cdp_domains::debugger::frames::Stepping,
+    /// Held by the call that has a thread of the tab go on, until it says where that
+    /// stopped: of two steps sent at once with two threads paused, the second went to
+    /// the other one, as the first ran meanwhile.
+    pub(crate) going_on: Arc<Mutex<()>>,
     /// Held while Chrome is told how the tab pauses: of two calls at once,
     /// the later tells the settings as both left them
     /// (`cdp_domains::debugger::sync_pauses`).
@@ -152,11 +156,17 @@ impl DebuggerState {
             && self.pause_on_exceptions == debugging::PauseOnExceptions::None
     }
 
-    /// Whether a pause that comes now is resumed at once, unrecorded: the
-    /// tab skips the page's pauses ([`Self::skips_pauses`]) and the agent
-    /// is not stepping ([`Self::stepping`]).
-    pub(crate) fn drops_pauses(&self) -> bool {
-        self.skips_pauses() && !self.stepping
+    /// Whether a pause that comes now of the thread of `frame` (`None`: the page) is
+    /// resumed at once, unrecorded: the tab skips the page's pauses
+    /// ([`Self::skips_pauses`]) and the agent does not step that one
+    /// ([`Self::stepping`]).
+    pub(crate) fn drops_pauses(&self, frame: Option<&str>) -> bool {
+        self.skips_pauses() && !self.stepping.is_of(frame)
+    }
+
+    /// Whether a thread of the tab may pause: at a breakpoint, an exception, a step.
+    pub(crate) fn may_pause(&self) -> bool {
+        !self.skips_pauses() || self.stepping.is_on()
     }
 
     /// Forgets the kept pause.

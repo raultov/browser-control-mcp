@@ -30,8 +30,12 @@ from a copy of its code: entries describe the differences from that release.
   handler the button or the key never went up, and the click, told as made, never came.
 - A drag that something stops before its drop ends there, with the button up, and says so
   (#463). On Chrome the next click was its drop, and on Firefox the page got that click
-  twice. An HTML5 drag on Firefox, which a script makes, goes on to its drop once the page
-  runs again, and the reply says that.
+  twice. An HTML5 drag on Firefox, which a script makes, goes on once the page runs again,
+  and the reply says that. After one stopped at its press, the next could drop nothing
+  there and be told as made.
+- On Firefox, a page that is left while it is paused in the middle of a click or a key gets
+  the rest of that first (#463): the page that came got it, a whole click in one of four
+  navigations.
 - On Firefox, a call that meets a breakpoint ends within a second (#463): with one in a
   handler of the mouse's arrival or of the wheel, `click_element`, `hover`, `drag` and
   `scroll` failed after 10 s, and so did `snapshot` and `find_in_snapshot` with one in
@@ -39,7 +43,8 @@ from a copy of its code: entries describe the differences from that release.
 - A tab whose page and a frame of another origin, or on Firefox a worker, are paused at
   once keeps both pauses (#463): the first was forgotten, and nothing could resume it. A
   step stays in its thread, and `resume` says where the tab is still paused. On Firefox so
-  it does for a service worker that was paused as the tab went to another page.
+  it does for a service worker that was paused as the tab went to another page, and for
+  what was paused as it moved within its page (to a fragment).
 - On Chrome, a step stops also once `pause_on_exceptions` is set to `none` in a paused
   page without a breakpoint left: the page ran on.
 - On Chrome, `snapshot` and `find_in_snapshot` read a page whose frame of another origin

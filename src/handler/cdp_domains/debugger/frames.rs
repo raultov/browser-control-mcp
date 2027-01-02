@@ -225,17 +225,44 @@ pub(crate) struct Going<E> {
     pub(crate) events: E,
 }
 
-/// What the tab of `target` is before it goes on.
+/// What the tab of `target` is before it goes on, and which thread does: the agent
+/// `steps` it, or none from then on.
 pub(crate) async fn going_on(
     target: &CdpTarget,
     state: &Arc<Mutex<DebuggerState>>,
+    steps: bool,
 ) -> Going<impl Events + use<>> {
-    let state = state.lock().await;
+    let mut state = state.lock().await;
+    state.stepping = match steps {
+        true => Stepping::Thread(state.paused_frame.clone()),
+        false => Stepping::No,
+    };
     Going {
         thread: state.paused_target(target),
         frame: state.paused_frame.clone(),
         recorded: state.pauses_recorded,
         events: debugger_events(target, state.frame_events.subscribe()),
+    }
+}
+
+/// The thread of a tab that the agent steps.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) enum Stepping {
+    #[default]
+    No,
+    /// That of its page (`None`), or of its frame of that session.
+    Thread(Option<String>),
+}
+
+impl Stepping {
+    /// Whether it steps one.
+    pub(crate) fn is_on(&self) -> bool {
+        *self != Self::No
+    }
+
+    /// Whether it steps that of `frame` (`None`: the page).
+    pub(crate) fn is_of(&self, frame: Option<&str>) -> bool {
+        matches!(self, Self::Thread(of) if of.as_deref() == frame)
     }
 }
 
@@ -283,6 +310,7 @@ impl DebuggerState {
                     .retain(|(in_session, _)| in_session.as_deref() != Some(&session));
             }
             self.end_pause(Some(&session));
+            self.end_step(Some(&session));
             self.owes.forget(Some(&session));
         }
         gone
@@ -446,6 +474,14 @@ impl DebuggerState {
         }
     }
 
+    /// Ends the steps in the thread of `frame` (`None`: the page), whose document or frame is
+    /// gone: a pause that comes there is no step's.
+    pub(crate) fn end_step(&mut self, frame: Option<&str>) {
+        if self.stepping.is_of(frame) {
+            self.stepping = Stepping::No;
+        }
+    }
+
     /// Ends the pause that `going` was to go on from, as Chrome says that it is not paused.
     /// Whether the tab is paused still, in another of its threads or since.
     pub(crate) fn runs_already<E>(&mut self, going: &Going<E>) -> bool {
@@ -453,9 +489,8 @@ impl DebuggerState {
         if self.number_of_pause(frame) <= Some(going.recorded) {
             self.end_pause(frame);
         }
-        let paused = self.paused_call_frame_id.is_some();
-        self.stepping &= paused;
-        paused
+        self.end_step(frame);
+        self.paused_call_frame_id.is_some()
     }
 }
 
@@ -465,7 +500,7 @@ impl DebuggerState {
 pub(crate) async fn prepare_frame(frame: &Tab, state: &Arc<Mutex<DebuggerState>>) {
     let (settings, by_url) = {
         let mut state = state.lock().await;
-        let settings = super::pause_settings(&state);
+        let settings = super::pause_settings(&state, Some(frame.session_id()));
         let by_url: Vec<(String, Value)> = state
             .breakpoints
             .iter_mut()
@@ -784,7 +819,8 @@ mod tests {
             ([0, 1], (CLEARED, 1), Some(0), false),
             ([1, 0], (CLEARED, 1), Some(0), true),
             ([1, 2], (CLEARED, 2), Some(1), false),
-            ([0, 1], (detached, 1), Some(0), true),
+            ([1, 2], (CLEARED, 1), Some(2), true),
+            ([0, 1], (detached, 1), Some(0), false),
             ([1, 0], (detached, 1), Some(0), true),
             // Its frames go with the page
             ([0, 1], (CLEARED, 0), None, false),
@@ -795,7 +831,7 @@ mod tests {
             // Given a tab with two threads paused
             let (threads, (ends, of), left, steps) = case;
             let tab = Threads::paused(&threads).await;
-            tab.state.lock().await.stepping = true;
+            tab.state.lock().await.stepping = Stepping::Thread(tab.sessions[threads[1]].clone());
             assert_eq!(tab.acts_on().await, Some((2, threads[1])), "{case:?}");
             // When one of the two pauses ends
             match ends {
@@ -806,7 +842,8 @@ mod tests {
             let line = |thread| if thread == threads[0] { 1 } else { 2 };
             let paused = left.map(|left| (line(left), left));
             assert_eq!(tab.acts_on().await, paused, "{case:?}");
-            assert_eq!(tab.state.lock().await.stepping, steps, "{case:?}");
+            let stepping = tab.state.lock().await.stepping.is_on();
+            assert_eq!(stepping, steps, "{case:?}");
             tab.tell(RESUMED, json!({}), left.unwrap_or(0)).await;
             assert_eq!(tab.acts_on().await, None, "{case:?}");
             assert_eq!(tab.lines().await, [None; 3], "{case:?}");
@@ -915,12 +952,13 @@ mod tests {
         async fn going_on(&self) -> Going<impl Events + use<>> {
             let session = self.handler.session(None).await.unwrap();
             let target = session.target(None).await.unwrap();
-            going_on(&target, &self.state).await
+            going_on(&target, &self.state, false).await
         }
     }
 
-    /// The line that the reply of `tool` says the tab is paused at, if it is.
-    async fn stopped_at(handler: &crate::handler::McpHandler, tool: &str) -> Option<u64> {
+    /// The line that the reply of `tool` says the tab is paused at, if it is, and whether
+    /// that is in another thread, since before.
+    async fn halted_at(handler: &crate::handler::McpHandler, tool: &str) -> Option<(u64, bool)> {
         use crate::handler::cdp_domains::debugger::{resume::ResumeTool, step_over::StepOverTool};
         let params = call(tool, json!({}));
         let reply = match tool {
@@ -930,7 +968,15 @@ mod tests {
         let text = reply_text(&reply.unwrap());
         let told: Value = serde_json::from_str(&text[text.find('{').unwrap()..]).unwrap();
         assert_eq!(told["paused"] == true, told["location"].is_object());
-        told["location"]["line_number"].as_u64()
+        let beside = text.contains("is still paused, since before");
+        told["location"]["line_number"]
+            .as_u64()
+            .map(|line| (line, beside))
+    }
+
+    /// The line of [`halted_at`].
+    async fn stopped_at(handler: &crate::handler::McpHandler, tool: &str) -> Option<u64> {
+        halted_at(handler, tool).await.map(|(line, _)| line)
     }
 
     /// #463: a step is over as its own thread stops, though another one pauses before, and
@@ -952,15 +998,16 @@ mod tests {
                 json!({})
             });
             // When it is stepped, Then it is where the page stops, or else the frame
-            let told = stopped_at(handler, "step_over").await;
-            assert_eq!(told, Some(stops.unwrap_or(9).into()));
+            let told = halted_at(handler, "step_over").await;
+            let wanted = stops.map_or((9, true), |line| (line.into(), false));
+            assert_eq!(told, Some(wanted));
             resumes(mock);
             if stops.is_some() {
                 // And so the next step is the page's, until it runs again
                 assert_eq!(stopped_at(handler, "step_over").await, Some(3));
                 let stepped = sessions_of(mock, "Debugger.stepOver");
                 assert_eq!(stepped, [Some(tab.page.clone()), Some(tab.page.clone())]);
-                assert_eq!(stopped_at(handler, "resume").await, Some(9));
+                assert_eq!(halted_at(handler, "resume").await, Some((9, true)));
             }
             assert_eq!(stopped_at(handler, "resume").await, None);
             let resumed = sessions_of(mock, "Debugger.resume");
@@ -1011,6 +1058,154 @@ mod tests {
         assert_eq!(kept(&*state.lock().await), Some((3, None)));
     }
 
+    /// Found with #463 (Chrome): a step in a tab with nothing left to pause at has its own
+    /// thread alone pause. Told to all of them, a `debugger;` of the page's stopped it as its
+    /// frame was to be stepped, and the step was the page's.
+    #[tokio::test]
+    async fn a_step_lets_its_own_thread_pause_alone() {
+        for frame_last in [true, false] {
+            // Given a tab whose page and frame are paused, and its last breakpoint removed
+            let tab = PausedTab::start().await;
+            let mock = tab.mock;
+            tab.pauses(2, &tab.frame).await;
+            if !frame_last {
+                tab.pauses(3, &tab.page).await;
+            }
+            tab.state.lock().await.breakpoints = Default::default();
+            let (stepped, other) = match frame_last {
+                true => (&tab.frame, &tab.page),
+                false => (&tab.page, &tab.frame),
+            };
+            mock.clear_commands();
+            let of = stepped.clone();
+            mock.respond_with("Debugger.stepOver", move |_| {
+                mock.emit(RESUMED, json!({}), Some(&of));
+                mock.emit(PAUSED, pause_at(5), Some(&of));
+                json!({})
+            });
+            // When it is stepped
+            assert_eq!(stopped_at(&tab.handler, "step_over").await, Some(5));
+            // Then that thread was told to pause before, and the other one to go on without
+            assert_eq!(
+                sessions_of(mock, "Debugger.stepOver"),
+                [Some(stepped.clone())]
+            );
+            let told = mock.commands_named("Debugger.setSkipAllPauses").into_iter();
+            let mut told = told
+                .map(|command| (command.session_id.unwrap(), command.params["skip"] == true))
+                .collect::<Vec<_>>();
+            told.sort();
+            let mut wanted = vec![(stepped.clone(), false), (other.clone(), true)];
+            wanted.sort();
+            assert_eq!(told, wanted);
+            // And a pause of the other one is not the tab's
+            mock.emit(PAUSED, pause_at(7), Some(other));
+            let resumed = async || sessions_of(mock, "Debugger.resume").len() == 1;
+            eventually(resumed).await;
+            assert_eq!(sessions_of(mock, "Debugger.resume"), [Some(other.clone())]);
+            tab.acts_on(5).await;
+            // And a frame that comes meanwhile goes on without any too
+            mock.clear_commands();
+            let page = tab.handler.session(None).await.unwrap();
+            let page = page.target(None).await.unwrap();
+            let browser = BrowserClient::from_client(page.page_tab().unwrap().client().clone());
+            let comes = browser.attach("T-late").await.unwrap();
+            prepare_frame(&comes, &tab.state).await;
+            let told = mock.commands_named("Debugger.setSkipAllPauses");
+            assert_eq!(told[0].session_id.as_deref(), Some(comes.session_id()));
+            assert_eq!(told[0].params["skip"], true);
+        }
+    }
+
+    /// A pause whose thread is gone is the error that Chrome gives when that is the page's,
+    /// whose tab is then gone. When it is a frame's, which alone may be told that the one it
+    /// was in went, nothing is paused.
+    #[tokio::test]
+    async fn a_pause_of_a_frame_that_is_gone_is_none() {
+        use crate::handler::cdp_domains::debugger::{resume::ResumeTool, step_over::StepOverTool};
+        for (in_a_frame, tool) in [
+            (true, "resume"),
+            (true, "step_over"),
+            (false, "resume"),
+            (false, "step_over"),
+        ] {
+            // Given a tab that is paused there alone
+            let tab = PausedTab::start().await;
+            let gone = match in_a_frame {
+                true => {
+                    tab.pauses(2, &tab.frame).await;
+                    tab.mock.emit(RESUMED, json!({}), Some(&tab.page));
+                    let paused = async || tab.state.lock().await.earlier_pauses.len();
+                    eventually(async || paused().await == 0).await;
+                    &tab.frame
+                }
+                false => &tab.page,
+            };
+            for method in ["Debugger.resume", "Debugger.stepOver"] {
+                refuses(tab.mock, method, (gone.clone(), REFUSALS[1]));
+            }
+            // When it is to go on
+            let params = call(tool, json!({}));
+            let reply = match tool {
+                "resume" => ResumeTool::handle(params, &tab.handler).await,
+                _ => StepOverTool::handle(params, &tab.handler).await,
+            };
+            // Then the reply says which of the two it is
+            let told = reply.map_or_else(|e| e.to_string(), |reply| reply_text(&reply));
+            let wanted = match (in_a_frame, tool) {
+                (false, _) => REFUSALS[1].1,
+                (true, "resume") => crate::handler::debugging::NOTHING_TO_RESUME,
+                (true, _) => crate::handler::debugging::NOT_PAUSED,
+            };
+            assert!(told.contains(wanted), "{in_a_frame} {tool}: {told}");
+            let kept = kept(&*tab.state.lock().await);
+            assert_eq!(kept.is_none(), in_a_frame, "{tool}");
+        }
+    }
+
+    /// Has the thread of `of` pause at `line` in a while.
+    async fn pauses_soon(mock: &'static MockDevTools, line: u32, of: Option<String>) {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        mock.emit(PAUSED, pause_at(line), of.as_deref());
+    }
+
+    /// Found with #463 (Chrome): two calls sent at once to go on take their turns, so both are
+    /// of the thread that the first has go on: it ran for a moment, and the second went to
+    /// the other one.
+    #[tokio::test]
+    async fn calls_to_go_on_take_their_turn() {
+        for second in ["step_over", "resume"] {
+            // Given a tab whose page and frame are paused, and steps that take a while
+            let tab = PausedTab::start().await;
+            let (mock, handler) = (tab.mock, &tab.handler);
+            tab.pauses(2, &tab.frame).await;
+            resumes(mock);
+            mock.respond_with("Debugger.stepOver", move |_| {
+                let asked = mock.commands_named("Debugger.stepOver");
+                let (line, of) = (2 + asked.len(), asked.last().unwrap().session_id.clone());
+                mock.emit(RESUMED, json!({}), of.as_deref());
+                tokio::spawn(pauses_soon(mock, line.try_into().unwrap(), of));
+                json!({})
+            });
+            // When two are sent at once
+            let later = async {
+                let stepped = async || sessions_of(mock, "Debugger.stepOver").len() == 1;
+                eventually(stepped).await;
+                halted_at(handler, second).await
+            };
+            let told = tokio::join!(halted_at(handler, "step_over"), later);
+            // Then each has the frame go on, from where the one before left it
+            let wanted = match second {
+                "resume" => (1, true),
+                _ => (4, false),
+            };
+            assert_eq!(told, (Some((3, false)), Some(wanted)));
+            let methods = ["Debugger.stepOver", "Debugger.resume"];
+            let asked = methods.map(|method| sessions_of(mock, method)).concat();
+            assert_eq!(asked, [Some(tab.frame.clone()), Some(tab.frame.clone())]);
+        }
+    }
+
     /// Has the thread that is asked to resume do so.
     fn resumes(mock: &'static MockDevTools) {
         mock.respond_with("Debugger.resume", move |_| {
@@ -1020,14 +1215,24 @@ mod tests {
         });
     }
 
-    /// Has Chrome refuse `method` for the thread of `runs`, which is not paused, and any other
-    /// go on, to stop at the line 3 when that is a step.
-    fn refuses(mock: &'static MockDevTools, method: &'static str, runs: String) {
+    /// How Chrome refuses to have a thread go on that runs, and one that is gone.
+    const REFUSALS: [(i32, &str); 2] = [
+        (-32000, "Can only perform operation while paused."),
+        (-32001, "Session with given id not found."),
+    ];
+
+    /// Has Chrome refuse `method` for the thread of `runs`, which is not paused, with
+    /// `refusal`, and any other go on, to stop at the line 3 when that is a step.
+    fn refuses(
+        mock: &'static MockDevTools,
+        method: &'static str,
+        (runs, refusal): (String, (i32, &'static str)),
+    ) {
         mock.respond_with(method, move |_| {
             let asked = mock.commands_named(method).pop().unwrap().session_id;
             if asked.as_ref() == Some(&runs) {
-                let refusal = "Can only perform operation while paused.";
-                return json!({"error": {"code": -32000, "message": refusal}});
+                let (code, message) = refusal;
+                return json!({"error": {"code": code, "message": message}});
             }
             mock.emit(RESUMED, json!({}), asked.as_deref());
             if method == "Debugger.stepOver" {
@@ -1039,18 +1244,23 @@ mod tests {
     }
 
     /// #463: of a tab with two threads paused, what Chrome refuses for the last, as that one
-    /// runs already, goes to the other. A step is the agent's there too: its pause is kept.
+    /// runs already, or its frame is gone, goes to the other. A step is the agent's there too:
+    /// its pause is kept.
     #[tokio::test]
     async fn what_is_refused_for_a_thread_goes_to_the_one_before() {
-        for (tool, method) in [
+        let tools = [
             ("resume", "Debugger.resume"),
             ("step_over", "Debugger.stepOver"),
-        ] {
+        ];
+        let cases = tools
+            .iter()
+            .flat_map(|tool| REFUSALS.map(|why| (tool, why)));
+        for (&(tool, method), refusal) in cases {
             // Given a tab whose page is paused, and its frame for the server alone
             let tab = PausedTab::start().await;
             let (mock, frame) = (tab.mock, &tab.frame);
             tab.pauses(2, frame).await;
-            refuses(mock, method, frame.clone());
+            refuses(mock, method, (frame.clone(), refusal));
             // When it is called
             let told = stopped_at(&tab.handler, tool).await;
             // Then the page goes on, and the frame is paused no more
