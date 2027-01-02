@@ -40,6 +40,16 @@ from a copy of its code: entries describe the differences from that release.
   whole seconds and was given the one before, so it ended up to a second early, and one
   that was to end within the second under way was told as set and never kept. It is now
   given the one after, so a cookie may last up to a second more.
+- On Chrome, `evaluate_js` fails at once, naming the pause, when the page stops at a
+  breakpoint as the code is sent (#466): it waited for 10 s, or for its `timeout_ms`, and
+  did not name it.
+- On a page that was paused before the call, `wait_for`, and `evaluate_js` on Firefox, say
+  so as their time passes, and where (#466): they advised a longer wait, or nothing.
+- On Chrome, with a frame of another site alone paused, `evaluate_js` awaits the page's
+  promises and `emulate` reads its position (#466): both took the page as paused.
+- `webmcp_invoke_tool` ends at once, naming it, when a dialog or a breakpoint stops the
+  page's tool, and invokes nothing on a page that is paused, which Chrome would never run
+  (#466): it waited for all its `timeout_ms`, and named neither.
 - A release has its `dist-manifest.json` also when GitHub is slow to list it: 1.22.0 went
   out without it.
 

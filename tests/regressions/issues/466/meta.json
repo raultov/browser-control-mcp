@@ -1,0 +1,12 @@
+{
+ "number": 466,
+ "title": "evaluate_js on Chrome waits 10 s, without naming the pause, when the page hits a breakpoint as the call is sent",
+ "family": "other",
+ "command": [
+  "repro_eval_pause_race.py",
+  "chrome",
+  "60"
+ ],
+ "bug_regex": "no result after 10 s[\\s\\S]*BUG: evaluate_js met the breakpoint and waited 10 s without naming it",
+ "exit_on_bug": true
+}

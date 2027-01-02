@@ -408,29 +408,44 @@ impl CdpTarget {
     /// or a frame of another origin. Each runs on while the other is paused, unless
     /// Chrome has both in one process, as it does two frames of a site.
     pub(crate) async fn paused_here(&self) -> Option<Paused> {
+        let (_, paused) = self.pause_here().await?;
+        Some(paused)
+    }
+
+    /// [`Self::paused_here`], with the number of that pause.
+    async fn pause_here(&self) -> Option<(u64, Paused)> {
         let state = self.debugger.as_ref()?;
         let tab = Self {
             frame: None,
             ..self.clone()
         };
-        let threads = state.lock().await.paused_threads(&tab);
+        let mut threads = state.lock().await.paused_threads(&tab);
         if threads.is_empty() {
             return None;
         }
-        let here = self.isolate().await;
-        for (thread, at) in threads {
-            if thread.isolate().await == here {
-                return Some(Paused(at));
+        let own = self.scripts_in();
+        // Its own thread: nothing to ask Chrome.
+        if let Some(own) = threads.iter().position(|(it, ..)| it.scripts_in() == own) {
+            let (_, number, paused) = threads.swap_remove(own);
+            return Some((number, paused));
+        }
+        // On the heap, as each is a command.
+        let here = Box::pin(self.isolate()).await?;
+        for (thread, number, paused) in threads {
+            if Box::pin(thread.isolate()).await.as_ref() == Some(&here) {
+                return Some((number, paused));
             }
         }
         None
     }
 
     /// The id of the JavaScript isolate the target acts in, one for each process
-    /// of Chrome's; `None` when it does not say.
+    /// of Chrome's; `None` when it does not say it within [`ISOLATE_WAIT`], as a page
+    /// on its way to a slow server, which answers nothing meanwhile.
     async fn isolate(&self) -> Option<String> {
         let said = self.send_raw_command("Runtime.getIsolateId", json!({}));
-        let id = said.await.ok()?.result?.get("id")?.as_str()?.to_string();
+        let said = tokio::time::timeout(ISOLATE_WAIT, said).await.ok()?;
+        let id = said.ok()?.result?.get("id")?.as_str()?.to_string();
         Some(id)
     }
 
@@ -502,14 +517,51 @@ impl CdpTarget {
             return evaluated.await;
         }
         // On the heap: what waits is most of it, and few snippets do.
-        let evaluated = Box::pin(unless(self.until_held(), evaluated)).await;
+        let evaluated = Box::pin(unless(self.until_held(Duration::ZERO), evaluated)).await;
         evaluated.unwrap_or_else(|Paused(at)| Err(Interruption::Paused(at)))
     }
 
-    /// Waits until what the target acts in is paused, by the tab's state.
-    async fn until_held(&self) -> Paused {
+    /// Runs `work`, which waits for what the page runs, unless a dialog blocks it, or a
+    /// pause has held it for [`PAUSE_SETTLE`], by the tab's state. A command is stopped
+    /// by what comes from when it listens on ([`Self::send_raw_command`]): a pause of
+    /// just before is known by that state alone, and Chrome settles no promise
+    /// meanwhile, so what awaited one waited for all its time (#466).
+    pub(crate) async fn unless_blocked<T>(
+        &self,
+        work: impl Future<Output = T>,
+    ) -> Result<T, Interruption> {
+        let blocked = async {
+            tokio::select! {
+                Paused(at) = self.until_held(PAUSE_SETTLE) => Interruption::Paused(at),
+                open = self.until_dialog() => Interruption::Dialog(open),
+            }
+        };
+        // On the heap, as in `send_interruptible`.
+        unless(blocked, Box::pin(work)).await
+    }
+
+    /// Waits until a dialog is open on the tab, by its state.
+    async fn until_dialog(&self) -> OpenDialog {
         loop {
-            if let Some(paused) = self.paused_here().await {
+            if let Some(open) = self.open_dialog().await {
+                return open;
+            }
+            tokio::time::sleep(HELD_POLL).await;
+        }
+    }
+
+    /// Waits until one pause has held what the target acts in for `lasting`, by the
+    /// tab's state.
+    async fn until_held(&self, lasting: Duration) -> Paused {
+        let mut held: Option<(u64, Instant)> = None;
+        loop {
+            let now = self.pause_here().await;
+            let number = now.as_ref().map(|(number, _)| *number);
+            let same = held.filter(|(held, _)| Some(*held) == number);
+            held = same.or_else(|| Some((number?, Instant::now())));
+            if let Some((_, paused)) = now
+                && held.is_some_and(|(_, since)| since.elapsed() >= lasting)
+            {
                 return paused;
             }
             tokio::time::sleep(HELD_POLL).await;
@@ -728,17 +780,19 @@ impl CdpTarget {
         Interruption::Missed(Box::new(by))
     }
 
-    /// Fails when the tab's state says that a dialog, or a pause, blocks what the
-    /// target acts in.
+    /// What blocks what the target acts in, by the tab's state: a dialog, or a pause.
+    pub(crate) async fn blocked_by(&self) -> Option<Interruption> {
+        if let Some(open) = self.open_dialog().await {
+            return Some(Interruption::Dialog(open));
+        }
+        // On the heap: it asks Chrome by a command of its own.
+        let Paused(at) = Box::pin(self.paused_here()).await?;
+        Some(Interruption::Paused(at))
+    }
+
+    /// Fails when something blocks what the target acts in ([`Self::blocked_by`]).
     async fn unblocked(&self) -> Result<(), Interruption> {
-        let by = match self.open_dialog().await {
-            Some(open) => Some(Interruption::Dialog(open)),
-            // On the heap: it asks Chrome by a command of its own.
-            None => {
-                let paused = Box::pin(self.paused_here()).await;
-                paused.map(|Paused(at)| Interruption::Paused(at))
-            }
-        };
+        let by = self.blocked_by().await;
         by.map_or(Ok(()), |by| Err(Interruption::Missed(Box::new(by))))
     }
 
@@ -1142,8 +1196,13 @@ async fn unless<T, S>(
     }
 }
 
-/// How often a tab is asked whether it paused while a snippet waits for its page.
+/// How often a tab is asked whether it paused, or opened a dialog, while a call
+/// waits for what its page runs.
 const HELD_POLL: Duration = Duration::from_millis(50);
+
+/// How long a page is waited for to say which process it is in, to tell whether a
+/// pause of another one holds it.
+const ISOLATE_WAIT: Duration = Duration::from_secs(1);
 
 /// How often a tab is asked whether it left while a call reads its page, or
 /// has got there.
@@ -1466,12 +1525,45 @@ mod tests {
         let handler = mock_handler(mock.http_port);
         let session = handler.session(None).await.unwrap();
         let target = session.target(None).await.unwrap();
-        let held = |within: Duration| tokio::time::timeout(within, target.until_held());
+        let held =
+            |within: Duration| tokio::time::timeout(within, target.until_held(Duration::ZERO));
         assert!(held(HELD_POLL * 3).await.is_err());
         // When it is paused, Then it stops them
         let state = session.debugger_state(None).unwrap();
         state.lock().await.paused_call_frame_id = Some("f1".into());
         assert_eq!(held(Duration::from_secs(2)).await, Ok(Paused(None)));
+    }
+
+    /// #466: a pause of a frame is not told of the page when Chrome does not say which
+    /// process each is in, and it is asked no longer than [`ISOLATE_WAIT`], as a page that
+    /// leaves for a slow server answers nothing.
+    #[tokio::test]
+    async fn a_process_that_is_not_told_is_no_match() {
+        use crate::handler::cdp_domains::frame_scope::tests::with_a_watched_frame;
+        use crate::handler::cdp_domains::tests::on_own_runtime;
+        use cdp_browser_lite::test_support::mock_devtools::{MockDevTools, MockWsBehavior};
+        // Given a page whose frame of another origin alone is paused
+        let mock = on_own_runtime(|| MockDevTools::start(MockWsBehavior::StayOpen));
+        let (handler, frame) = with_a_watched_frame(mock).await;
+        let session = handler.session(None).await.unwrap();
+        let target = session.target(None).await.unwrap();
+        let state = session.debugger_state(None).unwrap();
+        let mut paused = state.lock().await;
+        paused.paused_call_frame_id = Some("c1".into());
+        paused.paused_frame = Some(frame);
+        drop(paused);
+        assert!(target.is_paused().await);
+        assert!(target.paused_here().await.is_none());
+        // When Chrome tells the process of neither, Then the page is not taken as paused
+        mock.respond_with("Runtime.getIsolateId", |_| json!({}));
+        assert!(target.paused_here().await.is_none());
+        // And when it does not answer, that is known in time
+        mock.respond_with("Runtime.getIsolateId", |_| {
+            std::thread::sleep(ISOLATE_WAIT * 4);
+            json!({"id": "1"})
+        });
+        let asked = tokio::time::timeout(ISOLATE_WAIT * 2, target.paused_here());
+        assert!(asked.await.expect("known in time").is_none());
     }
 
     /// ISSUE-102 / ISSUE-90 (Chrome): a command whose page crashes, or

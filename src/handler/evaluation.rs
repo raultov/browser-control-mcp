@@ -17,6 +17,7 @@
 //! [`EVAL_MAX_CHARS`] is cut (strings) or described (objects) and marked
 //! `truncated: true`.
 
+use crate::handler::debugging::{PauseLocation, Paused};
 use rust_mcp_sdk::schema::CallToolResult;
 use serde_json::Value;
 use serde_json::value::RawValue;
@@ -73,6 +74,17 @@ pub(crate) fn unfinished(waited: Duration) -> String {
     };
     format!(
         "{NO_RESULT}{}: the code had not finished (the promise it returned had not settled, or a script still ran), and what it started may go on in the page. To get its value, {advice}.",
+        crate::handler::arguments::duration_text(waited)
+    )
+}
+
+/// [`unfinished`] on a page that is `paused` in the debugger, where a longer wait
+/// does not help: Firefox settles some promises there (a `fetch`), so the code had its
+/// time, and none that waits for a timer or a message (#466: nothing said so).
+pub(crate) fn unfinished_while_paused(waited: Duration, paused: &Paused) -> String {
+    let at = paused.0.as_ref().map(PauseLocation::at).unwrap_or_default();
+    format!(
+        "{NO_RESULT}{}: the page is paused in the debugger{at}, and its timers and messages, with the code that waits for them, go on only after 'resume'. Call 'resume' first, or read the paused frame with 'evaluate_on_call_frame'.",
         crate::handler::arguments::duration_text(waited)
     )
 }

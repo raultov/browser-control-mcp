@@ -61,9 +61,9 @@ impl EvaluateJsTool {
         let wait = page_first(&target, wait, args.timeout_ms.is_some()).await?;
         // Chrome cannot await a promise while the page is paused in the
         // debugger (no microtask runs): the call would wait for the timeout.
-        let awaiting = match target.is_paused().await {
-            true => Await::State,
-            false => Await::For(wait),
+        let awaiting = match target.paused_here().await {
+            Some(_) => Await::State(wait),
+            None => Await::For(wait),
         };
         let gesture = args.user_gesture == Some(true);
         // The user interacts with the tab the browser shows, which has the
@@ -104,11 +104,23 @@ impl EvaluateJsTool {
         };
         let error = match evaluate(code).await {
             Ok(evaluation) => return Ok(evaluation.reply()),
-            Err(error) if evaluation::is_unfinished(&error) => target.explained(error, &[]).await,
-            Err(error) => error,
+            Err(error) => explained(&target, error, wait).await,
         };
         let error = evaluation::error_text(&error, &args.expression);
         Err(CallToolError::from_message(error))
+    }
+}
+
+/// `error` of code run in the page of `target`, with what kept it from ending
+/// within `wait`: a pause, for a wait too short to be ended by it, or the tab's
+/// way to another page.
+async fn explained(target: &CdpTarget, error: String, wait: Duration) -> String {
+    if !evaluation::is_unfinished(&error) {
+        return error;
+    }
+    match target.paused_here().await {
+        Some(paused) => evaluation::unfinished_while_paused(wait, &paused),
+        None => target.explained(error, &[]).await,
     }
 }
 
@@ -139,8 +151,9 @@ pub(crate) enum Await {
     /// takes no `awaitPromise`).
     Never,
     /// Read from its state: the page is paused in the debugger, and no
-    /// promise settles meanwhile (ISSUE-16).
-    State,
+    /// promise settles meanwhile (ISSUE-16). For up to this long once it is
+    /// not any more ([`settled`]).
+    State(Duration),
     /// For up to this long: by the command itself when one command's wait
     /// covers it ([`evaluation::EVAL_WAIT`]), else after it, in steps
     /// ([`awaited_after`]): the protocol client gives one command 10 s.
@@ -153,7 +166,7 @@ impl Await {
     fn in_command(self) -> Option<bool> {
         match self {
             Self::Never => None,
-            Self::State => Some(false),
+            Self::State(_) => Some(false),
             Self::For(limit) => Some(limit <= evaluation::EVAL_WAIT),
         }
     }
@@ -161,8 +174,8 @@ impl Await {
     /// How long the value is read for once its code sent the tab to a server.
     fn patience(self) -> Duration {
         match self {
-            Self::For(limit) => limit.min(leaving::WAIT),
-            Self::Never | Self::State => leaving::WAIT,
+            Self::For(limit) | Self::State(limit) => limit.min(leaving::WAIT),
+            Self::Never => leaving::WAIT,
         }
     }
 }
@@ -215,7 +228,7 @@ pub(crate) async fn evaluate_remote(
     let awaiting = request.awaiting;
     let group = object_group::unique(GROUP);
     let outcome = match sent(target, request, &group).await {
-        Ok(result) => read_outcome(target, result, &thrown, awaiting).await,
+        Ok(result) => read_outcome(target, result, &thrown, awaiting.patience()).await,
         Err(Failure::Blocked(text)) => return Err(text),
         Err(Failure::Said(text)) => Err(text),
     };
@@ -225,11 +238,33 @@ pub(crate) async fn evaluate_remote(
     outcome
 }
 
+/// [`asked`], unless the page is paused in the debugger while it waits for the
+/// promise.
+async fn sent(target: &CdpTarget, request: Request<'_>, group: &str) -> Result<Value, Failure> {
+    let (method, awaiting) = (request.method, request.awaiting);
+    let asked = asked(target, request, group);
+    match awaiting {
+        Await::For(_) => unless_blocked(target, method, asked).await,
+        _ => asked.await,
+    }
+}
+
+/// What `waiting` gives, which waits for a promise of `method`, unless the page
+/// is blocked meanwhile ([`CdpTarget::unless_blocked`]).
+async fn unless_blocked(
+    target: &CdpTarget,
+    method: &str,
+    waiting: impl Future<Output = Result<Value, Failure>>,
+) -> Result<Value, Failure> {
+    let raced = target.unless_blocked(waiting).await;
+    raced.unwrap_or_else(|by| Err(Failure::Blocked(by.during(method))))
+}
+
 /// Sends `request` and gives its result (`{result, exceptionDetails?}`),
 /// its promise waited for as `request.awaiting` says, its objects held in
 /// `group`. A wait that one command covers bounds the command; a longer
 /// one follows it.
-async fn sent(target: &CdpTarget, request: Request<'_>, group: &str) -> Result<Value, Failure> {
+async fn asked(target: &CdpTarget, request: Request<'_>, group: &str) -> Result<Value, Failure> {
     let Request {
         method,
         mut params,
@@ -257,6 +292,8 @@ async fn sent(target: &CdpTarget, request: Request<'_>, group: &str) -> Result<V
         Await::For(limit) if limit > evaluation::EVAL_WAIT => {
             awaited_after(target, result, (started, limit), group).await
         }
+        // On the heap, as few pages are paused.
+        Await::State(limit) => Box::pin(settled(target, result, (started, limit), group)).await,
         _ => Ok(result),
     }
 }
@@ -316,22 +353,18 @@ fn evaluation_failure(error: &cdp_browser_lite::CdpError, elapsed: Duration) -> 
     }
 }
 
-/// The evaluation of a reply, or its exception as an error; a promise read from
-/// its state (`awaiting`) stands for its value.
+/// The evaluation of a reply, read for `patience` at most once its code sent the
+/// tab to a server, or its exception as an error.
 async fn read_outcome(
     target: &CdpTarget,
-    mut result: Value,
+    result: Value,
     thrown: &impl Fn(&Value) -> String,
-    awaiting: Await,
+    patience: Duration,
 ) -> Result<Evaluation, String> {
     if let Some(details) = result.get("exceptionDetails") {
         return Err(thrown(details));
     }
-    let mut remote = result["result"].take();
-    if awaiting == Await::State && remote["subtype"] == "promise" {
-        remote = settled(target, &remote).await?;
-    }
-    let remote = &remote;
+    let remote = &result["result"];
     let text = |key: &str| remote.get(key).and_then(Value::as_str);
     let (kind, subtype) = (text("type").unwrap_or("object"), text("subtype"));
     let read = match (text("objectId"), evaluation::cdp_reading(remote)) {
@@ -340,7 +373,7 @@ async fn read_outcome(
             // The code may have sent the tab to another page: the object is
             // gone once that comes, but not when the server answers with none (a
             // download, a 204), which a call waits for as for a page.
-            let read = target.unless_left(awaiting.patience(), read).await;
+            let read = target.unless_left(patience, read).await;
             read.unwrap_or(Ok(None))?
         }
         _ => None,
@@ -357,15 +390,26 @@ async fn read_outcome(
     Ok(evaluation)
 }
 
-/// The value of a promise that was not awaited, read from its internal
-/// state: a rejection fails with its reason, and a pending promise fails
-/// because it cannot settle while the page is paused.
-async fn settled(target: &CdpTarget, promise: &Value) -> Result<Value, String> {
+/// `result` of code that ran on a paused page, with the value of its promise, if
+/// it gave one, read from its internal state: a rejection fails with its reason,
+/// and a pending promise fails because it cannot settle while the page is paused.
+/// Once the page runs again, as one that another call resumed meanwhile, it is
+/// awaited as any other, until `limit` from `started` passed.
+async fn settled(
+    target: &CdpTarget,
+    result: Value,
+    (started, limit): (Instant, Duration),
+    group: &str,
+) -> Result<Value, Failure> {
+    let promise = &result["result"];
+    if result.get("exceptionDetails").is_some() || promise["subtype"] != "promise" {
+        return Ok(result);
+    }
     let params = json!({"objectId": promise["objectId"], "ownProperties": true});
-    let reply = target
-        .send_raw_command("Runtime.getProperties", params)
+    let properties = target.send_raw_command("Runtime.getProperties", params);
+    let reply = properties
         .await
-        .map_err(|e| crate::handler::cdp_failure("CDP Error", &e))?
+        .map_err(|e| failure(&e, || crate::handler::cdp_failure("CDP Error", &e)))?
         .result
         .unwrap_or_default();
     let internal = |name: &str| {
@@ -377,12 +421,18 @@ async fn settled(target: &CdpTarget, promise: &Value) -> Result<Value, String> {
     };
     let value = internal("[[PromiseResult]]");
     match internal("[[PromiseState]]")["value"].as_str() {
-        Some("fulfilled") => Ok(value),
+        Some("fulfilled") => Ok(json!({ "result": value })),
         Some("rejected") => {
             let reason = evaluation::cdp_thrown(&json!({"exception": value}));
-            Err(format!("{reason} (the promise rejected)"))
+            Err(Failure::Said(format!("{reason} (the promise rejected)")))
         }
-        _ => Err(PENDING_WHILE_PAUSED.to_string()),
+        _ if target.paused_here().await.is_some() => {
+            Err(Failure::Said(PENDING_WHILE_PAUSED.to_string()))
+        }
+        _ => {
+            let awaited = awaited_after(target, result, (started, limit), group);
+            unless_blocked(target, "Runtime.callFunctionOn", awaited).await
+        }
     }
 }
 
@@ -936,6 +986,145 @@ mod tests {
         let error = outcome.expect("answers at once").unwrap_err().to_string();
         assert!(error.contains("paused in the debugger"), "{error}");
         assert!(error.contains("'resume'"), "{error}");
+    }
+
+    /// A handler whose tab pauses in the debugger as soon as Chrome was sent
+    /// `method`, which it answers, as it does no promise of a paused page, only
+    /// after `held`. Each of `pauses` lasts so many ms.
+    async fn pausing_at(
+        method: &'static str,
+        held: Duration,
+        pauses: &'static [u64],
+    ) -> McpHandler {
+        use crate::handler::cdp_domains::tests::on_own_runtime;
+        use cdp_browser_lite::test_support::mock_devtools::{MockDevTools, MockWsBehavior};
+        let mock = on_own_runtime(|| MockDevTools::start(MockWsBehavior::StayOpen));
+        let answer = move |answered: &str| {
+            if answered == method {
+                std::thread::sleep(held);
+                return json!({"result": {"result": {"type": "number", "value": 7}}});
+            }
+            json!({"result": {"result": {"type": "object", "subtype": "promise", "className": "Promise", "objectId": "p1"}}})
+        };
+        for answered in ["Runtime.evaluate", "Runtime.callFunctionOn"] {
+            mock.respond_with(answered, move |_| answer(answered));
+        }
+        let handler = mock_handler(mock.http_port);
+        let session = handler.session(None).await.unwrap();
+        session.target(None).await.unwrap();
+        let state = session.debugger_state(None).unwrap();
+        mock.clear_commands();
+        tokio::spawn(async move {
+            received(mock, method, 1).await;
+            for (number, ms) in (1..).zip(pauses) {
+                let mut paused = state.lock().await;
+                paused.paused_call_frame_id = Some("f1".into());
+                paused.pause_number = number;
+                drop(paused);
+                tokio::time::sleep(Duration::from_millis(*ms)).await;
+            }
+            state.lock().await.paused_call_frame_id = None;
+        });
+        handler
+    }
+
+    /// #466: a page that pauses as the code is on its way ends the call at once,
+    /// naming the pause: Chrome told of it before the call listened, and the call
+    /// waited for the 10 s it takes at most, or for its `timeout_ms`. One too short
+    /// for a pause to settle ends first, and names it as well.
+    #[tokio::test]
+    async fn a_pause_of_just_before_ends_the_call() {
+        for (method, timeout_ms) in [
+            ("Runtime.evaluate", 100),
+            ("Runtime.evaluate", 10_000),
+            ("Runtime.callFunctionOn", 20_000),
+        ] {
+            // Given a page that pauses as `method`, which awaits, is sent
+            let handler = pausing_at(method, Duration::from_secs(3), &[60_000]).await;
+            // When evaluate_js runs code there
+            let args = json!({"expression": "1", "timeout_ms": timeout_ms});
+            let run = EvaluateJsTool::handle(call("evaluate_js", args), &handler);
+            let run = tokio::time::timeout(Duration::from_secs(2), run).await;
+            // Then it fails at once, naming the pause
+            let error = run.expect("answers at once").unwrap_err().to_string();
+            assert!(error.contains("paused in the debugger"), "{error}");
+        }
+    }
+
+    /// #466: a pause that the agent ends at once, with a `resume` or a step sent with
+    /// the code, does not end the call, which gives the value.
+    #[tokio::test]
+    async fn a_pause_that_ends_at_once_leaves_the_value() {
+        // Given a page that five pauses hold as the code is sent, for longer than one may
+        let held = Duration::from_millis(900);
+        let handler = pausing_at("Runtime.evaluate", held, &[60; 5]).await;
+        // When evaluate_js runs code there
+        let args = json!({"expression": "1"});
+        let reply = EvaluateJsTool::handle(call("evaluate_js", args), &handler).await;
+        // Then the reply has its value
+        let body: Value = serde_json::from_str(&reply_text(&reply.unwrap())).unwrap();
+        assert_eq!(body["value"], 7);
+    }
+
+    /// #466: a promise that is pending on a page that was paused is awaited once it
+    /// is not any more: it said that the page was paused.
+    #[tokio::test]
+    async fn a_promise_is_awaited_once_the_page_runs_again() {
+        // Given a tab paused as the code is sent, which runs on before its promise is read
+        let mock = spawn_recording_mock().await;
+        let case = promise_states()["pending"].clone();
+        let evaluated = json!({"result": case["evaluate"].clone()});
+        mock.respond_with("Runtime.evaluate", move |_| evaluated.clone());
+        let handler = mock_handler(mock.http_port);
+        let session = handler.session(None).await.unwrap();
+        let state = session.debugger_state(None).unwrap();
+        state.lock().await.paused_call_frame_id = Some("f1".into());
+        let properties = json!({"result": case["getProperties"].clone()});
+        mock.respond_with("Runtime.getProperties", move |_| {
+            state.try_lock().unwrap().paused_call_frame_id = None;
+            properties.clone()
+        });
+        mock.respond_with("Runtime.callFunctionOn", |params| {
+            assert_eq!(params["awaitPromise"], true);
+            json!({"result": {"result": {"type": "number", "value": 7}}})
+        });
+        // When evaluate_js runs it
+        let args = json!({"expression": "fetch('/a')"});
+        let reply = EvaluateJsTool::handle(call("evaluate_js", args), &handler).await;
+        // Then the reply has what the promise settled to
+        let body: Value = serde_json::from_str(&reply_text(&reply.unwrap())).unwrap();
+        assert_eq!(body["value"], 7);
+    }
+
+    /// #466: with a frame of another origin paused, the page runs on, and its promises
+    /// are awaited: a pending one failed saying that the page was paused.
+    #[tokio::test]
+    async fn a_page_whose_frame_is_paused_awaits_its_promises() {
+        use crate::handler::cdp_domains::frame_scope::tests::with_a_watched_frame;
+        // Given a page with a frame of another origin that is paused
+        let mock = spawn_recording_mock().await;
+        let (handler, frame) = with_a_watched_frame(mock).await;
+        let session = handler.session(None).await.unwrap();
+        let state = session.debugger_state(None).unwrap();
+        let mut paused = state.lock().await;
+        paused.paused_call_frame_id = Some("c1".into());
+        paused.paused_frame = Some(frame);
+        drop(paused);
+        mock.respond_with(
+            "Runtime.evaluate",
+            |_| json!({"result": {"result": {"type": "number", "value": 7}}}),
+        );
+        // When evaluate_js runs code in the page
+        let args = json!({"expression": "fetch('/a')"});
+        EvaluateJsTool::handle(call("evaluate_js", args), &handler)
+            .await
+            .unwrap();
+        // Then its promise was awaited
+        let code = mock.commands_named("Runtime.evaluate");
+        let code = code
+            .iter()
+            .find(|c| c.params["expression"] == "fetch('/a')");
+        assert_eq!(code.unwrap().params["awaitPromise"], true);
     }
 
     /// #246 (Chrome): a Date is asked of the page for its JSON form, as a

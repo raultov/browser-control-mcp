@@ -27,6 +27,22 @@ as does a second frame of that site, which Chrome runs in the same process.
 paused it before must pause it (#420: nothing did after a reload), within 5 s
 (navigate took 10). Chrome; no command crashes a page of Firefox.
 
+`waits/...`: what waits for a page that is paused says so. `as-it-pauses`: of 20
+evaluate_js sent at once as the page pauses, 10 times over, each gives its value or
+names the pause, within 5 s (#466: 1.22.0 waited 10 s on Chrome in half of those
+rounds, naming none). `resumed`: code that a pause of its own stops, and a resume
+sent 0.1 s later lets go, gives its value on Chrome; Firefox ends it at once, naming
+the pause (one round of ten is enough, as the resume may come later on a loaded
+machine). `webmcp` (Chrome): webmcp_invoke_tool names at once the breakpoint that the
+page's tool hits, or the dialog it opens, and the tool goes on after it; on a page that
+was paused before it, it invokes none, which Chrome would never run (1.22.0 waited for
+all its time each time). `paused-before`: on a page that was
+paused already, evaluate_js and wait_for name the pause, Chrome at once for code and
+the rest as their time passes. `frame-paused`: with its frame of another origin
+paused alone, the page's promises are awaited, its position is read by emulate, and a
+wait in the frame alone names the pause. `page-paused`: with the page paused alone,
+what comes in that frame is waited for.
+
 Usage (from the repository root):
     python3 -I tests/differential/pause_matrix.py [--browser chrome|firefox]
         [--bin target/debug/browser-control-mcp] [--only cell] [--visible]
@@ -46,6 +62,7 @@ sys.path.insert(0, HERE)
 
 from isolation_matrix import (  # noqa: E402
     ROOT, Cell, Check, Running, Theirs, body, close_instance, expect, kill, serve, stop_browser, until)
+from pipelined_matrix import at_once  # noqa: E402
 
 # Line 3 (0-based) is tick()'s.
 TICKING = """<!doctype html><title>ticking</title><link rel=icon href=data:,>
@@ -64,9 +81,9 @@ function hit() {
   return 1;
 }
 const home = window.opener ?? parent;
-onmessage = () => { hit(); home.postMessage('ran', '*') };
+onmessage = late => { if (late.data === 'late') return setTimeout(() => b.id = 'late', 1000); hit(); home.postMessage('ran', '*') };
 home.postMessage('loaded' + location.search, '*');
-</script><button>in the frame</button>
+</script><button id=b>in the frame</button>
 """
 # A page with the frame its query names, which counts what the frames say.
 PAGE = """<!doctype html><title>page</title><link rel=icon href=data:,>
@@ -96,8 +113,21 @@ CRASHING = """<!doctype html><title>crashing</title><link rel=icon href=data:,>
 window.ran = 1;
 </script>
 """
+# A page whose WebMCP tools are stopped, or stop it; line 2 is hit()'s.
+TOOLS = """<!doctype html><title>tools</title><link rel=icon href=data:,>
+<script>function hit() {
+  return 1;
+}
+const tool = (name, execute) => document.modelContext.registerTool(
+  {name, description: name, inputSchema: {type: 'object', properties: {}}, execute});
+tool('stops', () => { hit(); return 'went on'; });
+tool('asks', () => 'asked ' + confirm('sure?'));
+tool('tells', () => { setTimeout(() => alert('added'), 0); return 'told'; });
+tool('plain', () => 'done');
+</script>
+"""
 PAGES = {"/ticking": TICKING, "/frame": FRAME, "/page": PAGE, "/outer": OUTER, "/worker.js": WORKER,
-         "/crashing": CRASHING}
+         "/crashing": CRASHING, "/tools": TOOLS}
 ticks = []
 
 
@@ -320,6 +350,130 @@ def styles_while(paused):
 
 # ---- crash: the page's process dies, and a tool loads it again ----
 
+# ---- waits: what waits for a paused page ----
+
+# A promise that the page settles, as its timers run.
+LATER = "new Promise(settle => setTimeout(() => settle(7), 50))"
+
+
+def names_the_pause(said):
+    return "paused in the debugger" in said
+
+
+def with_a_breakpoint(run):
+    """The cell `run` on a page whose hit() pauses it, at line 2."""
+    def ready(cell):
+        cell.tab = cell.open("/crashing")
+        cell.on.call("set_breakpoint", url=cell.site + "/crashing", line_number=2, tab_id=cell.tab)
+        run(cell)
+    return ready
+
+
+def as_it_pauses(cell):
+    for after in range(10):
+        codes = ["setTimeout(hit, %d); 1" % (after % 4)] + ["1"] * 20
+        calls = [("evaluate_js", {"expression": code, "tab_id": cell.tab}) for code in codes]
+        replies = timed(lambda: at_once(cell.on.server, calls))
+        others = {reply.short(200) for reply in replies if reply.is_error and not names_the_pause(reply.text)}
+        expect("what else they say", others, set())
+        until("paused", cell.is_paused, True)
+        cell.on.call("resume", tab_id=cell.tab)
+
+
+def resumed(cell):
+    wanted = "the value 5" if cell.options.browser == "chrome" else "the pause"
+    for _ in range(10):
+        calls = [("evaluate_js", {"expression": "hit() + 4", "tab_id": cell.tab}), ("resume", {"tab_id": cell.tab})]
+        value, _ = at_once(cell.on.server, calls, apart=0.1)
+        said = "the value %s" % body(value.text)["value"] if not value.is_error else value.short(300)
+        said = "the pause" if names_the_pause(said) else said
+        if cell.is_paused():
+            cell.on.call("resume", tab_id=cell.tab)
+        if said == wanted:
+            return
+        expect("the code says", said, "the pause")
+    raise Check("the code never says %s, in 10 rounds" % wanted)
+
+
+def webmcp(cell):
+    if cell.options.browser == "firefox":
+        return
+    cell.tab = cell.open("/tools")
+    tools = lambda: cell.on.server.call("webmcp_list_tools", {"tab_id": cell.tab}).text
+    until("the page has its tools", lambda: "plain" in tools(), True)
+    cell.on.call("set_breakpoint", url=cell.site + "/tools", line_number=2, tab_id=cell.tab)
+
+    invoke = lambda tool: cell.on.call("webmcp_invoke_tool", toolName=tool, tab_id=cell.tab).strip()
+
+    def stopped(tool, by):
+        args = {"toolName": tool, "timeout_ms": 20000, "tab_id": cell.tab}
+        said = timed(lambda: cell.on.refused("webmcp_invoke_tool", **args))
+        expect("%s names what stops it: %s" % (tool, said), by in said, True)
+        return re.search(r'invocationId="(\w+)"', said).group(1)
+
+    def goes_on(invocation, output):
+        said = lambda: cell.on.call("webmcp_get_invocation", invocationId=invocation, tab_id=cell.tab)
+        until("it goes on: %s" % output, lambda: output in said(), True)
+
+    at = "paused in the debugger at %s/tools line 2" % cell.site
+    hits = stopped("stops", at)
+    said = cell.on.refused("webmcp_invoke_tool", toolName="plain", tab_id=cell.tab)
+    expect("a paused page's tool is not invoked: %s" % said, at in said and "nothing was invoked" in said, True)
+    cell.on.call("resume", tab_id=cell.tab)
+    goes_on(hits, "went on")
+    expect("it is then", invoke("plain"), '"done"')
+    asks = stopped("asks", 'confirm dialog ("sure?")')
+    cell.on.call("handle_dialog", accept=True, tab_id=cell.tab)
+    goes_on(asks, "asked true")
+    expect("one that answers, and then opens a dialog", invoke("tells"), '"told"')
+
+
+webmcp.flags = ["--enable-webmcp"]
+
+
+def paused_before(cell):
+    cell.stops(poke="setTimeout(hit, 0); 1")
+    for tool, args in (("evaluate_js", {"expression": LATER, "timeout_ms": 1000}),
+                       ("evaluate_js", {"expression": LATER, "timeout_ms": 11000}),
+                       ("wait_for", {"text": "never", "timeout_ms": 500})):
+        said = cell.on.refused(tool, tab_id=cell.tab, **args)
+        expect("%s names the pause: %s" % (tool, said), names_the_pause(said), True)
+    expect("it says where", "/crashing line 2" in said, True)
+    expect("code that waits for nothing", cell.on.js(cell.tab, "1 + 1"), 2)
+    cell.on.call("resume", tab_id=cell.tab)
+    expect("code once it runs again", cell.on.js(cell.tab, LATER), 7)
+
+
+def in_its_frame(cell):
+    """The page with its frame, as its snapshot names it."""
+    cell.start()
+    return re.search(r"\[frame=(f\d+)\]", cell.on.call("snapshot", tab_id=cell.tab)).group(1)
+
+
+def frame_paused(cell):
+    frame = in_its_frame(cell)
+    cell.on.call("set_breakpoint", url=cell.frame, line_number=3, tab_id=cell.tab)
+    cell.stops()
+    expect("the page's promise", cell.on.js(cell.tab, LATER), 7)
+    there = {"latitude": 1.5, "longitude": 2.5}
+    seen = body(cell.on.call("emulate", geolocation=there, tab_id=cell.tab))["geolocation"]
+    expect("the position emulate reads", {key: seen[key] for key in there} if isinstance(seen, dict) else seen, there)
+    for selector, held in ("#never", False), (frame + " >>> #never", True):
+        said = cell.on.refused("wait_for", selector=selector, timeout_ms=500, tab_id=cell.tab)
+        expect("a wait for %s names the pause" % selector, names_the_pause(said), held)
+    cell.on.call("resume", tab_id=cell.tab)
+
+
+def page_paused(cell):
+    frame = in_its_frame(cell)
+    cell.on.call("pause_on_exceptions", state="uncaught", tab_id=cell.tab)
+    cell.on.js(cell.tab, "f.contentWindow.postMessage('late', '*'); 1")
+    cell.stops(poke="setTimeout(() => { throw new Error('held') }, 0); 1")
+    cell.on.call("wait_for", selector=frame + " >>> #late", timeout_ms=4000, tab_id=cell.tab)
+    expect("the page is paused still", cell.is_paused(), True)
+    cell.on.call("resume", tab_id=cell.tab)
+
+
 STOPS = {"an exception": "throw new Error('uncaught')", "a breakpoint": "hit()", "debugger;": "debugger"}
 
 
@@ -406,6 +560,12 @@ MOVING = {
     "crash/navigate": crashed(NAVIGATE),
     "crash/back": crashed(("navigate", lambda cell: {"history": "back"})),
     "crash/reload-stops": crashed_stopping,
+    "waits/as-it-pauses": with_a_breakpoint(as_it_pauses),
+    "waits/resumed": with_a_breakpoint(resumed),
+    "waits/webmcp": webmcp,
+    "waits/paused-before": with_a_breakpoint(paused_before),
+    "waits/frame-paused": frame_paused,
+    "waits/page-paused": page_paused,
 }
 
 
@@ -421,7 +581,7 @@ def moving(run):
     """The cell `run` on a server of its own: a tab left stuck by one must
     not fail the next."""
     def alone(options, port):
-        on = Running(options)
+        on = Running(options, *getattr(run, "flags", []))
         try:
             run(Moving(on, options, port))
         finally:

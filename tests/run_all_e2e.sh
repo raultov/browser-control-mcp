@@ -105,8 +105,9 @@ echo "Running (the output goes to $log)..."
 # frame must leave nothing armed, and one with somewhere to stop must stop
 # there (step_matrix.py), a page paused when the server leaves its browser
 # must go on, a pause end with the frame its page reloads or removes, a
-# crashed page loaded again pause as before, and get_css_styles read what is
-# not paused (pause_matrix.py), what a service worker logs must be listed in
+# crashed page loaded again pause as before, get_css_styles read what is
+# not paused, and what waits for a paused page name the pause
+# (pause_matrix.py), what a service worker logs must be listed in
 # each tab it serves and in no other (service_worker_matrix.py), a
 # breakpoint must bind on the line asked for, by the url and line
 # search_scripts gives, however a script is on it, and pause there, or fail
@@ -233,8 +234,8 @@ checks=(
   "eval_navigation_matrix.py # navigation while evaluating"
   "pipelined_matrix.py # calls sent at once"
   "clear_matrix.py # get_network_logs clear"
-  "document_matrix.py # current document's errors"
   "cap_matrix.py # full logs"
+  "document_matrix.py # current document's errors"
   "key_matrix.py # typing keys"
   "service_worker_matrix.py # service workers' console"
   "heading_matrix.py # heading levels"

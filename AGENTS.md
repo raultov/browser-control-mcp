@@ -293,6 +293,13 @@ implementation uses its own protocol.
   that kept one forgot the others, and its page stayed stopped for good (#463). A thread
   that may pause adds its `both` and `within` cells to
   `tests/differential/blocked_input_matrix.py` in the same commit.
+- **A pause may have come before the call listened (Chrome).** An event tells a pause only
+  to who was subscribed: one of just before is in the tab's state alone, and Chrome settles
+  no promise meanwhile (#466: `evaluate_js` waited for all its time). So what waits for the
+  page's code is raced against that state too (`CdpTarget::unless_blocked`), and the error of a
+  wait that timed out names the pause that held it, on both browsers. A tool that waits for
+  the page adds its cell to `waits/` of `tests/differential/pause_matrix.py` in the same
+  commit.
 - **A document is read through `util::js::NATIVE`.** An element named like
   a property of `document` takes its place (`<img name=body>`, #426), as a
   field takes its form's (#410): a snippet reads a document, and what may

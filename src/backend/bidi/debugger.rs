@@ -865,15 +865,23 @@ async fn race_pause_for<T>(
     ended.map_err(|_| Interruption::Paused(location))
 }
 
-/// Where `tab`, the page of tab `id` or a frame of it, is held by a pause, if it is.
+/// What holds `tab`, the page of tab `id` or a frame of it, if it is a pause.
 pub(crate) async fn held(
     session: &FirefoxSession,
-    (id, tab): (&str, &bidi_browser_lite::Tab),
+    on: (&str, &bidi_browser_lite::Tab),
 ) -> Option<Interruption> {
+    let Paused(at) = paused_here(session, on).await?;
+    Some(Interruption::Paused(at))
+}
+
+/// Where `tab`, the page of tab `id` or a frame of it, is paused, if it is.
+pub(crate) async fn paused_here(
+    session: &FirefoxSession,
+    (id, tab): (&str, &bidi_browser_lite::Tab),
+) -> Option<Paused> {
     let threads = Threads::of(session, (id, Some(tab))).await?;
     let pause = threads.paused()?;
-    let location = pause_location(&threads.debugger, &pause).await;
-    Some(Interruption::Paused(location))
+    Some(Paused(pause_location(&threads.debugger, &pause).await))
 }
 
 /// The threads of a tab whose pauses stop something of a call.
@@ -3770,6 +3778,54 @@ mod tests {
             drop(entry);
             ts::stop(&handler).await;
         }
+    }
+
+    /// #466 (Firefox): a wait for an element of a frame of another origin that was paused
+    /// says so once its time passes, and where; one for an element of the page, which runs
+    /// on, names no pause.
+    #[tokio::test]
+    async fn a_wait_in_a_paused_frame_names_its_pause() {
+        // Given a tab whose frame f1 alone is paused
+        let mock = ts::firefox_with_debugger().await;
+        let handler = ts::handler(&mock);
+        let (frame, source) = tab_with_a_frame(&mock, &handler).await;
+        let bidi = mock.bidi();
+        bidi.respond_with("script.evaluate", |params| {
+            let expression = params["expression"].as_str().unwrap_or_default();
+            ts::evaluate_success(match expression.contains("return el.contentWindow") {
+                true => json!({"type": "window", "value": {"context": "ctx-9"}}),
+                false => ts::remote(&json!({"href": "http://a/"})),
+            })
+        });
+        let shown = json!({"context": "ctx-9", "url": "http://b/", "children": null});
+        let shown = json!({ "contexts": [shown] });
+        bidi.respond_with("browsingContext.getTree", move |_| shown.clone());
+        let session = handler.firefox(None).await.unwrap();
+        let entry = crate::handler::frames::FrameEntry {
+            key: "ctx-9".into(),
+            parent: 0,
+            owner: "e2".into(),
+        };
+        session.frames.with("tab-1", |table| table.register(entry));
+        let paused = vec![paused_in(&frame, &source)];
+        mock.rdp()
+            .unwrap()
+            .emit_target_resources(&frame, "thread-state", paused);
+        wait_paused(&session, "tab-1").await;
+        for (selector, held) in [("f1 >>> #done", true), ("#done", false)] {
+            // When an element that is not there is waited for
+            let wait = json!({"selector": selector, "timeout_ms": 50});
+            let waited =
+                crate::backend::bidi::tools::wait_for(ts::call("wait_for", wait), &handler);
+            let error = waited.await.unwrap_err().to_string();
+            // Then the timeout names the pause of what it is in
+            let says =
+                format!("A frame of the page is paused in the debugger at {FRAME_SCRIPT} line 1");
+            assert!(error.starts_with("Timed out after "), "{error}");
+            assert_eq!(error.contains(&says), held, "{selector}: {error}");
+            assert_eq!(error.contains("paused"), held, "{selector}: {error}");
+        }
+        ts::stop(&handler).await;
     }
 
     /// #463 (Firefox): of a tab with two threads paused, a `resume` that Firefox refuses for

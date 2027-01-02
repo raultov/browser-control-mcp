@@ -116,6 +116,7 @@ server only when a sentence of the README is broken too (see the README's
 - waits (checking every 100 ms, at most 30 s) until a visible text appears or is gone (the text of the page, of its open shadow roots, a text node of a root included, and of its same-origin iframes, an SVG image's too; the text of a hidden element is not, nor that of a hidden `<body>` or iframe, nor what a shown element hides of its contents; `wait_text_matrix.py`: 37 places, where `snapshot` must list the text exactly when it is seen, on both browsers), a selector is `visible` / `hidden` / `attached` / `detached`, or the URL contains a text
 - the text and the URL are the page's whatever the `selector`: only a selector inside a frame of another origin (`f1e5`, `f1 >>> css`) is looked for in that frame (#365: the whole check ran there, so the tab's text and URL timed out, and the frame's, which `text` does not cover, were taken for them). `wait_text_matrix.py`: 9 combinations, in a frame of another port and of another host, by ref and by CSS, on Chrome 158 and Firefox 162; 1.14.0 failed all on both
 - a dialog or debugger pause ends the wait at once, as does the tab closing (on Firefox also the instance closing)
+- on a page that was paused before the wait it is not ended, as what is waited for may still come: another page that the tab was on its way to, what a frame of another site shows (`pause_matrix.py`, `waits/page-paused`), or on Firefox what a request brings. The timeout then names the pause of the page, or of the frame the `selector` is inside, where Firefox may name that of another frame (#466)
 - a `selector` is checked by its first match, as the input tools act on it: a timeout on one that matches several elements, the first without a visible box, says so, and `state` given with a `text` and no `selector` points to `text_gone` (both measured on both browsers)
 - a selector inside a frame of another origin follows the frame to its next page, as after a click on a payment frame's button: each check marks the frame's document as the one the selector names, and on Chrome the frame is entered again when a check gets no answer, as its next page may be in another process, in the page's own when it is of the page's site. A frame that the page has had none of for 1 s ends the wait. Up to 1.21.1 only the document shown as the wait began had the mark, so an element of the next one was not found, on both browsers, though a call made after the timeout found it (`held_matrix.py` `new/frame-followed...`: 7 cells, of which 5 failed there on Chrome and all on Firefox)
 
@@ -246,6 +247,8 @@ server only when a sentence of the README is broken too (see the README's
 - `user_gesture: true` runs the expression as if the user had just interacted, so it can call APIs that need it (`requestFullscreen()`, `navigator.clipboard.writeText()`, `window.open()` past the popup blocker; the first two need the page focused too: on the active tab Chrome's page is brought to the front first, a tab in the background is refused them (Firefox still lets it write the clipboard); off by default: the page gets that power, and `--local` does not check the pages it opens)
 - Firefox before 160 also clears the activation an earlier `click_element` gave whenever the server evaluates script
 - a promise the code returns is awaited for 10 s, or for `timeout_ms` (1 to 30 000): without its value in time the call fails saying how long it waited, and what the code started may go on in the page (measured with a 12 s timer on both browsers: the default fails after 10 s, `timeout_ms: 20000` gives the value)
+- a page that pauses in the debugger while its promise is awaited ends the call naming the pause: on Firefox at once, on Chrome once it has lasted 0.2 s, so that one which a `resume` ends before leaves the code its value. So does one that paused just before, as the code was on its way: Chrome told of that pause before the call listened, and up to 1.22.0 the call waited for all its time. Of 20 calls sent at once as a timer hits a breakpoint, some did in half of the rounds (Chrome 158); in 180 rounds since, none (`pause_matrix.py`, `waits/`; #466)
+- on a page that was paused before it, a promise that is pending fails at once on Chrome, which settles none there. Firefox settles some (a `fetch`, a `MessageChannel`, an animation frame, IndexedDB, and not a timer, a `postMessage`, a worker's message nor an `import()`; Firefox 162), so it is waited for, and the error then names the pause. With only a frame of another site paused, the page runs on and its promises are awaited
 - Chrome awaits a thenable too, Firefox a promise only
 - code that navigates the page (or closes its tab) while it awaits fails saying so as the new document commits (a page `history.back()` restores from Firefox's back-forward cache commits none: as the tab shows it), the navigation going on, and runs once (measured on both browsers with a reload, an assignment to `location.href`, a form's `submit()`, GET and POST, and `history.back()`, with and without `timeout_ms`; a frame's navigation or a `pushState` meanwhile is not one)
 - Chrome stops a script after 8 s, Firefox cannot (a looping tab is closed with `close_tab`)
@@ -453,6 +456,11 @@ Values that cannot be handed over: An invalid `Date` has no JSON form (`"descrip
 ## webmcp_list_tools
 
 - an empty list on a page without the API (`document.modelContext`) says so: Chrome answers `WebMCP.enable` with the feature off too, so its WebMCP domain being on does not say that a page can register a tool (#367: the server's switch named the feature as Chrome 151 and before do, and Chrome 158 and 159 have it as `WebMCP` only)
+
+## webmcp_invoke_tool
+
+- a dialog that the page's tool opens, or a breakpoint it hits, before it answers ends the wait, naming it, and the invocation goes on: `webmcp_get_invocation` gives its outcome once the dialog is closed, or the page resumed. Up to 1.22.0 the call waited for all its time, and said that the tool may be waiting for the user
+- on a page that is paused nothing is invoked, and the error says so. Chrome takes an invocation then, never runs the tool, and gives it as failed, without a reason, once the page resumes (Chrome 158; `pause_matrix.py`, `waits/webmcp`)
 
 ## The server's scripts in a page
 
@@ -957,7 +965,12 @@ stopping as it loads), `navigate` or a move back must pause as before, within
 5 s (5 cells, #420; 1.20.2 failed 4), and with the page paused, or its frame of
 another origin, `get_css_styles` must answer in the other one, and in the one
 paused too or, on Chrome, name the pause at once, as in a second frame of its
-site (2 cells; 1.21.2 took 10 s), and
+site (2 cells; 1.21.2 took 10 s), and what waits for the page must name the pause:
+20 `evaluate_js` sent at once as it pauses, ten times over, each give a value or the
+pause within 5 s, `evaluate_js` and `wait_for` on one that was paused already, or
+whose frame alone is, say what holds them and no more, and on Chrome
+`webmcp_invoke_tool` too (6 cells on Chrome and 5 on Firefox; 1.22.0 failed 4 and 2,
+#466), and
 `cap_matrix.py`: each log filled past its limit (the console, the requests of a
 navigation, the frames of a WebSocket, the connections, the issues, the protocol
 events, the scripts, the downloads) must have a reply say how many entries it left

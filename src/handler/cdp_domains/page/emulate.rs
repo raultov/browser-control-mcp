@@ -1116,9 +1116,10 @@ impl EmulateTool {
 
     /// What the Chrome page `target` sees after the call. The position it
     /// reads comes in a promise, awaited; Chrome runs no microtask while the
-    /// page is paused in the debugger, so it is left out then (ISSUE-64).
+    /// page is paused in the debugger, so it is left out then (ISSUE-64), but
+    /// not while a frame of another origin alone is (#466).
     async fn seen(&self, target: &CdpTarget) -> Result<Value, CallToolError> {
-        if target.is_paused().await {
+        if target.paused_here().await.is_some() {
             let mut seen = crate::handler::snippet_value(target, EMULATED).await?;
             if self.geolocation.is_some() {
                 seen["geolocation"] = json!(PAUSED_POSITION);
@@ -1262,36 +1263,37 @@ mod tests {
     /// ISSUE-64 (Chrome): on a page paused in the debugger, what the page
     /// sees is read without awaiting a promise (Chrome runs no microtask
     /// then, so the call waited for the 10 s timeout); the position it
-    /// would read from a promise is left out, saying so.
+    /// would read from a promise is left out, saying so. #466: not when a
+    /// frame of another origin alone is paused.
     #[tokio::test]
     async fn paused_page_is_measured_without_awaiting() {
-        use crate::handler::cdp_domains::tests::{
-            call, mock_handler, reply_text, spawn_recording_mock,
-        };
-        // Given a tab paused in the debugger
-        let mock = spawn_recording_mock().await;
-        mock.respond_with(
-            "Runtime.evaluate",
-            |_| json!({"result": {"result": {"type": "object", "value": {"width": 800}}}}),
-        );
-        let handler = mock_handler(mock.http_port);
-        let session = handler.session(None).await.unwrap();
-        let debugger = session.debugger_state(None).unwrap();
-        debugger.lock().await.paused_call_frame_id = Some("f1".into());
-        // When emulate sets a position
-        let args = json!({"geolocation": {"latitude": 1.0, "longitude": 2.0}});
-        let reply = EmulateTool::handle(call("emulate", args), &handler)
-            .await
-            .unwrap();
-        // Then nothing was awaited, and the reply says why the position is missing
-        let reads = mock.commands_named("Runtime.evaluate");
-        assert!(
-            reads
-                .iter()
-                .all(|c| c.params["awaitPromise"] != json!(true))
-        );
-        let text = reply_text(&reply);
-        assert!(text.contains("paused in the debugger"), "{text}");
+        use crate::handler::cdp_domains::frame_scope::tests::with_a_watched_frame;
+        use crate::handler::cdp_domains::tests::{call, reply_text, spawn_recording_mock};
+        for framed in [false, true] {
+            // Given a tab whose page, or a frame of it alone, is paused in the debugger
+            let mock = spawn_recording_mock().await;
+            let (handler, frame) = with_a_watched_frame(mock).await;
+            mock.respond_with(
+                "Runtime.evaluate",
+                |_| json!({"result": {"result": {"type": "object", "value": {"width": 800}}}}),
+            );
+            let session = handler.session(None).await.unwrap();
+            let debugger = session.debugger_state(None).unwrap();
+            let mut paused = debugger.lock().await;
+            paused.paused_call_frame_id = Some("f1".into());
+            paused.paused_frame = framed.then_some(frame);
+            drop(paused);
+            // When emulate sets a position
+            let args = json!({"geolocation": {"latitude": 1.0, "longitude": 2.0}});
+            let reply = EmulateTool::handle(call("emulate", args), &handler).await;
+            let text = reply_text(&reply.unwrap());
+            // Then nothing was awaited in the one paused, and the reply says why the
+            // position is missing
+            let reads = mock.commands_named("Runtime.evaluate");
+            let awaited = reads.iter().any(|c| c.params["awaitPromise"] == true);
+            assert_eq!(awaited, framed, "{text}");
+            assert_eq!(!text.contains("paused in the debugger"), framed, "{text}");
+        }
     }
 
     /// ISSUE-74 (Chrome): a call that resizes the viewport (or resets it)

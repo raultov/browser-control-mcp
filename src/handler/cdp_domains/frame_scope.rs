@@ -1305,7 +1305,7 @@ pub(crate) mod tests {
     /// A Chrome page whose iframe `e2` (at (100, 200)) shows `FRAME1`, out
     /// of process (no content document in its node), whose page sees the
     /// mouse from the second probe on (`seen` counts the probes' checks).
-    async fn page_with_an_out_of_process_frame(
+    pub(crate) async fn page_with_an_out_of_process_frame(
         seen: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     ) -> &'static cdp_browser_lite::test_support::mock_devtools::MockDevTools {
         let mock = crate::handler::cdp_domains::tests::spawn_recording_mock().await;
@@ -1346,6 +1346,26 @@ pub(crate) mod tests {
         };
         session.frames.with(&key, |table| table.register(entry));
         handler
+    }
+
+    /// [`with_frame_one`], the frame in a process of its own and watched in a session
+    /// of its own, with that session's id.
+    pub(crate) async fn with_a_watched_frame(
+        mock: &'static cdp_browser_lite::test_support::mock_devtools::MockDevTools,
+    ) -> (crate::handler::McpHandler, String) {
+        mock.respond_with("Runtime.getIsolateId", |_| {
+            let asked = mock.commands_named("Runtime.getIsolateId");
+            json!({"id": asked.last().unwrap().session_id})
+        });
+        let handler = with_frame_one(mock).await;
+        let session = handler.session(None).await.unwrap();
+        let page = session.target(None).await.unwrap();
+        let frame = Attached::to("FRAME1", page.page_tab().unwrap()).await;
+        let frame = frame.unwrap().session().clone();
+        let id = frame.session_id().to_string();
+        let state = session.debugger_state(None).unwrap();
+        state.lock().await.register_frame("FRAME1", frame);
+        (handler, id)
     }
 
     /// ISSUE-27: before the first mouse event into an out-of-process frame,

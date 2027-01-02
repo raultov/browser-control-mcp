@@ -607,6 +607,16 @@ pub(crate) fn paused_note(location: Option<&PauseLocation>) -> String {
     )
 }
 
+/// What the error of a wait that timed out adds when `what` it looked at (`The page`,
+/// `The frame`) was `paused` before it: nothing of its code's came meanwhile, and no
+/// longer wait brings it (#466).
+pub(crate) fn paused_wait(what: &str, paused: &Paused) -> String {
+    let at = paused.0.as_ref().map(PauseLocation::at).unwrap_or_default();
+    format!(
+        "{what} is paused in the debugger{at}: its code goes on only once it resumes (resume or step_over)."
+    )
+}
+
 /// Why input `tool` refused to run on a page paused in the debugger: the
 /// page handles input events only once it resumes, so a click or a text
 /// would be reported done while nothing happened.
@@ -632,6 +642,16 @@ pub(crate) fn paused_styles(paused: &Paused) -> String {
     let at = paused.0.as_ref().map(PauseLocation::at).unwrap_or_default();
     format!(
         "The page is paused in the debugger{at}: Chrome reads its stylesheets only once it resumes. Continue with resume or step_over first; evaluate_js still works while paused (getComputedStyle)."
+    )
+}
+
+/// Why `webmcp_invoke_tool` invoked nothing on a page paused in the debugger: a tool
+/// invoked then never runs, and Chrome gives it as failed, without a reason, once the
+/// page resumes (#466).
+pub(crate) fn paused_tools(paused: &Paused) -> String {
+    let at = paused.0.as_ref().map(PauseLocation::at).unwrap_or_default();
+    format!(
+        "The page is paused in the debugger{at}: Chrome runs its tools only once it resumes, so nothing was invoked. Continue with resume or step_over first."
     )
 }
 

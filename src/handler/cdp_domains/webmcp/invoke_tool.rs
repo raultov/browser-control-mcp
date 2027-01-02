@@ -1,5 +1,8 @@
 use crate::handler::McpHandler;
 use crate::handler::arguments::{JsonObject, object_or_empty};
+use crate::handler::cdp_domains::cdp_target::CdpTarget;
+use crate::handler::debugging;
+use crate::handler::interruption::Interruption;
 use rust_mcp_sdk::{
     macros,
     schema::{CallToolError, CallToolRequestParams, CallToolResult, ContentBlock, ImageContent},
@@ -41,6 +44,10 @@ const MAX_WAIT_MS: u64 = 60_000;
 /// How often the invocation's state is read while waiting.
 const POLL: std::time::Duration = std::time::Duration::from_millis(100);
 
+/// How long an answer is read for once the page is blocked: its tool may have
+/// given it before that, as one that opens its dialog in a timer.
+const ANSWERED: std::time::Duration = std::time::Duration::from_millis(200);
+
 impl InvokeWebmcpToolTool {
     /// How long to wait for the page tool's answer.
     pub(crate) fn wait(&self) -> std::time::Duration {
@@ -54,7 +61,25 @@ impl InvokeWebmcpToolTool {
 fn still_pending(tool_name: &str, invocation_id: &str, waited: std::time::Duration) -> String {
     let waited = crate::handler::arguments::duration_text(waited);
     format!(
-        "Invocation '{tool_name}' is still pending after {waited} (the page tool may be waiting for user consent, e.g. a confirmation dialog). It has NOT been canceled: poll it with webmcp_get_invocation with invocationId=\"{invocation_id}\", or cancel it with webmcp_cancel_invocation."
+        "Invocation '{tool_name}' is still pending after {waited} (the page tool may be waiting for user consent, e.g. a confirmation dialog). {}",
+        goes_on(invocation_id)
+    )
+}
+
+/// The error of an invocation whose page is blocked `by` a dialog or a pause,
+/// which its own code may have opened, or hit.
+fn blocked(tool_name: &str, invocation_id: &str, by: &Interruption) -> String {
+    format!(
+        "Invocation '{tool_name}' is still pending. {} {}",
+        by.note(),
+        goes_on(invocation_id)
+    )
+}
+
+/// What to do with an invocation that goes on.
+fn goes_on(invocation_id: &str) -> String {
+    format!(
+        "It has NOT been canceled: poll it with webmcp_get_invocation with invocationId=\"{invocation_id}\", or cancel it with webmcp_cancel_invocation."
     )
 }
 
@@ -72,11 +97,58 @@ impl InvokeWebmcpToolTool {
             object_or_empty(tool.input.as_ref(), "input").map_err(CallToolError::from_message)?;
         let target = session.target(tool.tab_id.clone()).await?;
         let webmcp_state = session.webmcp_state(tool.tab_id.clone())?;
-        let frame_id = tool.frame(&webmcp_state).await?;
+        let invocation_id = tool.invoke(&target, &webmcp_state, input_obj).await?;
+        tool.outcome(&target, &webmcp_state, &invocation_id).await
+    }
+
+    /// The outcome of `invocation_id`, waited for as long as the call asks, or until
+    /// something blocks the page of `target`.
+    async fn outcome(
+        &self,
+        target: &CdpTarget,
+        state: &tokio::sync::Mutex<super::WebmcpState>,
+        invocation_id: &str,
+    ) -> Result<CallToolResult, CallToolError> {
+        let answered = || until_answered(state, invocation_id);
+        let waited = target.unless_blocked(answered());
+        let by = match tokio::time::timeout(self.wait(), waited).await {
+            Ok(Ok(())) => None,
+            Ok(Err(by)) => Some(by),
+            // It may have come too late to end the wait.
+            Err(_) => target.blocked_by().await,
+        };
+        if by.is_some() {
+            let _ = tokio::time::timeout(ANSWERED, answered()).await;
+        }
+        // Also when the time is up: it may have come since it was last looked for.
+        if let Some(outcome) = answer(state, invocation_id).await {
+            return outcome;
+        }
+        let error = match by {
+            Some(by) => blocked(&self.tool_name, invocation_id, &by),
+            None => still_pending(&self.tool_name, invocation_id, self.wait()),
+        };
+        Err(CallToolError::from_message(error))
+    }
+
+    /// Has the page of `target` run its tool with `input`, unless it is paused:
+    /// the invocation's id.
+    async fn invoke(
+        &self,
+        target: &CdpTarget,
+        state: &tokio::sync::Mutex<super::WebmcpState>,
+        input: Value,
+    ) -> Result<String, CallToolError> {
+        let frame_id = self.frame(state).await?;
+        if let Some(paused) = target.paused_here().await {
+            return Err(CallToolError::from_message(debugging::paused_tools(
+                &paused,
+            )));
+        }
         let invoke_params = serde_json::json!({
             "frameId": frame_id,
-            "toolName": tool.tool_name,
-            "input": input_obj
+            "toolName": self.tool_name,
+            "input": input
         });
         let response = target
             .send_raw_command("WebMCP.invokeTool", invoke_params)
@@ -85,13 +157,9 @@ impl InvokeWebmcpToolTool {
                 CallToolError::from_message(format!("Failed to invoke WebMCP tool: {}", e))
             })?;
         let result_obj = response.result.unwrap_or_default();
-        let invocation_id = result_obj
-            .get("invocationId")
-            .and_then(|id| id.as_str())
-            .ok_or_else(|| CallToolError::from_message("Did not receive invocationId"))?
-            .to_string();
-
-        tool.answer(&webmcp_state, &invocation_id).await
+        let id = result_obj.get("invocationId").and_then(Value::as_str);
+        id.map(str::to_string)
+            .ok_or_else(|| CallToolError::from_message("Did not receive invocationId"))
     }
 
     /// The frame to invoke the tool in: `frameId`, or the only frame
@@ -109,32 +177,22 @@ impl InvokeWebmcpToolTool {
                 .map_err(CallToolError::from_message),
         }
     }
+}
 
-    /// Waits (at most [`Self::wait`]) for the `toolResponded` of
-    /// `invocation_id` in the tab's state, and gives its outcome.
-    async fn answer(
-        &self,
-        state: &tokio::sync::Mutex<super::WebmcpState>,
-        invocation_id: &str,
-    ) -> Result<CallToolResult, CallToolError> {
-        let deadline = tokio::time::Instant::now() + self.wait();
-        while tokio::time::Instant::now() < deadline {
-            tokio::time::sleep(POLL).await;
-            let st = state.lock().await;
-            let status = st.invocations.get(invocation_id).and_then(|inv| {
-                inv.status
-                    .as_deref()
-                    .and_then(|status| invocation_outcome(status, inv))
-            });
-            if let Some(outcome) = status {
-                return outcome;
-            }
-        }
-        Err(CallToolError::from_message(still_pending(
-            &self.tool_name,
-            invocation_id,
-            self.wait(),
-        )))
+/// The outcome of `invocation_id` by the tab's state, once its `toolResponded` came.
+async fn answer(
+    state: &tokio::sync::Mutex<super::WebmcpState>,
+    invocation_id: &str,
+) -> Option<Result<CallToolResult, CallToolError>> {
+    let state = state.lock().await;
+    let invocation = state.invocations.get(invocation_id)?;
+    invocation_outcome(invocation.status.as_deref()?, invocation)
+}
+
+/// Waits until `invocation_id` has an [`answer`].
+async fn until_answered(state: &tokio::sync::Mutex<super::WebmcpState>, invocation_id: &str) {
+    while answer(state, invocation_id).await.is_none() {
+        tokio::time::sleep(POLL).await;
     }
 }
 
@@ -448,6 +506,109 @@ mod tests {
             !msg.contains("not found"),
             "tab_id should have resolved to the registered tab: {msg}"
         );
+    }
+
+    /// #466: an invocation whose page is paused as its code runs ends the wait, and
+    /// names the pause. And on a page that is paused nothing is invoked, as it would
+    /// never run.
+    #[tokio::test]
+    async fn a_paused_page_ends_the_wait_and_runs_no_tool() {
+        use crate::handler::cdp_domains::tests::{call, mock_handler, spawn_recording_mock};
+        // Given a page that pauses as one of its tools runs
+        let mock = spawn_recording_mock().await;
+        let handler = mock_handler(mock.http_port);
+        let session = handler.session(None).await.unwrap();
+        session.target(None).await.unwrap();
+        let debugger = session.debugger_state(None).unwrap();
+        mock.respond_with("WebMCP.invokeTool", move |_| {
+            debugger.try_lock().unwrap().paused_call_frame_id = Some("c1".into());
+            json!({"invocationId": "i1"})
+        });
+        // When it is invoked, and then another
+        for says in [
+            "Invocation 'buy' is still pending. The page paused in the debugger: inspect the paused frame",
+            "The page is paused in the debugger: Chrome runs its tools only once it resumes, so nothing was invoked.",
+        ] {
+            let args = json!({"frameId": "f1", "toolName": "buy", "timeout_ms": 30_000});
+            let run = InvokeWebmcpToolTool::handle(call("webmcp_invoke_tool", args), &handler);
+            let run = tokio::time::timeout(DEFAULT_WAIT, run).await;
+            // Then the calls end, and the page got the first alone
+            let error = run.expect("ends at once").unwrap_err().to_string();
+            assert!(error.starts_with(says), "{error}");
+            assert_eq!(mock.commands_named("WebMCP.invokeTool").len(), 1);
+        }
+    }
+
+    /// What an invocation that waits for `wait` ms gives, or its error, and the ms it
+    /// took, as each of `events` happens to its page at its ms: by a clock that goes on
+    /// only as nothing is left to do.
+    async fn outcome_as(wait: u64, events: &[(&str, u64)]) -> (String, u128) {
+        use crate::handler::cdp_domains::tests::{mock_handler, reply_text, spawn_recording_mock};
+        use tokio::time::{Duration, Instant, sleep_until};
+        let handler = mock_handler(spawn_recording_mock().await.http_port);
+        let session = handler.session(None).await.unwrap();
+        let target = session.target(None).await.unwrap();
+        let (dialogs, debugger) = (session.dialog_state(None), session.debugger_state(None));
+        let tools = session.webmcp_state(None).unwrap();
+        let args = json!({"toolName": "buy", "timeout_ms": wait});
+        let tool: InvokeWebmcpToolTool = serde_json::from_value(args).unwrap();
+        tokio::time::pause();
+        let started = Instant::now();
+        let happening = async {
+            for (event, at) in events {
+                sleep_until(started + Duration::from_millis(*at)).await;
+                let confirm = json!({"type": "confirm", "message": "Buy it?"});
+                let open = crate::handler::dialogs::OpenDialog::from_chrome(&confirm);
+                let answer = completed("i1", "tab");
+                match *event {
+                    "dialog" => dialogs.as_ref().unwrap().lock().await.open = Some(open),
+                    "pause" => {
+                        let mut debugger = debugger.as_ref().unwrap().lock().await;
+                        debugger.paused_call_frame_id = Some("c1".into());
+                    }
+                    _ => drop(tools.lock().await.invocations.insert("i1".into(), answer)),
+                }
+            }
+            std::future::pending().await
+        };
+        let outcome = tokio::select! {
+            outcome = tool.outcome(&target, &tools, "i1") => outcome,
+            outcome = happening => outcome,
+        };
+        let took = started.elapsed().as_millis();
+        tokio::time::resume();
+        let text = outcome.map_or_else(|error| error.to_string(), |given| reply_text(&given));
+        (text, took)
+    }
+
+    /// Found with #466: the answer of the page's tool is given whenever it comes in the
+    /// time asked for, or as something blocks the page, as with one that opens a dialog in
+    /// a timer. Without one, what blocks the page ends the wait and is named, also when it
+    /// came as the time passed: the reply said that the tool may be waiting for the user.
+    #[tokio::test]
+    async fn an_invocation_gives_its_answer_or_what_blocks_it() {
+        let answer = "{\n  \"from\": \"tab\"\n}";
+        let dialog = "Invocation 'buy' is still pending. The page opened a JavaScript confirm dialog (\"Buy it?\"), which blocks it: call handle_dialog";
+        let pause = "Invocation 'buy' is still pending. The page paused in the debugger: inspect the paused frame";
+        let nothing = "Invocation 'buy' is still pending after 1 s (the page tool may be waiting";
+        for (wait, events, says, at_most) in [
+            (1_000, [("answer", 950)].as_slice(), answer, 1_000),
+            (80, &[("answer", 40)], answer, 80),
+            (30_000, &[("dialog", 20), ("answer", 150)], answer, 250),
+            (30_000, &[("pause", 20), ("answer", 350)], answer, 450),
+            (30, &[("dialog", 20), ("answer", 150)], answer, 250),
+            (30_000, &[("dialog", 20)], dialog, 250),
+            (30_000, &[("pause", 20)], pause, 450),
+            (1_000, &[("dialog", 990)], dialog, 1_200),
+            (1_000, &[("pause", 990)], pause, 1_200),
+            (1_000, &[], nothing, 1_000),
+        ] {
+            let (text, took) = outcome_as(wait, events).await;
+            assert!(text.starts_with(says), "{wait} {events:?}: {text}");
+            assert!(took <= at_most, "{wait} {events:?}: {took} ms");
+            let goes_on = "It has NOT been canceled: poll it";
+            assert_eq!(text.contains(goes_on), says != answer, "{text}");
+        }
     }
 
     /// AUD-RW-19: `input` given as a JSON object (clients that do not check

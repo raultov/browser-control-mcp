@@ -11,7 +11,9 @@
 
 use super::with_script_url;
 use crate::handler::cdp_domains::cdp_target::CdpTarget;
-use crate::handler::debugging::{CallStack, PauseLocation, PausedFrame, resolve_script_url};
+use crate::handler::debugging::{
+    CallStack, PauseLocation, Paused, PausedFrame, resolve_script_url,
+};
 use crate::handler::dialogs::DialogState;
 use crate::handler::{DebuggerState, ScriptInfo};
 use cdp_browser_lite::{CdpResult, Tab, WsResponse};
@@ -304,9 +306,9 @@ impl DebuggerState {
             self.frames.remove(&session);
             self.scripts
                 .retain(|id, _| split_script_id(id).0 != Some(number));
+            self.scripts_left_out.remove(&Some(number));
             for (_, breakpoint) in self.breakpoints.iter_mut() {
                 breakpoint
-            self.scripts_left_out.remove(&Some(number));
                     .natives
                     .retain(|(in_session, _)| in_session.as_deref() != Some(&session));
             }
@@ -381,21 +383,18 @@ impl DebuggerState {
             .map_or_else(|| target.clone(), DebuggedFrame::target)
     }
 
-    /// Each thread of the tab that is paused, the last one first, and where (its script
-    /// named from the tab's parsed scripts).
-    pub(crate) fn paused_threads(
-        &self,
-        target: &CdpTarget,
-    ) -> Vec<(CdpTarget, Option<PauseLocation>)> {
+    /// Each thread of the tab that is paused, the last one first, with the number of its
+    /// pause and where it is (its script named from the tab's parsed scripts).
+    pub(crate) fn paused_threads(&self, target: &CdpTarget) -> Vec<(CdpTarget, u64, Paused)> {
         let kept = self.paused_call_frame_id.as_ref();
-        let kept = kept.map(|_| (&self.paused_frame, &self.paused_at));
+        let kept = kept.map(|_| (&self.paused_frame, self.pause_number, &self.paused_at));
         let earlier = self.earlier_pauses.iter().rev();
         let all = kept
             .into_iter()
-            .chain(earlier.map(|it| (&it.frame, &it.at)));
-        let named = |(frame, at): (&Option<String>, &Option<PauseLocation>)| {
+            .chain(earlier.map(|it| (&it.frame, it.number, &it.at)));
+        let named = |(frame, number, at): (&Option<String>, u64, &Option<PauseLocation>)| {
             let at = at.clone().map(|at| with_script_url(at, self));
-            (self.thread_of(frame.as_deref(), target), at)
+            (self.thread_of(frame.as_deref(), target), number, Paused(at))
         };
         all.map(named).collect()
     }

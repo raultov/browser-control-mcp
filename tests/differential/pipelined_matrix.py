@@ -38,15 +38,19 @@ from siteserver import Site  # noqa: E402
 BATCH = 5
 
 
-def at_once(server, calls, timeout=60):
-    """Sends every `(tool, args)` of `calls` before reading any reply; the
-    replies in the order of `calls` (read as `Server.readline` reads)."""
+def at_once(server, calls, timeout=60, apart=0):
+    """Sends every `(tool, args)` of `calls`, `apart` seconds from the last,
+    before reading any reply; the replies in the order of `calls` (read as
+    `Server.readline` reads)."""
     first = server.n + 1
     for tool, args in calls:
         server.n += 1
         message = {"jsonrpc": "2.0", "id": server.n, "method": "tools/call",
                    "params": {"name": tool, "arguments": args}}
         server.proc.stdin.write(json.dumps(message) + "\n")
+        if apart:
+            server.proc.stdin.flush()
+            time.sleep(apart)
     server.proc.stdin.flush()
     replies, deadline = {}, time.time() + timeout
     while len(replies) < len(calls):

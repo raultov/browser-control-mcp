@@ -47,7 +47,7 @@ use crate::handler::chrome_instance::{
 };
 use crate::handler::interruption::{Blockable, Interruption};
 use crate::handler::navigation::{LoginAnswer, NavigationOutcome, document_response};
-use crate::handler::{McpHandler, NetworkRequest, TargetArgs, parse_args};
+use crate::handler::{McpHandler, NetworkRequest, TargetArgs, debugging, evaluation, parse_args};
 use crate::util::charset;
 use crate::util::js::FillMode;
 use crate::util::sync::{read, write};
@@ -515,9 +515,18 @@ pub(crate) async fn evaluate_js(params: CallToolRequestParams, handler: &McpHand
         wait,
     };
     let call = async {
-        Ok(page::evaluate_js(&tab.tab, &args.expression, run)
-            .await?
-            .reply())
+        let error = match page::evaluate_js(&tab.tab, &args.expression, run).await {
+            Ok(evaluation) => return Ok(evaluation.reply()),
+            Err(error) => error,
+        };
+        let unfinished = evaluation::is_unfinished(&error.to_string());
+        // On the heap, as few calls ask.
+        match Box::pin(debugger::paused_here(&session, (&id, &tab.tab))).await {
+            Some(paused) if unfinished => Err(CallToolError::from_message(
+                evaluation::unfinished_while_paused(wait, &paused),
+            )),
+            _ => Err(error.into()),
+        }
     };
     unless_paused(&session, &id, "evaluate_js", call).await
 }
@@ -739,14 +748,25 @@ pub(crate) async fn wait_for(params: CallToolRequestParams, handler: &McpHandler
     };
     // "no such frame" answers since the last check that answered.
     let gone = std::sync::atomic::AtomicU32::new(0);
-    let checks = args.poll(|| {
+    let check = || {
         let frame = framed.as_ref();
         let frame = frame.map(|(frame, e)| page::poll_snippet(frame, e, &gone));
         checked(
             page::poll_snippet(&tab.tab, &expressions.page, &gone),
             frame,
         )
+    };
+    // The page, or the frame the selector is inside. On the heap, as few waits ask.
+    let paused = Box::pin(async {
+        if let Some(page) = debugger::paused_here(&session, (&id, &tab.tab)).await {
+            return Some(debugging::paused_wait("The page", &page));
+        }
+        let (frame, _) = framed.as_ref()?;
+        let paused = debugger::paused_here(&session, (&id, frame)).await?;
+        // Which one is not told (`Threads::stops`).
+        Some(debugging::paused_wait("A frame of the page", &paused))
     });
+    let checks = args.poll(check, paused);
     // Ends at once when Firefox destroys the tab (ISSUE-107), as on Chrome.
     let destroyed = page::destroyed(&tab.tab);
     let checks = async {
@@ -1481,6 +1501,7 @@ pub(crate) async fn issues(params: CallToolRequestParams, handler: &McpHandler) 
         (left_out, crate::handler::issues::firefox_issues(&args, log))
     };
     let mut notes = vec![FIREFOX_ISSUES.to_string()];
+    notes.extend(left_out);
     if !watched {
         notes.push("Firefox reports these messages through its debugger port, which this tab does not have: none can be listed".to_string());
     }
@@ -1501,7 +1522,6 @@ fn frames_note(has_debugger: bool) -> &'static str {
 /// (ISSUE-78), of every navigation listed: Firefox keeps them across
 /// navigations (#301: they were asked for the current one's only, and
 /// Chrome reports a request's body with the request); how many are still
-    notes.extend(left_out);
 /// loading (Firefox answers `network.getData` for those only once they
 /// end).
 async fn fetch_bodies(
@@ -2202,26 +2222,6 @@ mod tests {
         }
     }
 
-    /// The events of [`LOADED_PAGE`], shown with a 200, then of what `more`
-    /// tells of the tab.
-    fn shown_then(more: &[(&'static str, Value)]) -> Vec<(&'static str, Value)> {
-        let mut told = ts::document_of("n1", ("r1", LOADED_PAGE), 200);
-        told.extend_from_slice(more);
-        told
-    }
-
-    /// What the tab tells of a page that gives itself the URL `/moved`.
-    fn moves_itself() -> (&'static str, Value) {
-        let moved = json!({"context": "ctx-0", "url": "http://127.0.0.1:8/moved", "timestamp": 1});
-        ("browsingContext.historyUpdated", moved)
-    }
-
-    /// #425 (Firefox): a page that gives itself another URL as it loads
-    /// (`pushState`) is answered once it has loaded, whatever loaded it:
-    /// Firefox answers at that change, before the page has its images. One
-    /// whose `load` Firefox tells is asked nothing.
-    #[tokio::test]
-    async fn a_page_that_moves_as_it_loads_is_waited_for() {
     /// #469 (Firefox): the status of a page that made more requests than the
     /// log keeps before its `load` is told by the page, as its own request was
     /// left out: the reply had none, and no note of a 404.
@@ -2247,6 +2247,26 @@ mod tests {
         }
     }
 
+    /// The events of [`LOADED_PAGE`], shown with a 200, then of what `more`
+    /// tells of the tab.
+    fn shown_then(more: &[(&'static str, Value)]) -> Vec<(&'static str, Value)> {
+        let mut told = ts::document_of("n1", ("r1", LOADED_PAGE), 200);
+        told.extend_from_slice(more);
+        told
+    }
+
+    /// What the tab tells of a page that gives itself the URL `/moved`.
+    fn moves_itself() -> (&'static str, Value) {
+        let moved = json!({"context": "ctx-0", "url": "http://127.0.0.1:8/moved", "timestamp": 1});
+        ("browsingContext.historyUpdated", moved)
+    }
+
+    /// #425 (Firefox): a page that gives itself another URL as it loads
+    /// (`pushState`) is answered once it has loaded, whatever loaded it:
+    /// Firefox answers at that change, before the page has its images. One
+    /// whose `load` Firefox tells is asked nothing.
+    #[tokio::test]
+    async fn a_page_that_moves_as_it_loads_is_waited_for() {
         let moves = || (vec![moves_itself()], 3);
         let loads = || (vec![ts::load_of(LOADED_PAGE)], 0);
         let mut cases = Vec::new();
@@ -3479,6 +3499,71 @@ mod tests {
             };
             // Then it says that the page paused, and that nothing was done
             assert!(said.contains(says) && said.contains(paused), "{said}");
+        }
+    }
+
+    /// A handler of `mock`, whose page is watched by the debugger, and `paused` in it
+    /// or not.
+    async fn watched(mock: &MockFirefox, paused: bool) -> McpHandler {
+        let handler = ts::handler(mock);
+        let session = handler.firefox(None).await.unwrap();
+        let (id, tab) = session.tab(None).await.unwrap();
+        debugger::watch_session_tab(&session, &id, &tab).await;
+        if paused {
+            mock.rdp().unwrap().pause("breakpoint", None);
+            debugger::until_paused(&session, &id).await;
+        }
+        handler
+    }
+
+    /// #466 (Firefox): code that fails on a paused page for a reason of its own says that
+    /// one, and not the pause.
+    #[tokio::test]
+    async fn code_that_throws_on_a_paused_page_says_what() {
+        // Given a paused page, whose code throws
+        let mock = ts::firefox_with_debugger().await;
+        let details = json!({"text": "Error: mine", "lineNumber": 0, "columnNumber": 0, "exception": {"type": "error"}, "stackTrace": {"callFrames": []}});
+        let thrown = json!({"type": "exception", "exceptionDetails": details, "realm": "r1"});
+        let handler = watched(&mock, true).await;
+        mock.bidi().respond_with(
+            "script.evaluate",
+            move |_| json!({"type": "success", "result": thrown.clone()}),
+        );
+        // When it runs, Then the error is what it threw
+        let code = call("evaluate_js", json!({"expression": "f()"}));
+        let error = evaluate_js(code, &handler).await.unwrap_err().to_string();
+        assert!(
+            error.contains("Error: mine") && !error.contains("paused"),
+            "{error}"
+        );
+        ts::stop(&handler).await;
+    }
+
+    /// #466 (Firefox): on a page that was paused in the debugger before it, what waits for
+    /// it says so once its time passes, and where. Code there is not stopped before, as
+    /// Firefox settles some promises meanwhile (a `fetch`).
+    #[tokio::test]
+    async fn a_timeout_names_the_pause_of_before() {
+        for paused in [true, false] {
+            // Given a page, paused or not
+            let mock = ts::firefox_with_debugger().await;
+            page_with_point(&mock, json!({"href": "http://a/", "text": false}));
+            let handler = watched(&mock, paused).await;
+            // When a text is waited for, and code that does not settle
+            let wait = call("wait_for", json!({"text": "x", "timeout_ms": 50}));
+            let waited = wait_for(wait, &handler).await.unwrap_err().to_string();
+            mock.bidi().stop_replying();
+            let code = json!({"expression": "slow()", "timeout_ms": 50});
+            let code = evaluate_js(call("evaluate_js", code), &handler).await;
+            let code = code.unwrap_err().to_string();
+            // Then both name the pause, if there is one
+            assert!(waited.starts_with("Timed out after "), "{waited}");
+            assert!(code.starts_with("no result after 50 ms: "), "{code}");
+            for error in [waited, code] {
+                let named = error.contains("The page is paused in the debugger at ");
+                let named = named || error.contains("the page is paused in the debugger at ");
+                assert_eq!(named, paused, "{error}");
+            }
         }
     }
 

@@ -2,6 +2,7 @@ use crate::handler::McpHandler;
 use crate::handler::cdp_domains::cdp_target::CdpTarget;
 use crate::handler::cdp_domains::frame_scope::enter_frame;
 use crate::handler::cdp_domains::page::leaving;
+use crate::handler::debugging;
 use crate::handler::frames::{FrameTables, unknown_frame};
 use rust_mcp_sdk::{
     macros,
@@ -212,10 +213,12 @@ impl WaitForTool {
 
     /// Runs `check` (one run of [`Self::checks`]) every [`POLL`]
     /// until the conditions hold (the reply) or the timeout passes (an
-    /// error naming what is still missing).
+    /// error naming what is still missing, and what `paused` says of the
+    /// debugger, when that holds what was looked at).
     pub(crate) async fn poll<F: Future<Output = Result<Value, CheckError>>>(
         &self,
         mut check: impl FnMut() -> F,
+        paused: impl Future<Output = Option<String>>,
     ) -> Result<CallToolResult, CallToolError> {
         let wanted = self.conditions()?;
         let timeout = self.timeout()?;
@@ -238,7 +241,8 @@ impl WaitForTool {
             }
             tokio::time::sleep(POLL.min(left)).await;
         }
-        Err(timed_out(&wanted, &last, started.elapsed()))
+        let (elapsed, paused) = (started.elapsed(), paused.await);
+        Err(timed_out(&wanted, &last, elapsed, paused))
     }
 
     pub async fn handle(
@@ -251,11 +255,21 @@ impl WaitForTool {
         let session = handler.session(args.instance_id.clone()).await?;
         let target = session.target(args.tab_id.clone()).await?;
         let entered = Mutex::default();
-        let waiting = args.poll(|| {
+        let check = || {
             let inside = checks.frame.as_ref();
             let frame = inside.map(|frame| check_in(&target, &session.frames, frame, &entered));
             checked(check(&target, &checks.page), frame)
+        };
+        // The page, or the frame the selector is inside. On the heap, as few waits ask.
+        let paused = Box::pin(async {
+            if let Some(page) = target.paused_here().await {
+                return Some(debugging::paused_wait("The page", &page));
+            }
+            let frame = entered.lock().await.frame.clone()?;
+            let paused = frame.paused_here().await?;
+            Some(debugging::paused_wait("The frame", &paused))
         });
+        let waiting = args.poll(check, paused);
         let waited = target.race_interruptions("wait_for", waiting).await;
         let waited = waited
             .unwrap_or_else(|stopped| Err(CallToolError::from_message(stopped.during("wait_for"))));
@@ -322,18 +336,19 @@ async fn check_in(
     entered: &Mutex<Entered>,
 ) -> Result<Value, CheckError> {
     let mut entered = entered.lock().await;
-    let frame = match entered.frame.take() {
+    let frame = match entered.frame.clone() {
         Some(frame) => frame,
         None => {
             let frame = enter_frame(target.clone(), tables, *number).await;
             let known = !ids_of(target, tables, *number).is_empty();
-            frame.map_err(|error| entered.not_entered((*number, known), error))?
+            let frame = frame.map_err(|error| entered.not_entered((*number, known), error))?;
+            entered.frame.insert(frame).clone()
         }
     };
     entered.missing = None;
     let outcome = check(&frame, expression).await;
-    if !matches!(&outcome, Err(CheckError::Retry(why)) if !leaving::tells(why)) {
-        entered.frame = Some(frame);
+    if matches!(&outcome, Err(CheckError::Retry(why)) if !leaving::tells(why)) {
+        entered.frame = None;
     }
     outcome
 }
@@ -387,14 +402,15 @@ fn first_match_note(outcome: &Value) -> String {
 }
 
 /// The error once the timeout passed: what the last check still missed,
-/// or why no check answered.
+/// or why no check answered, and what says that it is `paused`, if it is.
 fn timed_out(
     wanted: &[Condition],
     last: &Result<Value, String>,
     elapsed: Duration,
+    paused: Option<String>,
 ) -> CallToolError {
     let ms = millis(elapsed);
-    let message = match last {
+    let mut message = match last {
         Ok(outcome) => {
             let missing = named(wanted.iter().filter(|(key, _)| outcome[key] != json!(true)));
             let url = outcome["href"].as_str().unwrap_or("an unknown URL");
@@ -406,6 +422,10 @@ fn timed_out(
             named(wanted.iter())
         ),
     };
+    if let Some(paused) = paused {
+        message.push(' ');
+        message.push_str(&paused);
+    }
     CallToolError::from_message(message)
 }
 
@@ -427,13 +447,12 @@ mod tests {
         let mut queue = VecDeque::from(outcomes);
         let mut checks = 0;
         let nothing = json!({"href": "http://a/login", "text": false, "url": false});
-        let result = tool
-            .poll(|| {
-                checks += 1;
-                let next = queue.pop_front().unwrap_or_else(|| Ok(nothing.clone()));
-                std::future::ready(next)
-            })
-            .await;
+        let check = || {
+            checks += 1;
+            let next = queue.pop_front().unwrap_or_else(|| Ok(nothing.clone()));
+            std::future::ready(next)
+        };
+        let result = tool.poll(check, std::future::ready(None)).await;
         (result, checks)
     }
 
@@ -690,6 +709,53 @@ mod tests {
             ),
             "{error}"
         );
+    }
+
+    /// #466 (Chrome): a wait on a page that was paused in the debugger before it, or for
+    /// an element of a frame of another origin that was, says so once its time passes,
+    /// and where. A frame that holds nothing of what is waited for is not named.
+    #[tokio::test]
+    async fn a_timeout_names_the_pause_of_before() {
+        use crate::handler::cdp_domains::frame_scope::tests::{
+            page_with_an_out_of_process_frame, with_a_watched_frame,
+        };
+        use crate::handler::debugging::PauseLocation;
+        // Given a page and its frame f1 of another origin
+        let mock = page_with_an_out_of_process_frame(Default::default()).await;
+        let (handler, frame) = with_a_watched_frame(mock).await;
+        let session = handler.session(None).await.unwrap();
+        let state = session.debugger_state(None).unwrap();
+        let in_frame = Some(frame);
+        let at = PauseLocation {
+            url: Some("http://a/app.js".into()),
+            script_id: None,
+            line: 7,
+            column: 2,
+        };
+        let says = "is paused in the debugger at http://a/app.js line 7, column 2 (0-based): its code goes on only once it resumes (resume or step_over).";
+        for (thread, selector, held) in [
+            (None, "#done", Some("The page")),
+            (None, "f1 >>> #done", Some("The page")),
+            (in_frame.clone(), "f1 >>> #done", Some("The frame")),
+            (in_frame, "#done", None),
+        ] {
+            // When one of them is paused, and an element waited for
+            let mut paused = state.lock().await;
+            paused.paused_call_frame_id = Some("c1".into());
+            paused.paused_frame.clone_from(&thread);
+            paused.paused_at = Some(at.clone());
+            drop(paused);
+            let wait = json!({"selector": selector, "timeout_ms": 500});
+            let wait = crate::handler::cdp_domains::tests::call("wait_for", wait);
+            let error = WaitForTool::handle(wait, &handler).await.unwrap_err();
+            // Then the timeout names the pause of what it looks at
+            let error = error.to_string();
+            assert!(error.starts_with("Timed out after "), "{error}");
+            match held {
+                Some(held) => assert!(error.ends_with(&format!(" {held} {says}")), "{error}"),
+                None => assert!(!error.contains("paused"), "{error}"),
+            }
+        }
     }
 
     /// ISSUE-2: a check the page did not answer is retried; a check that
