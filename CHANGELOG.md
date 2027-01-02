@@ -36,6 +36,10 @@ from a copy of its code: entries describe the differences from that release.
   site left.
 - On Firefox, `navigate` and `reload` give the HTTP status of a page that makes over 1000
   requests as it loads, and the note of an error one (#469).
+- On Firefox, a cookie that `cookies` sets is kept until its `expires` (#465). Firefox takes
+  whole seconds and was given the one before, so it ended up to a second early, and one
+  that was to end within the second under way was told as set and never kept. It is now
+  given the one after, so a cookie may last up to a second more.
 - A release has its `dist-manifest.json` also when GitHub is slow to list it: 1.22.0 went
   out without it.
 

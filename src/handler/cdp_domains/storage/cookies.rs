@@ -241,12 +241,17 @@ impl CookiesTool {
         CallToolResult::text_content(vec![format!("{first}.\n{body}").into()])
     }
 
-    /// `set`'s reply at `now` (Unix seconds). A cookie whose `expires` has
-    /// passed is how a server deletes one: the browser takes it and keeps
-    /// none (#390: the reply said it was set).
-    pub(crate) fn set_reply(&self, target: &str, now: f64) -> CallToolResult {
+    /// `set`'s reply at `now` (Unix seconds), for a cookie the browser was told
+    /// to keep until `expires`. One whose `expires` has passed is how a server
+    /// deletes one: the browser takes it and keeps none (#390: the reply said
+    /// it was set).
+    pub(crate) fn set_reply(
+        &self,
+        target: &str,
+        (expires, now): (Option<f64>, f64),
+    ) -> CallToolResult {
         let name = self.name.as_deref().unwrap_or_default();
-        let text = if self.expires.is_some_and(|expires| expires <= now) {
+        let text = if expires.is_some_and(|expires| expires <= now) {
             format!(
                 "No cookie '{name}' is kept for {target}: its 'expires' has passed, so the browser removed the one of that name and path, if there was one."
             )
@@ -413,7 +418,12 @@ async fn chrome_set(
             "Chrome refused the cookie (an invalid domain for the URL, or SameSite=None without 'secure')",
         ));
     }
-    Ok(args.set_reply(&place, crate::handler::now_ms() / 1000.0))
+    Ok(args.set_reply(&place, (cookie.expires, now())))
+}
+
+/// The current Unix time in seconds, as `expires` counts it.
+pub(crate) fn now() -> f64 {
+    crate::handler::now_ms() / 1000.0
 }
 
 /// `delete`'s reply (shared by every browser).
@@ -672,7 +682,9 @@ mod tests {
         };
         // When a cookie is set to expire by then
         for expires in [json!(-5), json!(0), json!(999.5), json!(1000)] {
-            let text = reply_text(&set(expires).set_reply("http://a/", 1000.0));
+            let args = set(expires);
+            let sent = args.wanted("http://a/").expires;
+            let text = reply_text(&args.set_reply("http://a/", (sent, 1000.0)));
             // Then the reply says that none is kept
             assert!(
                 text.starts_with("No cookie 'past' is kept for http://a/"),
@@ -682,7 +694,9 @@ mod tests {
         }
         // And one that expires later, or never, is set
         for expires in [json!(1001), Value::Null] {
-            let text = reply_text(&set(expires).set_reply("http://a/", 1000.0));
+            let args = set(expires);
+            let sent = args.wanted("http://a/").expires;
+            let text = reply_text(&args.set_reply("http://a/", (sent, 1000.0)));
             assert_eq!(text, "Set cookie 'past' for http://a/.");
         }
         assert_eq!(set(json!(-5)).wanted("http://a/").expires, Some(0.0));

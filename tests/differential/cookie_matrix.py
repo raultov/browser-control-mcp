@@ -12,7 +12,10 @@ the cookie the page sends, `set` leaves only the new value sent, `delete`
 leaves none. A `domain` selects the cookies of that domain: the page's
 host lists the cookie, and a trailing part of its IP address (`0.0.1`,
 #353) neither lists nor deletes it. `expired`: a `set` whose `expires` has
-passed leaves none, and says so (#390). `reach/...`: a `set` with a
+passed leaves none, and says so (#390). `expires/...`: one with a fraction of
+a second is kept until it, and until the next whole second at most, which is
+all Firefox takes: later in the second under way, none was kept (#465).
+`reach/...`: a `set` with a
 `domain` is sent to that host and its subdomains (#391), and to the host
 alone when it can have none. `elsewhere-...`: from a tab at another site, a
 `domain` or a `url` lists and deletes the cookie all the same (Firefox
@@ -29,6 +32,7 @@ import json
 import os
 import sys
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
@@ -71,6 +75,9 @@ REACH = {
 CELLS = ["%s/%s" % (kind, action) for kind in KINDS for action in ACTIONS
          if not (action in ("set", "expired") and KINDS[kind][2] is None)]
 CELLS += ["reach/" + domain for domain in REACH]
+# When each `expires` is, from the start of the second under way.
+EXPIRES = {"this-second": 0.9, "next-second": 1.6, "passed": 0.01}
+CELLS += ["expires/" + when for when in EXPIRES]
 CELLS += ["set-elsewhere/domain", "set-elsewhere/url"]
 # Chrome lists for a `url` the cookies this page would send there: not one
 # partitioned under that site, which a `domain` lists.
@@ -139,6 +146,30 @@ def reach(server, base, domain, number):
     return got == wanted, "set: %s; sent: %s" % (reply.short(80), got)
 
 
+def expiring(server, base, when, number):
+    """A cookie is sent until its `expires`, and not after the next whole second.
+    Asked again when this machine was too slow to ask before it."""
+    server.call("navigate", {"url": "%s/page.html?kind=header&n=%d" % (base, number)})
+    for attempt in range(5):
+        name = "c%d-%d" % (number, attempt)
+        while not 0.05 < time.time() % 1 < 0.15:
+            time.sleep(0.01)
+        second = time.time() // 1
+        expires = second + EXPIRES[when]
+        reply = server.call("cookies", {"action": "set", "name": name, "value": "new", "expires": expires})
+        time.sleep(max(0, expires - 0.3 - time.time()))
+        until = sent(server, name)
+        if when == "passed" or time.time() < expires:
+            break
+    time.sleep(max(0, second + int(EXPIRES[when]) + 1.05 - time.time()))
+    after = sent(server, name)
+    if when == "passed":
+        ok = reply.text.startswith("No cookie '%s' is kept" % name) and until == after == []
+    else:
+        ok = reply.text.startswith("Set cookie") and until == ["new"] and after == []
+    return ok, "set: %s; the page sends %s, then %s" % (reply.short(80), until, after)
+
+
 def elsewhere(server, base, kind, by, number):
     """From a page at localhost, the cookie of 127.0.0.1 is listed (once),
     then deleted, by its `domain` or its `url`. Without a `kind`, it is one
@@ -167,6 +198,8 @@ def run_cell(server, base, cell, number):
         return elsewhere(server, base, None, action, number)
     if kind == "reach":
         return reach(server, base, action, number)
+    if kind == "expires":
+        return expiring(server, base, action, number)
     path, _, same = KINDS[kind]
     name = "c%d" % number
     server.call("navigate", {"url": "%s%spage.html?kind=%s&n=%d" % (base, path, kind, number)})

@@ -1,0 +1,11 @@
+{
+ "number": 465,
+ "title": "cookies set on Firefox says 'Set cookie' when 'expires' is later in the current second, but none is kept",
+ "family": "other",
+ "command": [
+  "repro_cookie_same_second.py",
+  "firefox"
+ ],
+ "bug_regex": "BUG: [2-5] of 5 replies say 'Set cookie' for a cookie the browser did not keep",
+ "exit_on_bug": true
+}

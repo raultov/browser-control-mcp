@@ -265,6 +265,7 @@ Values that cannot be handed over: An invalid `Date` has no JSON form (`"descrip
 - Chrome: from a tab at another site, a `url` does not select a Partitioned cookie of that site, which this page would not send there; its `domain` does
 - `set` with a `domain` gives the browser its leading dot, without which both keep the cookie for that host alone (#391: one of `app.localhost` was not sent to `api.app.localhost`); `get` and the reply show it (`.app.localhost`). Not when no cookie can be of its subdomains: an IP address, a public suffix (`co.uk`, `github.io`), a host of one label (`localhost`), a `__Host-` name. There Firefox 162 refuses a dot ("unable to set cookie") and Chrome 158 drops it
 - `set` with an `expires` that has passed is how a server deletes a cookie: both browsers take it, keep none and remove the one of that name, domain and path; the reply says so (#390). Chrome 158 keeps one with a negative `expires` for the session, so the server sends 0
+- Firefox takes `expires` in whole seconds, keeps a cookie until that one begins and refuses a fraction, which Chrome keeps to. So one with a fraction goes as the next whole second, and lasts up to a second more there. It went as the one before: it lasted up to a second less, and one later in the second under way was never kept, though the reply said that it was set (#465; `cookie_matrix.py`, `expires/`)
 - `set` makes an unpartitioned cookie on both browsers: a Partitioned cookie of the same name is another cookie, and both are sent
 
 ## get_console_logs
@@ -729,7 +730,9 @@ after a `delete`, as the page's own requests show, and selected by a
 `domain` that is its host, not by a trailing part of its IP address
 (1.7.0 failed the Partitioned delete on Chrome, #316, and every `set` on
 Firefox, #317; 1.13.0 a part of an IP address, #353), a `set` whose
-`expires` has passed must leave none and say so (#390), one with a
+`expires` has passed must leave none and say so (#390), one whose `expires`
+has a fraction be sent until then, and not past the next whole second (3 cells;
+1.22.0 failed 2 on Firefox, #465), one with a
 `domain` be sent to its subdomains, when it can have some (#391), and from
 a tab at another site a `domain` or a `url` must list and delete the
 cookie (1.18.0 failed these 20 cells on Firefox), and

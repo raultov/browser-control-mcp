@@ -5,7 +5,7 @@
 use super::page;
 use super::tools::{ids, target};
 use crate::handler::cdp_domains::storage::cookies::{
-    Cookie, CookieAction, CookiesTool, deleted_reply,
+    Cookie, CookieAction, CookiesTool, deleted_reply, now,
 };
 use crate::handler::cdp_domains::storage::web_storage::WebStorageTool;
 use crate::handler::{McpHandler, parse_args};
@@ -30,10 +30,12 @@ pub(crate) async fn cookies(params: CallToolRequestParams, handler: &McpHandler)
             Ok(args.listed(&found, &url))
         }
         CookieAction::Set => {
-            let cookie = args.wanted(&url);
+            let mut cookie = args.wanted(&url);
+            let at = now();
+            cookie.expires = cookie.expires.map(|expires| whole_second(expires, at));
             set_cookie(tab, &cookie).await?;
-            let now = crate::handler::now_ms() / 1000.0;
-            Ok(args.set_reply(&args.set_place(&cookie, &url), now))
+            let place = args.set_place(&cookie, &url);
+            Ok(args.set_reply(&place, (cookie.expires, now())))
         }
         CookieAction::Delete => {
             let kept_in = partitions(tab, &args).await?;
@@ -113,6 +115,18 @@ async fn delete_cookie(
     Ok(())
 }
 
+/// The whole second a cookie that expires at `expires` is given to Firefox
+/// with, which takes no fraction: the next one, so it is kept until `expires`
+/// as on Chrome, unless that has passed by `now`. One later in the second under
+/// way was given the start of it, which has passed: none was kept, and the reply
+/// said it was set (#465).
+fn whole_second(expires: f64, now: f64) -> f64 {
+    match expires > now {
+        true => expires.ceil(),
+        false => expires.floor(),
+    }
+}
+
 /// `storage.setCookie` for `cookie`.
 async fn set_cookie(tab: &Tab, cookie: &Cookie) -> Result<(), CallToolError> {
     let mut wire = json!({
@@ -148,6 +162,40 @@ mod tests {
     use super::super::test_support::{self as ts, evaluate_success};
     use super::*;
     use bidi_browser_lite::test_support::MockFirefox;
+
+    /// #465 (Firefox): a cookie whose `expires` is later in the second under
+    /// way goes with the next whole second, so Firefox keeps it until then, and
+    /// the reply says it was set; one that passed in this second goes with the
+    /// start of it, and the reply says that none is kept.
+    #[tokio::test]
+    async fn a_cookie_is_kept_to_the_end_of_its_second() {
+        assert_eq!(whole_second(1000.9, 1000.2), 1001.0);
+        assert_eq!(whole_second(1001.0, 1000.2), 1001.0);
+        assert_eq!(whole_second(1000.1, 1000.2), 1000.0);
+        assert_eq!(whole_second(1000.0, 1000.0), 1000.0);
+        let mock = MockFirefox::start(false).await.unwrap();
+        mock.bidi().respond_with("script.evaluate", |_| {
+            evaluate_success(json!({"type": "string", "value": "https://example.com/"}))
+        });
+        mock.bidi()
+            .respond_with("storage.setCookie", |_| json!({"partitionKey": {}}));
+        let handler = ts::handler(&mock);
+        // Given an `expires` a whole minute and a fraction ahead, and one behind
+        let second = now().floor();
+        for (expires, sent, says) in [
+            (second + 60.25, second + 61.0, "Set cookie 'c'"),
+            (second - 60.25, second - 61.0, "No cookie 'c' is kept"),
+        ] {
+            // When the cookie is set
+            let set = json!({"action": "set", "name": "c", "value": "v", "expires": expires});
+            let reply = cookies(ts::call("cookies", set), &handler).await.unwrap();
+            // Then it goes with a whole second, which the reply is about
+            let wire = mock.bidi().commands_named("storage.setCookie").pop();
+            assert_eq!(wire.unwrap().params["cookie"]["expiry"], sent as u64);
+            assert!(ts::text(&reply).starts_with(says), "{}", ts::text(&reply));
+        }
+        ts::stop(&handler).await;
+    }
 
     /// ISSUE-8 (Firefox): get reads the partition's cookies and keeps
     /// those sent to the page; set sends a BiDi cookie with a lowercase
