@@ -90,11 +90,15 @@ human how much it is before you go on.
 - A wait is tested at each moment at which what it waits for may come, the last one
   included, on tokio's paused clock (`outcome_as` in `webmcp/invoke_tool.rs`). Two fixes
   of #466 in a row lost an answer at one of them.
-- Undo each part of the fix and see a test fail, with a script that puts the file back
-  and ends a run that hangs. Some tests passed without what they were written for. Four
-  copies of the tree at once, with a `CARGO_TARGET_DIR` each, undo 120 parts in a quarter
-  of an hour. What only a browser runs (a snippet) is undone in a build, for its cell to
-  fail.
+- Undo each part of the fix and see a test fail: some tests passed without what they were
+  written for. `tests/undo.py` does it with the list of the parts that you write, in four
+  copies of the tree at once: 120 parts in a quarter of an hour. What only a browser runs
+  (a snippet) is undone in a build, for its cell to fail.
+
+  ```sh
+  python3 -I tests/undo.py parts.py --only "a part" --only "another"
+  ```
+
 - Go on to the next group. The docs, the gate and the commits come in step 4.
 
 ### 4. Close the groups together
