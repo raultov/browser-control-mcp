@@ -10,6 +10,19 @@ from a copy of its code: entries describe the differences from that release.
 
 ## [Unreleased]
 
+## [1.22.0] - 2027-01-02
+
+The input tools no longer say that they acted on a page that a breakpoint or a dialog
+had stopped: they fail, and name what stops it. A click or a key that is cut in its
+middle ends as the page runs again. With the page, a frame and a worker stopped at
+once, the debugger keeps each of them, and `resume` says where the tab still is. On
+Chrome, the tools read a form whatever its fields are called.
+
+### Changed
+
+- The README's comparison is measured again, with this version: the server starts in
+  4 ms and takes 15 MB, as 1.13.0 did, and 26 MB after four navigations (24 then).
+
 ### Fixed
 
 - On Chrome, the tools read a form whatever its fields are called (#462). A field takes
