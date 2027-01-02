@@ -80,8 +80,18 @@ human how much it is before you go on.
   the page got a click on an idle machine, and not on a loaded one (#463).
 - What is asked of the page after an action is tried on one that leaves for a slow
   server, on one that something blocks as it loads, and on one left while it is paused.
+- Try what is kept of a page on one that comes back: of its own site and of another,
+  restored and loaded again, drawn anew, after a crash. #467 told of a page loaded 11
+  times; one drawn anew, one gone back to from another site, and the one after a crash
+  had their issues wrong too.
+- A wait is tested at each moment at which what it waits for may come, the last one
+  included, on tokio's paused clock (`outcome_as` in `webmcp/invoke_tool.rs`). Two fixes
+  of #466 in a row lost an answer at one of them.
 - Undo each part of the fix and see a test fail, with a script that puts the file back
-  and ends a run that hangs. Some tests passed without what they were written for.
+  and ends a run that hangs. Some tests passed without what they were written for. Four
+  copies of the tree at once, with a `CARGO_TARGET_DIR` each, undo 120 parts in a quarter
+  of an hour. What only a browser runs (a snippet) is undone in a build, for its cell to
+  fail.
 - Go on to the next group. The docs, the gate and the commits come in step 4.
 
 ### 4. Close the groups together
@@ -114,7 +124,7 @@ Then the group left for the end goes through steps 3 and 4.
   `profile_page_performance` give wrong figures.
 - Ask the same reviewers about what changed since, until a round finds nothing. The
   second found five defects and the third two; six of those seven were in the fixes
-  of the round before.
+  of the round before. In #465 to #469 they found three each, four of them there.
 - Read again what you fixed after the last round, before step 6: it had one more.
 - A fix that tells two things apart by how they look is where a review finds most:
   three rounds in a row found in #460 what Firefox took for the server's and was the
