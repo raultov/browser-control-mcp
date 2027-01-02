@@ -573,7 +573,8 @@ const FIREFOX_UNCAUGHT: &str = "Firefox pauses only where a value is thrown and 
 /// [`PauseOnExceptions::reply_on_firefox`]'s note for `all`.
 const FIREFOX_ALL: &str = "Firefox pauses only where a value is thrown: not on a promise rejected without a throw (Promise.reject(), an executor's reject()).";
 
-/// `resume`'s reply (`paused` true when it stopped again right away).
+/// `resume`'s reply (`paused` true when it stopped again right away, or another
+/// thread of the tab is).
 pub(crate) fn resumed(halt: Option<&Halt>) -> CallToolResult {
     let resumed = "Debugger execution resumed.";
     went_on((resumed, resumed), halt)

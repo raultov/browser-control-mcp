@@ -735,9 +735,13 @@ pub(crate) async fn unless_paused_replacing(
 
 /// Whether `tab` stays on its page as it goes `to` a URL: to a fragment of it.
 async fn to_a_fragment(tab: &bidi_browser_lite::Tab, to: Option<&str>) -> bool {
-    use super::documents::as_asked;
-    match to.filter(|to| to.contains('#')) {
-        Some(to) => as_asked(to) == as_asked(&super::page::landed(tab).await),
+    let page = |url: &str| {
+        let mut url = url::Url::parse(url).ok()?;
+        url.set_fragment(None);
+        Some(url)
+    };
+    match to.filter(|to| to.contains('#')).and_then(page) {
+        Some(to) => page(&super::page::landed(tab).await) == Some(to),
         None => false,
     }
 }
@@ -3179,6 +3183,7 @@ mod tests {
         for (to, first) in [
             (ELSEWHERE, vec![json!([])]),
             ("http://127.0.0.1:8/other#part", vec![json!([])]),
+            ("http://127.0.0.1:8/page/#part", vec![json!([])]),
             (WITHIN, vec![]),
         ] {
             // Given a tab whose page is paused, its frame and its worker
