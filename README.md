@@ -108,7 +108,7 @@ README shows, and with `node` directly; Selenium MCP 0.1.0 (commit
 | | browser-control-mcp | Playwright MCP | chrome-devtools-mcp | Selenium MCP |
 | --- | --- | --- | --- | --- |
 | Needs at run time | **nothing else** | Node.js | Node.js | Node.js and `chromedriver` (for Chrome) |
-| Installed | **one 37 MB file** (an 8.2 MB download on Linux x64) | 20 MB of npm packages, plus Node.js | 11 MB of npm packages, plus Node.js | 55 MB of npm packages, plus Node.js and a 30 MB `chromedriver` |
+| Installed | **one 37 MB file** (an 8.3 MB download on Linux x64) | 20 MB of npm packages, plus Node.js | 11 MB of npm packages, plus Node.js | 55 MB of npm packages, plus Node.js and a 30 MB `chromedriver` |
 | Start, until it answers MCP `initialize` | **4 ms** | 180 ms; 423 ms with `npx` | 127 ms; 362 ms with `npx` | 126 ms |
 | Memory of the server, idle (browser left out) | **15 MB** | 118 MB | 86 MB | 87 MB |
 | Memory of the server after 4 navigations | **26 MB** | 125 MB | 156 MB | 94 MB |
